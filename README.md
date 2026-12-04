@@ -10,9 +10,9 @@
 
 ## 下载测试 APK
 
-前往 [GitHub Releases](https://github.com/yejunhao/InterviewAssistantAndroid/releases) 下载 APK 与 `SHA256SUMS.txt`。目前提供的是 Debug 测试包；覆盖安装需与已有安装使用相同签名。若系统提示签名不一致，请先备份资料，再决定如何处理旧安装。正式发行需要维护者管理自己的发布签名。
+前往 [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases) 下载 APK 与 `SHA256SUMS.txt`。目前提供的是 Debug 测试包；覆盖安装需与已有安装使用相同签名。若系统提示签名不一致，请先备份资料，再决定如何处理旧安装。正式发行需要维护者管理自己的发布签名。
 
-源码仓库：[github.com/yejunhao/InterviewAssistantAndroid](https://github.com/yejunhao/InterviewAssistantAndroid)
+源码仓库：[github.com/tokayye/InterviewAssistantAndroid](https://github.com/tokayye/InterviewAssistantAndroid)
 
 ## 功能
 
@@ -44,7 +44,7 @@ DeepSeek 转写使用代码中的 `/v1/tools/asr` 接口；拥有聊天模型访
 先获取源码：
 
 ```sh
-git clone https://github.com/yejunhao/InterviewAssistantAndroid.git
+git clone https://github.com/tokayye/InterviewAssistantAndroid.git
 cd InterviewAssistantAndroid
 ```
 
