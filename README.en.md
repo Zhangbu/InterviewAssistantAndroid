@@ -10,9 +10,9 @@ This independently maintained Android project builds on the source and interview
 
 ## Download a test APK
 
-Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/yejunhao/InterviewAssistantAndroid/releases). The current package is a Debug test build. An in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
+Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). The current package is a Debug test build. An in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
-Source repository: [github.com/yejunhao/InterviewAssistantAndroid](https://github.com/yejunhao/InterviewAssistantAndroid)
+Source repository: [github.com/tokayye/InterviewAssistantAndroid](https://github.com/tokayye/InterviewAssistantAndroid)
 
 ## Features
 
@@ -44,7 +44,7 @@ Requires JDK 21, Android SDK Platform 35, and Android Build Tools 35.0.0. The fi
 Get the source first:
 
 ```sh
-git clone https://github.com/yejunhao/InterviewAssistantAndroid.git
+git clone https://github.com/tokayye/InterviewAssistantAndroid.git
 cd InterviewAssistantAndroid
 ```
 
