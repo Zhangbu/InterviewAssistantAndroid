@@ -62,8 +62,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import rikka.shizuku.Shizuku
 
@@ -657,7 +655,7 @@ private fun InterviewScreen(
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
     var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
-    if (showSettings) CredentialsDialog(interview) { showSettings = false }
+    if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("清空本场问答？") },
@@ -1009,108 +1007,4 @@ private fun LanguagePicker(language: String, change: (String) -> Unit, enabled: 
     SegmentedControl(listOf("普通话", "English"), if (language == "zh-CN") "普通话" else "English", enabled) {
         change(if (it == "普通话") "zh-CN" else "en-US")
     }
-}
-
-@Composable
-private fun CredentialsDialog(interview: InterviewViewModel, dismiss: () -> Unit) {
-    var credentials by remember { mutableStateOf(interview.credentials()) }
-    var error by remember { mutableStateOf(false) }
-    val session by interview.state.collectAsState()
-    val activeCustom = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId }
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("服务设置") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("文本回答、简历摘要和项目摘要会发送给当前选中的服务商，并可能包含简历、JD、问题、项目资料及相关上下文。请确认服务商的数据处理方式。自定义服务商只用于文本 AI；语音转写独立使用豆包或下方 DeepSeek ASR Key。")
-                Text("文本 AI 服务商", style = MaterialTheme.typography.titleSmall)
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.RadioButton(selected = credentials.activeProviderId == DEEPSEEK_PROVIDER_ID,
-                            onClick = { credentials = credentials.copy(activeProviderId = DEEPSEEK_PROVIDER_ID) })
-                        Text("内置 DeepSeek", modifier = Modifier.clickable {
-                            credentials = credentials.copy(activeProviderId = DEEPSEEK_PROVIDER_ID)
-                        })
-                    }
-                    credentials.providers.forEach { profile ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            androidx.compose.material3.RadioButton(
-                                selected = credentials.activeProviderId == CUSTOM_PROVIDER_ID && credentials.activeCustomProviderId == profile.id,
-                                onClick = { credentials = credentials.copy(activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = profile.id) })
-                            Text(profile.name, modifier = Modifier.clickable {
-                                credentials = credentials.copy(activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = profile.id)
-                            })
-                        }
-                    }
-                }
-                ConfigField("内置 DeepSeek Key（也可用于转写）", credentials.deepSeekKey, true) { credentials = credentials.copy(deepSeekKey = it) }
-                ConfigField("内置 DeepSeek 模型名", credentials.model) { credentials = credentials.copy(model = it) }
-                credentials.providers.forEach { profile ->
-                    Text("自定义服务商", style = MaterialTheme.typography.titleSmall)
-                    ConfigField("服务商名称", profile.name) { updated -> credentials = putProvider(credentials, profile.copy(name = updated)) }
-                    ConfigField("HTTPS Base URL", profile.baseUrl) { updated -> credentials = putProvider(credentials, profile.copy(baseUrl = updated)) }
-                    ConfigField("API Key", profile.apiKey, true) { updated -> credentials = putProvider(credentials, profile.copy(apiKey = updated)) }
-                    ConfigField("模型列表（英文逗号分隔）", profile.models.joinToString(",")) { updated ->
-                        val models = updated.split(',').map(String::trim).filter(String::isNotBlank).distinct()
-                        val selected = profile.selectedModel.takeIf { it in models } ?: models.firstOrNull().orEmpty()
-                        credentials = putProvider(credentials, profile.copy(models = models, selectedModel = selected))
-                    }
-                    if (profile.models.isNotEmpty()) {
-                        profile.models.forEach { model ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                androidx.compose.material3.RadioButton(selected = profile.selectedModel == model,
-                                    onClick = { credentials = putProvider(credentials, profile.copy(selectedModel = model)) })
-                                Text(model)
-                            }
-                        }
-                    }
-                    TextButton(onClick = {
-                        credentials = removeProvider(credentials, profile.id)
-                    }) { Text("删除此服务商") }
-                }
-                OutlinedButton(onClick = {
-                    val id = java.util.UUID.randomUUID().toString()
-                    val profile = ProviderProfile(id, "新服务商", "https://api.example.com/v1", "", listOf("model-name"), "model-name")
-                    credentials = putProvider(credentials, profile).copy(
-                        activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = id)
-                }, modifier = Modifier.fillMaxWidth()) { Text("添加自定义服务商") }
-                activeCustom?.let { Text("当前模型：${it.selectedModel}", style = MaterialTheme.typography.bodySmall) }
-                ConfigField("豆包 App ID", credentials.doubaoAppId) { credentials = credentials.copy(doubaoAppId = it) }
-                ConfigField("豆包 Token", credentials.doubaoToken, true) { credentials = credentials.copy(doubaoToken = it) }
-                ConfigField("豆包资源 ID", credentials.doubaoResource) { credentials = credentials.copy(doubaoResource = it) }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("远程面试题库")
-                        Text("仅发送当前问题，不发送个人资料", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    androidx.compose.material3.Switch(checked = session.remoteQuestionEnabled,
-                        enabled = RemoteQuestionLibrary.isConfigured,
-                        onCheckedChange = interview::setRemoteQuestionEnabled)
-                }
-                Text(if (RemoteQuestionLibrary.isConfigured) RemoteQuestionLibrary.configuredBaseUrl
-                    else "未配置远程题库；可在项目根目录创建 rag.properties 后重新构建。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick = interview::checkRemoteQuestionConnection, modifier = Modifier.fillMaxWidth()) {
-                    Text("检查题库连接")
-                }
-                if (session.remoteHealthStatus.isNotBlank()) Text(session.remoteHealthStatus,
-                    style = MaterialTheme.typography.bodySmall)
-                if (error) Text("无法保存：请检查 HTTPS 地址、名称、API Key 和模型列表", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        confirmButton = { TextButton(enabled = !session.generating && session.resumeAiId == null,
-            onClick = { if (interview.saveCredentials(credentials)) dismiss() else error = true }) { Text("保存") } },
-        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
-    )
-}
-
-@Composable
-private fun ConfigField(label: String, value: String, secret: Boolean = false, update: (String) -> Unit) {
-    OutlinedTextField(
-        value, update, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-    )
 }

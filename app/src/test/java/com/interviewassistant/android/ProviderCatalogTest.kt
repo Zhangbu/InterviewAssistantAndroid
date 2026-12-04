@@ -1,0 +1,42 @@
+package com.interviewassistant.android
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProviderCatalogTest {
+    @Test fun catalogSearchKeepsProviderGroupsAndCustomModels() {
+        val custom = ProviderProfile("proxy", "自建代理", "https://proxy.invalid/v1", "fake-key",
+            listOf("claude-compatible-model"), "claude-compatible-model")
+        val results = searchProviderModels("claude", Credentials(providers = listOf(custom)))
+        assertEquals(listOf("Anthropic · Claude", "自建代理"), results.map { it.providerName }.distinct())
+        assertEquals(ProviderProtocol.OPENAI_COMPATIBLE, results.last().protocol)
+    }
+
+    @Test fun selectingPresetModelAtomicallySelectsProviderAndKeepsOtherKeys() {
+        val prior = Credentials(deepSeekKey = "fake-asr", doubaoToken = "fake-doubao", doubaoAppId = "id",
+            doubaoResource = "resource", speechProviderId = DOUBAO_ASR_ID)
+        val selected = selectTextModel(prior, QWEN_PRESET_ID, QWEN_DEFAULT_MODEL)
+        assertEquals(CUSTOM_PROVIDER_ID, selected.activeProviderId)
+        assertEquals(QWEN_PRESET_ID, selected.activeCustomProviderId)
+        assertEquals(QWEN_DEFAULT_MODEL, selected.providers.single().selectedModel)
+        assertEquals(DEEPSEEK_PROVIDER_ID, prior.activeProviderId)
+        assertTrue(prior.providers.isEmpty())
+        assertEquals("", selected.providers.single().apiKey)
+        assertEquals("fake-asr", selected.deepSeekKey)
+        assertEquals("fake-doubao", selected.doubaoToken)
+        assertEquals(DOUBAO_ASR_ID, selected.speechProviderId)
+    }
+
+    @Test fun pickerSearchHasEmptyAndNoResultsStates() {
+        assertTrue(searchProviderModels("", Credentials()).isNotEmpty())
+        assertTrue(searchProviderModels("no-provider-or-model", Credentials()).isEmpty())
+    }
+
+    @Test fun savedPresetModelAndLegacyDeepSeekModelAreSearchable() {
+        val preset = selectTextModel(Credentials(deepSeekKey = "fake-text", model = "legacy-model"),
+            DOUBAO_PRESET_ID, "ep-example")
+        assertTrue(searchProviderModels("legacy-model", preset).single().configured)
+        assertEquals("ep-example", searchProviderModels("ep-example", preset).single().model)
+    }
+}

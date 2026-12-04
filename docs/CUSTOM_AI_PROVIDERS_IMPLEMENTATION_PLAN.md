@@ -2,7 +2,7 @@
 
 > **For agentic workers:** This plan is being executed inline by the authorized OpenCode implementer on `feature/custom-ai-providers`.
 
-**Goal:** Add encrypted, selectable OpenAI-compatible text provider profiles and model choices across all text AI features.
+**Goal:** Add encrypted, selectable text provider profiles and model choices across all text AI features. The searchable catalog, native Claude route and explicit ASR migration in beta.2 extend the initial implementation steps below. See [current requirements and acceptance](CUSTOM_AI_PROVIDERS_REQUIREMENTS.md).
 
 **Architecture:** Extend the existing encrypted credential JSON with custom profiles and active selection while retaining legacy DeepSeek and Doubao fields. Build and validate immutable OpenAI-compatible request snapshots centrally; route interview, resume, and project requests through that boundary. Keep ASR selection separate and guard settings mutations while any text generation is active.
 

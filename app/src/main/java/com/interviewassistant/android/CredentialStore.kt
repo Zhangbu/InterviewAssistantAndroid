@@ -21,21 +21,30 @@ internal data class ProviderProfile(
     val apiKey: String,
     val models: List<String>,
     val selectedModel: String,
+    val protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
 ) {
     override fun toString() = "ProviderProfile(id=$id, name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], models=$models, selectedModel=$selectedModel)"
 }
 
-internal data class TextProvider(val name: String, val baseUrl: String, val apiKey: String, val model: String) {
+internal data class TextProvider(
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val model: String,
+    val protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
+) {
     override fun toString() = "TextProvider(name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], model=$model)"
 }
 
 internal fun selectedTextProvider(credentials: Credentials): TextProvider? {
     if (credentials.activeProviderId == CUSTOM_PROVIDER_ID) {
         val profile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId } ?: return null
-        return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel)
+        if (profile.apiKey.isBlank()) return null
+        return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel, profile.protocol)
     }
     if (credentials.deepSeekKey.isBlank() || credentials.model.isBlank()) return null
-    return TextProvider("DeepSeek", "https://api.deepseek.com/chat/completions", credentials.deepSeekKey, credentials.model)
+    return TextProvider("DeepSeek", "https://api.deepseek.com/chat/completions", credentials.deepSeekKey,
+        credentials.model, ProviderProtocol.OPENAI_COMPATIBLE)
 }
 
 internal fun normalizeChatCompletionsUrl(baseUrl: String): String {
@@ -47,6 +56,19 @@ internal fun normalizeChatCompletionsUrl(baseUrl: String): String {
         path.endsWith("/chat/completions", true) -> path
         path.endsWith("/v1", true) -> "$path/chat/completions"
         else -> "$path/v1/chat/completions"
+    }
+    return URI("https", null, uri.host, uri.port, normalizedPath, null, null).toASCIIString()
+}
+
+internal fun normalizeAnthropicMessagesUrl(baseUrl: String): String {
+    val uri = runCatching { URI(baseUrl.trim()) }.getOrElse { throw IllegalArgumentException("Base URL 格式无效") }
+    require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) { "Base URL 必须是有效的 HTTPS 地址" }
+    require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) { "Base URL 不能包含账号、查询参数或片段" }
+    val path = uri.path.trimEnd('/')
+    val normalizedPath = when {
+        path.endsWith("/v1/messages", true) -> path
+        path.endsWith("/v1", true) -> "$path/messages"
+        else -> "$path/v1/messages"
     }
     return URI("https", null, uri.host, uri.port, normalizedPath, null, null).toASCIIString()
 }
@@ -74,6 +96,8 @@ internal data class Credentials(
     val providers: List<ProviderProfile> = emptyList(),
     val activeProviderId: String = DEEPSEEK_PROVIDER_ID,
     val activeCustomProviderId: String = "",
+    val speechProviderId: String = DEEPSEEK_ASR_ID,
+    val deepSeekAsrKey: String = deepSeekKey,
 ) {
     override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
@@ -84,8 +108,15 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optJSONArray("providers")?.let { array -> List(array.length()) { index ->
         val item = array.getJSONObject(index)
         ProviderProfile(item.getString("id"), item.getString("name"), item.getString("baseUrl"), item.getString("apiKey"),
-            item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } }, item.getString("selectedModel"))
+            item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } }, item.getString("selectedModel"),
+            runCatching { ProviderProtocol.valueOf(item.optString("protocol", ProviderProtocol.OPENAI_COMPATIBLE.name)) }
+                .getOrDefault(ProviderProtocol.OPENAI_COMPATIBLE))
     } }.orEmpty(), json.optString("activeProviderId", DEEPSEEK_PROVIDER_ID), json.optString("activeCustomProviderId"),
+    json.optString("speechProviderId").ifBlank {
+        if (json.optString("doubaoAppId").isNotBlank() && json.optString("doubaoToken").isNotBlank() &&
+            json.optString("doubaoResource").isNotBlank()) DOUBAO_ASR_ID else DEEPSEEK_ASR_ID
+    },
+    json.optString("deepSeekAsrKey", json.optString("deepSeekKey")),
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -93,8 +124,11 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     .put("doubaoAppId", value.doubaoAppId).put("doubaoToken", value.doubaoToken).put("doubaoResource", value.doubaoResource)
     .put("providers", org.json.JSONArray().also { array -> value.providers.forEach { profile ->
         array.put(JSONObject().put("id", profile.id).put("name", profile.name).put("baseUrl", profile.baseUrl).put("apiKey", profile.apiKey)
-            .put("models", org.json.JSONArray(profile.models)).put("selectedModel", profile.selectedModel))
+            .put("models", org.json.JSONArray(profile.models)).put("selectedModel", profile.selectedModel)
+            .put("protocol", profile.protocol.name))
     } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
+    .put("speechProviderId", value.speechProviderId)
+    .put("deepSeekAsrKey", value.deepSeekAsrKey)
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)

@@ -2,11 +2,11 @@
 
 ## 范围
 
-- 支持配置多个使用 OpenAI Chat Completions 兼容接口的文本 AI 服务商，并在服务商及模型间切换。
+- 本地模型目录按服务商分组，可搜索模型 ID 和名称，显示选中标记和凭证状态。支持豆包方舟、DeepSeek、通义千问、OpenAI、Claude、Gemini 与自定义服务商。
 - 面试回答、简历摘要、项目摘要均使用当前选中的服务商和模型。
 - 内置 DeepSeek 保持默认服务商及原模型体验；现有豆包语音配置继续独立工作。
 - ASR 使用已有豆包或独立 DeepSeek 配置。自定义文本服务商的密钥不得用于 DeepSeek ASR。
-- 不支持原生 Anthropic/Gemini 协议、自动付费模型发现或自定义 ASR 插件。
+- Claude 使用原生 Anthropic Messages。Gemini 及其他预设使用各自的兼容 Chat Completions 接口。应用不自动发现模型。
 
 ## 数据和请求
 
@@ -14,16 +14,15 @@
 - 凭证继续由 Android Keystore AES-GCM 加密保存在应用私有存储；已有数据升级后保留 DeepSeek、豆包及用户资料。
 - Base URL 支持带版本前缀（如 `/v1`），请求拼接 `/chat/completions` 且不重复路径；拒绝 HTTP、userinfo、query、fragment 及无效字段。
 - 不自动探测模型；打开设置不发网络请求。切换服务商时清楚显示当前模型。
-- 请求开始时固定服务商及模型快照。服务商配置期间若文本请求正在运行，禁止保存更改；删除当前服务商时回退到内置 DeepSeek，并明确提示。
+- 编辑器保存先更新设置草稿。外层保存才写入凭证；取消时丢弃该层改动。请求开始时固定服务商和模型快照，文本生成期间禁止持久化更改。
 - 所选服务商将接收其请求所需的简历、JD、问题、项目资料或对话上下文。设置界面说明此数据流向。
 
 ## 验收
 
-- 旧版加密凭证可读取并保存，旧字段完整保留。
-- 可新增、编辑、删除自定义服务商，维护多个模型并选择当前服务商/模型；关闭重开后选择和数据一致。
-- 自定义 HTTPS Base URL 正确生成兼容端点；非法地址和必填字段给出可见错误。
-- 三种文本 AI 功能均携带所选模型、Bearer Key 和 OpenAI 兼容消息格式；DeepSeek 默认行为兼容原端点，通用请求不携带 DeepSeek 专属 thinking 参数。
-- 自定义文本 Key 永不传入 ASR。已配置豆包时，只有自定义文本服务商也能启动辅助；豆包未配置且独立 DeepSeek ASR Key 缺失时，显示明确配置错误。
-- 保存/切换与进行中的生成互斥；取消和删除后请求不能转到其他目标。
-- 离线单测覆盖存储、路由、端点校验、ASR 隔离和边界行为；不调用真实收费 API。
-- 中英文使用说明写明兼容协议、HTTPS、手动模型维护及资料发送提示。
+- [ ] 搜索预设与自定义模型，确认分组、勾选和配置状态。关闭列表后保留草稿选中项。
+- [ ] 配置所选模型，确认密钥遮罩和 HTTPS 校验。新增、编辑和删除自定义服务商，验证各级取消和外层保存。
+- [ ] 确认兼容请求使用所选模型与 Bearer Key。Claude 使用 `x-api-key`、顶层 `system` 和 Messages SSE 文本事件。
+- [ ] 覆盖升级保留资料和凭证。完整旧豆包配置沿用豆包，其余沿用 DeepSeek ASR。编辑文本 Key 不改变 ASR Key。
+- [ ] 运行离线测试、构建和 lint。真机验收仅操作设置，不启动转写或文本生成。
+
+预设接口参考。[火山方舟](https://www.volcengine.com/docs/82379/1494384) · [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) · [阿里云百炼](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions) · [OpenAI](https://platform.openai.com/docs/api-reference/chat/create) · [Anthropic](https://platform.claude.com/docs/en/api/messages) · [Gemini](https://ai.google.dev/gemini-api/docs/openai)

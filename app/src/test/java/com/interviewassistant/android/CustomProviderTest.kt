@@ -12,10 +12,12 @@ class CustomProviderTest {
     @Test fun oldCredentialJsonKeepsLegacyValuesAndUsesDefaults() {
         val old = credentialsFromJson(JSONObject("""{"deepSeekKey":"fake-deepseek","model":"","doubaoAppId":"fake-id","doubaoToken":"fake-token","doubaoResource":"resource"}"""))
         assertEquals("fake-deepseek", old.deepSeekKey)
+        assertEquals("fake-deepseek", old.deepSeekAsrKey)
         assertEquals(DEFAULT_DEEPSEEK_MODEL, old.model)
         assertEquals("fake-id", old.doubaoAppId)
         assertTrue(old.providers.isEmpty())
         assertEquals("https://api.deepseek.com/chat/completions", InterviewNetwork.buildRequest(old, "sys", "q").url.toString())
+        assertEquals(DOUBAO_ASR_ID, old.speechProviderId)
     }
 
     @Test fun customProvidersAndSelectionRoundTripWithoutLosingLegacyCredentials() {
@@ -55,6 +57,72 @@ class CustomProviderTest {
         assertTrue(body.getBoolean("stream"))
         assertFalse(body.has("thinking"))
         assertEquals("system prompt", body.getJSONArray("messages").getJSONObject(0).getString("content"))
+    }
+
+    @Test fun anthropicPresetBuildsNativeMessagesRequestAndParsesTextDeltas() {
+        val credentials = selectTextModel(Credentials(), ANTHROPIC_PRESET_ID, ANTHROPIC_DEFAULT_MODEL)
+            .copy(providers = listOf(ProviderProfile(ANTHROPIC_PRESET_ID, "Anthropic / Claude",
+                ANTHROPIC_DEFAULT_BASE_URL, "fake-anthropic-key", listOf(ANTHROPIC_DEFAULT_MODEL),
+                ANTHROPIC_DEFAULT_MODEL, ProviderProtocol.ANTHROPIC_MESSAGES)))
+        val request = InterviewNetwork.buildRequest(credentials, "system prompt", "question")
+        assertEquals("https://api.anthropic.com/v1/messages", request.url.toString())
+        assertEquals("fake-anthropic-key", request.header("x-api-key"))
+        assertEquals("2023-06-01", request.header("anthropic-version"))
+        assertNull(request.header("Authorization"))
+        val body = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8().let(::JSONObject)
+        assertEquals(ANTHROPIC_DEFAULT_MODEL, body.getString("model"))
+        assertEquals("system prompt", body.getString("system"))
+        assertEquals("question", body.getJSONArray("messages").getJSONObject(0).getString("content"))
+        assertTrue(body.getBoolean("stream"))
+        val tokens = mutableListOf<String>()
+        readAnswerStream(("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n" +
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n").byteInputStream().bufferedReader(),
+            tokens::add, "Claude", ProviderProtocol.ANTHROPIC_MESSAGES)
+        assertEquals(listOf("hello"), tokens)
+    }
+
+    @Test fun speechProviderMigrationAndSelectionRemainIndependentOfTextProfiles() {
+        val legacyDoubao = credentialsFromJson(JSONObject("""{"doubaoAppId":"fake-id","doubaoToken":"fake-token","doubaoResource":"resource","deepSeekKey":""}"""))
+        assertEquals(DOUBAO_ASR_ID, legacyDoubao.speechProviderId)
+        val explicitDeepSeek = legacyDoubao.copy(speechProviderId = DEEPSEEK_ASR_ID)
+        assertEquals(DEEPSEEK_ASR_ID, credentialsFromJson(credentialsToJson(explicitDeepSeek)).speechProviderId)
+        assertEquals("请配置单独的 DeepSeek ASR Key", asrConfigurationError(explicitDeepSeek))
+        assertNull(asrConfigurationError(legacyDoubao))
+        val customText = ProviderProfile("custom-id", "Custom", "https://api.example.invalid/v1", "fake-text-key",
+            listOf("model"), "model")
+        val customOnly = Credentials(providers = listOf(customText), activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = customText.id)
+        assertEquals("fake-text-key", selectedTextProvider(customOnly)?.apiKey)
+        assertEquals("请配置单独的 DeepSeek ASR Key", asrConfigurationError(customOnly))
+    }
+
+    @Test fun partialLegacyDoubaoUsesDeepSeekAndExplicitBlankAsrKeySurvives() {
+        val legacy = credentialsFromJson(JSONObject("""{"doubaoAppId":"fake-id","deepSeekKey":"fake-text"}"""))
+        assertEquals(DEEPSEEK_ASR_ID, legacy.speechProviderId)
+        assertEquals("fake-text", legacy.deepSeekAsrKey)
+        val loaded = credentialsFromJson(credentialsToJson(legacy.copy(deepSeekAsrKey = "")))
+        assertEquals("fake-text", selectedTextProvider(loaded)?.apiKey)
+        assertEquals("请配置单独的 DeepSeek ASR Key", asrConfigurationError(loaded))
+    }
+
+    @Test fun compatiblePresetRoutesUseDocumentedPaths() {
+        val paths = mapOf(
+            DOUBAO_PRESET_ID to "/api/v3/chat/completions",
+            QWEN_PRESET_ID to "/compatible-mode/v1/chat/completions",
+            OPENAI_PRESET_ID to "/v1/chat/completions",
+            GEMINI_PRESET_ID to "/v1beta/openai/chat/completions",
+        )
+        for ((id, path) in paths) {
+            val preset = PROVIDER_PRESETS.single { it.id == id }
+            val draft = selectTextModel(Credentials(), id, preset.models.first())
+            val configured = putProvider(draft, draft.providers.single().copy(apiKey = "fake-provider-key",
+                baseUrl = preset.baseUrl.replace(QWEN_WORKSPACE_PLACEHOLDER, "test-workspace")))
+            val request = InterviewNetwork.buildRequest(configured, "system", "question")
+            assertEquals(path, request.url.encodedPath)
+            assertEquals("Bearer fake-provider-key", request.header("Authorization"))
+            val body = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8().let(::JSONObject)
+            assertEquals(id == OPENAI_PRESET_ID, body.has("max_completion_tokens"))
+        }
     }
 
     @Test fun incompleteCustomSelectionCannotFallbackAndDoubaoWorksWithoutDeepseekAsrKey() {

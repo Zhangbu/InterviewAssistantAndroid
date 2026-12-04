@@ -58,7 +58,7 @@ internal class DeepSeekTranscription(
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("file", "question.wav", wave.array().toRequestBody("audio/wav".toMediaType())).build()
         val request = Request.Builder().url("https://api.deepseek.com/v1/tools/asr")
-            .header("Authorization", "Bearer " + credentials.deepSeekKey).post(body).build()
+            .header("Authorization", "Bearer " + credentials.deepSeekAsrKey).post(body).build()
         TranscriptStore.update(generation) { it.copy(status = "DeepSeek 正在转写，继续收听中",
             stage = AssistPipelineStage.ASR_IN_FLIGHT) }
         call = client.newCall(request).also { current ->

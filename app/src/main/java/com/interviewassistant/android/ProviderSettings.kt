@@ -1,0 +1,344 @@
+package com.interviewassistant.android
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import java.util.UUID
+
+@Composable
+internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -> Unit) {
+    var credentials by remember { mutableStateOf(interview.credentials()) }
+    var showPicker by remember { mutableStateOf(false) }
+    var editingProfileId by remember { mutableStateOf<String?>(null) }
+    var addCustom by remember { mutableStateOf(false) }
+    var editSpeech by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val session by interview.state.collectAsState()
+    var remoteEnabled by remember { mutableStateOf(session.remoteQuestionEnabled) }
+    val activeProfile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId }
+    val activeName = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) "DeepSeek" else activeProfile?.name ?: "选择模型"
+    val activeModel = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) credentials.model else activeProfile?.selectedModel.orEmpty()
+    val activeConfigured = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) credentials.deepSeekKey.isNotBlank()
+        else activeProfile?.apiKey?.isNotBlank() == true
+
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("服务设置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("回答、简历摘要和项目摘要会将所需资料发送给当前文本服务商。打开模型列表和编辑设置不会请求服务商。")
+                SettingsGroup("文本 AI") {
+                    Text("模型", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Card(onClick = { showPicker = true }, modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(activeModel.ifBlank { "点击选择模型" }, style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text("$activeName · ${if (activeConfigured) "已配置" else "需要配置密钥"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (activeConfigured) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text("›", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    OutlinedButton(onClick = {
+                        editingProfileId = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) DEEPSEEK_PROVIDER_ID
+                            else credentials.activeCustomProviderId
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (activeConfigured) "配置 / 编辑当前服务商" else "配置当前模型的密钥和参数")
+                    }
+                }
+
+                SettingsGroup("语音转写") {
+                    Text("转写服务与文本回答分别配置", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(DEEPSEEK_ASR_ID to "DeepSeek ASR", DOUBAO_ASR_ID to "豆包语音").forEach { entry ->
+                            FilterChip(selected = credentials.speechProviderId == entry.first,
+                                onClick = { credentials = credentials.copy(speechProviderId = entry.first) },
+                                label = { Text(entry.second) })
+                        }
+                    }
+                    val speechError = asrConfigurationError(credentials)
+                    OutlinedButton(onClick = { editSpeech = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (speechError == null) "编辑转写凭证 · 已配置" else "配置转写凭证")
+                    }
+                }
+
+                SettingsGroup("已保存的服务商") {
+                    val customProfiles = credentials.providers.filter { it.id !in PROVIDER_PRESETS.map { preset -> preset.id } }
+                    if (customProfiles.isEmpty()) Text("可添加自己的 OpenAI 兼容服务商。", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    customProfiles.forEach { profile ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(profile.name, fontWeight = FontWeight.SemiBold)
+                                Text("${profile.selectedModel} · ${if (profile.apiKey.isBlank()) "未配置" else "已配置"}",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            TextButton(onClick = { editingProfileId = profile.id }) { Text("编辑") }
+                            TextButton(onClick = {
+                                credentials = removeProvider(credentials, profile.id)
+                            }) { Text("删除") }
+                        }
+                    }
+                    OutlinedButton(onClick = { addCustom = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("添加自定义 OpenAI 兼容服务商")
+                    }
+                }
+
+                SettingsGroup("远程面试题库") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(Modifier.weight(1f)) {
+                            Text("仅发送当前问题，不发送简历或项目资料", style = MaterialTheme.typography.bodySmall)
+                            Text(if (RemoteQuestionLibrary.isConfigured) RemoteQuestionLibrary.configuredBaseUrl
+                                else "尚未配置远程题库", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        androidx.compose.material3.Switch(checked = remoteEnabled,
+                            enabled = RemoteQuestionLibrary.isConfigured, onCheckedChange = { remoteEnabled = it })
+                    }
+                    OutlinedButton(onClick = interview::checkRemoteQuestionConnection, modifier = Modifier.fillMaxWidth(),
+                        enabled = remoteEnabled && session.remoteQuestionEnabled) {
+                        Text("检查题库连接")
+                    }
+                    if (session.remoteHealthStatus.isNotBlank()) Text(session.remoteHealthStatus)
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !session.generating && session.resumeAiId == null,
+                onClick = {
+                    if (interview.saveCredentials(credentials)) {
+                        if (remoteEnabled != session.remoteQuestionEnabled) interview.setRemoteQuestionEnabled(remoteEnabled)
+                        dismiss()
+                    } else error = "保存失败：请检查 HTTPS 地址、模型 ID 和正在运行的生成任务。"
+                }) {
+                Text("保存")
+            }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+    )
+
+    if (showPicker) ProviderModelPicker(credentials, onDismiss = { showPicker = false }) { providerId, model ->
+        credentials = selectTextModel(credentials, providerId, model)
+        showPicker = false
+    }
+    if (editSpeech) SpeechProfileEditorDialog(credentials, { editSpeech = false }) {
+        credentials = it
+        editSpeech = false
+    }
+    if (addCustom) {
+        val id = remember { UUID.randomUUID().toString() }
+        ProviderProfileEditorDialog(ProviderProfile(id, "自定义服务商", "https://api.example.com/v1", "",
+            listOf("model-name"), "model-name"), onDismiss = { addCustom = false }, onSave = { profile ->
+                credentials = putProvider(credentials, profile).copy(activeProviderId = CUSTOM_PROVIDER_ID,
+                    activeCustomProviderId = profile.id)
+                addCustom = false
+            })
+    }
+    editingProfileId?.let { profileId ->
+        if (profileId == DEEPSEEK_PROVIDER_ID) {
+            DeepSeekProfileEditorDialog(credentials, { editingProfileId = null }, { updated ->
+                credentials = updated
+                editingProfileId = null
+            })
+        } else {
+            credentials.providers.firstOrNull { it.id == profileId }?.let { profile ->
+                ProviderProfileEditorDialog(profile, onDismiss = { editingProfileId = null }, onSave = { updated ->
+                    credentials = putProvider(credentials, updated)
+                    editingProfileId = null
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderModelPicker(credentials: Credentials, onDismiss: () -> Unit, onSelect: (String, String) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val options = searchProviderModels(query, credentials)
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("选择模型") },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }, text = {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("搜索服务商或模型") })
+            if (options.isEmpty()) {
+                Text("没有匹配的模型。可添加自定义 OpenAI 兼容服务商。", Modifier.padding(vertical = 32.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
+                    options.groupBy { it.providerId }.forEach { (providerId, group) ->
+                        item(key = "heading-$providerId") {
+                            Text(group.first().providerName, Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        }
+                        items(group, key = { "${it.providerId}:${it.model}" }) { option ->
+                            val selected = if (option.providerId == DEEPSEEK_PROVIDER_ID) {
+                                credentials.activeProviderId == DEEPSEEK_PROVIDER_ID && credentials.model == option.model
+                            } else credentials.activeProviderId == CUSTOM_PROVIDER_ID &&
+                                credentials.activeCustomProviderId == option.providerId &&
+                                credentials.providers.firstOrNull { it.id == option.providerId }?.selectedModel == option.model
+                            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable {
+                                onSelect(option.providerId, option.model)
+                            }.padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (selected) "✓" else "", Modifier.padding(end = 12.dp), color = MaterialTheme.colorScheme.primary)
+                                Column(Modifier.weight(1f)) {
+                                    Text(option.model, style = MaterialTheme.typography.bodyLarge)
+                                    Text(if (option.configured) "已配置" else "需要配置密钥",
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.padding(bottom = 8.dp))
+        }
+    })
+}
+
+@Composable
+private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () -> Unit, onSave: (ProviderProfile) -> Unit) {
+    var draft by remember(profile.id) { mutableStateOf(profile) }
+    val preset = PROVIDER_PRESETS.firstOrNull { it.id == profile.id }
+    var advanced by remember { mutableStateOf(preset == null || profile.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER)) }
+    var modelsText by remember(profile.id) { mutableStateOf(profile.models.joinToString("\n")) }
+    var error by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("配置 ${profile.name}") },
+        text = {
+            Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("密钥保存在本机加密存储。当前模型：${draft.selectedModel}", style = MaterialTheme.typography.bodySmall)
+                SettingsField("API Key", draft.apiKey, secret = true) { draft = draft.copy(apiKey = it) }
+                if (draft.protocol == ProviderProtocol.ANTHROPIC_MESSAGES) {
+                    Text("Claude 使用 Anthropic Messages API。", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "高级设置 · Base URL 与模型 ID") }
+                if (advanced) {
+                    if (preset == null) SettingsField("服务商名称", draft.name) { draft = draft.copy(name = it) }
+                    SettingsField("HTTPS Base URL", draft.baseUrl) { draft = draft.copy(baseUrl = it) }
+                    SettingsField("当前模型 ID", draft.selectedModel) { draft = draft.copy(selectedModel = it) }
+                    SettingsField("模型列表 · 每行一个", modelsText, multiline = true) { modelsText = it }
+                    preset?.modelHint?.takeIf(String::isNotBlank)?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = { TextButton(onClick = {
+            val models = (modelsText.lineSequence().map(String::trim).filter(String::isNotBlank).toList() + draft.selectedModel.trim())
+                .distinct()
+            val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(),
+                selectedModel = draft.selectedModel.trim(), models = models)
+            val validUrl = runCatching {
+                if (updated.protocol == ProviderProtocol.ANTHROPIC_MESSAGES) normalizeAnthropicMessagesUrl(updated.baseUrl)
+                else normalizeChatCompletionsUrl(updated.baseUrl)
+            }.isSuccess
+            if (!validUrl || updated.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER)) {
+                error = "请填写服务商控制台显示的有效 HTTPS Base URL。"
+            } else if (updated.name.isBlank() || updated.apiKey.isBlank() || updated.selectedModel.isBlank()) {
+                error = "请填写名称、API Key、模型 ID 和有效的 HTTPS Base URL。"
+            } else onSave(updated)
+        }) { Text("保存此服务商") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () -> Unit, onSave: (Credentials) -> Unit) {
+    var key by remember { mutableStateOf(credentials.deepSeekKey) }
+    var model by remember { mutableStateOf(credentials.model) }
+    var error by remember { mutableStateOf("") }
+    AlertDialog(onDismissRequest = onDismiss, title = { Text("配置 DeepSeek") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SettingsField("API Key", key, secret = true) { key = it }
+            SettingsField("模型 ID", model) { model = it }
+            if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+        } },
+        confirmButton = { TextButton(onClick = {
+            if (key.isBlank() || model.isBlank()) error = "请填写 API Key 和模型 ID。"
+            else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim()))
+        }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
+}
+
+@Composable
+private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () -> Unit, onSave: (Credentials) -> Unit) {
+    var draft by remember { mutableStateOf(credentials) }
+    val doubao = draft.speechProviderId == DOUBAO_ASR_ID
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (doubao) "配置豆包语音" else "配置 DeepSeek 转写") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (doubao) {
+                SettingsField("App ID", draft.doubaoAppId) { draft = draft.copy(doubaoAppId = it) }
+                SettingsField("Access Token", draft.doubaoToken, secret = true) { draft = draft.copy(doubaoToken = it) }
+                SettingsField("Resource ID", draft.doubaoResource) { draft = draft.copy(doubaoResource = it) }
+            } else {
+                SettingsField("DeepSeek ASR Key", draft.deepSeekAsrKey, secret = true) { draft = draft.copy(deepSeekAsrKey = it) }
+            }
+        } },
+        confirmButton = { TextButton(onClick = { onSave(draft) }) { Text("保存转写凭证") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun SettingsGroup(title: String, content: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) { content() }
+        }
+    }
+}
+
+@Composable
+private fun SettingsField(label: String, value: String, secret: Boolean = false, multiline: Boolean = false,
+                          update: (String) -> Unit) {
+    OutlinedTextField(value, update, Modifier.fillMaxWidth(), label = { Text(label) },
+        singleLine = !multiline, minLines = if (multiline) 3 else 1,
+        visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
+}
