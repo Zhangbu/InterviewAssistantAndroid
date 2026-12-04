@@ -10,8 +10,60 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import java.net.URI
 
 internal const val DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+
+internal data class ProviderProfile(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val models: List<String>,
+    val selectedModel: String,
+) {
+    override fun toString() = "ProviderProfile(id=$id, name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], models=$models, selectedModel=$selectedModel)"
+}
+
+internal data class TextProvider(val name: String, val baseUrl: String, val apiKey: String, val model: String) {
+    override fun toString() = "TextProvider(name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], model=$model)"
+}
+
+internal fun selectedTextProvider(credentials: Credentials): TextProvider? {
+    if (credentials.activeProviderId == CUSTOM_PROVIDER_ID) {
+        val profile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId } ?: return null
+        return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel)
+    }
+    if (credentials.deepSeekKey.isBlank() || credentials.model.isBlank()) return null
+    return TextProvider("DeepSeek", "https://api.deepseek.com/chat/completions", credentials.deepSeekKey, credentials.model)
+}
+
+internal fun normalizeChatCompletionsUrl(baseUrl: String): String {
+    val uri = runCatching { URI(baseUrl.trim()) }.getOrElse { throw IllegalArgumentException("Base URL 格式无效") }
+    require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) { "Base URL 必须是有效的 HTTPS 地址" }
+    require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) { "Base URL 不能包含账号、查询参数或片段" }
+    val path = uri.path.trimEnd('/')
+    val normalizedPath = when {
+        path.endsWith("/chat/completions", true) -> path
+        path.endsWith("/v1", true) -> "$path/chat/completions"
+        else -> "$path/v1/chat/completions"
+    }
+    return URI("https", null, uri.host, uri.port, normalizedPath, null, null).toASCIIString()
+}
+
+internal const val CUSTOM_PROVIDER_ID = "custom"
+internal const val DEEPSEEK_PROVIDER_ID = "deepseek"
+
+internal fun putProvider(credentials: Credentials, profile: ProviderProfile): Credentials = credentials.copy(
+    providers = credentials.providers.filterNot { it.id == profile.id } + profile,
+)
+
+internal fun removeProvider(credentials: Credentials, profileId: String): Credentials {
+    val removedActive = credentials.activeProviderId == CUSTOM_PROVIDER_ID && credentials.activeCustomProviderId == profileId
+    return credentials.copy(providers = credentials.providers.filterNot { it.id == profileId },
+        activeProviderId = if (removedActive) DEEPSEEK_PROVIDER_ID else credentials.activeProviderId,
+        activeCustomProviderId = if (removedActive) "" else credentials.activeCustomProviderId)
+}
 
 internal data class Credentials(
     val deepSeekKey: String = "",
@@ -19,7 +71,30 @@ internal data class Credentials(
     val doubaoAppId: String = "",
     val doubaoToken: String = "",
     val doubaoResource: String = "",
+    val providers: List<ProviderProfile> = emptyList(),
+    val activeProviderId: String = DEEPSEEK_PROVIDER_ID,
+    val activeCustomProviderId: String = "",
+) {
+    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
+}
+
+internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
+    json.optString("deepSeekKey"), json.optString("model").trim().ifBlank { DEFAULT_DEEPSEEK_MODEL },
+    json.optString("doubaoAppId"), json.optString("doubaoToken"), json.optString("doubaoResource"),
+    json.optJSONArray("providers")?.let { array -> List(array.length()) { index ->
+        val item = array.getJSONObject(index)
+        ProviderProfile(item.getString("id"), item.getString("name"), item.getString("baseUrl"), item.getString("apiKey"),
+            item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } }, item.getString("selectedModel"))
+    } }.orEmpty(), json.optString("activeProviderId", DEEPSEEK_PROVIDER_ID), json.optString("activeCustomProviderId"),
 )
+
+internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
+    .put("deepSeekKey", value.deepSeekKey).put("model", value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL })
+    .put("doubaoAppId", value.doubaoAppId).put("doubaoToken", value.doubaoToken).put("doubaoResource", value.doubaoResource)
+    .put("providers", org.json.JSONArray().also { array -> value.providers.forEach { profile ->
+        array.put(JSONObject().put("id", profile.id).put("name", profile.name).put("baseUrl", profile.baseUrl).put("apiKey", profile.apiKey)
+            .put("models", org.json.JSONArray(profile.models)).put("selectedModel", profile.selectedModel))
+    } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)
@@ -30,20 +105,12 @@ internal class CredentialStore(context: Context) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, IV_SIZE)))
         val json = JSONObject(String(cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE), Charsets.UTF_8))
-        return Credentials(
-            json.optString("deepSeekKey"), json.optString("model").trim().ifBlank { DEFAULT_DEEPSEEK_MODEL },
-            json.optString("doubaoAppId"), json.optString("doubaoToken"), json.optString("doubaoResource"),
-        )
+        return credentialsFromJson(json)
     }
 
     @android.annotation.SuppressLint("UseKtx") // Require commit's success result before confirming save.
     fun save(value: Credentials) {
-        val json = JSONObject()
-            .put("deepSeekKey", value.deepSeekKey)
-            .put("model", value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL })
-            .put("doubaoAppId", value.doubaoAppId)
-            .put("doubaoToken", value.doubaoToken)
-            .put("doubaoResource", value.doubaoResource)
+        val json = credentialsToJson(value)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
         check(cipher.iv.size == IV_SIZE)

@@ -58,7 +58,7 @@ class ProjectLibraryViewModel(application: Application) : AndroidViewModel(appli
     internal fun summarizeDocument(id: String, credentials: Credentials, language: String) {
         if (mutable.value.busy) return
         val document = mutable.value.documents.firstOrNull { it.id == id } ?: return
-        if (credentials.deepSeekKey.isBlank()) { notice("请先配置 DeepSeek Key"); return }
+        if (selectedTextProvider(credentials) == null) { notice("请先配置并选择文本 AI 服务商和模型"); return }
         mutable.value = mutable.value.copy(busy = true, notice = "正在生成项目摘要")
         val answer = StringBuilder()
         request = InterviewNetwork.requestAnswer(credentials, projectSummaryPrompt(document.text, language),

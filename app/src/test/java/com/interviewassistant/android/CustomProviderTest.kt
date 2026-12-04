@@ -1,0 +1,84 @@
+package com.interviewassistant.android
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CustomProviderTest {
+    @Test fun oldCredentialJsonKeepsLegacyValuesAndUsesDefaults() {
+        val old = credentialsFromJson(JSONObject("""{"deepSeekKey":"fake-deepseek","model":"","doubaoAppId":"fake-id","doubaoToken":"fake-token","doubaoResource":"resource"}"""))
+        assertEquals("fake-deepseek", old.deepSeekKey)
+        assertEquals(DEFAULT_DEEPSEEK_MODEL, old.model)
+        assertEquals("fake-id", old.doubaoAppId)
+        assertTrue(old.providers.isEmpty())
+        assertEquals("https://api.deepseek.com/chat/completions", InterviewNetwork.buildRequest(old, "sys", "q").url.toString())
+    }
+
+    @Test fun customProvidersAndSelectionRoundTripWithoutLosingLegacyCredentials() {
+        val profile = ProviderProfile("stable-id", "Example", "https://api.example.invalid/v1", "fake-custom-key",
+            listOf("model-a", "model-b"), "model-b")
+        val credentials = Credentials("fake-asr-key", "deepseek-flash", "fake-doubao-id", "fake-doubao-token", "resource",
+            listOf(profile), CUSTOM_PROVIDER_ID, profile.id)
+        val loaded = credentialsFromJson(credentialsToJson(credentials))
+        assertEquals(credentials, loaded)
+        assertEquals("model-b", selectedTextProvider(loaded)?.model)
+        assertFalse(loaded.toString().contains("fake-asr-key"))
+        assertFalse(profile.toString().contains("fake-custom-key"))
+    }
+
+    @Test fun endpointNormalizationSupportsVersionedAndExplicitRoutes() {
+        assertEquals("https://api.example.invalid/v1/chat/completions", normalizeChatCompletionsUrl("https://api.example.invalid/v1/"))
+        assertEquals("https://api.example.invalid/v1/chat/completions", normalizeChatCompletionsUrl("https://api.example.invalid"))
+        assertEquals("https://api.deepseek.com/chat/completions", normalizeChatCompletionsUrl("https://api.deepseek.com/chat/completions"))
+    }
+
+    @Test fun endpointRejectsCleartextAndUrlCredentialsOrParameters() {
+        listOf("http://api.example.invalid", "https://user@api.example.invalid/v1", "https://api.example.invalid/v1?key=x",
+            "https://api.example.invalid/v1#frag", "not a url").forEach { value ->
+            assertThrows(IllegalArgumentException::class.java) { normalizeChatCompletionsUrl(value) }
+        }
+    }
+
+    @Test fun selectedCustomProviderRoutesModelKeyAndOpenAiBody() {
+        val profile = ProviderProfile("id", "Custom", "https://api.example.invalid/v1", "fake-custom-key", listOf("custom-model"), "custom-model")
+        val credentials = Credentials(deepSeekKey = "fake-independent-asr-key", providers = listOf(profile),
+            activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = profile.id)
+        val request = InterviewNetwork.buildRequest(credentials, "system prompt", "question")
+        assertEquals("https://api.example.invalid/v1/chat/completions", request.url.toString())
+        assertEquals("Bearer fake-custom-key", request.header("Authorization"))
+        val body = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8().let(::JSONObject)
+        assertEquals("custom-model", body.getString("model"))
+        assertTrue(body.getBoolean("stream"))
+        assertFalse(body.has("thinking"))
+        assertEquals("system prompt", body.getJSONArray("messages").getJSONObject(0).getString("content"))
+    }
+
+    @Test fun incompleteCustomSelectionCannotFallbackAndDoubaoWorksWithoutDeepseekAsrKey() {
+        val credentials = Credentials(providers = emptyList(), activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = "missing")
+        assertNull(selectedTextProvider(credentials))
+        val withDoubao = Credentials(doubaoAppId = "fake-id", doubaoToken = "fake-token", doubaoResource = "resource")
+        assertTrue(withDoubao.deepSeekKey.isBlank())
+        assertTrue(withDoubao.doubaoAppId.isNotBlank() && withDoubao.doubaoToken.isNotBlank() && withDoubao.doubaoResource.isNotBlank())
+    }
+
+    @Test fun providerCrudPreservesSelectionAndDeletingActiveProfileFallsBackToDeepseek() {
+        val first = ProviderProfile("one", "One", "https://one.invalid/v1", "fake-one", listOf("a"), "a")
+        val second = ProviderProfile("two", "Two", "https://two.invalid/v1", "fake-two", listOf("b"), "b")
+        val initial = putProvider(Credentials(), first)
+        val changed = putProvider(initial, first.copy(name = "Renamed"))
+        assertEquals(1, changed.providers.size)
+        assertEquals("Renamed", changed.providers.single().name)
+        val withSecond = putProvider(changed.copy(activeProviderId = CUSTOM_PROVIDER_ID, activeCustomProviderId = first.id), second)
+        val afterOtherDelete = removeProvider(withSecond, second.id)
+        assertEquals(CUSTOM_PROVIDER_ID, afterOtherDelete.activeProviderId)
+        assertEquals(first.id, afterOtherDelete.activeCustomProviderId)
+        val afterActiveDelete = removeProvider(afterOtherDelete, first.id)
+        assertTrue(afterActiveDelete.providers.isEmpty())
+        assertEquals(DEEPSEEK_PROVIDER_ID, afterActiveDelete.activeProviderId)
+        assertEquals("", afterActiveDelete.activeCustomProviderId)
+    }
+}

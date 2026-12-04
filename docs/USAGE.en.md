@@ -31,17 +31,17 @@ If the phone does not support Android 11+ built-in Wireless ADB, or built-in pai
 ## 2. Prepare interview materials and services
 
 1. On **准备** (Prepare), tap **导入简历** (Import resume) and select a PDF, DOCX, TXT, or Markdown file in Android’s file picker. PDFs must contain extractable text; scanned image PDFs are not OCR processed. Convert them to selectable text first. Up to 20,000 characters are extracted.
-2. If you have multiple resumes, tap **用于本场** (Use for this interview) on the one you want. Tap **预览** (Preview) to check the extracted text. Generating an AI resume summary is an online operation and sends the resume text to DeepSeek.
+2. If you have multiple resumes, tap **用于本场** (Use for this interview) on the one you want. Tap **预览** (Preview) to check the extracted text. Generating an AI resume summary is an online operation and sends the resume text to the selected text provider.
 3. Enter the role requirements in **岗位 JD** (Job description).
-4. You may import project documents in the same formats. Project text is stored locally and relevant excerpts can be retrieved on-device for answers. Tapping **生成项目摘要** (Generate project summary) sends that project’s text to DeepSeek; local retrieval works without generating a summary.
+4. You may import project documents in the same formats. Project text is stored locally and relevant excerpts can be retrieved on-device for answers. Tapping **生成项目摘要** (Generate project summary) sends that project’s text to the selected text provider; local retrieval works without generating a summary.
 5. Tap **服务设置** (Service settings) in the upper right and enter credentials:
-   - **DeepSeek API Key:** used for answers and, when Doubao is not configured, audio recognition.
-   - **DeepSeek model name:** defaults to `deepseek-flash`. If your account cannot access that model, enter a model name available to your account and compatible with this service.
-   - **Doubao App ID, Token, Resource ID:** enter all three for a streaming speech recognition service enabled on your account. Doubao is used for transcription; DeepSeek remains the answer provider.
-6. Tap **保存** (Save). Credentials are encrypted locally and protected by Android Keystore. The project does not include cloud accounts or API keys. If you have no API entitlement or quota, use **离线预览回答 · 不调用 API** (Offline answer preview · no API call) to explore the interface, or enter a question in the manual input area. Submitting a real answer still requires DeepSeek access.
+   - **Text provider:** choose built-in DeepSeek or add a provider with a name, HTTPS Base URL, API key, and comma-separated model names. The endpoint must support OpenAI Chat Completions. Models are maintained manually.
+   - **DeepSeek API Key and model name:** credentials for built-in DeepSeek; the DeepSeek key can also be used separately for DeepSeek ASR. The default model is `deepseek-flash`.
+   - **Doubao App ID, Token, Resource ID:** enter all three for streaming speech recognition enabled on your account. Doubao transcription is independent of the selected text provider.
+6. Tap **保存** (Save). Credentials are encrypted locally and protected by Android Keystore. The project does not include cloud accounts or API keys. If you have no API entitlement or quota, use **离线预览回答 · 不调用 API** (Offline answer preview · no API call) to explore the interface, or enter a question manually.
 7. Choose **普通话** (Mandarin) or **English**. The selection is used for subsequent recognition and answers and can be changed during the interview.
 
-DeepSeek transcription calls `/v1/tools/asr`, independently of the answer model name. Your account must have access to that endpoint. If it only supports chat, configure a supported Doubao transcription service or enter questions manually. Changing the answer model does not grant speech API access.
+DeepSeek transcription calls `/v1/tools/asr` with the separately saved DeepSeek key, independently of the selected text provider. Your account must have access to that endpoint. If it only supports chat, configure a supported Doubao transcription service or enter questions manually. A custom text key is never sent to DeepSeek ASR.
 
 ## 3. Check capture without using cloud services
 
@@ -55,9 +55,9 @@ This path captures system playback. It does not identify individual speakers and
 ## 4. Use live interview assistance
 
 1. Confirm the resume, job description, answer language, and provider credentials are set, and phone meeting audio is connected.
-2. Tap **开始辅助** (Start assistance). The app starts transcription after audio is ready. With only a DeepSeek key configured, audio segments are sent to DeepSeek recognition. With valid Doubao streaming recognition configured, Doubao transcribes the audio. Recognized questions are queued, and DeepSeek generates answers.
+2. Tap **开始辅助** (Start assistance). The app starts transcription after audio is ready. Without Doubao, audio segments are sent to DeepSeek ASR. With valid Doubao streaming recognition configured, Doubao transcribes the audio. Recognized questions are queued, and the selected text provider generates answers.
 3. On **实时** (Live), review recognized questions, the current processing stage, and suggested answers. Long questions may be finalized after a pause. Automatic question detection can be wrong; expand **转写与手动输入** (Transcription and manual input), correct the question, and tap **提交本题** (Submit this question), or tap **按最新转写回答** (Answer using latest transcription).
-4. Before submitting a question to DeepSeek, review its content. An answer request may include the selected resume, job description, locally retrieved project excerpts, and recent interview context. Transcription and answers may incur provider fees.
+4. Review the question before submitting it. An answer request may include the selected resume, job description, locally retrieved project excerpts, and recent interview context, which are sent to the selected text provider. Transcription and answers may incur provider fees; review the provider’s data handling policy.
 5. Tap **暂停辅助** (Pause assistance) to stop online transcription. To end capture completely, tap **结束收音与辅助** (End capture and assistance). Ordinary media capture is a separate feature and does not automatically start transcription.
 
 ## 5. Floating overlay and session history
