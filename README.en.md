@@ -1,45 +1,73 @@
+<div align="center">
+
+![InterviewAssistant Android](docs/assets/banner.png)
+
 # InterviewAssistant Android
 
-**An Android interview assistant for organizing experience, capturing meeting playback audio on the phone, transcribing questions, and generating editable suggested answers.** The app manages documents and its overlay locally. Speech recognition and AI answers require credentials for services you choose and configure.
+**Your phone listens to the questions and drafts the answers — an Android interview assistant that captures meeting audio, transcribes questions, and generates editable suggested answers, all on the phone.**
 
-[简体中文](README.md) · [中文使用教程](docs/USAGE.zh-CN.md) · [English tutorial](docs/USAGE.en.md)
+[![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
+[![Secret scan](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml)
+[![Release](https://img.shields.io/github/v/release/tokayye/InterviewAssistantAndroid)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
+[![Downloads](https://img.shields.io/github/downloads/tokayye/InterviewAssistantAndroid/total)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
+[![Stars](https://img.shields.io/github/stars/tokayye/InterviewAssistantAndroid)](https://github.com/tokayye/InterviewAssistantAndroid)
+[![License: MIT](https://img.shields.io/github/license/tokayye/InterviewAssistantAndroid)](LICENSE)
+![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.1.10-7F52FF?logo=kotlin&logoColor=white)
 
-## Project lineage
+[📥 Download the test APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 English tutorial](docs/USAGE.en.md) · [简体中文](README.md)
 
-This independently maintained Android project builds on the source and interview-assistance capabilities of [pennyzhaozhao/AI-interview-Assistant](https://github.com/pennyzhaozhao/AI-interview-Assistant). This repository adds and maintains the Kotlin/Compose phone UI, on-device Wireless ADB pairing and automatic reconnect, playback capture, document import, and floating overlay. It is not an official Android distribution from upstream. The original copyright and MIT license text are retained in [LICENSE](LICENSE); dependencies are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+⭐ **If this project helps you, please give it a Star! Your Star is the biggest motivation to keep it updated.** ⭐
 
-## Download a test APK
+[![Star this repo](https://img.shields.io/github/stars/tokayye/InterviewAssistantAndroid?style=for-the-badge&logo=github&label=Star%20this%20repo)](https://github.com/tokayye/InterviewAssistantAndroid)
+
+</div>
+
+---
+
+## ✨ What it does
+
+No more scrambling to note down questions mid-interview: the phone captures meeting playback audio → transcribes each question in real time → generates an editable suggested answer grounded in your resume and the job description, shown in a floating overlay you can read and tweak at any moment. Documents and the overlay are managed locally on the phone; speech recognition and AI answers use service credentials you configure yourself.
+
+## 🚀 Highlights
+
+- 🎧 **Capture meeting audio on the phone:** Android 11+ can pair through built-in Wireless ADB and start capture on the phone, without a PC ADB bridge or Shizuku. Shizuku is an explicit fallback. Core app features remain available on Android 10.
+- 🎛️ **Capture is separate from online processing:** “Capture Tencent Meeting audio only” checks capture status without starting a transcription provider. “Start assistance” starts continuous transcription and automatic answers.
+- 📝 **Transcription and answers:** Configure Doubao streaming transcription or DeepSeek audio recognition. Questions can be answered automatically or edited and submitted manually. Recognition and answers require valid service access and may incur charges.
+- 🗣️ **Answers intended for speaking:** Ordinary questions request one conclusion and three short bullet points — ready to say out loud. Explicit coding exercises retain approach, steps, fenced code, and complexity sections.
+- 📂 **Interview materials:** Import text-based PDF, DOCX, TXT, or Markdown resumes and project documents, enter the job description, and switch between Chinese and English answer languages. Project excerpts are retrieved locally before being supplied as context to an answer.
+- 🪟 **Floating answers:** Drag, collapse, and scroll the overlay; adjust its size and background opacity; and enable automatic height. Android overlay permission is required the first time.
+- 🧠 **Bring your own providers:** Doubao Ark, DeepSeek (defaults to `deepseek-flash`), Qwen, OpenAI, Claude, Gemini, or your own OpenAI-compatible providers. Transcription and text answers are configured separately; Android Keystore protects credentials stored on the device.
+- 📚 **Optional remote question library:** Off by default, with no endpoint in the default build. It can be enabled only after building with your own HTTPS service configuration. Each lookup sends up to 800 characters of the current question and times out after two seconds before continuing the regular answer flow.
+- 👀 **Offline preview:** Show a built-in sample answer without calling a cloud API, so you can learn the interface first.
+
+## 📥 Download a test APK
 
 Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). The current package is a Debug test build. An in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
-Source repository: [github.com/tokayye/InterviewAssistantAndroid](https://github.com/tokayye/InterviewAssistantAndroid)
-
-## Features
-
-- **Capture meeting audio on the phone:** Android 11+ can pair through built-in Wireless ADB and start capture on the phone, without a PC ADB bridge or Shizuku. Shizuku is an explicit fallback. Core app features remain available on Android 10.
-- **Capture is separate from online processing:** “Capture Tencent Meeting audio only” checks capture status without starting a transcription provider. “Start assistance” starts continuous transcription and automatic answers.
-- **Transcription and answers:** Configure Doubao streaming transcription or DeepSeek audio recognition. Questions can be answered automatically or edited and submitted manually. Recognition and answers require valid service access and may incur charges.
-- **Answers intended for speaking:** Ordinary questions request one conclusion and three short bullet points. Explicit coding exercises retain approach, steps, fenced code, and complexity sections.
-- **Interview materials:** Import text based PDF, DOCX, TXT, or Markdown resumes and project documents, enter the job description, and switch between Chinese and English answer languages. Project excerpts are retrieved locally before being supplied as context to an answer.
-- **Floating answers:** Drag, collapse, and scroll the overlay; adjust its size and background opacity; and enable automatic height. Android overlay permission is required the first time.
-- **Optional remote question library:** Off by default, with no endpoint in the default build. It can be enabled only after building with your own HTTPS service configuration. Each lookup sends up to 800 characters of the current question and times out after two seconds before continuing the regular answer flow.
-- **Offline preview:** Show a built-in sample answer without calling a cloud API, so you can learn the interface first.
-
-## Quick start
+## ⚡ Quick start
 
 1. Install and open the app on your Android phone. For built-in capture on Android 11+, enable **Wireless debugging** in Developer options and allow app notifications. Follow the [usage tutorial](docs/USAGE.en.md#1-set-up-phone-audio-capture) to pair with Android.
 2. On the **Prepare** page, import a resume, enter the job description for this interview, and optionally import project documents. Previewing files, entering materials, local project retrieval, and offline preview do not require API credentials.
-3. In **Service settings**, use the model picker to search Doubao Ark, DeepSeek, Qwen, OpenAI, Claude, Gemini, or your own OpenAI-compatible providers. DeepSeek defaults to `deepseek-flash`. Interview answers, resume summaries and project summaries use the selected text provider. Transcription has a separate provider choice and credentials. Android Keystore protects credentials stored on the device.
+3. In **Service settings**, use the model picker to search Doubao Ark, DeepSeek, Qwen, OpenAI, Claude, Gemini, or your own OpenAI-compatible providers. Interview answers, resume summaries, and project summaries use the selected text provider. Transcription has a separate provider choice and credentials. Android Keystore protects credentials stored on the device.
 4. Choose **普通话** (Mandarin) or **English**. Use **Capture Tencent Meeting audio only** to check capture first. Tap **Start assistance** when you want live transcription and answers. Online requests may incur provider charges.
 5. Review questions and answers on **Live**. Expand the manual input area to edit or submit a question. To view answers above other apps, grant overlay permission and enable the overlay. Tap **End capture and assistance** when finished.
 
-DeepSeek transcription uses the `/v1/tools/asr` endpoint and the separately saved DeepSeek key. Access to a chat model does not necessarily include access to that speech endpoint. Confirm your account supports it, or configure Doubao transcription. Custom providers support only OpenAI Chat Completions-compatible endpoints and do not discover models automatically. The selected text provider receives the resume, job description, question, project material, and conversation context needed for each operation; review its data handling policy before use.
+> ⚠️ DeepSeek transcription uses the `/v1/tools/asr` endpoint and the separately saved DeepSeek key. Access to a chat model does not necessarily include access to that speech endpoint. Confirm your account supports it, or configure Doubao transcription. Custom providers support only OpenAI Chat Completions-compatible endpoints and do not discover models automatically. The selected text provider receives the resume, job description, question, project material, and conversation context needed for each operation; review its data handling policy before use.
 
 The full [English usage tutorial](docs/USAGE.en.md) covers first-time pairing, manual port fallback, the Shizuku fallback, and troubleshooting.
 
-## Build from source
+## 🛠️ Tech stack
 
-Requires JDK 21, Android SDK Platform 35, and Android Build Tools 35.0.0. The first Gradle build downloads dependencies; offline builds work only after the dependencies have been cached.
+| Component | Details |
+| --- | --- |
+| Language / UI | Kotlin 2.1.10 · Jetpack Compose (Material 3) |
+| Networking | OkHttp |
+| On-device capture | Built-in Wireless ADB pairing with automatic reconnect (SPAKE2), Shizuku fallback |
+| System requirements | Android 10 (API 29)+; in-app Wireless ADB requires Android 11 (API 30)+ |
+| Build | JDK 21 · Android SDK Platform 35 · Build Tools 35.0.0 |
+
+## 🔨 Build from source
 
 Get the source first:
 
@@ -60,15 +88,15 @@ macOS / Linux:
 bash ./gradlew :app:assembleDebug
 ```
 
-The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Developers can install it with Android Studio or, on a computer configured with Android Platform Tools and an authorized debugging connection, run `adb install -r app/build/outputs/apk/debug/app-debug.apk`. Routine phone pairing, capture, and use do not require a computer connection. See [CONTRIBUTING.md](CONTRIBUTING.md) for build and contribution guidance.
+The first Gradle build downloads dependencies; offline builds work only after the dependencies have been cached. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Developers can install it with Android Studio or, on a computer configured with Android Platform Tools and an authorized debugging connection, run `adb install -r app/build/outputs/apk/debug/app-debug.apk`. Routine phone pairing, capture, and use do not require a computer connection. See [CONTRIBUTING.md](CONTRIBUTING.md) for build and contribution guidance.
 
-## Verification scope
+## ✅ Verification scope
 
-Android 10 (API 29) is the minimum for core features. In-app Wireless ADB requires Android 11 (API 30) or newer. The latest built-in Wireless ADB beta was exercised on a Redmi K50 Ultra running Android 13 and MIUI 14: uncached discovery, cached reconnection, discovery fallback after the system port changed, and capture-only startup and process cleanup were verified. The user previously confirmed stopping and restarting capture after unplugging USB; that unplugged scenario was not repeated separately on the latest 120-test build. No paid transcription or answer service was started during these checks.
+The latest built-in Wireless ADB beta was exercised on a Redmi K50 Ultra running Android 13 and MIUI 14: uncached discovery, cached reconnection, discovery fallback after the system port changed, and capture-only startup and process cleanup were verified. The user previously confirmed stopping and restarting capture after unplugging USB; that unplugged scenario was not repeated separately on the latest 120-test build. No paid transcription or answer service was started during these checks.
 
 Other phones, Android versions, meeting apps, device reboot, Wi-Fi address changes, extended English transcription, and the end-to-end paid AI flow do not have broad verification results. Wireless debugging must be enabled and confirmed by the user in Android settings; vendor background restrictions may interrupt services. Try **Capture only** on your device first.
 
-## Privacy and costs
+## 🔒 Privacy and costs
 
 Resumes, job descriptions, project documents, and service settings are stored in Android app-private storage. Resume, job description, and project text are not additionally encrypted by the app. API credentials are protected with Android Keystore. A DeepSeek answer request may include the selected resume context, job description, current question, locally retrieved project excerpts, and recent interview context. Explicit resume or project summaries also send the corresponding document text. Audio is sent to the selected transcription service. The optional remote question library receives only the current question. Capture, document import, local project retrieval, and offline preview do not call cloud services.
 
@@ -76,6 +104,20 @@ Provider privacy terms, retention, and fees are determined by each provider. Pro
 
 Read the [security guidance](SECURITY.md) before contributing or filing an issue, and keep real credentials, resumes, and meeting recordings private.
 
-## License
+## 🙏 Project lineage and thanks
+
+This independently maintained Android project builds on the source and interview-assistance capabilities of [pennyzhaozhao/AI-interview-Assistant](https://github.com/pennyzhaozhao/AI-interview-Assistant). This repository adds and maintains the Kotlin/Compose phone UI, on-device Wireless ADB pairing and automatic reconnect, playback capture, document import, and floating overlay. It is not an official Android distribution from upstream. The original copyright and MIT license text are retained in [LICENSE](LICENSE); dependencies are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## ⭐ Star History
+
+<div align="center">
+
+[![Star History Chart](https://api.star-history.com/svg?repos=tokayye/InterviewAssistantAndroid&type=Date)](https://star-history.com/#tokayye/InterviewAssistantAndroid&Date)
+
+**If you find this useful, leave a Star ⭐ — every Star helps more people preparing for interviews discover this project.**
+
+</div>
+
+## 📄 License
 
 This project carries forward the MIT license and copyright attribution from upstream [AI-interview-Assistant](https://github.com/pennyzhaozhao/AI-interview-Assistant); see [LICENSE](LICENSE). Dependencies and bundled components have their own licenses. In particular, review the LGPL distribution requirements for the SPAKE2 component before redistributing, along with [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the license texts in `licenses/`. This repository does not provide a hosted AI service or cloud credentials.
