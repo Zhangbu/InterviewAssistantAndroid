@@ -8,7 +8,7 @@
 
 [![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
 [![Secret scan](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml)
-[![Release](https://img.shields.io/github/v/release/tokayye/InterviewAssistantAndroid)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
+[![Release](https://img.shields.io/github/v/release/tokayye/InterviewAssistantAndroid?include_prereleases)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
 [![Downloads](https://img.shields.io/github/downloads/tokayye/InterviewAssistantAndroid/total)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
 [![Stars](https://img.shields.io/github/stars/tokayye/InterviewAssistantAndroid)](https://github.com/tokayye/InterviewAssistantAndroid)
 [![License: MIT](https://img.shields.io/github/license/tokayye/InterviewAssistantAndroid)](LICENSE)
