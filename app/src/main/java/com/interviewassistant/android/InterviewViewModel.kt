@@ -89,8 +89,23 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun credentials(): Credentials = runCatching { settings.load() }.getOrDefault(Credentials())
     internal fun saveCredentials(value: Credentials): Boolean = runCatching {
-        settings.save(Credentials(value.deepSeekKey.trim(), value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, value.doubaoAppId.trim(),
-            value.doubaoToken.trim(), value.doubaoResource.trim()))
+        check(!mutable.value.generating && mutable.value.resumeAiId == null && !InterviewNetwork.hasActiveRequests()) { "请先停止正在进行的文本生成" }
+        val profiles = value.providers.map { profile ->
+            val models = profile.models.map(String::trim).filter(String::isNotBlank).distinct()
+            check(profile.name.isNotBlank() && models.isNotEmpty()) { "请填写服务商名称和至少一个模型" }
+            when (profile.protocol) {
+                ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(profile.baseUrl)
+                ProviderProtocol.ANTHROPIC_MESSAGES -> normalizeAnthropicMessagesUrl(profile.baseUrl)
+            }
+            check(profile.selectedModel in models) { "所选模型必须在模型列表中" }
+            profile.copy(name = profile.name.trim(), baseUrl = profile.baseUrl.trim(), apiKey = profile.apiKey.trim(), models = models)
+        }
+        check(value.activeProviderId != CUSTOM_PROVIDER_ID || profiles.any { it.id == value.activeCustomProviderId }) { "请选择有效的自定义服务商" }
+        settings.save(value.copy(deepSeekKey = value.deepSeekKey.trim(),
+            deepSeekAsrKey = value.deepSeekAsrKey.trim(),
+            model = value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, doubaoAppId = value.doubaoAppId.trim(),
+            doubaoToken = value.doubaoToken.trim(), doubaoResource = value.doubaoResource.trim(), providers = profiles,
+            speechProviderId = value.speechProviderId.takeIf { it == DOUBAO_ASR_ID } ?: DEEPSEEK_ASR_ID))
     }.isSuccess
 
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
@@ -159,8 +174,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (current.resumeAiId != null || current.autoAssist || current.generating) return
         val document = current.resumes.firstOrNull { it.id == id } ?: return
         val secrets = credentials()
-        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
-            mutable.value = current.copy(resumeAiError = "请在服务设置中填写 DeepSeek API Key 和模型名")
+        if (selectedTextProvider(secrets) == null) {
+            mutable.value = current.copy(resumeAiError = "请在服务设置中配置并选择文本 AI 服务商和模型")
             return
         }
         val token = ++resumeRequestId
@@ -254,9 +269,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (current.resume.isBlank()) add("请在准备页导入并选择本场简历")
         if (current.jd.isBlank()) add("请在准备页填写岗位 JD")
         val secrets = credentials()
-        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
-            add("请在服务设置中填写 DeepSeek API Key 和模型名")
+        if (selectedTextProvider(secrets) == null) {
+            add("请在服务设置中配置并选择文本 AI 服务商和模型")
         }
+        asrConfigurationError(secrets)?.let(::add)
     }
 
     fun loadSample() {
@@ -277,8 +293,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             notice("请先选择本场简历并填写岗位 JD"); return false
         }
         val secrets = credentials()
-        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
-            notice("请在服务设置中填写 DeepSeek API Key 和模型名"); return false
+        if (selectedTextProvider(secrets) == null) {
+            notice("请在服务设置中配置并选择文本 AI 服务商和模型"); return false
         }
         return true
     }
@@ -310,6 +326,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
     private fun startAnswer(question: String) {
         val current = mutable.value
+        val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
         var output = ""
@@ -343,7 +360,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         })
                 }) return@launch
             request = runCatching {
-            InterviewNetwork.requestAnswer(credentials(), interviewPrompt(current.resume, current.jd, current.language,
+            InterviewNetwork.requestAnswer(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
                 current.history, projectContext, remoteContext), question,
                 onToken = { token -> main.post {
                     if (answerRequests.isCurrent(id)) {

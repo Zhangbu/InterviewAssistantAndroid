@@ -17,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -61,8 +62,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import rikka.shizuku.Shizuku
 
@@ -656,7 +655,7 @@ private fun InterviewScreen(
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
     var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
-    if (showSettings) CredentialsDialog(interview) { showSettings = false }
+    if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("清空本场问答？") },
@@ -1008,56 +1007,4 @@ private fun LanguagePicker(language: String, change: (String) -> Unit, enabled: 
     SegmentedControl(listOf("普通话", "English"), if (language == "zh-CN") "普通话" else "English", enabled) {
         change(if (it == "普通话") "zh-CN" else "en-US")
     }
-}
-
-@Composable
-private fun CredentialsDialog(interview: InterviewViewModel, dismiss: () -> Unit) {
-    var credentials by remember { mutableStateOf(interview.credentials()) }
-    var error by remember { mutableStateOf(false) }
-    val session by interview.state.collectAsState()
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("服务设置") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("只填 DeepSeek Key 时，语音断句后发送至 DeepSeek 转写；配置豆包时使用豆包流式转写。开始辅助会持续转写并自动回答。提交本题会将资料及相关问答发送至 DeepSeek。")
-                ConfigField("DeepSeek API Key", credentials.deepSeekKey, true) { credentials = credentials.copy(deepSeekKey = it) }
-                ConfigField("DeepSeek 模型名（已预填，可选修改）", credentials.model) { credentials = credentials.copy(model = it) }
-                ConfigField("豆包 App ID", credentials.doubaoAppId) { credentials = credentials.copy(doubaoAppId = it) }
-                ConfigField("豆包 Token", credentials.doubaoToken, true) { credentials = credentials.copy(doubaoToken = it) }
-                ConfigField("豆包资源 ID", credentials.doubaoResource) { credentials = credentials.copy(doubaoResource = it) }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("远程面试题库")
-                        Text("仅发送当前问题，不发送个人资料", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    androidx.compose.material3.Switch(checked = session.remoteQuestionEnabled,
-                        enabled = RemoteQuestionLibrary.isConfigured,
-                        onCheckedChange = interview::setRemoteQuestionEnabled)
-                }
-                Text(if (RemoteQuestionLibrary.isConfigured) RemoteQuestionLibrary.configuredBaseUrl
-                    else "未配置远程题库；可在项目根目录创建 rag.properties 后重新构建。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick = interview::checkRemoteQuestionConnection, modifier = Modifier.fillMaxWidth()) {
-                    Text("检查题库连接")
-                }
-                if (session.remoteHealthStatus.isNotBlank()) Text(session.remoteHealthStatus,
-                    style = MaterialTheme.typography.bodySmall)
-                if (error) Text("无法保存凭证，请重试", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        confirmButton = { TextButton(onClick = { if (interview.saveCredentials(credentials)) dismiss() else error = true }) { Text("保存") } },
-        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
-    )
-}
-
-@Composable
-private fun ConfigField(label: String, value: String, secret: Boolean = false, update: (String) -> Unit) {
-    OutlinedTextField(
-        value, update, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-    )
 }

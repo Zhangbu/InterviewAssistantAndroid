@@ -1,0 +1,103 @@
+package com.interviewassistant.android
+
+internal enum class ProviderProtocol {
+    OPENAI_COMPATIBLE,
+    ANTHROPIC_MESSAGES,
+}
+
+internal data class ProviderPreset(
+    val id: String,
+    val displayName: String,
+    val baseUrl: String,
+    val protocol: ProviderProtocol,
+    val models: List<String>,
+    val modelHint: String = "",
+)
+
+internal data class ProviderModelOption(
+    val providerId: String,
+    val providerName: String,
+    val model: String,
+    val protocol: ProviderProtocol,
+    val configured: Boolean,
+    val preset: Boolean,
+)
+
+internal const val DEEPSEEK_ASR_ID = "deepseek"
+internal const val DOUBAO_ASR_ID = "doubao"
+internal const val DOUBAO_PRESET_ID = "doubao-ark"
+internal const val QWEN_PRESET_ID = "qwen"
+internal const val OPENAI_PRESET_ID = "openai"
+internal const val ANTHROPIC_PRESET_ID = "anthropic"
+internal const val GEMINI_PRESET_ID = "gemini"
+internal const val QWEN_WORKSPACE_PLACEHOLDER = "workspace-id"
+
+internal const val ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
+internal const val ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+internal const val QWEN_DEFAULT_MODEL = "qwen-plus"
+
+internal val PROVIDER_PRESETS = listOf(
+    ProviderPreset(DOUBAO_PRESET_ID, "豆包 · 火山方舟",
+        "https://ark.cn-beijing.volces.com/api/v3/chat/completions", ProviderProtocol.OPENAI_COMPATIBLE,
+        listOf("doubao-seed-2-0-lite-260428"), "可填写方舟控制台显示的模型 ID 或推理接入点 ID。"),
+    ProviderPreset(QWEN_PRESET_ID, "通义千问 · 百炼",
+        "https://$QWEN_WORKSPACE_PLACEHOLDER.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", ProviderProtocol.OPENAI_COMPATIBLE,
+        listOf(QWEN_DEFAULT_MODEL), "请粘贴百炼控制台中与 API Key 同工作空间、同地域的兼容 Base URL。"),
+    ProviderPreset(OPENAI_PRESET_ID, "OpenAI",
+        "https://api.openai.com/v1", ProviderProtocol.OPENAI_COMPATIBLE,
+        listOf("gpt-5-mini")),
+    ProviderPreset(ANTHROPIC_PRESET_ID, "Anthropic · Claude",
+        ANTHROPIC_DEFAULT_BASE_URL, ProviderProtocol.ANTHROPIC_MESSAGES,
+        listOf(ANTHROPIC_DEFAULT_MODEL, "claude-haiku-4-5")),
+    ProviderPreset(GEMINI_PRESET_ID, "Google · Gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", ProviderProtocol.OPENAI_COMPATIBLE,
+        listOf("gemini-4-hydrogen")),
+)
+
+internal fun selectTextModel(credentials: Credentials, providerId: String, model: String): Credentials {
+    if (providerId == DEEPSEEK_PROVIDER_ID) return credentials.copy(
+        activeProviderId = DEEPSEEK_PROVIDER_ID,
+        activeCustomProviderId = "",
+        model = model,
+    )
+    val preset = PROVIDER_PRESETS.firstOrNull { it.id == providerId }
+    val existing = credentials.providers.firstOrNull { it.id == providerId }
+    val profile = existing ?: preset?.let {
+        ProviderProfile(it.id, it.displayName, it.baseUrl, "", it.models, it.models.first(), it.protocol)
+    } ?: return credentials
+    val models = (profile.models + model).distinct()
+    return putProvider(credentials, profile.copy(models = models, selectedModel = model)).copy(
+        activeProviderId = CUSTOM_PROVIDER_ID,
+        activeCustomProviderId = providerId,
+    )
+}
+
+internal fun searchProviderModels(query: String, credentials: Credentials): List<ProviderModelOption> {
+    val normalizedQuery = query.trim()
+    val deepSeek = listOf(DEFAULT_DEEPSEEK_MODEL, credentials.model).filter(String::isNotBlank).distinct().map { model ->
+        ProviderModelOption(DEEPSEEK_PROVIDER_ID, "DeepSeek", model, ProviderProtocol.OPENAI_COMPATIBLE,
+            credentials.deepSeekKey.isNotBlank(), model == DEFAULT_DEEPSEEK_MODEL)
+    }
+    val presets = PROVIDER_PRESETS.flatMap { preset ->
+        val profile = credentials.providers.firstOrNull { it.id == preset.id }
+        (preset.models + profile?.models.orEmpty()).distinct().map { model ->
+            ProviderModelOption(preset.id, preset.displayName, model, preset.protocol,
+                profile?.apiKey?.isNotBlank() == true, model in preset.models)
+        }
+    }
+    val custom = credentials.providers.filter { profile -> PROVIDER_PRESETS.none { it.id == profile.id } }
+        .flatMap { profile -> profile.models.map { model -> ProviderModelOption(profile.id,
+            profile.name, model, profile.protocol, profile.apiKey.isNotBlank(), false) } }
+    return (deepSeek + presets + custom).filter { option ->
+        option.providerName.contains(normalizedQuery, true) || option.model.contains(normalizedQuery, true) ||
+            option.providerId.contains(normalizedQuery, true)
+    }
+}
+
+internal fun selectedSpeechProvider(credentials: Credentials): String = credentials.speechProviderId
+
+internal fun asrConfigurationError(credentials: Credentials): String? = when (credentials.speechProviderId) {
+    DOUBAO_ASR_ID -> if (credentials.doubaoAppId.isNotBlank() && credentials.doubaoToken.isNotBlank() &&
+        credentials.doubaoResource.isNotBlank()) null else "请配置豆包语音识别 App ID、Token 和资源 ID"
+    else -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
+}

@@ -484,19 +484,21 @@ class PlaybackCaptureService : Service() {
         val secrets = runCatching { CredentialStore(this).load() }.getOrElse {
             return reject("无法读取凭证，请在服务设置中重新配置")
         }
-        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
-            return reject("请检查服务设置中的 DeepSeek API Key 和模型名")
+        asrConfigurationError(secrets)?.let { return reject(it) }
+        when (selectedSpeechProvider(secrets)) {
+            DOUBAO_ASR_ID -> {
+                stopTranscription("正在连接豆包")
+                val session = DoubaoSession(secrets, language, complete)
+                transcription = session
+                activeTranscription = session
+                session.connect()
+            }
+            else -> {
+                stopTranscription("正在准备 DeepSeek 转写")
+                deepSeekTranscription = DeepSeekTranscription(secrets)
+                complete(null)
+            }
         }
-        if (secrets.doubaoAppId.isBlank() || secrets.doubaoToken.isBlank() || secrets.doubaoResource.isBlank()) {
-            stopTranscription("正在准备 DeepSeek 转写")
-            deepSeekTranscription = DeepSeekTranscription(secrets)
-            return complete(null)
-        }
-        stopTranscription("正在连接豆包")
-        val session = DoubaoSession(secrets, language, complete)
-        transcription = session
-        activeTranscription = session
-        session.connect()
     }
 
     private fun stopTranscription(message: String) {

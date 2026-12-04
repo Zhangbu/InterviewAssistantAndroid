@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 internal data class InterviewTurn(val question: String, val answer: String)
 
@@ -53,7 +54,12 @@ internal fun mockAnswer(language: String): String = if (language == "zh-CN") {
     "I would measure the bottleneck first and validate the change on a small scale.\n\n- I would compare request volume, p95 latency, and error rates.\n- I would check slow queries and cache misses.\n- I would repeat the test at a fixed load and confirm rollback works."
 }
 
-internal fun readAnswerStream(reader: BufferedReader, onToken: (String) -> Unit) {
+internal fun readAnswerStream(
+    reader: BufferedReader,
+    onToken: (String) -> Unit,
+    providerName: String = "AI 服务",
+    protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
+) {
     val data = mutableListOf<String>()
     while (true) {
         val line = reader.readLine()
@@ -62,8 +68,14 @@ internal fun readAnswerStream(reader: BufferedReader, onToken: (String) -> Unit)
             data.clear()
             if (event == "[DONE]") return
             val json = JSONObject(event)
-            if (json.has("error")) throw IOException("DeepSeek 返回错误")
-            val token = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.opt("content") as? String
+            if (json.has("error") || json.optString("type") == "error") throw IOException("$providerName 返回错误")
+            if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES && json.optString("type") == "message_stop") return
+            val token = when (protocol) {
+                ProviderProtocol.OPENAI_COMPATIBLE -> json.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("delta")?.opt("content") as? String
+                ProviderProtocol.ANTHROPIC_MESSAGES -> json.optJSONObject("delta")
+                    ?.takeIf { it.optString("type") == "text_delta" }?.optString("text")
+            }
             if (!token.isNullOrEmpty()) onToken(token)
         }
         if (line == null) break
@@ -73,50 +85,78 @@ internal fun readAnswerStream(reader: BufferedReader, onToken: (String) -> Unit)
 }
 
 internal object InterviewNetwork {
+    private val activeRequests = AtomicInteger()
+    fun hasActiveRequests(): Boolean = activeRequests.get() > 0
+
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    fun requestAnswer(credentials: Credentials, system: String, question: String, onToken: (String) -> Unit, onDone: (String?) -> Unit): Call {
+    internal fun buildRequest(credentials: Credentials, system: String, question: String): Request {
+        val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
         val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system))
             .put(JSONObject().put("role", "user").put("content", question))
-        val body = JSONObject().put("model", credentials.model).put("messages", messages)
-            .put("stream", true).put("max_tokens", 1_200)
-            .put("thinking", JSONObject().put("type", "disabled"))
-        val request = Request.Builder()
-            .url("https://api.deepseek.com/chat/completions")
-            .header("Authorization", "Bearer ${credentials.deepSeekKey}")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+        val builder = Request.Builder()
+        val body = when (provider.protocol) {
+            ProviderProtocol.OPENAI_COMPATIBLE -> {
+                builder.url(normalizeChatCompletionsUrl(provider.baseUrl))
+                    .header("Authorization", "Bearer ${provider.apiKey}")
+                JSONObject().put("model", provider.model).put("messages", messages)
+                    .put("stream", true)
+                    .put(if (credentials.activeCustomProviderId == OPENAI_PRESET_ID) "max_completion_tokens" else "max_tokens", 1_200)
+                    .apply {
+                        if (credentials.activeCustomProviderId == OPENAI_PRESET_ID && provider.model == "gpt-5-mini") {
+                            put("reasoning_effort", "minimal")
+                        }
+                    }
+            }
+            ProviderProtocol.ANTHROPIC_MESSAGES -> {
+                builder.url(normalizeAnthropicMessagesUrl(provider.baseUrl))
+                    .header("x-api-key", provider.apiKey)
+                    .header("anthropic-version", "2023-06-01")
+                JSONObject().put("model", provider.model).put("system", system)
+                    .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", question)))
+                    .put("stream", true).put("max_tokens", 1_200)
+            }
+        }
+        return builder.post(body.toString().toRequestBody("application/json".toMediaType())).build()
+    }
+
+    fun requestAnswer(credentials: Credentials, system: String, question: String, onToken: (String) -> Unit, onDone: (String?) -> Unit): Call {
+        val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
+        val request = buildRequest(credentials, system, question)
         return client.newCall(request).apply {
+            activeRequests.incrementAndGet()
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (!call.isCanceled()) onDone("无法连接 DeepSeek，请检查网络")
+                    try {
+                        if (!call.isCanceled()) onDone("无法连接 ${provider.name}，请检查网络")
+                    } finally { activeRequests.decrementAndGet() }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    response.use {
+                    try { response.use {
                         if (!it.isSuccessful) {
-                            onDone("DeepSeek 请求失败（HTTP ${it.code}）")
+                            onDone("${provider.name} 请求失败（HTTP ${it.code}）")
                             return
                         }
                         var received = false
                         val status = runCatching {
                             val responseBody = it.body ?: throw IOException("Empty body")
-                            readAnswerStream(responseBody.charStream().buffered()) { token ->
+                            readAnswerStream(responseBody.charStream().buffered(), { token ->
                                 received = true
                                 onToken(token)
-                            }
+                            }, provider.name, provider.protocol)
                         }
                         if (!call.isCanceled()) {
                             onDone(when {
                                 status.isFailure -> "回答中断，请重试"
-                                !received -> "DeepSeek 没有返回回答"
+                                !received -> "${provider.name} 没有返回回答"
                                 else -> null
                             })
                         }
-                    }
+                    } } finally { activeRequests.decrementAndGet() }
                 }
             })
         }
