@@ -1,0 +1,94 @@
+# Phone usage tutorial
+
+[简体中文版本](USAGE.zh-CN.md) · [Project home](../README.en.md)
+
+This tutorial covers first-time setup, preparing interview materials, checking capture only, live assistance, and stopping a session. The app interface currently uses Chinese labels; answer language can be set to **普通话** (Mandarin) or **English**.
+
+## 1. Set up phone audio capture
+
+### Prepare the phone
+
+1. Install and open InterviewAssistant Android on your Android phone.
+2. On Android 11 or newer, turn on **Wireless debugging** under Developer options and connect the phone to Wi-Fi. Android 10 supports core app features, but not in-app Wireless ADB.
+3. Allow notifications when requested. A notification lets you submit the six-digit pairing code while the Android system pairing dialog is open. Android 13+ requires notification permission; Android 12+ may require you to unlock the phone before replying.
+4. On the app’s **准备** (Prepare) page, select **内置无线 ADB** (Built-in Wireless ADB) in **腾讯会议手机收音** (Tencent Meeting phone capture). Root, a PC ADB bridge, and Shizuku are not required.
+
+### Pair with Android Wireless debugging
+
+1. Tap **开始配对** (Start pairing) in the app.
+2. Open Android **Developer options → Wireless debugging → Pair device with pairing code**. Keep the system pairing dialog open.
+3. Pull down the notification shade, find **内置无线 ADB 配对** (Built-in Wireless ADB pairing), tap **输入配对码** (Enter pairing code), and reply with the six digits shown by Android. The notification expires after about two minutes; restart pairing in the app if it expires.
+4. MIUI/HyperOS may fold the notification under **不重要通知** (Unimportant notifications). Expand that group. If it still does not appear, check app notification permission and the **无线调试配对** (Wireless debugging pairing) notification category.
+5. After pairing succeeds, return to the main Wireless debugging settings page and find its **IP address and port** connection port. This is different from the pairing port shown in the pairing dialog.
+6. Usually leave the app’s **连接端口** (Connection port) blank and tap **连接 / 重试** (Connect / Retry). The app first tries its most recently successful port for this phone, then attempts automatic discovery. If discovery fails, enter the connection port shown on the main Wireless debugging page and retry. Do not enter the pairing port in the connection port field.
+
+Pairing is normally a one-time step. If Wireless debugging is turned off, pairing is revoked, the phone restarts, or the network environment changes, you may need to enable Wireless debugging and reconnect. If Android assigns a new connection port, clear the old manual value and let the app discover it again; when a cached port fails, the app falls back to discovery. **断开** (Disconnect) closes the local connection. **忘记本地身份** (Forget local identity) deletes the identity saved by the app. To remove Android’s pairing record too, delete it separately in Wireless debugging settings.
+
+### Shizuku fallback
+
+If the phone does not support Android 11+ built-in Wireless ADB, or built-in pairing is unavailable, select **Shizuku 备用** (Shizuku fallback) in **腾讯会议手机收音**. Install and start Shizuku using the [official Shizuku guide](https://shizuku.rikka.app/guide/setup/), then return to the app, open Shizuku, and grant shell permission. Shizuku usually needs to be started again after the phone restarts. The app itself does not require root.
+
+## 2. Prepare interview materials and services
+
+1. On **准备** (Prepare), tap **导入简历** (Import resume) and select a PDF, DOCX, TXT, or Markdown file in Android’s file picker. PDFs must contain extractable text; scanned image PDFs are not OCR processed. Convert them to selectable text first. Up to 20,000 characters are extracted.
+2. If you have multiple resumes, tap **用于本场** (Use for this interview) on the one you want. Tap **预览** (Preview) to check the extracted text. Generating an AI resume summary is an online operation and sends the resume text to DeepSeek.
+3. Enter the role requirements in **岗位 JD** (Job description).
+4. You may import project documents in the same formats. Project text is stored locally and relevant excerpts can be retrieved on-device for answers. Tapping **生成项目摘要** (Generate project summary) sends that project’s text to DeepSeek; local retrieval works without generating a summary.
+5. Tap **服务设置** (Service settings) in the upper right and enter credentials:
+   - **DeepSeek API Key:** used for answers and, when Doubao is not configured, audio recognition.
+   - **DeepSeek model name:** defaults to `deepseek-flash`. If your account cannot access that model, enter a model name available to your account and compatible with this service.
+   - **Doubao App ID, Token, Resource ID:** enter all three for a streaming speech recognition service enabled on your account. Doubao is used for transcription; DeepSeek remains the answer provider.
+6. Tap **保存** (Save). Credentials are encrypted locally and protected by Android Keystore. The project does not include cloud accounts or API keys. If you have no API entitlement or quota, use **离线预览回答 · 不调用 API** (Offline answer preview · no API call) to explore the interface, or enter a question in the manual input area. Submitting a real answer still requires DeepSeek access.
+7. Choose **普通话** (Mandarin) or **English**. The selection is used for subsequent recognition and answers and can be changed during the interview.
+
+DeepSeek transcription calls `/v1/tools/asr`, independently of the answer model name. Your account must have access to that endpoint. If it only supports chat, configure a supported Doubao transcription service or enter questions manually. Changing the answer model does not grant speech API access.
+
+## 3. Check capture without using cloud services
+
+1. Confirm the meeting app is playing remote audio, and Android Wireless debugging is enabled and connected.
+2. Under **腾讯会议手机收音**, tap **仅采集腾讯会议音频** (Capture Tencent Meeting audio only) and follow the app's permission prompts. Built-in Wireless ADB uses Android's wireless debugging pairing authorization. **普通媒体收音** (ordinary media capture) is a separate path that uses Android's screen/playback capture confirmation. Allow notifications on Android 13+ when prompted.
+3. Check the capture status and PCM frame count. This button starts phone audio capture only; it does not start DeepSeek or Doubao transcription and does not generate an AI answer. A zero peak while the other meeting participant is silent does not necessarily indicate a connection failure; ask them to speak and check again.
+4. Tap **停止收音** (Stop capture) after checking. Tap **开始辅助** (Start assistance) only when you want live transcription and answers.
+
+This path captures system playback. It does not identify individual speakers and may include audio played by other apps on the same phone. Avoid unrelated playback during testing and use.
+
+## 4. Use live interview assistance
+
+1. Confirm the resume, job description, answer language, and provider credentials are set, and phone meeting audio is connected.
+2. Tap **开始辅助** (Start assistance). The app starts transcription after audio is ready. With only a DeepSeek key configured, audio segments are sent to DeepSeek recognition. With valid Doubao streaming recognition configured, Doubao transcribes the audio. Recognized questions are queued, and DeepSeek generates answers.
+3. On **实时** (Live), review recognized questions, the current processing stage, and suggested answers. Long questions may be finalized after a pause. Automatic question detection can be wrong; expand **转写与手动输入** (Transcription and manual input), correct the question, and tap **提交本题** (Submit this question), or tap **按最新转写回答** (Answer using latest transcription).
+4. Before submitting a question to DeepSeek, review its content. An answer request may include the selected resume, job description, locally retrieved project excerpts, and recent interview context. Transcription and answers may incur provider fees.
+5. Tap **暂停辅助** (Pause assistance) to stop online transcription. To end capture completely, tap **结束收音与辅助** (End capture and assistance). Ordinary media capture is a separate feature and does not automatically start transcription.
+
+## 5. Floating overlay and session history
+
+- On **实时** (Live), tap **开启悬浮窗** (Enable overlay) under **悬浮窗显示** (Floating overlay). Grant Android’s **Display over other apps** permission, return to the app, and enable the overlay again. You can drag, collapse or expand, and scroll the window, adjust its width, height, and background opacity, and enable automatic height.
+- **离线预览悬浮窗** (Offline overlay preview) uses a fixed sample and does not call an API.
+- **历史** (History) keeps this session’s questions and answers for follow-up context. **清空本场问答** (Clear this interview) clears the question and answer history while keeping resumes, the job description, and service settings.
+- Remove resumes and project documents from their respective cards. To erase all local app data, use Android’s app storage settings; this also clears service settings and the pairing identity stored on the phone.
+
+## 6. Optional remote question library
+
+The default build contains no question-library endpoint and its switch is unavailable. Other features do not require it. If you operate a compatible service, copy `rag.properties.example` to `rag.properties` in the project root before building, then set your own HTTPS base address:
+
+```properties
+ragBaseUrl=https://rag.example.invalid
+```
+
+Replace the example address with your service and rebuild. The app uses `/api/ask` and `/health` below that base address; see [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) for the request and response contract. Do not put credentials in the URL: HTTP, user information, query strings, and fragments are rejected. The endpoint is compiled into the APK and must not be treated as a secret.
+
+After installation, enable **远程面试题库** (Remote question library) in Service settings and use **检查题库连接** (Check library connection). Retrieval sends only the current question, capped at 800 characters, without resumes, job descriptions, project documents, conversation history, or credentials. A two-second timeout falls back to the regular answer flow. Generating the answer still uses your configured AI service and may incur charges. Git ignores `rag.properties`; do not force-add real configuration.
+
+## Troubleshooting
+
+| Symptom | What to try |
+| --- | --- |
+| Pairing notification is missing | Keep the Android pairing-code dialog open; check notification permission. On MIUI/HyperOS expand **不重要通知** (Unimportant notifications) and check the **无线调试配对** (Wireless debugging pairing) category. Restart pairing if it expired. |
+| Pairing succeeded, but connection fails | Confirm Wireless debugging is still on. The connection port comes from the main Wireless debugging page, not the pairing dialog. First try automatic discovery with the manual field blank; if it fails, enter the main-page connection port. |
+| Pairing or connection port changed | Turning Wireless debugging off and on may assign new ports. The pairing port is only for pairing. If the connection port changes, clear the old value and retry discovery. |
+| Capture starts but there is no audio | Confirm the meeting is playing remote audio, Android system capture permission was granted, and background service was not restricted. Ordinary media capture and Tencent Meeting phone capture are separate paths. Try **Capture only** to inspect status, or switch to the Shizuku fallback. |
+| Transcription or answer fails | Check network access, service settings, and account entitlement/quota. The default DeepSeek model is `deepseek-flash`; model availability and speech recognition access depend on your account. Doubao transcription needs a valid App ID, Token, and Resource ID. |
+| Scanned resume imports as empty | The app extracts text from PDFs and does not perform OCR. Convert the document to a PDF with selectable text or another supported text format. |
+| Overlay will not open | Allow **Display over other apps** in Android special app access, return to Live, and enable the overlay again. |
+
+See [PRIVACY.md](../PRIVACY.md) for data flows and costs, and the [project home](../README.en.md) and [third-party notices](../THIRD_PARTY_NOTICES.md) for build and license information.

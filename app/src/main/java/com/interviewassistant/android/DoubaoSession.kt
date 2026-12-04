@@ -1,0 +1,261 @@
+package com.interviewassistant.android
+
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+internal data class TranscriptState(
+    val status: String = "尚未开始转写",
+    val active: Boolean = false,
+    val finalized: List<String> = emptyList(),
+    val partial: String = "",
+    val finalizedCount: Long = 0,
+    val stage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
+)
+
+internal enum class AssistPipelineStage(val label: String) {
+    WAITING_FOR_SPEECH("等待对方讲话"),
+    SPEECH_SEGMENT_READY("语音片段已就绪"),
+    ASR_IN_FLIGHT("正在识别语音"),
+    ASR_NO_TEXT("本段没有识别出文字"),
+    ASR_ERROR("语音识别失败"),
+    TRANSCRIPT_FINALIZED("转写已定稿"),
+    NOT_QUESTION("已听到内容，暂未识别为问题"),
+    ANSWER_PENDING("问题已识别，等待生成回答"),
+    ANSWER_IN_FLIGHT("正在生成回答"),
+    ANSWER_DELIVERED("回答已生成"),
+    ANSWER_ERROR("回答生成失败"),
+}
+
+internal object TranscriptStore {
+    private val transcript = MutableStateFlow(TranscriptState())
+    val state = transcript.asStateFlow()
+    private var generation = 0L
+
+    @Synchronized fun begin(): Long {
+        generation++
+        transcript.value = transcript.value.copy(status = "正在连接豆包", active = true, partial = "",
+            stage = AssistPipelineStage.WAITING_FOR_SPEECH)
+        return generation
+    }
+
+    @Synchronized fun status(message: String) {
+        generation++
+        transcript.value = transcript.value.copy(status = message, active = false, partial = "")
+    }
+
+    @Synchronized fun update(id: Long, transform: (TranscriptState) -> TranscriptState) {
+        if (id == generation) transcript.value = transform(transcript.value)
+    }
+
+    @Synchronized fun clear() {
+        val current = transcript.value
+        transcript.value = current.copy(finalized = emptyList(), partial = "")
+    }
+}
+
+internal class DoubaoSession(
+    private val credentials: Credentials,
+    private val language: String,
+    private var onStartup: ((String?) -> Unit)?,
+) : WebSocketListener() {
+    private val generation = TranscriptStore.begin()
+    private val handler = Handler(Looper.getMainLooper())
+    private val startupTimeout = Runnable {
+        synchronized(this) {
+            if (onStartup != null) fail("豆包启动超时，请检查网络和服务设置后重试")
+        }
+    }
+    private var socket: WebSocket? = null
+    private var ready = false
+    private var stopped = false
+    private var sequence = 0
+    private var finalizedIndex = 0
+    private var acceptedFinal = ""
+
+    @Synchronized fun connect() {
+        if (stopped) return
+        val id = UUID.randomUUID().toString()
+        val request = runCatching { Request.Builder()
+            .url("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")
+            .header("X-Api-Request-Id", id)
+            .header("X-Api-Connect-Id", id)
+            .header("X-Api-Sequence", "-1")
+            .header("X-Api-Resource-Id", credentials.doubaoResource)
+            .header("X-Api-App-Key", credentials.doubaoAppId)
+            .header("X-Api-Access-Key", credentials.doubaoToken)
+            .build() }.getOrElse {
+            return fail("豆包配置无效，请在服务设置中检查凭证")
+        }
+        handler.postDelayed(startupTimeout, 30_000)
+        socket = InterviewNetwork.client.newWebSocket(request, this)
+    }
+
+    @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
+        if (stopped || socket !== webSocket) {
+            webSocket.cancel()
+            return
+        }
+        val json = JSONObject()
+            .put("user", JSONObject().put("uid", "user_${UUID.randomUUID()}"))
+            .put("audio", JSONObject().put("format", "pcm").put("codec", "raw").put("rate", 16000)
+                .put("bits", 16).put("channel", 1).put("language", language))
+            .put("request", JSONObject().put("model_name", "bigmodel").put("enable_itn", true)
+                .put("enable_punc", true).put("enable_ddc", true).put("show_utterances", true)
+                .put("enable_nonstream", true).put("end_window_size", 900).put("force_to_speech_time", 1000))
+        ready = webSocket.send(requestFrame(0x11, 0x11, ++sequence, json.toString().toByteArray(Charsets.UTF_8)))
+        if (ready) {
+            TranscriptStore.update(generation) { it.copy(status = "正在转写", active = true,
+                stage = AssistPipelineStage.WAITING_FOR_SPEECH) }
+        } else {
+            fail("无法初始化转写，请重试")
+        }
+    }
+
+    @Synchronized fun sendAudio(samples: ShortArray, count: Int) {
+        val current = socket ?: return
+        if (!ready || stopped) return
+        if (current.queueSize() > 64_000) {
+            fail("转写连接积压，请重试")
+            return
+        }
+        val pcm = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (index in 0 until count) pcm.putShort(samples[index])
+        if (!current.send(requestFrame(0x21, 0x01, ++sequence, pcm.array()))) {
+            fail("转写连接已中断，请重试")
+        }
+    }
+
+    @Synchronized override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        if (stopped || socket !== webSocket) return
+        runCatching { parse(bytes.toByteArray()) }.onFailure { fail("无法读取转写响应，请重试") }
+    }
+
+    @Synchronized override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        if (!stopped && socket === webSocket) fail("转写连接已结束，请重试")
+    }
+
+    @Synchronized override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        if (!stopped && socket === webSocket) {
+            val code = response?.code
+            fail(when (code) {
+                null -> "无法连接豆包，请检查网络"
+                401, 403 -> "豆包凭证未通过验证，请在服务设置中检查凭证（HTTP $code）"
+                else -> "豆包连接失败（HTTP $code）"
+            })
+        }
+    }
+
+    private fun parse(frame: ByteArray) {
+        require(frame.size >= 4)
+        val type = (frame[1].toInt() and 0xff) ushr 4
+        if (type == 0x0f) {
+            val code = if (frame.size >= 8) ByteBuffer.wrap(frame, 4, 4).int else null
+            val error = if (code == null) "豆包转写失败" else "豆包转写失败（$code）"
+            fail(if (onStartup != null) "$error，请检查服务设置后重试" else error)
+            return
+        }
+        val flags = frame[1].toInt() and 0x0f
+        var offset = (frame[0].toInt() and 0x0f) * 4
+        if (flags and 0x01 != 0) offset += 4
+        if (flags and 0x04 != 0) offset += 4
+        if (offset + 4 > frame.size) return
+        val size = ByteBuffer.wrap(frame, offset, 4).int
+        offset += 4
+        if (size <= 0 || size > frame.size - offset) return
+        val payload = frame.copyOfRange(offset, offset + size)
+        val decoded = if ((frame[2].toInt() and 0x0f) == 1) {
+            GZIPInputStream(payload.inputStream()).bufferedReader().use { it.readText() }
+        } else {
+            payload.toString(Charsets.UTF_8)
+        }
+        val document = JSONObject(decoded)
+        val root = document.optString("payload_msg").takeIf { it.isNotBlank() }?.let(::JSONObject) ?: document
+        if (type == 0x09) finishStartup(null)
+        val final = flags and 0x02 != 0 || root.optBoolean("is_last_package")
+        val resultObject = root.optJSONObject("result")
+        val resultArray = root.optJSONArray("result")
+        val results = if (resultObject != null) listOf(resultObject) else
+            (0 until (resultArray?.length() ?: 0)).mapNotNull { resultArray?.optJSONObject(it) }
+        val utterances = results.flatMap { result ->
+            val list = result.optJSONArray("utterances")
+            (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
+        }
+        val confirmed = mutableListOf<String>()
+        var partial: String
+        if (utterances.isNotEmpty()) {
+            if (finalizedIndex > utterances.size) finalizedIndex = 0
+            while (finalizedIndex < utterances.size && utterances[finalizedIndex].optBoolean("definite")) {
+                val text = utterances[finalizedIndex++].optString("text").trim()
+                if (text.isNotEmpty()) confirmed += text
+            }
+            partial = utterances.drop(finalizedIndex).joinToString(" ") { it.optString("text") }.trim()
+        } else {
+            val cumulative = results.joinToString(" ") { it.optString("text") }.ifBlank { root.optString("text") }.trim()
+            partial = cumulative.removePrefix(acceptedFinal).trim()
+            if (cumulative.isBlank() && !final) return
+            if (final) acceptedFinal = cumulative
+        }
+        if (final && partial.isNotBlank()) {
+            confirmed += partial
+            partial = ""
+        }
+        TranscriptStore.update(generation) {
+            val stage = when {
+                confirmed.isNotEmpty() -> AssistPipelineStage.TRANSCRIPT_FINALIZED
+                partial.isNotBlank() -> AssistPipelineStage.ASR_IN_FLIGHT
+                final -> AssistPipelineStage.ASR_NO_TEXT
+                else -> it.stage
+            }
+            it.copy(finalized = (it.finalized + confirmed).takeLast(60), partial = partial,
+                finalizedCount = it.finalizedCount + confirmed.size,
+                status = if (stage == AssistPipelineStage.ASR_NO_TEXT) "本段没有识别出文字" else it.status,
+                stage = stage)
+        }
+    }
+
+    private fun fail(message: String) {
+        TranscriptStore.update(generation) { it.copy(status = message, active = false, partial = "",
+            stage = AssistPipelineStage.ASR_ERROR) }
+        finishStartup(message)
+        stop()
+    }
+
+    private fun finishStartup(error: String?) {
+        val callback = onStartup ?: return
+        onStartup = null
+        handler.removeCallbacks(startupTimeout)
+        callback(error)
+    }
+
+    @Synchronized fun stop() {
+        finishStartup("转写启动已取消，请重试")
+        stopped = true
+        ready = false
+        socket?.cancel()
+        socket = null
+    }
+}
+
+private fun requestFrame(typeAndFlags: Int, serializationAndCompression: Int, sequence: Int, raw: ByteArray): ByteString {
+    val output = ByteArrayOutputStream()
+    GZIPOutputStream(output).use { it.write(raw) }
+    val payload = output.toByteArray()
+    return ByteBuffer.allocate(12 + payload.size)
+        .put(0x11).put(typeAndFlags.toByte()).put(serializationAndCompression.toByte()).put(0)
+        .putInt(sequence).putInt(payload.size).put(payload).array().toByteString()
+}

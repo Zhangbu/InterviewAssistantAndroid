@@ -1,0 +1,10 @@
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="provider_credentials.xml" />
+        <exclude domain="sharedpref" path="interview_context.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="provider_credentials.xml" />
+        <exclude domain="sharedpref" path="interview_context.xml" />
+    </device-transfer>
+</data-extraction-rules>

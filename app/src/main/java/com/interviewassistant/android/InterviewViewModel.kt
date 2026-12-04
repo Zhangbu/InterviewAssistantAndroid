@@ -1,0 +1,402 @@
+package com.interviewassistant.android
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import android.os.Handler
+import android.os.Looper
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import okhttp3.Call
+
+internal data class InterviewState(
+    val language: String = "zh-CN",
+    val resumes: List<ResumeDocument> = emptyList(),
+    val selectedResumeId: String? = null,
+    val importingResume: Boolean = false,
+    val resumeAiId: String? = null,
+    val resumeAiError: String = "",
+    val jd: String = "",
+    val question: String = "",
+    val answer: String = "",
+    val activeQuestion: String = "",
+    val notice: String = "",
+    val generating: Boolean = false,
+    val pipelineStage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
+    val autoAssist: Boolean = false,
+    val queuedQuestions: Int = 0,
+    val history: List<InterviewTurn> = emptyList(),
+    val remoteQuestionEnabled: Boolean = false,
+    val remoteQuestionStatus: String = "",
+    val remoteHealthStatus: String = "",
+    val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
+) {
+    val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
+}
+
+class InterviewViewModel(application: Application) : AndroidViewModel(application) {
+    private val contextPrefs = application.getSharedPreferences("interview_context", Context.MODE_PRIVATE)
+    private val savedResumes = readResumes()
+    private val projects = ProjectLibrary(application)
+    private val mutable = MutableStateFlow(InterviewState(
+        language = contextPrefs.getString("language", "zh-CN") ?: "zh-CN",
+        resumes = savedResumes,
+        selectedResumeId = contextPrefs.getString("selected_resume", null)
+            ?: savedResumes.firstOrNull()?.id,
+        jd = contextPrefs.getString("jd", "") ?: "",
+        remoteQuestionEnabled = contextPrefs.getBoolean("remote_question_enabled", false),
+    ))
+    internal val state = mutable.asStateFlow()
+    private val settings = CredentialStore(application)
+    private val main = Handler(Looper.getMainLooper())
+    private var request: Call? = null
+    private var retrievalJob: kotlinx.coroutines.Job? = null
+    private var healthCheckJob: kotlinx.coroutines.Job? = null
+    private val answerRequests = AnswerRequestGate()
+    private var resumeRequest: Call? = null
+    private var resumeRequestId = 0L
+    private val questions = QuestionQueue().apply { baseline(TranscriptStore.state.value.finalizedCount) }
+    private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+
+    init {
+        viewModelScope.launch {
+            TranscriptStore.state.collect { transcript ->
+                if (mutable.value.autoAssist) {
+                    val newFinalizedSpeech = transcript.finalizedCount > observedTranscriptCount
+                    observedTranscriptCount = transcript.finalizedCount
+                    questions.collectCorrected(transcript.finalized, transcript.finalizedCount, normalizationHints())
+                    mutable.value = mutable.value.copy(queuedQuestions = questions.size)
+                    if (newFinalizedSpeech) {
+                        mutable.value = mutable.value.copy(pipelineStage = if (questions.size > 0)
+                            AssistPipelineStage.ANSWER_PENDING else AssistPipelineStage.NOT_QUESTION)
+                    } else if (!mutable.value.generating && questions.size == 0) {
+                        mutable.value = mutable.value.copy(pipelineStage = transcript.stage)
+                    }
+                    drain()
+                }
+            }
+        }
+    }
+
+    internal fun credentials(): Credentials = runCatching { settings.load() }.getOrDefault(Credentials())
+    internal fun saveCredentials(value: Credentials): Boolean = runCatching {
+        settings.save(Credentials(value.deepSeekKey.trim(), value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, value.doubaoAppId.trim(),
+            value.doubaoToken.trim(), value.doubaoResource.trim()))
+    }.isSuccess
+
+    fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
+    fun setLanguage(value: String) {
+        mutable.value = mutable.value.copy(language = value)
+        contextPrefs.edit().putString("language", value).apply()
+    }
+    private fun readResumes(): List<ResumeDocument> {
+        val saved = contextPrefs.getString("resume_library", null)
+        if (saved == null) {
+            val legacy = contextPrefs.getString("resume", "").orEmpty().trim()
+            return if (legacy.isEmpty()) emptyList()
+                else listOf(ResumeDocument("legacy", "原有简历", legacy))
+        }
+        val entries = JSONArray(saved)
+        return List(entries.length()) { index ->
+            val item = entries.getJSONObject(index)
+            ResumeDocument(item.getString("id"), item.getString("name"), item.getString("text"), item.optString("aiSummary", ""))
+        }
+    }
+
+    private fun saveResumes(resumes: List<ResumeDocument>, selected: String?) {
+        val entries = JSONArray()
+        resumes.forEach {
+            entries.put(JSONObject().put("id", it.id).put("name", it.name).put("text", it.text).put("aiSummary", it.aiSummary))
+        }
+        contextPrefs.edit().putString("resume_library", entries.toString())
+            .putString("selected_resume", selected).remove("resume").apply()
+        mutable.value = mutable.value.copy(resumes = resumes, selectedResumeId = selected)
+    }
+
+    fun importResume(uri: Uri) {
+        if (mutable.value.importingResume || mutable.value.autoAssist) return
+        mutable.value = mutable.value.copy(importingResume = true, notice = "")
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { ResumeImporter.read(getApplication(), uri) }
+            }
+            result.onSuccess { document ->
+                val entries = mutable.value.resumes
+                val existing = entries.firstOrNull { it.name == document.name && it.text == document.text }
+                saveResumes(if (existing == null) entries + document else entries, existing?.id ?: document.id)
+                notice("已导入 ${document.name}，并选作本场简历")
+            }.onFailure {
+                notice("简历导入失败：${it.message ?: "请检查文件格式"}")
+            }
+            mutable.value = mutable.value.copy(importingResume = false)
+        }
+    }
+
+    fun selectResume(id: String) {
+        val current = mutable.value
+        if (!current.autoAssist && current.resumes.any { it.id == id }) saveResumes(current.resumes, id)
+    }
+
+    fun removeResume(id: String) {
+        val current = mutable.value
+        if (current.autoAssist || current.importingResume) return
+        val remaining = current.resumes.filterNot { it.id == id }
+        saveResumes(remaining, current.selectedResumeId.takeUnless { it == id } ?: remaining.firstOrNull()?.id)
+        notice("已从简历库移除")
+    }
+
+    fun summarizeResume(id: String) {
+        val current = mutable.value
+        if (current.resumeAiId != null || current.autoAssist || current.generating) return
+        val document = current.resumes.firstOrNull { it.id == id } ?: return
+        val secrets = credentials()
+        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
+            mutable.value = current.copy(resumeAiError = "请在服务设置中填写 DeepSeek API Key 和模型名")
+            return
+        }
+        val token = ++resumeRequestId
+        var output = ""
+        mutable.value = current.copy(resumeAiId = id, resumeAiError = "", notice = "正在整理简历")
+        resumeRequest = runCatching {
+            InterviewNetwork.requestAnswer(secrets, resumeSummaryPrompt(), document.text.take(20_000),
+                onToken = { piece -> main.post { if (resumeRequestId == token) output += piece } },
+                onDone = { error -> main.post {
+                    if (resumeRequestId == token) {
+                        resumeRequest = null
+                        val result = runCatching {
+                            check(error == null) { error.orEmpty() }
+                            parseResumeSummary(output, document.text)
+                        }
+                        result.onSuccess { summary ->
+                            val latest = mutable.value
+                            saveResumes(latest.resumes.map {
+                                if (it.id == id && it.text == document.text) it.copy(aiSummary = summary) else it
+                            }, latest.selectedResumeId)
+                        }
+                        mutable.value = mutable.value.copy(resumeAiId = null,
+                            resumeAiError = result.exceptionOrNull()?.message.orEmpty(),
+                            notice = if (result.isSuccess) "简历 AI 整理完成，原文已保留" else "简历 AI 整理失败，原文和已有摘要已保留")
+                    }
+                } })
+        }.getOrElse {
+            mutable.value = mutable.value.copy(resumeAiId = null, resumeAiError = "请求配置无效，请检查模型和凭证")
+            null
+        }
+    }
+
+    fun clearResumeSummary(id: String) {
+        if (mutable.value.autoAssist || mutable.value.generating || mutable.value.resumeAiId != null) return
+        val current = mutable.value
+        saveResumes(current.resumes.map { if (it.id == id) it.copy(aiSummary = "") else it }, current.selectedResumeId)
+        mutable.value = mutable.value.copy(resumeAiError = "", notice = "已清除 AI 整理结果，原文已保留")
+    }
+
+    private fun loadProjectDocuments(): List<ProjectDocument> = runCatching { projects.load() }.getOrDefault(emptyList())
+
+    private fun normalizationHints(): String {
+        val current = mutable.value
+        return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text })
+            .joinToString(" ")
+    }
+
+    internal fun correctedFinalized(transcript: TranscriptState): List<String> =
+        transcript.finalized.map { normalizeTechnicalTerms(it, normalizationHints()) }
+
+    fun setJd(value: String) {
+        mutable.value = mutable.value.copy(jd = value)
+        contextPrefs.edit().putString("jd", value).apply()
+    }
+    fun setQuestion(value: String) { mutable.value = mutable.value.copy(question = value) }
+
+    fun setRemoteQuestionEnabled(enabled: Boolean) {
+        if (!enabled) {
+            healthCheckJob?.cancel()
+            healthCheckJob = null
+        }
+        contextPrefs.edit().putBoolean("remote_question_enabled", enabled).apply()
+        mutable.value = mutable.value.copy(remoteQuestionEnabled = enabled,
+            remoteQuestionStatus = if (enabled) "" else "题库已关闭",
+            remoteHealthStatus = if (enabled) mutable.value.remoteHealthStatus else "题库已关闭",
+            remoteQuestionSources = emptyList())
+    }
+
+    fun checkRemoteQuestionConnection() {
+        if (!mutable.value.remoteQuestionEnabled || healthCheckJob?.isActive == true) return
+        healthCheckJob = viewModelScope.launch {
+            mutable.value = mutable.value.copy(remoteHealthStatus = "正在连接题库…")
+            val available = RemoteQuestionLibrary.checkHealthWithin() == true
+            mutable.value = mutable.value.copy(remoteHealthStatus =
+                if (available) "题库连接正常" else "题库暂不可用，回答仍可继续")
+            healthCheckJob = null
+        }
+    }
+
+    fun setAutoAssist(enabled: Boolean) {
+        if (enabled == mutable.value.autoAssist) return
+        if (enabled && !configured()) return
+        questions.baseline(TranscriptStore.state.value.finalizedCount)
+        observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
+            notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
+    }
+
+    internal fun assistSetupNotices(): List<String> = buildList {
+        val current = mutable.value
+        if (current.resume.isBlank()) add("请在准备页导入并选择本场简历")
+        if (current.jd.isBlank()) add("请在准备页填写岗位 JD")
+        val secrets = credentials()
+        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
+            add("请在服务设置中填写 DeepSeek API Key 和模型名")
+        }
+    }
+
+    fun loadSample() {
+        val sample = ResumeDocument("sample", "模拟简历", "林晓，后端开发工程师。负责 Java 订单查询服务的 MySQL 慢查询定位和 Redis 缓存降级。索引调优后压测 p95 从 320 ms 降至 210 ms。")
+        saveResumes(mutable.value.resumes.filterNot { it.id == sample.id } + sample, sample.id)
+        setJd("后端性能工程师。关注 MySQL 执行计划、索引、Redis 缓存和 p95 延迟。")
+        setQuestion("请结合你的订单查询项目，说明怎么进一步提升服务性能。")
+    }
+
+    fun preview() {
+        if (mutable.value.generating) return
+        mutable.value = mutable.value.copy(answer = mockAnswer(mutable.value.language), activeQuestion = "离线示例",
+            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "离线示例（固定模拟回答）")
+    }
+
+    private fun configured(): Boolean {
+        if (mutable.value.resume.isBlank() || mutable.value.jd.isBlank()) {
+            notice("请先选择本场简历并填写岗位 JD"); return false
+        }
+        val secrets = credentials()
+        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
+            notice("请在服务设置中填写 DeepSeek API Key 和模型名"); return false
+        }
+        return true
+    }
+
+    internal fun submit(transcript: TranscriptState, latestTranscript: Boolean = false) {
+        if (!configured()) return
+        if (latestTranscript) {
+            val latest = correctedFinalized(transcript).lastOrNull()?.trim().orEmpty()
+            if (latest.isBlank()) return notice("还没有可提交的定稿转写；请等待识别完成")
+            questions.baseline(transcript.finalizedCount)
+            questions.enqueue(latest)
+            mutable.value = mutable.value.copy(pipelineStage = AssistPipelineStage.ANSWER_PENDING)
+        } else {
+            questions.collectCorrected(transcript.finalized, transcript.finalizedCount, normalizationHints())
+        }
+        if (questions.size == 0 && !mutable.value.generating) {
+            val typed = mutable.value.question.trim()
+            if (typed.isBlank()) return notice("请输入问题，或等本题转写定稿")
+            questions.enqueue(typed)
+        }
+        mutable.value = mutable.value.copy(queuedQuestions = questions.size)
+        drain()
+    }
+
+    private fun drain() {
+        if (mutable.value.generating) return
+        val question = questions.next() ?: return
+        startAnswer(question)
+    }
+    private fun startAnswer(question: String) {
+        val current = mutable.value
+        val cancelHealthCheck = healthCheckJob?.isActive == true
+        val id = answerRequests.begin()
+        var output = ""
+        retrievalJob?.cancel()
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        request?.cancel()
+        request = null
+        mutable.value = current.copy(generating = true, answer = "", activeQuestion = question,
+            remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
+            remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
+            remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
+            pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT)
+        // Reload project documents to ensure fresh retrieval
+        val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
+        val projectContext = ProjectRetrieval.retrieve(activeProjects, question, current.history, topK = 3, maxChars = 6_000)
+        retrievalJob = viewModelScope.launch {
+            val retrieved = if (current.remoteQuestionEnabled) {
+                RemoteQuestionLibrary.retrieveWithin(question)
+            } else null
+            currentCoroutineContext().ensureActive()
+            val remoteContext = retrieved?.context.orEmpty().take(6_000)
+            val sources = retrieved?.sources.orEmpty()
+            if (!answerRequests.publishIfCurrent(id) {
+                    mutable.value = mutable.value.copy(
+                        remoteQuestionSources = sources,
+                        remoteQuestionStatus = when {
+                            !current.remoteQuestionEnabled -> "题库已关闭"
+                            remoteContext.isNotBlank() -> "题库引用 ${sources.size} 个来源"
+                            else -> "题库暂不可用或无匹配，使用本地资料继续回答"
+                        })
+                }) return@launch
+            request = runCatching {
+            InterviewNetwork.requestAnswer(credentials(), interviewPrompt(current.resume, current.jd, current.language,
+                current.history, projectContext, remoteContext), question,
+                onToken = { token -> main.post {
+                    if (answerRequests.isCurrent(id)) {
+                        output += token
+                        mutable.value = mutable.value.copy(answer = output, activeQuestion = question)
+                    }
+                } }, onDone = { error -> main.post {
+                    if (answerRequests.isCurrent(id)) {
+                        request = null
+                        val completed = mutable.value
+                        mutable.value = completed.copy(generating = false, notice = error.orEmpty(),
+                            pipelineStage = if (error == null) AssistPipelineStage.ANSWER_DELIVERED else AssistPipelineStage.ANSWER_ERROR,
+                            history = if (error == null) (completed.history + InterviewTurn(question, output)).takeLast(30) else completed.history,
+                            question = if (error == null && completed.question == question) "" else completed.question)
+                        if (error == null) drain() else {
+                            questions.clear()
+                            mutable.value = mutable.value.copy(autoAssist = false, queuedQuestions = 0)
+                        }
+                    }
+                } })
+            }.getOrElse {
+            questions.clear()
+            mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0,
+                pipelineStage = AssistPipelineStage.ANSWER_ERROR, notice = "请求配置无效，请检查模型和凭证")
+            null
+            }
+        }
+    }
+
+    fun cancel() {
+        answerRequests.invalidate()
+        retrievalJob?.cancel()
+        retrievalJob = null
+        request?.cancel()
+        request = null
+        questions.baseline(TranscriptStore.state.value.finalizedCount)
+        mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0,
+            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
+    }
+
+    fun resetInterview() {
+        cancel()
+        TranscriptStore.clear()
+        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "", history = emptyList(),
+            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
+    }
+
+    override fun onCleared() {
+        resumeRequestId++
+        resumeRequest?.cancel()
+        answerRequests.invalidate()
+        request?.cancel()
+        healthCheckJob?.cancel()
+        super.onCleared()
+    }
+}

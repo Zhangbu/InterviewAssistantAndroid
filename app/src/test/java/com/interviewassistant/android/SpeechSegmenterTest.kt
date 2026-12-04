@@ -1,0 +1,60 @@
+package com.interviewassistant.android
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class SpeechSegmenterTest {
+    @Test fun hardCutMarksContinuationAndSilenceEndsItWithoutAudioUpload() {
+        val segments = mutableListOf<SpeechSegment>()
+        val gate = SpeechSegmenter(segments::add)
+        feed(gate, 600, 1000)
+        assertTrue(segments.single().continuation)
+        feed(gate, 35, 0)
+        assertEquals(2, segments.size)
+        assertFalse(segments.last().continuation)
+        assertTrue(segments.last().pcm.isEmpty())
+        feed(gate, 1000, 0)
+        assertEquals(2, segments.size)
+    }
+    private fun feed(segmenter: SpeechSegmenter, frames: Int, amplitude: Int) {
+        repeat(frames) { segmenter.accept(ShortArray(320) { amplitude.toShort() }, 320) }
+    }
+
+    @Test fun silenceAndBriefClicksNeverUpload() {
+        val segments = mutableListOf<ByteArray>()
+        val gate = SpeechSegmenter { segments.add(it.pcm) }
+        feed(gate, 1000, 0)
+        feed(gate, 1, 2000)
+        feed(gate, 40, 0)
+        assertTrue(segments.isEmpty())
+    }
+
+    @Test fun pauseFinalizesAndListeningContinuesInOrder() {
+        val segments = mutableListOf<ByteArray>()
+        val gate = SpeechSegmenter { segments.add(it.pcm) }
+        feed(gate, 20, 1000)
+        feed(gate, 35, 0)
+        feed(gate, 20, 2000)
+        feed(gate, 35, 0)
+        assertEquals(2, segments.size)
+        assertEquals(1000, (segments[0][0].toInt() and 255) or (segments[0][1].toInt() shl 8))
+        assertEquals(2000, (segments[1][0].toInt() and 255) or (segments[1][1].toInt() shl 8))
+    }
+
+    @Test fun longSpeechIsBoundedAndSupportsFiveMinutes() {
+        val segments = mutableListOf<ByteArray>()
+        val gate = SpeechSegmenter { segments.add(it.pcm) }
+        feed(gate, 16000, 1200)
+        assertTrue(segments.size >= 26)
+        assertTrue(segments.all { it.size <= 16000 * 2 * 12 })
+    }
+
+    @Test fun arbitraryChunkBoundariesPreservePcm() {
+        val segments = mutableListOf<ByteArray>()
+        val gate = SpeechSegmenter { segments.add(it.pcm) }
+        repeat(6400) { gate.accept(shortArrayOf(1000), 1) }
+        feed(gate, 35, 0)
+        assertEquals(1, segments.size)
+        assertEquals((6400 + 35 * 320) * 2, segments.single().size)
+    }
+}

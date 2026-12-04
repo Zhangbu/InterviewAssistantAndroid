@@ -1,0 +1,4 @@
+<full-backup-content>
+    <exclude domain="sharedpref" path="provider_credentials.xml" />
+        <exclude domain="sharedpref" path="interview_context.xml" />
+</full-backup-content>

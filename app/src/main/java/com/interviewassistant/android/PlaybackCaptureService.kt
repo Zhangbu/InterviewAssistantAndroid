@@ -1,0 +1,627 @@
+package com.interviewassistant.android
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import java.net.Socket
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ResultReceiver
+import android.os.SystemClock
+import android.content.ComponentName
+import android.os.IBinder
+import android.os.Parcel
+import rikka.shizuku.Shizuku
+import io.github.muntashirakon.adb.AdbStream
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.UUID
+
+data class CaptureState(
+    val running: Boolean = false,
+    val message: String = "尚未开始采集",
+    val level: Int = 0,
+    val peak: Int = 0,
+    val frames: Long = 0,
+    val source: String = "MEDIA",
+) {
+    internal fun hasFramesFrom(expectedSource: String): Boolean =
+        running && frames > 0 && source == expectedSource
+
+    internal fun assistAudioBlocker(expectedSource: String): String? = when {
+        hasFramesFrom(expectedSource) -> null
+        expectedSource == "BRIDGE" -> "手机会议音频未连接。请启动 Shizuku 并授予 shell 权限，然后重试。"
+        expectedSource == "EMBEDDED_ADB" -> "内置无线 ADB 未连接。请在本机完成无线调试配对并连接后重试。"
+        else -> "普通媒体音频未就绪。请在准备页开始普通媒体收音，播放允许采集的媒体后重试。"
+    }
+
+    internal fun assistAudioStatus(expectedSource: String): String = when {
+        expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) -> "腾讯会议音频桥接已连接"
+        expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) -> "内置无线 ADB 腾讯会议音频已连接"
+        expectedSource == "BRIDGE" && running && source == "MEDIA" -> "正在采集普通媒体音频；腾讯会议桥接未连接"
+        expectedSource == "BRIDGE" && running -> message
+        expectedSource == "BRIDGE" -> "等待腾讯会议音频桥接"
+        hasFramesFrom(expectedSource) && peak == 0 -> "正在采集普通媒体音频，尚未检测到声音"
+        hasFramesFrom(expectedSource) -> "普通媒体收音已就绪，仅适用于允许采集的媒体"
+        else -> "等待普通媒体收音"
+    }
+}
+
+class PlaybackCaptureService : Service() {
+    private var projection: MediaProjection? = null
+    private var recorder: AudioRecord? = null
+    @Volatile private var bridge: Socket? = null
+    private var reader: Thread? = null
+    private var recording = AtomicBoolean(false)
+    private var ownsCapture = false
+    private var transcription: DoubaoSession? = null
+    @Volatile private var deepSeekTranscription: DeepSeekTranscription? = null
+    private var userServiceBinder: IBinder? = null
+    private var userServiceArgs: Shizuku.UserServiceArgs? = null
+    private var userServiceBound = false
+    private var phoneCaptureSession: String? = null
+    @Volatile private var embeddedAdbStream: AdbStream? = null
+    private val phoneStartupHandler = Handler(Looper.getMainLooper())
+    private var phoneStartupTimeout: Runnable? = null
+
+    private val userServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            userServiceBinder = service
+            val session = phoneCaptureSession
+            if (session == null || !ownsCapture) {
+                runCatching { service.destroyCaptureUserService() }
+                return
+            }
+            runCatching { startPhoneBridgeReader(service, session) }
+                .onFailure { stopCapture("手机会议音频启动失败：${it.message ?: "请检查 Shizuku 授权后重试"}") }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            userServiceBinder = null
+            if (ownsCapture && captureState.value.source == "BRIDGE") stopCapture("Shizuku shell 服务已断开，请重新启动 Shizuku 后重试")
+        }
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        mainExecutor.execute {
+            if (ownsCapture && userServiceArgs != null) stopCapture("Shizuku 已停止，请在手机上重新启动后重试")
+        }
+    }
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            if (ownsCapture) stopCapture("系统已停止采集")
+        }
+    }
+
+    override fun onBind(intent: Intent?) = null
+
+    override fun onCreate() {
+        super.onCreate()
+        Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+    }
+
+    override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>) {
+        val diagnostic = assistDiagnostic
+        val transcript = TranscriptStore.state.value
+        writer.println("assist attempted=${diagnostic.attempted} source=${diagnostic.source} blocked=${diagnostic.blocked} " +
+            "startCallback=${diagnostic.callback} transcriptActive=${transcript.active} " +
+            "pipelineStage=${transcript.stage.name} finalizedCount=${transcript.finalizedCount} " +
+            "partialPresent=${transcript.partial.isNotBlank()}")
+        val capture = captureState.value
+        val stage = if (!capture.running) "STOPPED" else if (capture.frames == 0L) "STARTING" else "PCM"
+        writer.println("capture running=${capture.running} source=${capture.source} backend=${capture.source} stage=$stage frames=${capture.frames} peak=${capture.peak}")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> stopCapture("已停止采集")
+            ACTION_BRIDGE -> if (!ownsCapture) startBridge()
+            ACTION_PHONE_BRIDGE -> if (!ownsCapture) startPhoneBridge()
+            ACTION_EMBEDDED_ADB_BRIDGE -> if (!ownsCapture) startEmbeddedAdbBridge()
+            ACTION_CAPTURE -> if (!ownsCapture) startCapture(intent)
+            ACTION_TRANSCRIBE -> {
+                @Suppress("DEPRECATION")
+                val reply = intent.getParcelableExtra<ResultReceiver>(EXTRA_START_REPLY)
+                startTranscription(intent.getStringExtra(EXTRA_LANGUAGE) ?: "zh-CN", intent.getStringExtra(EXTRA_SOURCE)) { error ->
+                    reply?.send(if (error == null) 0 else 1, Bundle().apply { putString(EXTRA_ERROR, error) })
+                }
+                if (!ownsCapture) stopSelf(startId)
+            }
+            ACTION_PAUSE_TRANSCRIPTION -> {
+                stopTranscription("转写已暂停")
+                if (!ownsCapture) stopSelf(startId)
+            }
+            else -> stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startBridge() {
+        ownsCapture = true
+        val alive = AtomicBoolean(true)
+        recording = alive
+        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        captureState.value = CaptureState(true, "正在连接会议音频桥接", source = "BRIDGE")
+        reader = Thread({
+            try {
+                val socket = Socket()
+                bridge = socket
+                socket.connect(java.net.InetSocketAddress("127.0.0.1", 18764), 5000)
+                val input = java.io.DataInputStream(socket.inputStream.buffered(32768))
+                val samples = ShortArray(CHUNK_SAMPLES)
+                var frames = 0L
+                var peak = 0
+                while (alive.get()) {
+                    for (i in samples.indices) {
+                        var sum = 0
+                        // scrcpy raw PCM is 48 kHz stereo, little endian.
+                        // Average six samples into each 16 kHz mono sample.
+                        repeat(6) {
+                            val low = input.readUnsignedByte()
+                            val high = input.readByte().toInt()
+                            sum += (high shl 8) or low
+                        }
+                        samples[i] = (sum / 6).toShort()
+                    }
+                    frames += samples.size
+                    val level = peakPercent(samples, samples.size)
+                    peak = maxOf(peak, level)
+                    activeTranscription?.sendAudio(samples, samples.size)
+                    deepSeekTranscription?.sendAudio(samples, samples.size)
+                    val snapshot = CaptureState(true, "会议音频桥接已连接", level, peak, frames, source = "BRIDGE")
+                    mainExecutor.execute {
+                        if (recording === alive && alive.get()) captureState.value = snapshot
+                    }
+                }
+            } catch (_: Exception) {
+                mainExecutor.execute {
+                    if (recording === alive && alive.get()) stopCapture("桥接已断开，请重新启动会议桥接")
+                }
+            }
+        }, "InterviewAudioBridge").apply { start() }
+    }
+
+    private fun startPhoneBridge() {
+        if (!Shizuku.pingBinder()) {
+            stopCapture("Shizuku 未运行。请在手机打开 Shizuku，完成启动后重试。")
+            return
+        }
+        if (runCatching { Shizuku.checkSelfPermission() }.getOrDefault(PackageManager.PERMISSION_DENIED)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            stopCapture("尚未授予 Shizuku shell 权限。请返回助手点「授予 Shizuku 权限」后重试。")
+            return
+        }
+
+        ownsCapture = true
+        recording = AtomicBoolean(true)
+        phoneCaptureSession = UUID.randomUUID().toString().replace("-", "")
+        val startupSession = checkNotNull(phoneCaptureSession)
+        phoneStartupTimeout = Runnable {
+            if (ownsCapture && phoneCaptureSession == startupSession && captureState.value.frames == 0L) {
+                stopCapture("手机会议音频启动超时。请检查 Shizuku 是否仍在运行，然后重试。")
+            }
+        }.also { phoneStartupHandler.postDelayed(it, PHONE_CAPTURE_STARTUP_TIMEOUT_MS) }
+        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        captureState.value = CaptureState(true, "正在启动手机会议音频", source = "BRIDGE")
+        val args = Shizuku.UserServiceArgs(ComponentName(packageName, MeetingCaptureUserService::class.java.name))
+            .tag("InterviewAssistantMeetingCapture")
+            .version(1)
+            .daemon(false)
+            .processNameSuffix("capture")
+        userServiceArgs = args
+        try {
+            userServiceBound = true
+            Shizuku.bindUserService(args, userServiceConnection)
+        } catch (_: Exception) {
+            userServiceBound = false
+            stopCapture("无法连接 Shizuku shell 服务。请确认 Shizuku 已启动并授予权限，然后重试。")
+        }
+    }
+
+    private fun startEmbeddedAdbBridge() {
+        val adb = EmbeddedAdbRuntime.session(this)
+        startForeground(
+            NOTIFICATION_ID,
+            notification("内置无线 ADB 手机会议音频"),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        captureState.value = CaptureState(true, "正在通过内置无线 ADB 启动会议音频", source = "EMBEDDED_ADB")
+        if (!adb.isConnected()) {
+            stopCapture("内置无线 ADB 尚未连接。请在应用中完成本机 TLS 连接后重试。")
+            return
+        }
+
+        ownsCapture = true
+        val alive = AtomicBoolean(true)
+        recording = alive
+        val session = UUID.randomUUID().toString().replace("-", "")
+        phoneCaptureSession = session
+        phoneStartupTimeout = Runnable {
+            if (ownsCapture && phoneCaptureSession == session && captureState.value.frames == 0L) {
+                stopCapture("内置无线 ADB 采集启动超时。请检查无线调试状态后重试。")
+            }
+        }.also { phoneStartupHandler.postDelayed(it, PHONE_CAPTURE_STARTUP_TIMEOUT_MS) }
+
+        reader = Thread({
+            try {
+                val secret = UUID.randomUUID().toString().replace("-", "")
+                val stream = adb.openCaptureStream(applicationInfo.sourceDir, session)
+                if (!alive.get()) {
+                    stream.close()
+                    return@Thread
+                }
+                embeddedAdbStream = stream
+                stream.openOutputStream().apply {
+                    write("$secret\n".toByteArray(Charsets.US_ASCII))
+                    flush()
+                }
+                val port = EmbeddedCaptureProtocol.readyPort(EmbeddedCaptureProtocol.readLine(stream.openInputStream(), 48))
+                Socket().use { socket ->
+                    bridge = socket
+                    check(alive.get())
+                    socket.soTimeout = 8_000
+                    socket.connect(java.net.InetSocketAddress("127.0.0.1", port), 3_000)
+                    socket.getOutputStream().write("$secret\n".toByteArray(Charsets.US_ASCII))
+                    val controlThread = Thread({
+                        try { stream.openInputStream().read() } catch (_: Exception) { } finally {
+                            runCatching { socket.close() }
+                        }
+                    }, "InterviewEmbeddedAdbControl").apply { isDaemon = true; start() }
+                    try {
+                        readBridge(socket.getInputStream().buffered(32768), alive, "EMBEDDED_ADB")
+                    } finally {
+                        controlThread.interrupt()
+                    }
+                }
+            } catch (_: Exception) {
+                mainExecutor.execute {
+                    if (recording === alive && alive.get()) {
+                        stopCapture("内置无线 ADB 采集启动失败或连接已断开。请重连后重试。")
+                    }
+                }
+            }
+        }, "InterviewEmbeddedAdbCapture").apply { start() }
+    }
+
+    private fun startPhoneBridgeReader(service: IBinder, session: String) {
+        val port = service.transactInt(MeetingCaptureUserService.TRANSACTION_START) {
+            writeString(applicationInfo.sourceDir)
+            writeString(session)
+        }
+        check(port in 1..65535) { "Shizuku returned an invalid audio port" }
+        val alive = recording
+        reader = Thread({
+            try {
+                val socket = Socket()
+                bridge = socket
+                socket.connect(java.net.InetSocketAddress("127.0.0.1", port), 5000)
+                socket.getOutputStream().write("$session\n".toByteArray(Charsets.US_ASCII))
+                socket.getOutputStream().flush()
+                readBridge(socket.getInputStream().buffered(32768), alive, "BRIDGE")
+            } catch (error: Exception) {
+                mainExecutor.execute {
+                    if (recording === alive && alive.get()) {
+                        stopCapture("手机会议音频连接失败。请检查 Shizuku 状态并重试。")
+                    }
+                }
+            }
+        }, "InterviewPhoneAudioBridge").apply { start() }
+    }
+
+    private fun IBinder.transactInt(code: Int, writeRequest: Parcel.() -> Unit): Int {
+        val request = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            request.writeInterfaceToken("com.interviewassistant.android.MeetingCaptureUserService")
+            request.writeRequest()
+            check(transact(code, request, reply, 0)) { "Shizuku service rejected capture request" }
+            reply.readException()
+            return reply.readInt()
+        } finally {
+            request.recycle()
+            reply.recycle()
+        }
+    }
+
+    private fun IBinder.destroyCaptureUserService() {
+        val request = Parcel.obtain()
+        try {
+            request.writeInterfaceToken("com.interviewassistant.android.MeetingCaptureUserService")
+            check(transact(MeetingCaptureUserService.DESTROY_TRANSACTION, request, null, IBinder.FLAG_ONEWAY)) {
+                "Shizuku service rejected destroy request"
+            }
+        } finally {
+            request.recycle()
+        }
+    }
+
+    private fun readBridge(input: java.io.InputStream, alive: AtomicBoolean, source: String) {
+        val data = java.io.DataInputStream(input)
+        val samples = ShortArray(CHUNK_SAMPLES)
+        var frames = 0L
+        var peak = 0
+        while (alive.get()) {
+            for (i in samples.indices) {
+                var sum = 0
+                repeat(6) {
+                            val low = data.readUnsignedByte()
+                            val high = data.readByte().toInt()
+                    sum += (high shl 8) or low
+                }
+                samples[i] = (sum / 6).toShort()
+            }
+            frames += samples.size
+            if (!alive.get()) return
+            val level = peakPercent(samples, samples.size)
+            peak = maxOf(peak, level)
+            activeTranscription?.sendAudio(samples, samples.size)
+            deepSeekTranscription?.sendAudio(samples, samples.size)
+            val message = if (source == "EMBEDDED_ADB") "内置无线 ADB 手机会议音频已连接" else "手机会议音频已连接"
+            val snapshot = CaptureState(true, message, level, peak, frames, source = source)
+            mainExecutor.execute {
+                if (recording === alive && alive.get()) {
+                    phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
+                    phoneStartupTimeout = null
+                    captureState.value = snapshot
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCapture(intent: Intent) {
+        @Suppress("DEPRECATION")
+        val result = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(EXTRA_RESULT, Intent::class.java)
+        } else {
+            intent.getParcelableExtra(EXTRA_RESULT)
+        }
+        if (result == null || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            stopCapture("缺少音频采集授权")
+            return
+        }
+        ownsCapture = true
+        try {
+            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            val activeProjection = checkNotNull(manager.getMediaProjection(intent.getIntExtra(EXTRA_RESULT_CODE, 0), result))
+            projection = activeProjection
+            activeProjection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+
+            val playback = AudioPlaybackCaptureConfiguration.Builder(activeProjection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            val minimumBytes = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            check(minimumBytes > 0)
+            val audio = AudioRecord.Builder()
+                .setAudioPlaybackCaptureConfig(playback)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minimumBytes * 2, CHUNK_SAMPLES * Short.SIZE_BYTES * 2))
+                .build()
+            recorder = audio
+            check(audio.state == AudioRecord.STATE_INITIALIZED)
+            audio.startRecording()
+            check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+
+            val alive = AtomicBoolean(true)
+            recording = alive
+            captureState.value = CaptureState(running = true, message = "正在采集系统播放音频")
+            reader = Thread({ readAudio(audio, alive) }, "InterviewPlaybackCapture").apply { start() }
+        } catch (_: Exception) {
+            stopCapture("无法启动播放采集。请重新授权并重试。")
+        }
+    }
+
+    private fun readAudio(audio: AudioRecord, alive: AtomicBoolean) {
+        val samples = ShortArray(CHUNK_SAMPLES)
+        var frames = 0L
+        var peak = 0
+        var recentPeak = 0
+        var lastUpdate = 0L
+        while (alive.get()) {
+            val read = audio.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+            if (!alive.get()) return
+            if (read <= 0) {
+                if (read < 0) mainExecutor.execute {
+                    if (recording === alive && alive.get()) stopCapture("音频读取中断。请重新开始采集。")
+                }
+                if (read < 0) return
+                continue
+            }
+            frames += read
+            recentPeak = maxOf(recentPeak, peakPercent(samples, read))
+            peak = maxOf(peak, recentPeak)
+            activeTranscription?.sendAudio(samples, read)
+            deepSeekTranscription?.sendAudio(samples, read)
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUpdate >= 150) {
+                val snapshot = CaptureState(true, "正在采集系统播放音频", recentPeak, peak, frames)
+                mainExecutor.execute {
+                    if (recording === alive && alive.get()) captureState.value = snapshot
+                }
+                recentPeak = 0
+                lastUpdate = now
+            }
+        }
+    }
+
+    @Volatile private var activeTranscription: DoubaoSession? = null
+
+    private fun startTranscription(language: String, source: String?, complete: (String?) -> Unit) {
+        fun reject(message: String) {
+            stopTranscription(message)
+            complete(message)
+        }
+        if (source == null || !ownsCapture || !recording.get() || !captureState.value.hasFramesFrom(source)) {
+            return reject("所选音频来源未就绪，请重新连接后再开始辅助")
+        }
+        val secrets = runCatching { CredentialStore(this).load() }.getOrElse {
+            return reject("无法读取凭证，请在服务设置中重新配置")
+        }
+        if (secrets.deepSeekKey.isBlank() || secrets.model.isBlank()) {
+            return reject("请检查服务设置中的 DeepSeek API Key 和模型名")
+        }
+        if (secrets.doubaoAppId.isBlank() || secrets.doubaoToken.isBlank() || secrets.doubaoResource.isBlank()) {
+            stopTranscription("正在准备 DeepSeek 转写")
+            deepSeekTranscription = DeepSeekTranscription(secrets)
+            return complete(null)
+        }
+        stopTranscription("正在连接豆包")
+        val session = DoubaoSession(secrets, language, complete)
+        transcription = session
+        activeTranscription = session
+        session.connect()
+    }
+
+    private fun stopTranscription(message: String) {
+        activeTranscription = null
+        deepSeekTranscription?.stop()
+        deepSeekTranscription = null
+        transcription?.stop()
+        transcription = null
+        TranscriptStore.status(message)
+    }
+
+    private fun stopCapture(message: String) {
+        val last = captureState.value
+        releaseCapture()
+        captureState.value = last.copy(running = false, message = message, level = 0)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun releaseCapture() {
+        if (!ownsCapture) return
+        ownsCapture = false
+        stopTranscription("转写已暂停")
+        recording.set(false)
+        phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
+        phoneStartupTimeout = null
+        runCatching { bridge?.close() }
+        bridge = null
+        val embedded = captureState.value.source == "EMBEDDED_ADB"
+        val stream = embeddedAdbStream
+        embeddedAdbStream = null
+        if (embedded) {
+            val connection = EmbeddedAdbRuntime.session(this).detachConnection()
+            Thread({
+                runCatching { connection?.close() }
+                runCatching { stream?.close() }
+            }, "InterviewEmbeddedAdbStop").start()
+        }
+        stopPhoneUserService()
+        val active = recorder
+        recorder = null
+        runCatching { active?.stop() }
+        val thread = reader
+        reader = null
+        thread?.join(500)
+        active?.release()
+        projection?.unregisterCallback(projectionCallback)
+        projection?.stop()
+        projection = null
+    }
+
+    private fun stopPhoneUserService() {
+        val session = phoneCaptureSession
+        val binder = userServiceBinder
+        if (session != null && binder?.isBinderAlive == true) {
+            runCatching { binder.destroyCaptureUserService() }
+                .onFailure {
+                    runCatching {
+                        binder.transactInt(MeetingCaptureUserService.TRANSACTION_STOP) { writeString(session) }
+                    }
+                }
+        }
+        userServiceBinder = null
+        phoneCaptureSession = null
+        val args = userServiceArgs
+        userServiceArgs = null
+        if (userServiceBound && args != null) {
+            userServiceBound = false
+            runCatching { Shizuku.unbindUserService(args, userServiceConnection, true) }
+        }
+    }
+
+    private fun notification(content: String = "系统播放音频"): Notification {
+        val channel = NotificationChannel(CHANNEL, "会议音频采集", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags)
+        val stop = PendingIntent.getService(this, 1, Intent(this, PlaybackCaptureService::class.java).setAction(ACTION_STOP), pendingFlags)
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Interview Assistant 正在采集")
+            .setContentText(content)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止", stop).build())
+            .build()
+    }
+
+    override fun onDestroy() {
+        if (ownsCapture) {
+            releaseCapture()
+            captureState.value = captureState.value.copy(running = false, message = "采集服务已结束", level = 0)
+        }
+        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+        super.onDestroy()
+    }
+
+    companion object {
+        private data class AssistDiagnostic(
+            val attempted: Boolean = false, val source: String = "none", val blocked: String = "none",
+            val callback: String = "none",
+        )
+        @Volatile private var assistDiagnostic = AssistDiagnostic()
+        fun recordAssistStart(source: String, blocked: String, callback: String) {
+            assistDiagnostic = AssistDiagnostic(true, source, blocked, callback)
+        }
+        const val ACTION_CAPTURE = "capture"
+        const val ACTION_BRIDGE = "bridge"
+        const val ACTION_PHONE_BRIDGE = "phone_bridge"
+        const val ACTION_EMBEDDED_ADB_BRIDGE = "embedded_adb_phone_bridge"
+        const val ACTION_STOP = "stop"
+        const val ACTION_TRANSCRIBE = "transcribe"
+        const val ACTION_PAUSE_TRANSCRIPTION = "pause_transcription"
+        const val EXTRA_LANGUAGE = "language"
+        const val EXTRA_SOURCE = "source"
+        const val EXTRA_START_REPLY = "start_reply"
+        const val EXTRA_ERROR = "error"
+        const val EXTRA_RESULT = "projection_result"
+        const val EXTRA_RESULT_CODE = "projection_result_code"
+        private const val SAMPLE_RATE = 16_000
+        private const val CHUNK_SAMPLES = SAMPLE_RATE / 10
+        private const val PHONE_CAPTURE_STARTUP_TIMEOUT_MS = 25_000L
+        private const val CHANNEL = "interview_capture"
+        private const val NOTIFICATION_ID = 101
+        private val captureState = MutableStateFlow(CaptureState())
+        val state = captureState.asStateFlow()
+    }
+}

@@ -1,24 +1,48 @@
-# Compiled class file
-*.class
+.gradle/
+.kotlin/
+.idea/
+local.properties
+rag.properties
+**/build/
+*.iml
 
-# Log file
+# Local credentials, signing material and generated distribution files
+.env
+.env.*
+!.env.example
+keystore.properties
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.apk
+*.aab
 *.log
 
-# BlueJ files
-*.ctxt
-
-# Mobile Tools for Java (J2ME)
-.mtj.tmp/
-
-# Package Files #
-*.jar
-*.war
-*.nar
-*.ear
+# Private material and local captures must stay outside the public repository
+private/
+secrets/
+resumes/
+recordings/
+captures/
+*.pdf
+*.doc
+*.docx
+*.wav
+*.pcm
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.opus
+*.mp4
+*.webm
+*.har
+*.db
+*.sqlite
+*.sqlite3
+*.pfx
+*.key
 *.zip
-*.tar.gz
-*.rar
-
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
-hs_err_pid*
-replay_pid*
