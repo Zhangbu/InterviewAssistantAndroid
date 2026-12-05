@@ -64,7 +64,7 @@ internal class OfflineAsrTranscription(
                 debug = false
             }
             val config = OfflineRecognizerConfig().apply { modelConfig = model }
-            recognizer = OfflineRecognizer(context.assets, config)
+            recognizer = OfflineRecognizer(null, config)
             TranscriptStore.update(generation) { it.copy(status = "本地离线转写中，音频不会上传", active = true) }
             while (true) {
                 val segment = synchronized(this) {

@@ -78,15 +78,11 @@ DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不
 
 ## 六、可选远程面试题库
 
-默认构建不含题库地址，开关不可用；不配置也可以使用其它功能。如果已有兼容服务，构建前在项目根目录复制 `rag.properties.example` 为 `rag.properties`，填写你自己的 HTTPS 根地址：
+在「服务设置 → 远程面试题库」填写你的题库根地址并保存，然后打开开关；支持 HTTP 和 HTTPS，地址保存在本机。已有构建时地址会作为旧版迁移的默认值。HTTP 不加密传输当前问题，建议使用 HTTPS；HTTP 仅用于可信网络。题库不配置也可以使用其它功能。
 
-```properties
-ragBaseUrl=https://rag.example.invalid
-```
+应用访问根地址下的 `/api/ask` 和 `/health`；不要把 Key 或密码写进 URL。地址保存在应用私有设置中。
 
-将示例地址替换成你控制的服务后重新构建。应用访问根地址下的 `/api/ask` 和 `/health`；服务协议以 [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) 为准。不要把 Key 或密码写进 URL：配置拒绝 HTTP、用户信息、查询串和片段。该地址会编译进 APK，不能当作秘密保存。
-
-安装构建好的应用，在「服务设置」手动打开「远程面试题库」，可用「检查题库连接」测试。检索最多发送当前问题 800 字符，不发送简历、JD、项目、历史问答或凭证。2 秒超时后继续普通回答；生成回答本身仍使用配置的 AI 服务，可能收费。`rag.properties` 已被 Git 忽略，不要强制提交真实配置。
+使用「检查题库连接」测试。检索最多发送当前问题 800 字符，不发送简历、JD、项目、历史问答或凭证。2 秒超时后继续普通回答；生成回答本身仍使用配置的 AI 服务，可能收费。`rag.properties` 已被 Git 忽略，不要强制提交真实配置。
 
 ## 常见问题
 

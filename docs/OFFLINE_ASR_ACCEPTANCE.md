@@ -4,19 +4,23 @@
 | --- | --- | --- |
 | Existing DeepSeek/Doubao selection and credential migration | `ProviderCatalogTest` and credential JSON round trip | Passed: all 139 unit tests passed |
 | Explicit local mode; unknown provider rejected | `ProviderCatalogTest` | Passed: all 139 unit tests passed |
-| PCM routed to one selected recognizer | `PlaybackCaptureService` source review | Implemented; device exercise pending |
-| Bounded serialized recognition and continuation merge | `OfflineAsrTranscription`; boundary-merge unit test | Passed in unit suite; device exercise pending |
-| Import validation and atomic model replacement | `OfflineAsrModelStore`; pinned model/token hashes and package license pointer | Source and hash checks complete; device import pending |
-| Stop clears queued PCM and releases native stream/recognizer | `OfflineAsrTranscription`; device lifecycle test | Source review complete; device lifecycle test blocked by device lock |
+| PCM routed to one selected recognizer | `PlaybackCaptureService` source review | Implemented; full meeting capture E2E remains untested |
+| Absolute filesystem model paths initialize SenseVoice JNI | `OfflineAsrTranscription`; isolated host instrumentation and device logcat | Passed: recognizer initialized using `OfflineRecognizer(null, config)` |
+| Chinese and English offline recognition | Isolated host instrumentation with public PCM samples; `local-asr-independent-audit.log` | Passed: Chinese 6010 ms audio in 1442 ms; English 5100 ms audio in 1299 ms |
+| Bounded serialized recognition and continuation merge | `OfflineAsrTranscription`; boundary-merge unit test and isolated instrumentation | Passed: queue limit 32, overflow observed, worker released |
+| Import validation and atomic model replacement | `OfflineAsrModelStore`; pinned model/token hashes and package license pointer | Import was previously recorded; current beta.6 private model directory is empty, so re-import is required before main-app local readiness |
+| Stop clears queued PCM and releases native stream/recognizer | `OfflineAsrTranscription`; isolated instrumentation | Passed: worker released after queue overflow |
 | No model weights in APK; notices retained | APK content scan and `THIRD_PARTY_LICENSES_OFFLINE_ASR.md` | Passed |
-| Unit tests, debug/release builds, lint | `gradlew.bat --offline :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` | Passed: 139 tests; lint has existing Java TLS/shared preference warnings |
-| K50U install | PackageManager reports `0.2.0-beta.5` / code 6; signing certificate matches previous install | Passed; Debug APK installed with `adb install -r` |
-| K50U local recognition | Public/synthetic SenseVoice sample | Blocked: device is at fingerprint lock screen; no audio recognition claimed |
+| Unit tests, debug build, lint | `gradlew.bat --offline :app:testDebugUnitTest :app:assembleDebug :app:lintDebug` | Passed in the beta.7 source copy; 143 tests across 21 classes; one existing Java deprecation warning |
+| Isolated device instrumentation | `local-asr-independent-audit-result.json` and `local-asr-independent-audit.log` | Passed: 4/4 tests, isolated package, no `INTERNET` permission |
+| K50U installed app before beta.7 upgrade | PackageManager | Observed `0.2.0-beta.6` / code 7; upgrade pending |
+| Main-app upgrade signing match | Installed base APK certificate compared with beta.7 APK | Pending before `adb install -r` |
+| Main-app startup and model readiness after upgrade | PackageManager, crash log, app state | Pending |
+| Full meeting playback capture E2E | Real meeting capture flow | Not tested |
+| Five-minute technical English quality | Extended natural speech sample | Not tested |
 | Release build and signing check | Release variant built unsigned; installed APK uses Android Debug certificate | Build passed; no release signing key available |
-| GitHub PR, CI, prerelease | Authenticated GitHub route required | Blocked by GitHub network connectivity |
+| GitHub PR #3, CI, prerelease | PR head, checks and release assets | Pending |
 
 Do not mark a device or release check passed without a saved command result. Never use private interview audio for ASR acceptance.
 
-The locally retained debug APK is `InterviewAssistantAndroid-0.2.0-beta.5.apk` (versionCode 6), signed with the Android Debug certificate. SHA-256: `0ef3827907bee70f39f25bc55d67a647878540c9c0ffe0db3f992f285122d795`. It is not a signed production release.
-
-The locally retained debug APK is `InterviewAssistantAndroid-0.2.0-beta.5.apk` (versionCode 6), signed with the Android Debug certificate. SHA-256: `0ef3827907bee70f39f25bc55d67a647878540c9c0ffe0db3f992f285122d795`. It is not a signed production release.
+The current candidate is `InterviewAssistantAndroid-0.2.0-beta.7.apk` (versionCode 8), built as a Debug APK. Its device signing comparison, install result and SHA-256 will be recorded after verification. This is not a production-signed release.

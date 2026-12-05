@@ -23,8 +23,9 @@ android {
         applicationId = "com.interviewassistant.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.0-beta.5"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 8
+        versionName = "0.2.0-beta.7"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
 
@@ -63,4 +64,6 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

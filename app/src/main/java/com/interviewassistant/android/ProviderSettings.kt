@@ -69,6 +69,7 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
     }
     val session by interview.state.collectAsState()
     var remoteEnabled by remember { mutableStateOf(session.remoteQuestionEnabled) }
+    var remoteBaseUrl by remember { mutableStateOf(session.remoteQuestionBaseUrl) }
     val activeProfile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId }
     val activeName = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) "DeepSeek" else activeProfile?.name ?: "选择模型"
     val activeModel = if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) credentials.model else activeProfile?.selectedModel.orEmpty()
@@ -174,19 +175,32 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
                 }
 
                 SettingsGroup("远程面试题库") {
+                    OutlinedTextField(value = remoteBaseUrl, onValueChange = { remoteBaseUrl = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("题库地址") }, placeholder = { Text("http:// 或 https://") })
+                    if (remoteBaseUrl.trim().startsWith("http://", ignoreCase = true)) {
+                        Text("HTTP 不加密传输当前问题；在可信网络中使用 HTTP，或优先选择 HTTPS。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(Modifier.weight(1f)) {
                             Text("仅发送当前问题，不发送简历或项目资料", style = MaterialTheme.typography.bodySmall)
-                            Text(if (RemoteQuestionLibrary.isConfigured) RemoteQuestionLibrary.configuredBaseUrl
-                                else "尚未配置远程题库", style = MaterialTheme.typography.bodySmall,
+                            Text(if (RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl)) "地址有效"
+                                else "请填写有效的 HTTP 或 HTTPS 题库地址", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         androidx.compose.material3.Switch(checked = remoteEnabled,
-                            enabled = RemoteQuestionLibrary.isConfigured, onCheckedChange = { remoteEnabled = it })
+                            enabled = remoteEnabled || RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl),
+                            onCheckedChange = { remoteEnabled = it })
                     }
-                    OutlinedButton(onClick = interview::checkRemoteQuestionConnection, modifier = Modifier.fillMaxWidth(),
-                        enabled = remoteEnabled && session.remoteQuestionEnabled) {
+                    OutlinedButton(onClick = {
+                        if (interview.setRemoteQuestionBaseUrl(remoteBaseUrl)) {
+                            interview.setRemoteQuestionEnabled(remoteEnabled)
+                            interview.checkRemoteQuestionConnection()
+                        }
+                    }, modifier = Modifier.fillMaxWidth(),
+                        enabled = remoteEnabled && RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl)) {
                         Text("检查题库连接")
                     }
                     if (session.remoteHealthStatus.isNotBlank()) Text(session.remoteHealthStatus)
@@ -197,10 +211,13 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
         confirmButton = {
             TextButton(enabled = !session.generating && session.resumeAiId == null,
                 onClick = {
-                    if (interview.saveCredentials(credentials)) {
-                        if (remoteEnabled != session.remoteQuestionEnabled) interview.setRemoteQuestionEnabled(remoteEnabled)
+                    if (remoteBaseUrl.isNotBlank() && !RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl)) {
+                        error = "请填写有效的 HTTP 或 HTTPS 题库地址。"
+                    } else if (interview.saveCredentials(credentials) && interview.setRemoteQuestionBaseUrl(remoteBaseUrl)) {
+                        interview.setRemoteQuestionEnabled(remoteEnabled && remoteBaseUrl.isNotBlank())
+                        if (remoteEnabled) interview.checkRemoteQuestionConnection()
                         dismiss()
-                    } else error = "保存失败：请检查 HTTPS 地址、模型 ID 和正在运行的生成任务。"
+                    } else error = "保存失败：请检查地址、模型 ID 和正在运行的生成任务。"
                 }) {
                 Text("保存")
             }

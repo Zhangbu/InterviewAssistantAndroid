@@ -78,15 +78,11 @@ This path captures system playback. It does not identify individual speakers and
 
 ## 6. Optional remote question library
 
-The default build contains no question-library endpoint and its switch is unavailable. Other features do not require it. If you operate a compatible service, copy `rag.properties.example` to `rag.properties` in the project root before building, then set your own HTTPS base address:
+In **Service settings → Remote question library**, enter your library base URL, save it, and enable the switch. HTTP and HTTPS are supported; the URL is stored on-device. A build-time URL is used as the migration default for existing installations. HTTP sends the current question without encryption, so prefer HTTPS and use HTTP only on a trusted network. Other features do not require a question library.
 
-```properties
-ragBaseUrl=https://rag.example.invalid
-```
+The app uses `/api/ask` and `/health` below that base address; see [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) for the request and response contract. Do not put credentials in the URL. The address is stored in app-private settings.
 
-Replace the example address with your service and rebuild. The app uses `/api/ask` and `/health` below that base address; see [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) for the request and response contract. Do not put credentials in the URL: HTTP, user information, query strings, and fragments are rejected. The endpoint is compiled into the APK and must not be treated as a secret.
-
-After installation, enable **远程面试题库** (Remote question library) in Service settings and use **检查题库连接** (Check library connection). Retrieval sends only the current question, capped at 800 characters, without resumes, job descriptions, project documents, conversation history, or credentials. A two-second timeout falls back to the regular answer flow. Generating the answer still uses your configured AI service and may incur charges. Git ignores `rag.properties`; do not force-add real configuration.
+Use **检查题库连接** (Check library connection) to verify access. Retrieval sends only the current question, capped at 800 characters, without resumes, job descriptions, project documents, conversation history, or credentials. A two-second timeout falls back to the regular answer flow. Generating the answer still uses your configured AI service and may incur charges. Git ignores `rag.properties`; do not force-add real configuration.
 
 ## Troubleshooting
 

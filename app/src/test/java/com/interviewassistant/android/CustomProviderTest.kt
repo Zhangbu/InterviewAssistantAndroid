@@ -45,6 +45,11 @@ class CustomProviderTest {
         }
     }
 
+    @Test fun credentialBearingClientDoesNotFollowSameHostOrCrossHostRedirects() {
+        assertFalse(InterviewNetwork.client.followRedirects)
+        assertFalse(InterviewNetwork.client.followSslRedirects)
+    }
+
     @Test fun selectedCustomProviderRoutesModelKeyAndOpenAiBody() {
         val profile = ProviderProfile("id", "Custom", "https://api.example.invalid/v1", "fake-custom-key", listOf("custom-model"), "custom-model")
         val credentials = Credentials(deepSeekKey = "fake-independent-asr-key", providers = listOf(profile),

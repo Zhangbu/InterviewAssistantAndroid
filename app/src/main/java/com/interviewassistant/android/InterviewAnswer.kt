@@ -91,6 +91,8 @@ internal object InterviewNetwork {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     internal fun buildRequest(credentials: Credentials, system: String, question: String): Request {
