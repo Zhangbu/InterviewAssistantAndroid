@@ -144,9 +144,7 @@ internal object EmbeddedAdbControls {
             if (!diagnoseConnect) return text
             val stage = call.connectStage
             val diagnostic = connectDiagnostic(stage, error)
-            val guidance = if (stage == ConnectStage.DISCOVERY) {
-                "未能自动发现本机无线 ADB。请在「连接端口」填入无线调试主页面的端口，再重试。"
-            } else text
+            val guidance = connectFailureGuidance(stage, error).ifBlank { text }
             return "$guidance ($diagnostic)"
         }
         busy.value = true

@@ -16,6 +16,13 @@ class AssistCaptureReadinessTest {
         assertTrue(capture.assistAudioStatus("MEDIA").contains("尚未检测到声音"))
     }
 
+    @Test fun ordinaryMediaFramesAreShownAsDisconnectedFromEmbeddedMeetingBackend() {
+        val capture = CaptureState(running = true, frames = 1600, peak = 0, source = "MEDIA")
+
+        assertNotNull(capture.assistAudioBlocker("EMBEDDED_ADB"))
+        assertTrue(capture.assistAudioStatus("EMBEDDED_ADB").contains("内置无线 ADB 会议音频未连接"))
+    }
+
     @Test fun bridgeRequiresFramesAndRunningServiceButAllowsSilence() {
         val connecting = CaptureState(running = true, source = "BRIDGE")
         val connected = connecting.copy(frames = 1600)

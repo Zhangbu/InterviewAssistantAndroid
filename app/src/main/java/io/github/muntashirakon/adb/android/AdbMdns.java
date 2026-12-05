@@ -58,6 +58,12 @@ public class AdbMdns {
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger mCallbackLogs = new AtomicInteger();
 
+    public static String serviceKindFor(String serviceType) {
+        if (serviceType.contains("adb-tls-connect")) return "connect";
+        if (serviceType.contains("adb-tls-pairing")) return "pairing";
+        return "other";
+    }
+
     @Nullable private DiscoveryListener mRun;
 
     public AdbMdns(@NonNull Context context, @ServiceType @NonNull String serviceType,
@@ -72,7 +78,7 @@ public class AdbMdns {
         DiscoveryListener run = new DiscoveryListener();
         mRun = run;
         try {
-            Log.d(TAG, "event=START_REQUESTED");
+            Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=START_REQUESTED");
             mNsdManager.discoverServices(mServiceType, NsdManager.PROTOCOL_DNS_SD, run);
         } catch (RuntimeException error) {
             endRun(run);
@@ -84,7 +90,7 @@ public class AdbMdns {
         DiscoveryListener run = mRun;
         if (run == null) return;
         endRun(run);
-        Log.d(TAG, "event=STOP_REQUESTED");
+        Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=STOP_REQUESTED");
         if (run.started) requestStop(run);
     }
 
@@ -103,7 +109,7 @@ public class AdbMdns {
         try {
             mNsdManager.stopServiceDiscovery(run);
         } catch (RuntimeException error) {
-            Log.d(TAG, "event=STOP_REQUEST_FAILED error=" + error.getClass().getSimpleName());
+            Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=STOP_REQUEST_FAILED error=" + error.getClass().getSimpleName());
         }
     }
 
@@ -143,8 +149,8 @@ public class AdbMdns {
 
     private void logCallback(String event) {
         int count = mCallbackLogs.incrementAndGet();
-        if (count <= 12) Log.d(TAG, "event=" + event);
-        if (count == 13) Log.d(TAG, "event=CALLBACK_LOG_LIMIT");
+        if (count <= 12) Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=" + event);
+        if (count == 13) Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=CALLBACK_LOG_LIMIT");
     }
 
     private final class DiscoveryListener implements NsdManager.DiscoveryListener {
@@ -164,14 +170,14 @@ public class AdbMdns {
             synchronized (AdbMdns.this) {
                 started = true;
                 boolean current = mRun == this;
-                Log.d(TAG, current ? "event=STARTED" : "event=STARTED_AFTER_STOP");
+                Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + (current ? " event=STARTED" : " event=STARTED_AFTER_STOP"));
                 if (!current) requestStop(this);
             }
         }
 
         @Override
         public void onStartDiscoveryFailed(String serviceType, int errorCode) {
-            Log.d(TAG, "event=START_FAILED code=" + errorCode);
+            Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=START_FAILED code=" + errorCode);
             synchronized (AdbMdns.this) {
                 endRun(this);
             }
@@ -182,12 +188,12 @@ public class AdbMdns {
             synchronized (AdbMdns.this) {
                 endRun(this);
             }
-            Log.d(TAG, "event=STOPPED");
+            Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=STOPPED");
         }
 
         @Override
         public void onStopDiscoveryFailed(String serviceType, int errorCode) {
-            Log.d(TAG, "event=STOP_FAILED code=" + errorCode);
+            Log.d(TAG, "kind=" + serviceKindFor(mServiceType) + " event=STOP_FAILED code=" + errorCode);
         }
 
         @Override

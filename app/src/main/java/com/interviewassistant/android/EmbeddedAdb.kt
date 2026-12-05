@@ -224,6 +224,15 @@ internal fun connectDiagnostic(stage: ConnectStage, error: Throwable): String {
     return "stage=${stage.name} error=$errorClass"
 }
 
+internal fun connectFailureGuidance(stage: ConnectStage, error: Throwable): String {
+    if (stage != ConnectStage.DISCOVERY) return ""
+    return if (error is SocketTimeoutException) {
+        "未发现本机无线 ADB 连接服务。请打开系统设置 → 开发者选项 → 无线调试，确认开关已开启且手机已连接 Wi-Fi，然后回助手点「连接 / 重试」。系统无线调试主页面显示连接端口后，也可填写该端口重试。已保存的本地配对身份会保留。"
+    } else {
+        "本机无线 ADB 自动发现未完成。请检查系统设置中的无线调试开关和当前 Wi-Fi 连接，再点「连接 / 重试」。仅在系统无线调试主页面显示连接端口后填写该端口。已保存的本地配对身份会保留。"
+    }
+}
+
 internal object EmbeddedAdbRuntime {
     @Volatile private var active: EmbeddedAdbSession? = null
 
@@ -491,6 +500,7 @@ internal class EmbeddedAdbSession(context: Context) {
 
     private fun discoverPort(serviceType: String, timeoutMillis: Long): Int? {
         val ownAddresses = ownAddresses().toSet()
+        val serviceKind = AdbMdns.serviceKindFor(serviceType)
         val discovered = AtomicReference<Pair<InetAddress, Int>?>(null)
         val latch = CountDownLatch(1)
         val discovery = AdbMdns(appContext, serviceType) { address, port ->
@@ -500,16 +510,20 @@ internal class EmbeddedAdbSession(context: Context) {
             }
         }
         try {
+            Log.d(CONNECT_TAG, "source=NSD kind=$serviceKind event=WAITING timeoutMs=$timeoutMillis")
             discovery.start()
             latch.await(timeoutMillis, TimeUnit.MILLISECONDS)
         } finally {
             runCatching { discovery.stop() }
         }
-        return discovered.get()?.second
+        val result = discovered.get()?.second
+        Log.d(CONNECT_TAG, "source=NSD kind=$serviceKind event=${if (result == null) "TIMEOUT" else "FOUND"}")
+        return result
     }
 
     private fun connectDiscovered(call: CancellableAdbCall, failedCachedPort: Int?, timeoutMillis: Long) {
         val candidates = LocalAdbDiscovery(ownAddresses().toSet(), failedCachedPort)
+        Log.d(CONNECT_TAG, "source=NSD kind=connect event=WAITING timeoutMs=$timeoutMillis")
         val discovery = AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_CONNECT) { address, port ->
             if (candidates.offer(address, port)) Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_ACCEPTED")
         }
@@ -522,8 +536,12 @@ internal class EmbeddedAdbSession(context: Context) {
             }) { stage, error ->
                 Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_FAILED ${connectDiagnostic(stage, error)}")
             }
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=CONNECTED")
+        } catch (error: SocketTimeoutException) {
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=TIMEOUT error=${error.javaClass.simpleName}")
+            throw error
         } catch (error: InterruptedException) {
-            Log.d(CONNECT_TAG, "source=NSD event=INTERRUPTED")
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=INTERRUPTED")
             throw error
         } finally {
             candidates.close()

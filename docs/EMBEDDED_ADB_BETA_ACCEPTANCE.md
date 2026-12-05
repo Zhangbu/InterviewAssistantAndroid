@@ -97,3 +97,27 @@ The earlier apparent manual TLS failure was a test automation error: it entered 
 同一 APK 已复制到父目录 outputs/InterviewAssistantAndroid-auto-reconnect-beta-2026-12-04.apk。系统首次配对、无线调试开启仍需用户授权；缓存只用于本机、成功 TLS 后写入，失败后有界回退发现。重启、Wi-Fi 地址切换、其它机型尚未做真机验收。此前用户已确认拔 USB 后停止/重新启动采音有效；本次 120 版未再要求用户单独重复拔线验收，不把 USB 连接期间的测试描述为拔线直接测量。
 
 临时 USB 常亮已恢复为 0；测试后停止采音。未提交或推送 Git，保留原已暂存文件和用户工作。
+
+## 2026-12-05 收音故障复测与修复分支验收
+
+本节记录当前 `fix/meeting-audio-reconnect` 分支的代码证据和独立真机验收。独立验收文件为调用方保存的 `meeting-audio-independent-audit.json`；设备原始 XML 保存在调用方本机，不包含会议音频样本。此前的 beta.7 故障期间，系统无线调试页面显示开关开启，但没有发布 TLS connect 服务，应用配对身份存在并不代表服务正在监听。
+
+| 验收项 | 结果 | 证据与范围 |
+| --- | --- | --- |
+| 系统无线调试服务恢复 | 通过；用户在系统设置中关闭再开启无线调试后出现 mDNS `adb-tls-connect` 服务（端口 37411） | 系统无线调试页与只读 mDNS 诊断；此恢复由用户的系统设置操作触发，不归因于应用代码 |
+| 应用空白端口自动连接 | 通过；应用 NSD `CONNECTED`，未手动输入连接端口 | `wireless-ready.xml` 与独立验收记录 |
+| 实时会议 capture-only | 通过；`EMBEDDED_ADB` 收到 729600 PCM 帧，峰值 65% | `capture-test.xml`；不读取或保存 PCM 样本，不启动付费 ASR/LLM |
+| USB 断开期间继续采集 | 通过该轮检查；调用方确认 USB 已拔除且对端发声，ADB inventory 仅剩无线 transport；采集为 179200 帧、峰值 67%，转写最终计数为 1 | 独立验收记录；不读取私人转写文本，且此后 USB 已重新连接 |
+| 旧缓存端口失效后回退 | 通过该轮检查；缓存 TCP `ConnectException` 后 NSD 接受本机候选并 `CONNECTED` | 20:53:35 连接诊断；随后无线端口再次变化 |
+| 当前仍在采集 | 未通过/未观测 | 最新状态未发现活跃 `PlaybackCaptureService`；不声称现在仍在采集 |
+| 应用重启后重复重连、长期稳定、跨系统重启 | 未验收 | 不从单轮缓存回退证据外推 |
+| 其它设备、Wi-Fi 网络或会议软件兼容性 | 未验收 | 当前证据仅适用于此次 Redmi K50 Ultra / Android 13 / MIUI 14 环境和本次会议 |
+
+### 修复范围与系统前提
+
+- 代码让未发现 TLS connect 服务时的提示指向系统无线调试、Wi-Fi 和系统页面显示的连接端口；配对身份与可连接服务状态应分别判断。
+- 普通媒体采集运行时，若选中的会议 backend 是内置无线 ADB，界面会明确显示会议音频 backend 未连接；普通媒体帧不会被当作腾讯会议输入就绪。
+- `AdbMdns` 诊断现在区分 pairing 与 connect 服务类别，便于复核 NSD 生命周期。缓存失败仍回退到受限的本机 NSD 候选，不扫描 LAN、不使用明文 ADB，也不绕过系统配对授权。
+- 此次真正让系统 connect 服务重新出现的已观测动作，是用户在 Android 无线调试设置中关闭再开启无线调试。代码提示和诊断便于发现及解释失败，不负责启动 Android 的无线调试服务，也不绕过系统授权。
+- 使用内置无线 ADB 仍要求用户开启 Android 无线调试、手机连接同一可达 Wi-Fi、系统发布 TLS connect 服务并保留系统配对授权。服务未发布时，用户需在系统设置页面恢复无线调试；只有系统页面给出的连接端口可用于手动回退。
+- 该修复分支的桌面验证：146 项 unit tests 通过、`assembleDebug` 通过、`lintDebug` 通过（47 warnings）、Gitleaks 工作树及可达历史扫描通过。真机会议音频证据来自上述独立验收，而不是普通媒体空帧。未测试跨重启自动恢复、重复稳定性或所有会议兼容性。

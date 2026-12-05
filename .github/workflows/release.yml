@@ -1,0 +1,183 @@
+name: Release
+
+# Tag-triggered prereleases. This workflow never runs on pull requests and
+# never executes untrusted PR code with secrets: only a tag pushed to this
+# repository (a maintainer action) can trigger it.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      apk_name: ${{ steps.version.outputs.apk_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches Gradle version
+        id: version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION_NAME=$(grep -Po 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          VERSION_CODE=$(grep -Po 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          echo "Tag: $TAG, versionName: $VERSION_NAME, versionCode: $VERSION_CODE"
+          if [ "$TAG" != "v$VERSION_NAME" ]; then
+            echo "::error::Tag $TAG does not match versionName $VERSION_NAME in app/build.gradle.kts. Expected tag v$VERSION_NAME."
+            exit 1
+          fi
+          {
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+            echo "apk_name=InterviewAssistantAndroid-$VERSION_NAME.apk"
+          } >> "$GITHUB_OUTPUT"
+      - name: Refuse to overwrite an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "::error::Release ${GITHUB_REF_NAME} already exists. This workflow never overwrites a release or its assets; delete it manually if you really mean to redo it."
+            exit 1
+          fi
+          echo "No existing release for ${GITHUB_REF_NAME}; safe to proceed."
+
+  build:
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ needs.validate.outputs.version_name }}
+      version_code: ${{ needs.validate.outputs.version_code }}
+      apk_name: ${{ needs.validate.outputs.apk_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Require signing secrets
+        # A release must be installable over the existing app, which needs
+        # the stable signing key. Fail here instead of publishing an APK
+        # signed with a throwaway debug key.
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || MISSING="$MISSING ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || MISSING="$MISSING ANDROID_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing signing secrets:$MISSING. Configure them under Settings -> Secrets and variables -> Actions (see README 'Continuous integration and releases'). The release is not published."
+            exit 1
+          fi
+          echo "All signing secrets are present."
+      - name: Set up stable signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/ci.keystore"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$GITHUB_WORKSPACE/ci.keystore" \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
+            > "$GITHUB_WORKSPACE/keystore.properties"
+      - name: Run unit tests, build, and lint
+        run: bash ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Package release files
+        env:
+          VERSION_NAME: ${{ needs.validate.outputs.version_name }}
+          VERSION_CODE: ${{ needs.validate.outputs.version_code }}
+          APK_NAME: ${{ needs.validate.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/$APK_NAME"
+          cp THIRD_PARTY_NOTICES.md dist/
+          (cd dist && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          zip -r -q dist/third-party-licenses.zip licenses THIRD_PARTY_NOTICES.md LICENSE
+          APK_SHA256=$(sha256sum "dist/$APK_NAME" | cut -d' ' -f1)
+          CERT_SHA256=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "dist/$APK_NAME" \
+            | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
+          {
+            echo "repository: $GITHUB_REPOSITORY"
+            echo "tag: $GITHUB_REF_NAME"
+            echo "commit: $GITHUB_SHA"
+            echo "version_name: $VERSION_NAME"
+            echo "version_code: $VERSION_CODE"
+            echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "signing_mode: stable-keystore"
+            echo "apk: $APK_NAME"
+            echo "apk_sha256: $APK_SHA256"
+            echo "signing_cert_sha256: $CERT_SHA256"
+          } > dist/build-info.txt
+          cat > dist/release-notes.md <<EOF
+          ## InterviewAssistantAndroid $VERSION_NAME
+
+          - Version name: \`$VERSION_NAME\` · version code: \`$VERSION_CODE\`
+          - Source commit: \`$GITHUB_SHA\`
+          - Signing: Android Debug certificate, SHA-256 fingerprint \`$CERT_SHA256\` (same key as v0.2.0-beta.2; overlay install requires the same certificate)
+          - Verify the APK against \`SHA256SUMS.txt\`; third-party notices and licenses are in \`third-party-licenses.zip\`.
+          - This is a Debug-signed prerelease for testing, not a Play release build.
+          EOF
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.validate.outputs.version_name }}
+          path: dist/
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Re-check no release exists yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "::error::Release ${GITHUB_REF_NAME} already exists; refusing to overwrite it."
+            exit 1
+          fi
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.build.outputs.version_name }}
+          path: dist
+      - name: Create prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: InterviewAssistantAndroid ${{ needs.build.outputs.version_name }}
+          body_path: dist/release-notes.md
+          prerelease: true
+          draft: false
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/InterviewAssistantAndroid-${{ needs.build.outputs.version_name }}.apk
+            dist/SHA256SUMS.txt
+            dist/third-party-licenses.zip
+            dist/THIRD_PARTY_NOTICES.md
+            dist/build-info.txt
