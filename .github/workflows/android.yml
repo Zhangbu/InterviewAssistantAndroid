@@ -21,5 +21,76 @@ jobs:
           packages: 'platform-tools'
       - name: Install Android SDK components
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Read version and commit id
+        run: |
+          VERSION_NAME=$(grep -Po 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          VERSION_CODE=$(grep -Po 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          {
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=$VERSION_CODE"
+            echo "SHORT_SHA=${GITHUB_SHA::7}"
+          } >> "$GITHUB_ENV"
+          echo "SIGNING_MODE=temporary-debug" >> "$GITHUB_ENV"
+      - name: Set up stable signing key
+        # Fork pull requests never receive repository secrets, and this
+        # workflow never uses pull_request_target, so this step is skipped
+        # for forks and the build falls back to the runner's temporary
+        # debug key (which cannot be installed over the existing app).
+        # The keystore and keystore.properties live only on this ephemeral
+        # runner; they are never committed (see .gitignore) and never
+        # printed to the log.
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/ci.keystore"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$GITHUB_WORKSPACE/ci.keystore" \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
+            > "$GITHUB_WORKSPACE/keystore.properties"
+          echo "SIGNING_MODE=stable-keystore" >> "$GITHUB_ENV"
       - name: Run unit tests, build, and lint
         run: bash ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Package PR test APK
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          APK_NAME="InterviewAssistantAndroid-${VERSION_NAME}-${SHORT_SHA}.apk"
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/$APK_NAME"
+          (cd dist && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          APK_SHA256=$(sha256sum "dist/$APK_NAME" | cut -d' ' -f1)
+          CERT_SHA256=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "dist/$APK_NAME" \
+            | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
+          {
+            echo "repository: $GITHUB_REPOSITORY"
+            echo "commit: $GITHUB_SHA"
+            echo "short_sha: $SHORT_SHA"
+            echo "ref: $GITHUB_REF"
+            echo "version_name: $VERSION_NAME"
+            echo "version_code: $VERSION_CODE"
+            echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "signing_mode: $SIGNING_MODE"
+            echo "apk: $APK_NAME"
+            echo "apk_sha256: $APK_SHA256"
+            echo "signing_cert_sha256: $CERT_SHA256"
+          } > dist/build-info.txt
+          {
+            echo "### PR test APK"
+            echo ""
+            echo "- APK: \`$APK_NAME\`"
+            echo "- Version: \`$VERSION_NAME\` (code $VERSION_CODE), commit \`$SHORT_SHA\`"
+            echo "- Signing: \`$SIGNING_MODE\` (cert SHA-256 \`$CERT_SHA256\`)"
+            echo "- SHA-256: \`$APK_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload PR test APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: InterviewAssistantAndroid-${{ env.VERSION_NAME }}-${{ env.SHORT_SHA }}
+          path: dist/
+          retention-days: 14
