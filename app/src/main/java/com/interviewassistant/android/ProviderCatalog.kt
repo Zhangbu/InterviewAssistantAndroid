@@ -1,8 +1,11 @@
 package com.interviewassistant.android
 
+import java.net.URI
+
 internal enum class ProviderProtocol {
     OPENAI_COMPATIBLE,
     ANTHROPIC_MESSAGES,
+    UNKNOWN,
 }
 
 internal data class ProviderPreset(
@@ -21,6 +24,7 @@ internal data class ProviderModelOption(
     val protocol: ProviderProtocol,
     val configured: Boolean,
     val preset: Boolean,
+    val directory: Boolean = false,
 )
 
 internal const val DEEPSEEK_ASR_ID = "deepseek"
@@ -62,42 +66,41 @@ internal fun selectTextModel(credentials: Credentials, providerId: String, model
         activeCustomProviderId = "",
         model = model,
     )
-    val preset = PROVIDER_PRESETS.firstOrNull { it.id == providerId }
-    val existing = credentials.providers.firstOrNull { it.id == providerId }
-    val profile = existing ?: preset?.let {
-        ProviderProfile(it.id, it.displayName, it.baseUrl, "", it.models, it.models.first(), it.protocol)
-    } ?: return credentials
-    val models = (profile.manualModels + profile.discoveredModels + model).distinct()
-    return putProvider(credentials, profile.copy(models = models, selectedModel = model,
-        manualModels = profile.manualModels, discoveredModels = profile.discoveredModels)).copy(
+    val profile = editableProvider(credentials, providerId) ?: return credentials
+    val updated = profile.copy(selectedModel = model)
+    return putProvider(credentials, updated.copy(models = availableProviderModels(updated))).copy(
         activeProviderId = CUSTOM_PROVIDER_ID,
         activeCustomProviderId = providerId,
     )
 }
 
+internal fun editableProvider(credentials: Credentials, providerId: String): ProviderProfile? =
+    credentials.providers.firstOrNull { it.id == providerId } ?: PROVIDER_PRESETS.firstOrNull { it.id == providerId }?.let {
+        ProviderProfile(it.id, it.displayName, it.baseUrl, "", it.models, it.models.first(), it.protocol)
+    }
+
 internal fun searchProviderModels(query: String, credentials: Credentials): List<ProviderModelOption> {
     val normalizedQuery = query.trim()
-    val deepSeekCacheKey = runCatching {
-        ModelDirectory().cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, credentials.deepSeekKey)
-    }.getOrDefault("")
-    val deepSeekDirectory = if (deepSeekCacheKey.isNotBlank() && deepSeekCacheKey == credentials.deepSeekDiscoveryCacheKey) {
-        credentials.deepSeekDiscoveredModels
-    } else emptyList()
+    val deepSeekDirectory = visibleDeepSeekDirectory(credentials).toSet()
     val deepSeek = (listOf(DEFAULT_DEEPSEEK_MODEL, credentials.model) + deepSeekDirectory)
         .filter(String::isNotBlank).distinct().map { model ->
         ProviderModelOption(DEEPSEEK_PROVIDER_ID, "DeepSeek", model, ProviderProtocol.OPENAI_COMPATIBLE,
-            credentials.deepSeekKey.isNotBlank(), model == DEFAULT_DEEPSEEK_MODEL)
+            credentials.deepSeekKey.isNotBlank(), model == DEFAULT_DEEPSEEK_MODEL, model in deepSeekDirectory)
     }
     val presets = PROVIDER_PRESETS.flatMap { preset ->
         val profile = credentials.providers.firstOrNull { it.id == preset.id }
+        val directory = profile?.let(::visibleProviderDirectory).orEmpty().toSet()
         (preset.models + profile?.let(::availableProviderModels).orEmpty()).distinct().map { model ->
             ProviderModelOption(preset.id, preset.displayName, model, preset.protocol,
-                profile?.apiKey?.isNotBlank() == true, model in preset.models)
+                profile?.apiKey?.isNotBlank() == true, model in preset.models, model in directory)
         }
     }
     val custom = credentials.providers.filter { profile -> PROVIDER_PRESETS.none { it.id == profile.id } }
-        .flatMap { profile -> availableProviderModels(profile).map { model -> ProviderModelOption(profile.id,
-            profile.name, model, profile.protocol, profile.apiKey.isNotBlank(), false) } }
+        .flatMap { profile ->
+            val directory = visibleProviderDirectory(profile).toSet()
+            availableProviderModels(profile).map { model -> ProviderModelOption(profile.id,
+                profile.name, model, profile.protocol, profile.apiKey.isNotBlank(), false, model in directory) }
+        }
     return (deepSeek + presets + custom).filter { option ->
         option.providerName.contains(normalizedQuery, true) || option.model.contains(normalizedQuery, true) ||
             option.providerId.contains(normalizedQuery, true)
@@ -114,53 +117,55 @@ internal fun asrConfigurationError(credentials: Credentials): String? = when (cr
     else -> "不支持的语音转写服务"
 }
 
-internal fun modelDiscoveryProtocol(profile: ProviderProfile): ModelDiscoveryProtocol = when {
-    profile.id == GEMINI_PRESET_ID -> ModelDiscoveryProtocol.GEMINI
-    profile.protocol == ProviderProtocol.ANTHROPIC_MESSAGES -> ModelDiscoveryProtocol.ANTHROPIC
-    else -> ModelDiscoveryProtocol.OPENAI_COMPATIBLE
+internal fun modelDiscoveryProtocol(profile: ProviderProfile): ModelDiscoveryProtocol? {
+    val base = runCatching { URI(profile.baseUrl.trim()) }.getOrNull()
+    return when {
+        profile.protocol == ProviderProtocol.UNKNOWN || profile.id == DOUBAO_PRESET_ID ||
+            arkRuntimeHost.matches(base?.host.orEmpty().lowercase()) -> null
+        profile.protocol == ProviderProtocol.ANTHROPIC_MESSAGES -> ModelDiscoveryProtocol.ANTHROPIC
+        base?.host.equals(GEMINI_API_HOST, true) -> ModelDiscoveryProtocol.GEMINI
+        base != null && isDashScopeInferenceOrigin(base) -> ModelDiscoveryProtocol.DASHSCOPE
+        else -> ModelDiscoveryProtocol.OPENAI_COMPATIBLE
+    }
 }
 
-internal fun availableProviderModels(profile: ProviderProfile): List<String> {
-    val protocol = modelDiscoveryProtocol(profile)
-    val expectedCacheKey = runCatching { ModelDirectory().cacheKey(profile.baseUrl, protocol, profile.apiKey) }.getOrDefault("")
-    val cached = if (expectedCacheKey.isNotBlank() && profile.discoveryCacheKey == expectedCacheKey) {
-        profile.discoveredModels
-    } else emptyList()
-    return (profile.manualModels + cached + profile.selectedModel).map(String::trim).filter(String::isNotBlank).distinct()
+private val arkRuntimeHost = Regex("ark\\.[a-z0-9-]+\\.volces\\.com")
+
+private fun visibleProviderDirectory(profile: ProviderProfile): List<String> {
+    if (profile.apiKey.isBlank() || profile.discoveredModels.isEmpty()) return emptyList()
+    val protocol = modelDiscoveryProtocol(profile) ?: return emptyList()
+    val expected = runCatching { ModelDirectory().cacheKey(profile.baseUrl, protocol, profile.apiKey) }.getOrNull()
+    return profile.discoveredModels.takeIf { profile.discoveryCacheKey == expected }.orEmpty()
 }
 
-internal fun updateDiscoveredModels(profile: ProviderProfile, discovered: List<String>, cacheKey: String): ProviderProfile {
-    val manual = profile.manualModels.map(String::trim).filter(String::isNotBlank).distinct()
-    val validDiscovered = discovered.map(String::trim).filter(String::isNotBlank).distinct()
-    val models = (manual + validDiscovered + profile.selectedModel.trim()).filter(String::isNotBlank).distinct()
-    return profile.copy(models = models, manualModels = manual, discoveredModels = validDiscovered,
-        discoveryCacheKey = cacheKey)
+private fun visibleDeepSeekDirectory(credentials: Credentials): List<String> {
+    if (credentials.deepSeekKey.isBlank() || credentials.deepSeekDiscoveredModels.isEmpty()) return emptyList()
+    val expected = ModelDirectory().cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, credentials.deepSeekKey)
+    return credentials.deepSeekDiscoveredModels.takeIf { credentials.deepSeekDiscoveryCacheKey == expected }.orEmpty()
 }
 
-internal fun refreshProviderModels(
+internal fun availableProviderModels(profile: ProviderProfile): List<String> =
+    (profile.manualModels + visibleProviderDirectory(profile) + profile.selectedModel)
+        .map(String::trim).filter(String::isNotBlank).distinct()
+
+internal suspend fun refreshProviderModels(
     profile: ProviderProfile,
-    apiKey: String,
     directory: ModelDirectory = ModelDirectory(),
 ): ProviderProfile {
     val protocol = modelDiscoveryProtocol(profile)
-    val cacheKey = directory.cacheKey(profile.baseUrl, protocol, apiKey)
-    val models = directory.list(profile.baseUrl, apiKey, protocol)
-    return updateDiscoveredModels(profile, models, cacheKey)
+        ?: throw ModelDirectoryException("此服务未配置受支持的模型目录，请手动填写模型或接入点 ID。")
+    val cacheKey = directory.cacheKey(profile.baseUrl, protocol, profile.apiKey)
+    val models = directory.list(profile.baseUrl, profile.apiKey, protocol)
+    val updated = profile.copy(discoveredModels = models, discoveryCacheKey = cacheKey)
+    return updated.copy(models = availableProviderModels(updated))
 }
 
-internal fun refreshDeepSeekModels(
+internal suspend fun refreshDeepSeekModels(
     credentials: Credentials,
-    apiKey: String,
     directory: ModelDirectory = ModelDirectory(),
 ): Credentials {
+    val apiKey = credentials.deepSeekKey
     val models = directory.list(DEEPSEEK_MODELS_URL, apiKey, ModelDiscoveryProtocol.OPENAI_COMPATIBLE)
     val cacheKey = directory.cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, apiKey)
     return credentials.copy(deepSeekDiscoveredModels = models, deepSeekDiscoveryCacheKey = cacheKey)
-}
-
-internal fun addManualModel(profile: ProviderProfile, modelId: String): ProviderProfile {
-    val model = modelId.trim()
-    require(model.isNotEmpty() && model.length <= 256 && model.none(Char::isISOControl)) { "模型 ID 格式无效" }
-    val manual = (profile.manualModels + model).distinct()
-    return profile.copy(manualModels = manual, models = (manual + profile.discoveredModels + profile.selectedModel).distinct())
 }

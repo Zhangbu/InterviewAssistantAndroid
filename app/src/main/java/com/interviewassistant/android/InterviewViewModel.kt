@@ -99,6 +99,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             when (profile.protocol) {
                 ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(profile.baseUrl)
                 ProviderProtocol.ANTHROPIC_MESSAGES -> normalizeAnthropicMessagesUrl(profile.baseUrl)
+                ProviderProtocol.UNKNOWN -> Unit // Preserve configurations from newer versions without sending their credentials.
             }
             check(profile.selectedModel in models) { "所选模型必须在模型列表中" }
             profile.copy(name = profile.name.trim(), baseUrl = profile.baseUrl.trim(), apiKey = profile.apiKey.trim(), models = models)

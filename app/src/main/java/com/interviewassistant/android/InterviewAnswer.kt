@@ -112,6 +112,7 @@ internal fun readAnswerStream(
             ProviderProtocol.OPENAI_COMPATIBLE -> choice?.optJSONObject("delta")?.opt("content") as? String
             ProviderProtocol.ANTHROPIC_MESSAGES -> json.optJSONObject("delta")
                 ?.takeIf { it.optString("type") == "text_delta" }?.optString("text")
+            ProviderProtocol.UNKNOWN -> throw AnswerFailure("不支持此文本服务协议")
         }
         if (!token.isNullOrEmpty()) {
             sawContent = true
@@ -179,6 +180,7 @@ internal fun readAnswerJson(
                 blocks.optJSONObject(index)?.takeIf { it.optString("type") == "text" }?.optString("text")
             }.joinToString("")
         }
+        ProviderProtocol.UNKNOWN -> throw AnswerFailure("不支持此文本服务协议")
     }
     if (finishReason == "length" || finishReason == "max_tokens") {
         throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
@@ -235,6 +237,7 @@ internal object InterviewNetwork {
                     .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", question)))
                     .put("stream", true).put("max_tokens", purpose.maxTokens)
             }
+            ProviderProtocol.UNKNOWN -> throw IllegalArgumentException("不支持此文本服务协议")
         }
         return builder.post(body.toString().toRequestBody("application/json".toMediaType())).build()
     }
