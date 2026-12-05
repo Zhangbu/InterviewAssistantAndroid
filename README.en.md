@@ -117,7 +117,7 @@ Version rules:
 
 ### Signing setup (maintainer)
 
-The test build installed on the phone is signed with a long-lived Android Debug certificate, SHA-256 fingerprint `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:47:C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11` (valid 2026-07-16 to 2056-07-08). For CI to produce overlay-installable builds, it must sign with the **same keystore**. Configure these secrets under **Settings → Secrets and variables → Actions**:
+The test build installed on the phone is signed with a long-lived Android Debug certificate, SHA-256 fingerprint `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:7C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11` (valid 2026-07-16 to 2056-07-08). For CI to produce overlay-installable builds, it must sign with the **same keystore**. Configure these secrets under **Settings → Secrets and variables → Actions**:
 
 | Secret | Contents |
 | --- | --- |
