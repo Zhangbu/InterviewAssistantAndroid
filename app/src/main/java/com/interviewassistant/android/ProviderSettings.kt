@@ -309,8 +309,33 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
     var draft by remember(profile.id) { mutableStateOf(profile) }
     val preset = PROVIDER_PRESETS.firstOrNull { it.id == profile.id }
     var advanced by remember { mutableStateOf(preset == null || profile.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER)) }
-    var modelsText by remember(profile.id) { mutableStateOf(profile.models.joinToString("\n")) }
+    var modelsText by remember(profile.id) { mutableStateOf(profile.manualModels.joinToString("\n")) }
+    var manualModelId by remember(profile.id) { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    var modelDirectoryStatus by remember(profile.id) { mutableStateOf("") }
+    var refreshingModels by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun refreshModels() {
+        refreshingModels = true
+        modelDirectoryStatus = "正在向已配置服务查询模型目录…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { refreshProviderModels(draft, draft.apiKey) }
+            }
+            result.onSuccess { updated ->
+                draft = updated
+                modelDirectoryStatus = "已刷新 ${updated.discoveredModels.size} 个目录模型；当前选择保持不变。"
+            }.onFailure { failure ->
+                val httpCode = (failure as? ModelDirectoryException)?.httpCode
+                modelDirectoryStatus = buildString {
+                    append("模型目录未更新，保留现有列表和所选模型")
+                    if (httpCode != null) append("（HTTP $httpCode）")
+                    append("。服务可能不支持列举模型，请手动添加模型 ID。")
+                }
+            }
+            refreshingModels = false
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("配置 ${profile.name}") },
@@ -328,19 +353,43 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
                     if (preset == null) SettingsField("服务商名称", draft.name) { draft = draft.copy(name = it) }
                     SettingsField("HTTPS Base URL", draft.baseUrl) { draft = draft.copy(baseUrl = it) }
                     SettingsField("当前模型 ID", draft.selectedModel) { draft = draft.copy(selectedModel = it) }
-                    SettingsField("模型列表 · 每行一个", modelsText, multiline = true) { modelsText = it }
+                    SettingsField("手动模型 ID · 每行一个", modelsText, multiline = true) { modelsText = it }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(manualModelId, { manualModelId = it }, Modifier.weight(1f), singleLine = true,
+                            label = { Text("添加模型 ID") })
+                        TextButton(onClick = {
+                            runCatching { addManualModel(draft, manualModelId) }
+                                .onSuccess { updated ->
+                                    draft = updated
+                                    modelsText = updated.manualModels.joinToString("\n")
+                                    manualModelId = ""
+                                    error = ""
+                                }
+                                .onFailure { error = it.message ?: "模型 ID 格式无效" }
+                        }, enabled = manualModelId.isNotBlank()) { Text("添加") }
+                    }
                     preset?.modelHint?.takeIf(String::isNotBlank)?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                OutlinedButton(onClick = ::refreshModels, enabled = !refreshingModels && draft.apiKey.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text(if (refreshingModels) "正在刷新模型目录…" else "刷新此服务的可用模型")
+                }
+                if (modelDirectoryStatus.isNotBlank()) {
+                    Text(modelDirectoryStatus, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text("刷新只调用此服务的模型目录，不发送问题或触发推理；失败时可手动添加模型 ID。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = { TextButton(onClick = {
-            val models = (modelsText.lineSequence().map(String::trim).filter(String::isNotBlank).toList() + draft.selectedModel.trim())
-                .distinct()
-            val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(),
-                selectedModel = draft.selectedModel.trim(), models = models)
+            val manualModels = modelsText.lineSequence().map(String::trim).filter(String::isNotBlank).distinct().toList()
+            val models = (manualModels + draft.discoveredModels + draft.selectedModel.trim()).filter(String::isNotBlank).distinct()
+            val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(), selectedModel = draft.selectedModel.trim(),
+                models = models, manualModels = manualModels)
             val validUrl = runCatching {
                 if (updated.protocol == ProviderProtocol.ANTHROPIC_MESSAGES) normalizeAnthropicMessagesUrl(updated.baseUrl)
                 else normalizeChatCompletionsUrl(updated.baseUrl)
@@ -360,15 +409,53 @@ private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () 
     var key by remember { mutableStateOf(credentials.deepSeekKey) }
     var model by remember { mutableStateOf(credentials.model) }
     var error by remember { mutableStateOf("") }
+    var modelDirectoryStatus by remember { mutableStateOf("") }
+    var refreshingModels by remember { mutableStateOf(false) }
+    var discoveredModels by remember(key, credentials.deepSeekDiscoveryCacheKey) {
+        val expectedCacheKey = runCatching {
+            ModelDirectory().cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, key)
+        }.getOrDefault("")
+        mutableStateOf(if (expectedCacheKey == credentials.deepSeekDiscoveryCacheKey) credentials.deepSeekDiscoveredModels else emptyList())
+    }
+    var discoveryCacheKey by remember(key, credentials.deepSeekDiscoveryCacheKey) {
+        mutableStateOf(credentials.deepSeekDiscoveryCacheKey)
+    }
+    val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = onDismiss, title = { Text("配置 DeepSeek") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SettingsField("API Key", key, secret = true) { key = it }
             SettingsField("模型 ID", model) { model = it }
+            OutlinedButton(onClick = {
+                refreshingModels = true
+                modelDirectoryStatus = "正在向已配置 DeepSeek 服务查询模型目录…"
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { refreshDeepSeekModels(credentials, key) }
+                    }
+                    result.onSuccess {
+                        discoveredModels = it.deepSeekDiscoveredModels
+                        discoveryCacheKey = it.deepSeekDiscoveryCacheKey
+                        modelDirectoryStatus = "已刷新 ${it.deepSeekDiscoveredModels.size} 个目录模型；当前选择保持不变。"
+                    }.onFailure { failure ->
+                        val httpCode = (failure as? ModelDirectoryException)?.httpCode
+                        modelDirectoryStatus = "模型目录未更新，保留现有列表和所选模型" +
+                            (httpCode?.let { "（HTTP $it）" } ?: "") + "。请手动填写模型 ID。"
+                    }
+                    refreshingModels = false
+                }
+            }, enabled = !refreshingModels && key.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                Text(if (refreshingModels) "正在刷新模型目录…" else "刷新 DeepSeek 可用模型")
+            }
+            if (modelDirectoryStatus.isNotBlank()) Text(modelDirectoryStatus, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (discoveredModels.isNotEmpty()) Text("模型目录缓存：${discoveredModels.size} 个模型；未配置文字服务 Key 时需由你自行配置。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
         } },
         confirmButton = { TextButton(onClick = {
             if (key.isBlank() || model.isBlank()) error = "请填写 API Key 和模型 ID。"
-            else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim()))
+            else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim(),
+                deepSeekDiscoveredModels = discoveredModels, deepSeekDiscoveryCacheKey = discoveryCacheKey))
         }) { Text("保存") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }

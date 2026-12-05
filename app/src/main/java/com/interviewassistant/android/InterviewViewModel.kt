@@ -94,7 +94,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun saveCredentials(value: Credentials): Boolean = runCatching {
         check(!mutable.value.generating && mutable.value.resumeAiId == null && !InterviewNetwork.hasActiveRequests()) { "请先停止正在进行的文本生成" }
         val profiles = value.providers.map { profile ->
-            val models = profile.models.map(String::trim).filter(String::isNotBlank).distinct()
+            val models = availableProviderModels(profile)
             check(profile.name.isNotBlank() && models.isNotEmpty()) { "请填写服务商名称和至少一个模型" }
             when (profile.protocol) {
                 ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(profile.baseUrl)

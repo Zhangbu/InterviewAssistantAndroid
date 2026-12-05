@@ -36,6 +36,7 @@ internal const val QWEN_WORKSPACE_PLACEHOLDER = "workspace-id"
 internal const val ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
 internal const val ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
 internal const val QWEN_DEFAULT_MODEL = "qwen-plus"
+internal const val DEEPSEEK_MODELS_URL = "https://api.deepseek.com/models"
 
 internal val PROVIDER_PRESETS = listOf(
     ProviderPreset(DOUBAO_PRESET_ID, "豆包 · 火山方舟",
@@ -66,8 +67,9 @@ internal fun selectTextModel(credentials: Credentials, providerId: String, model
     val profile = existing ?: preset?.let {
         ProviderProfile(it.id, it.displayName, it.baseUrl, "", it.models, it.models.first(), it.protocol)
     } ?: return credentials
-    val models = (profile.models + model).distinct()
-    return putProvider(credentials, profile.copy(models = models, selectedModel = model)).copy(
+    val models = (profile.manualModels + profile.discoveredModels + model).distinct()
+    return putProvider(credentials, profile.copy(models = models, selectedModel = model,
+        manualModels = profile.manualModels, discoveredModels = profile.discoveredModels)).copy(
         activeProviderId = CUSTOM_PROVIDER_ID,
         activeCustomProviderId = providerId,
     )
@@ -75,19 +77,26 @@ internal fun selectTextModel(credentials: Credentials, providerId: String, model
 
 internal fun searchProviderModels(query: String, credentials: Credentials): List<ProviderModelOption> {
     val normalizedQuery = query.trim()
-    val deepSeek = listOf(DEFAULT_DEEPSEEK_MODEL, credentials.model).filter(String::isNotBlank).distinct().map { model ->
+    val deepSeekCacheKey = runCatching {
+        ModelDirectory().cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, credentials.deepSeekKey)
+    }.getOrDefault("")
+    val deepSeekDirectory = if (deepSeekCacheKey.isNotBlank() && deepSeekCacheKey == credentials.deepSeekDiscoveryCacheKey) {
+        credentials.deepSeekDiscoveredModels
+    } else emptyList()
+    val deepSeek = (listOf(DEFAULT_DEEPSEEK_MODEL, credentials.model) + deepSeekDirectory)
+        .filter(String::isNotBlank).distinct().map { model ->
         ProviderModelOption(DEEPSEEK_PROVIDER_ID, "DeepSeek", model, ProviderProtocol.OPENAI_COMPATIBLE,
             credentials.deepSeekKey.isNotBlank(), model == DEFAULT_DEEPSEEK_MODEL)
     }
     val presets = PROVIDER_PRESETS.flatMap { preset ->
         val profile = credentials.providers.firstOrNull { it.id == preset.id }
-        (preset.models + profile?.models.orEmpty()).distinct().map { model ->
+        (preset.models + profile?.let(::availableProviderModels).orEmpty()).distinct().map { model ->
             ProviderModelOption(preset.id, preset.displayName, model, preset.protocol,
                 profile?.apiKey?.isNotBlank() == true, model in preset.models)
         }
     }
     val custom = credentials.providers.filter { profile -> PROVIDER_PRESETS.none { it.id == profile.id } }
-        .flatMap { profile -> profile.models.map { model -> ProviderModelOption(profile.id,
+        .flatMap { profile -> availableProviderModels(profile).map { model -> ProviderModelOption(profile.id,
             profile.name, model, profile.protocol, profile.apiKey.isNotBlank(), false) } }
     return (deepSeek + presets + custom).filter { option ->
         option.providerName.contains(normalizedQuery, true) || option.model.contains(normalizedQuery, true) ||
@@ -103,4 +112,55 @@ internal fun asrConfigurationError(credentials: Credentials): String? = when (cr
         credentials.doubaoResource.isNotBlank()) null else "请配置豆包语音识别 App ID、Token 和资源 ID"
     DEEPSEEK_ASR_ID -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
     else -> "不支持的语音转写服务"
+}
+
+internal fun modelDiscoveryProtocol(profile: ProviderProfile): ModelDiscoveryProtocol = when {
+    profile.id == GEMINI_PRESET_ID -> ModelDiscoveryProtocol.GEMINI
+    profile.protocol == ProviderProtocol.ANTHROPIC_MESSAGES -> ModelDiscoveryProtocol.ANTHROPIC
+    else -> ModelDiscoveryProtocol.OPENAI_COMPATIBLE
+}
+
+internal fun availableProviderModels(profile: ProviderProfile): List<String> {
+    val protocol = modelDiscoveryProtocol(profile)
+    val expectedCacheKey = runCatching { ModelDirectory().cacheKey(profile.baseUrl, protocol, profile.apiKey) }.getOrDefault("")
+    val cached = if (expectedCacheKey.isNotBlank() && profile.discoveryCacheKey == expectedCacheKey) {
+        profile.discoveredModels
+    } else emptyList()
+    return (profile.manualModels + cached + profile.selectedModel).map(String::trim).filter(String::isNotBlank).distinct()
+}
+
+internal fun updateDiscoveredModels(profile: ProviderProfile, discovered: List<String>, cacheKey: String): ProviderProfile {
+    val manual = profile.manualModels.map(String::trim).filter(String::isNotBlank).distinct()
+    val validDiscovered = discovered.map(String::trim).filter(String::isNotBlank).distinct()
+    val models = (manual + validDiscovered + profile.selectedModel.trim()).filter(String::isNotBlank).distinct()
+    return profile.copy(models = models, manualModels = manual, discoveredModels = validDiscovered,
+        discoveryCacheKey = cacheKey)
+}
+
+internal fun refreshProviderModels(
+    profile: ProviderProfile,
+    apiKey: String,
+    directory: ModelDirectory = ModelDirectory(),
+): ProviderProfile {
+    val protocol = modelDiscoveryProtocol(profile)
+    val cacheKey = directory.cacheKey(profile.baseUrl, protocol, apiKey)
+    val models = directory.list(profile.baseUrl, apiKey, protocol)
+    return updateDiscoveredModels(profile, models, cacheKey)
+}
+
+internal fun refreshDeepSeekModels(
+    credentials: Credentials,
+    apiKey: String,
+    directory: ModelDirectory = ModelDirectory(),
+): Credentials {
+    val models = directory.list(DEEPSEEK_MODELS_URL, apiKey, ModelDiscoveryProtocol.OPENAI_COMPATIBLE)
+    val cacheKey = directory.cacheKey(DEEPSEEK_MODELS_URL, ModelDiscoveryProtocol.OPENAI_COMPATIBLE, apiKey)
+    return credentials.copy(deepSeekDiscoveredModels = models, deepSeekDiscoveryCacheKey = cacheKey)
+}
+
+internal fun addManualModel(profile: ProviderProfile, modelId: String): ProviderProfile {
+    val model = modelId.trim()
+    require(model.isNotEmpty() && model.length <= 256 && model.none(Char::isISOControl)) { "模型 ID 格式无效" }
+    val manual = (profile.manualModels + model).distinct()
+    return profile.copy(manualModels = manual, models = (manual + profile.discoveredModels + profile.selectedModel).distinct())
 }
