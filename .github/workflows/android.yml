@@ -32,14 +32,14 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "SIGNING_MODE=temporary-debug" >> "$GITHUB_ENV"
       - name: Set up stable signing key
-        # Fork pull requests never receive repository secrets, and this
-        # workflow never uses pull_request_target, so this step is skipped
-        # for forks and the build falls back to the runner's temporary
-        # debug key (which cannot be installed over the existing app).
-        # The keystore and keystore.properties live only on this ephemeral
-        # runner; they are never committed (see .gitignore) and never
-        # printed to the log.
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        # GitHub Actions forbids the secrets context in `if:` conditions,
+        # so this step always runs and the script itself decides: fork pull
+        # requests never receive repository secrets, so with an empty secret
+        # the build falls back to the runner's temporary debug key (which
+        # cannot be installed over the existing app). This workflow never
+        # uses pull_request_target. The keystore and keystore.properties
+        # live only on this ephemeral runner; they are never committed (see
+        # .gitignore) and never printed to the log.
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -47,6 +47,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "No stable signing key configured; using the runner's temporary debug key (cannot be installed over the existing app)."
+            exit 0
+          fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/ci.keystore"
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
             "$GITHUB_WORKSPACE/ci.keystore" \
