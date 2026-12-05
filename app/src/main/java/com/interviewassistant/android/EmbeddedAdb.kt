@@ -500,6 +500,7 @@ internal class EmbeddedAdbSession(context: Context) {
 
     private fun discoverPort(serviceType: String, timeoutMillis: Long): Int? {
         val ownAddresses = ownAddresses().toSet()
+        val serviceKind = AdbMdns.serviceKindFor(serviceType)
         val discovered = AtomicReference<Pair<InetAddress, Int>?>(null)
         val latch = CountDownLatch(1)
         val discovery = AdbMdns(appContext, serviceType) { address, port ->
@@ -509,16 +510,20 @@ internal class EmbeddedAdbSession(context: Context) {
             }
         }
         try {
+            Log.d(CONNECT_TAG, "source=NSD kind=$serviceKind event=WAITING timeoutMs=$timeoutMillis")
             discovery.start()
             latch.await(timeoutMillis, TimeUnit.MILLISECONDS)
         } finally {
             runCatching { discovery.stop() }
         }
-        return discovered.get()?.second
+        val result = discovered.get()?.second
+        Log.d(CONNECT_TAG, "source=NSD kind=$serviceKind event=${if (result == null) "TIMEOUT" else "FOUND"}")
+        return result
     }
 
     private fun connectDiscovered(call: CancellableAdbCall, failedCachedPort: Int?, timeoutMillis: Long) {
         val candidates = LocalAdbDiscovery(ownAddresses().toSet(), failedCachedPort)
+        Log.d(CONNECT_TAG, "source=NSD kind=connect event=WAITING timeoutMs=$timeoutMillis")
         val discovery = AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_CONNECT) { address, port ->
             if (candidates.offer(address, port)) Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_ACCEPTED")
         }
@@ -531,8 +536,12 @@ internal class EmbeddedAdbSession(context: Context) {
             }) { stage, error ->
                 Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_FAILED ${connectDiagnostic(stage, error)}")
             }
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=CONNECTED")
+        } catch (error: SocketTimeoutException) {
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=TIMEOUT error=${error.javaClass.simpleName}")
+            throw error
         } catch (error: InterruptedException) {
-            Log.d(CONNECT_TAG, "source=NSD event=INTERRUPTED")
+            Log.d(CONNECT_TAG, "source=NSD kind=connect event=INTERRUPTED")
             throw error
         } finally {
             candidates.close()
