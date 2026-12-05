@@ -187,6 +187,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = current.copy(resumeAiId = id, resumeAiError = "", notice = "正在整理简历")
         resumeRequest = runCatching {
             InterviewNetwork.requestAnswer(secrets, resumeSummaryPrompt(), document.text.take(20_000),
+                purpose = AnswerPurpose.RESUME_SUMMARY,
                 onToken = { piece -> main.post { if (resumeRequestId == token) output += piece } },
                 onDone = { error -> main.post {
                     if (resumeRequestId == token) {
