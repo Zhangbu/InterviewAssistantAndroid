@@ -2,8 +2,8 @@
 
 | Check | Evidence | Status |
 | --- | --- | --- |
-| Existing DeepSeek/Doubao selection and credential migration | `ProviderCatalogTest` and credential JSON round trip | Passed: all 139 unit tests passed |
-| Explicit local mode; unknown provider rejected | `ProviderCatalogTest` | Passed: all 139 unit tests passed |
+| Existing DeepSeek/Doubao selection and credential migration | `ProviderCatalogTest` and credential JSON round trip | Passed in the 143-test unit suite |
+| Explicit local mode; unknown provider rejected | `ProviderCatalogTest` | Passed in the 143-test unit suite |
 | PCM routed to one selected recognizer | `PlaybackCaptureService` source review | Implemented; full meeting capture E2E remains untested |
 | Absolute filesystem model paths initialize SenseVoice JNI | `OfflineAsrTranscription`; isolated host instrumentation and device logcat | Passed: recognizer initialized using `OfflineRecognizer(null, config)` |
 | Chinese and English offline recognition | Isolated host instrumentation with public PCM samples; `local-asr-independent-audit.log` | Passed: Chinese 6010 ms audio in 1442 ms; English 5100 ms audio in 1299 ms |
@@ -19,7 +19,7 @@
 | Existing user configuration hash comparison | `provider_credentials.xml`, `interview_context.xml` before and after settings save | Interview-context hash unchanged; credential-file hash changed after settings serialization, credential values were not inspected |
 | Full meeting playback capture E2E | Real meeting capture flow | Not tested |
 | Five-minute technical English quality | Extended natural speech sample | Not tested |
-| Release build and signing check | Release variant built unsigned; installed APK uses Android Debug certificate | Build passed; no release signing key available |
+| Production release variant and signing | Beta.7 Debug APK and installed certificate | Release variant not built for beta.7; installed APK uses Android Debug certificate; no production signing key is available |
 | GitHub PR #3 and CI | [PR #3](https://github.com/tokayye/InterviewAssistantAndroid/pull/3) | Passed: open and unmerged; Gitleaks and both `verify` runs succeeded |
 | Beta prerelease | [v0.2.0-beta.7](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.2.0-beta.7) | Published with APK, SHA256SUMS, third-party notices and runtime license |
 
