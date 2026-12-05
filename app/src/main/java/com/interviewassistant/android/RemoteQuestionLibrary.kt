@@ -26,6 +26,18 @@ internal object RemoteQuestionLibrary {
     const val MAX_QUESTION_CHARS = 800
     const val INTERACTIVE_TIMEOUT_MILLIS = 2_000L
 
+    internal fun normalizeBaseUrl(baseUrl: String): String? {
+        val normalized = baseUrl.trim().trimEnd('/')
+        return normalized.takeIf { it.isNotBlank() && endpoints(it) != null }
+    }
+
+    internal fun isValidBaseUrl(baseUrl: String): Boolean = normalizeBaseUrl(baseUrl) != null
+
+    internal fun savedBaseUrl(savedBaseUrl: String?, legacyBaseUrl: String): String {
+        if (savedBaseUrl == "") return ""
+        return normalizeBaseUrl(savedBaseUrl.orEmpty()) ?: normalizeBaseUrl(legacyBaseUrl).orEmpty()
+    }
+
     private val client = InterviewNetwork.client.newBuilder()
         .connectTimeout(INTERACTIVE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
         .readTimeout(INTERACTIVE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
@@ -34,7 +46,7 @@ internal object RemoteQuestionLibrary {
 
     internal fun endpoints(baseUrl: String?): RemoteQuestionEndpoints? {
         val parsed = baseUrl?.trim()?.trimEnd('/')?.toHttpUrlOrNull() ?: return null
-        if (parsed.scheme != "https" || parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
+        if (parsed.scheme !in setOf("http", "https") || parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
             parsed.query != null || parsed.fragment != null) return null
         return RemoteQuestionEndpoints(
             parsed.newBuilder().addPathSegments("api/ask").build(),
@@ -110,11 +122,14 @@ internal object RemoteQuestionLibrary {
         })
     }
 
-    suspend fun checkHealthWithin(timeoutMillis: Long = INTERACTIVE_TIMEOUT_MILLIS): Boolean? {
-        if (endpoints(configuredBaseUrl) == null) return false
+    suspend fun checkHealthWithin(
+        timeoutMillis: Long = INTERACTIVE_TIMEOUT_MILLIS,
+        baseUrl: String = configuredBaseUrl,
+    ): Boolean? {
+        if (endpoints(baseUrl) == null) return false
         return withTimeoutOrNull(effectiveTimeoutMillis(timeoutMillis)) {
             try {
-                checkHealth(configuredBaseUrl)
+                checkHealth(baseUrl)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

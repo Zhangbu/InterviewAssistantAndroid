@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
+    <!-- Android applies this app-wide; current cleartext requests are limited to the configured question library URL. -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

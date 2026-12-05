@@ -23,8 +23,9 @@ android {
         applicationId = "com.interviewassistant.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.0-beta.2"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        versionCode = 8
+        versionName = "0.2.0-beta.7"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
 
@@ -47,6 +48,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(files("libs/sherpa-onnx-2.0.3.aar"))
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
@@ -62,4 +64,6 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

@@ -37,11 +37,20 @@
 5. 点右上角「服务设置」填写凭证：
    - **文本 AI**：点模型行，按服务商或模型搜索。列表显示当前选择及密钥状态。选中模型后可配置该服务商的 API Key，并在高级设置编辑 HTTPS Base URL 和模型 ID。自定义 OpenAI 兼容服务商使用每行一个模型 ID。DeepSeek 默认模型为 `deepseek-flash`。
    - **预设**：豆包方舟、DeepSeek、通义千问、OpenAI 和 Gemini 使用 Chat Completions。Claude 使用 Anthropic Messages。方舟可填写控制台的模型或接入点 ID。百炼需粘贴与 API Key 同地域、同工作空间的兼容 Base URL。模型列表在本机维护，访问权限和费用取决于账户。
-   - **语音转写**：选择 DeepSeek ASR 或豆包语音后点「配置转写凭证」。豆包填写 App ID、Token 和资源 ID。升级时，原豆包三项齐全的账户沿用豆包，其余沿用 DeepSeek ASR。已有 DeepSeek Key 会保留在两个用途的配置中，之后可单独编辑。
+    - **语音转写**：可选择 DeepSeek ASR、豆包语音或本地离线。豆包填写 App ID、Token 和资源 ID；DeepSeek 使用单独的 ASR Key。升级时，原豆包三项齐全的账户沿用豆包，其余沿用 DeepSeek ASR。已有 DeepSeek Key 会保留在两个用途的配置中，之后可单独编辑。
 6. 编辑窗口的「保存」将改动带回服务设置。再点服务设置的「保存」才会加密写入本机。取消会丢弃当前窗口中的改动。打开列表、搜索、选择和保存均在本机完成。没有可用 API 额度时，可用「离线预览回答 · 不调用 API」熟悉界面。
 7. 选择「普通话」或「English」。这个选择用于后续识别语言和回答语言，可在面试中切换。
 
-DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不由当前文本服务商决定。账户需具备该接口权限；只有聊天权限时，请配置可用的豆包转写，或使用手动输入。自定义文本 Key 不会发送给 DeepSeek ASR。
+### 本机离线转写
+
+1. 在「语音转写」选择「本地离线」。该选择需要手动保存；应用不会因云端失败而自动切换。
+2. 从 [sherpa-onnx SenseVoice 官方页面](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html)下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`，在可信电脑上解压。
+3. 使用 Android 文件选择器一次选择解压目录中的 `model.int8.onnx`、`tokens.txt` 和 `LICENSE`。应用会在本机校验文件大小、模型和 tokens SHA-256 及许可来源，再启用模型；至少需要 245 MiB 可用空间，更换模型时还需额外容纳现有模型。导入或校验失败时已安装模型会保留，导入过程可取消。
+4. 选择识别语言（自动、中文、英语、日语、韩语或粤语），保存服务设置。开始辅助后，PCM 只送入本机 SenseVoice；AI 回答仍由配置的云文本模型生成，因此回答功能需要网络。
+
+模型不会随 APK 提供。SenseVoiceSmall 模型卡将许可标为 `other` 并链接 FunASR Model License。请保留 SenseVoiceSmall 名称，并注明 Tongyi Lab / Alibaba Group、FunASR 及 sherpa-onnx 转换来源。运行库许可和模型来源见[离线 ASR 第三方声明](THIRD_PARTY_LICENSES_OFFLINE_ASR.md)。
+
+DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不由当前文本服务商决定。账户需具备该接口权限；只有聊天权限时，请配置可用的豆包转写或选择本地离线，亦可手动输入。自定义文本 Key 不会发送给 DeepSeek ASR。
 
 ## 三、先做不调用云服务的采集检查
 
@@ -69,15 +78,11 @@ DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不
 
 ## 六、可选远程面试题库
 
-默认构建不含题库地址，开关不可用；不配置也可以使用其它功能。如果已有兼容服务，构建前在项目根目录复制 `rag.properties.example` 为 `rag.properties`，填写你自己的 HTTPS 根地址：
+在「服务设置 → 远程面试题库」填写你的题库根地址并保存，然后打开开关；支持 HTTP 和 HTTPS，地址保存在本机。已有构建时地址会作为旧版迁移的默认值。HTTP 不加密传输当前问题，建议使用 HTTPS；HTTP 仅用于可信网络。题库不配置也可以使用其它功能。
 
-```properties
-ragBaseUrl=https://rag.example.invalid
-```
+应用访问根地址下的 `/api/ask` 和 `/health`；不要把 Key 或密码写进 URL。地址保存在应用私有设置中。
 
-将示例地址替换成你控制的服务后重新构建。应用访问根地址下的 `/api/ask` 和 `/health`；服务协议以 [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) 为准。不要把 Key 或密码写进 URL：配置拒绝 HTTP、用户信息、查询串和片段。该地址会编译进 APK，不能当作秘密保存。
-
-安装构建好的应用，在「服务设置」手动打开「远程面试题库」，可用「检查题库连接」测试。检索最多发送当前问题 800 字符，不发送简历、JD、项目、历史问答或凭证。2 秒超时后继续普通回答；生成回答本身仍使用配置的 AI 服务，可能收费。`rag.properties` 已被 Git 忽略，不要强制提交真实配置。
+使用「检查题库连接」测试。检索最多发送当前问题 800 字符，不发送简历、JD、项目、历史问答或凭证。2 秒超时后继续普通回答；生成回答本身仍使用配置的 AI 服务，可能收费。`rag.properties` 已被 Git 忽略，不要强制提交真实配置。
 
 ## 常见问题
 
@@ -91,4 +96,4 @@ ragBaseUrl=https://rag.example.invalid
 | 扫描版简历导入后为空 | 应用提取 PDF 中的文本，不做 OCR。先把文档转换成可选择、复制文字的 PDF 或文本文件。 |
 | 悬浮窗打不开 | 在 Android 应用特殊权限中允许「显示在其他应用上层」，返回实时页重新开启。 |
 
-更多数据流与费用说明见[隐私说明](../PRIVACY.md)；构建和依赖许可见[项目首页](../README.md)及[第三方声明](../THIRD_PARTY_NOTICES.md)。
+更多数据流与费用说明见[隐私说明](../PRIVACY.md)；构建和依赖许可见[项目首页](../README.md)、[第三方声明](../THIRD_PARTY_NOTICES.md)及[离线 ASR 声明](THIRD_PARTY_LICENSES_OFFLINE_ASR.md)。

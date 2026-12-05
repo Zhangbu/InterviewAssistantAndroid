@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The SenseVoice token asset SHA-256 is a public integrity checksum, not a credential."
+condition = "AND"
+paths = ['''app/src/main/java/com/interviewassistant/android/OfflineAsrModelStore\.kt$''']
+regexTarget = "match"
+regexes = ['''f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc''']

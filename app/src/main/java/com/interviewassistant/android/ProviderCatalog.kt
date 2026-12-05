@@ -25,6 +25,7 @@ internal data class ProviderModelOption(
 
 internal const val DEEPSEEK_ASR_ID = "deepseek"
 internal const val DOUBAO_ASR_ID = "doubao"
+internal const val LOCAL_ASR_ID = "local"
 internal const val DOUBAO_PRESET_ID = "doubao-ark"
 internal const val QWEN_PRESET_ID = "qwen"
 internal const val OPENAI_PRESET_ID = "openai"
@@ -97,7 +98,9 @@ internal fun searchProviderModels(query: String, credentials: Credentials): List
 internal fun selectedSpeechProvider(credentials: Credentials): String = credentials.speechProviderId
 
 internal fun asrConfigurationError(credentials: Credentials): String? = when (credentials.speechProviderId) {
+    LOCAL_ASR_ID -> null
     DOUBAO_ASR_ID -> if (credentials.doubaoAppId.isNotBlank() && credentials.doubaoToken.isNotBlank() &&
         credentials.doubaoResource.isNotBlank()) null else "请配置豆包语音识别 App ID、Token 和资源 ID"
-    else -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
+    DEEPSEEK_ASR_ID -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
+    else -> "不支持的语音转写服务"
 }

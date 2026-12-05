@@ -37,11 +37,20 @@ If the phone does not support Android 11+ built-in Wireless ADB, or built-in pai
 5. Tap **服务设置** (Service settings) in the upper right and enter credentials:
    - **Text AI.** Tap the model row to search by provider or model and see the current selection and key status. Configure the selected provider's API key. Advanced settings let you edit the HTTPS base URL and model ID. Add custom OpenAI-compatible providers with one model ID per line. DeepSeek defaults to `deepseek-flash`.
    - **Presets.** Doubao Ark, DeepSeek, Qwen, OpenAI and Gemini use Chat Completions. Claude uses Anthropic Messages. For Ark, enter the model or endpoint ID from the console. For Qwen, paste the compatible base URL from the API key's region and workspace. The catalog is local. Access and pricing depend on the provider and your account.
-   - **Transcription.** Choose DeepSeek ASR or Doubao, then open its credential editor. Doubao requires an App ID, token and resource ID. An upgrade selects Doubao if all three existing fields are present. Otherwise it selects DeepSeek ASR. An existing DeepSeek key is retained for both uses, and the two values can be edited independently after upgrading.
+   - **Transcription.** Choose DeepSeek ASR, Doubao, or local offline. Doubao requires an App ID, token and resource ID; DeepSeek uses its separate ASR key. An upgrade selects Doubao if all three existing fields are present. Otherwise it selects DeepSeek ASR. An existing DeepSeek key is retained for both uses, and the two values can be edited independently after upgrading.
 6. Save within an editor to apply its draft to Service settings. Tap **保存** (Save) in Service settings to persist the encrypted credentials. Cancel discards the changes in the current dialog. Opening the picker, searching, selecting and saving are local operations. To explore the interface without a provider account, use **离线预览回答 · 不调用 API** (Offline answer preview).
 7. Choose **普通话** (Mandarin) or **English**. The selection is used for subsequent recognition and answers and can be changed during the interview.
 
-DeepSeek transcription calls `/v1/tools/asr` with the separately saved DeepSeek key, independently of the selected text provider. Your account must have access to that endpoint. If it only supports chat, configure a supported Doubao transcription service or enter questions manually. A custom text key is never sent to DeepSeek ASR.
+### Local offline transcription
+
+1. Select **本地离线** (Local offline) under Transcription. This is an explicit setting; the app never switches automatically when a cloud service fails.
+2. Download `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2` from the [official sherpa-onnx SenseVoice page](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html) and extract it on a trusted computer.
+3. In Android's file picker, select `model.int8.onnx`, `tokens.txt`, and `LICENSE` from the extracted directory at the same time. The app checks file sizes, model/token SHA-256 hashes, and the license source locally before activation. Allow at least 245 MiB of free space; replacing a model also needs room for the existing model. Import can be cancelled; a failed import keeps the active model.
+4. Choose Auto, Chinese, English, Japanese, Korean, or Cantonese and save Service settings. During assistance, PCM is sent only to the on-device SenseVoice recognizer. AI answers still use the configured cloud text model and therefore need network access.
+
+Model weights are not included in the APK. The SenseVoiceSmall model card marks the license as `other` and links the FunASR Model License. Keep the SenseVoiceSmall name and attribution to Tongyi Lab / Alibaba Group, FunASR, and the sherpa-onnx conversion. Runtime license and model source details are in the [offline ASR third-party notice](THIRD_PARTY_LICENSES_OFFLINE_ASR.md).
+
+DeepSeek transcription calls `/v1/tools/asr` with the separately saved DeepSeek key, independently of the selected text provider. Your account must have access to that endpoint. If it only supports chat, configure a supported Doubao transcription service, choose local offline transcription, or enter questions manually. A custom text key is never sent to DeepSeek ASR.
 
 ## 3. Check capture without using cloud services
 
@@ -69,15 +78,11 @@ This path captures system playback. It does not identify individual speakers and
 
 ## 6. Optional remote question library
 
-The default build contains no question-library endpoint and its switch is unavailable. Other features do not require it. If you operate a compatible service, copy `rag.properties.example` to `rag.properties` in the project root before building, then set your own HTTPS base address:
+In **Service settings → Remote question library**, enter your library base URL, save it, and enable the switch. HTTP and HTTPS are supported; the URL is stored on-device. A build-time URL is used as the migration default for existing installations. HTTP sends the current question without encryption, so prefer HTTPS and use HTTP only on a trusted network. Other features do not require a question library.
 
-```properties
-ragBaseUrl=https://rag.example.invalid
-```
+The app uses `/api/ask` and `/health` below that base address; see [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) for the request and response contract. Do not put credentials in the URL. The address is stored in app-private settings.
 
-Replace the example address with your service and rebuild. The app uses `/api/ask` and `/health` below that base address; see [RemoteQuestionLibrary.kt](../app/src/main/java/com/interviewassistant/android/RemoteQuestionLibrary.kt) for the request and response contract. Do not put credentials in the URL: HTTP, user information, query strings, and fragments are rejected. The endpoint is compiled into the APK and must not be treated as a secret.
-
-After installation, enable **远程面试题库** (Remote question library) in Service settings and use **检查题库连接** (Check library connection). Retrieval sends only the current question, capped at 800 characters, without resumes, job descriptions, project documents, conversation history, or credentials. A two-second timeout falls back to the regular answer flow. Generating the answer still uses your configured AI service and may incur charges. Git ignores `rag.properties`; do not force-add real configuration.
+Use **检查题库连接** (Check library connection) to verify access. Retrieval sends only the current question, capped at 800 characters, without resumes, job descriptions, project documents, conversation history, or credentials. A two-second timeout falls back to the regular answer flow. Generating the answer still uses your configured AI service and may incur charges. Git ignores `rag.properties`; do not force-add real configuration.
 
 ## Troubleshooting
 
@@ -91,4 +96,4 @@ After installation, enable **远程面试题库** (Remote question library) in S
 | Scanned resume imports as empty | The app extracts text from PDFs and does not perform OCR. Convert the document to a PDF with selectable text or another supported text format. |
 | Overlay will not open | Allow **Display over other apps** in Android special app access, return to Live, and enable the overlay again. |
 
-See [PRIVACY.md](../PRIVACY.md) for data flows and costs, and the [project home](../README.en.md) and [third-party notices](../THIRD_PARTY_NOTICES.md) for build and license information.
+See [PRIVACY.md](../PRIVACY.md) for data flows and costs, and the [project home](../README.en.md), [third-party notices](../THIRD_PARTY_NOTICES.md), and [offline ASR notice](THIRD_PARTY_LICENSES_OFFLINE_ASR.md) for build and license information.

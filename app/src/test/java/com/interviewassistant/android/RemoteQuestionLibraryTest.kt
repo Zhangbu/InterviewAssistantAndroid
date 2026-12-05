@@ -137,12 +137,22 @@ class RemoteQuestionLibraryTest {
     }
 
     @Test
-    fun remoteRagIsDisabledWithoutAConfiguredHttpsEndpoint() = runBlocking {
+    fun remoteRagRejectsMissingOrUnsafeEndpoints() = runBlocking {
         assertNull(RemoteQuestionLibrary.endpoints(null))
-        assertNull(RemoteQuestionLibrary.endpoints("http://rag.example.invalid"))
+        assertNull(RemoteQuestionLibrary.endpoints("ftp://rag.example.invalid"))
         assertNull(RemoteQuestionLibrary.endpoints("https://user@rag.example.invalid"))
         assertNull(RemoteQuestionLibrary.endpoints("https://rag.example.invalid/?token=x"))
         assertNull(RemoteQuestionLibrary.retrieveWithin("question", baseUrl = null))
+    }
+
+    @Test
+    fun savedQuestionLibraryUrlFallsBackToLegacyBuildConfiguration() {
+        assertEquals("https://saved.example.invalid/library",
+            RemoteQuestionLibrary.savedBaseUrl("https://saved.example.invalid/library", "https://legacy.example.invalid"))
+        assertEquals("https://legacy.example.invalid",
+            RemoteQuestionLibrary.savedBaseUrl("invalid", "https://legacy.example.invalid"))
+        assertEquals("", RemoteQuestionLibrary.savedBaseUrl("", "https://legacy.example.invalid"))
+        assertEquals("", RemoteQuestionLibrary.savedBaseUrl(null, ""))
     }
 
     @Test
@@ -150,6 +160,23 @@ class RemoteQuestionLibraryTest {
         val endpoints = requireNotNull(RemoteQuestionLibrary.endpoints("https://rag.example.invalid/base///"))
         assertEquals("https://rag.example.invalid/base/api/ask", endpoints.ask.toString())
         assertEquals("https://rag.example.invalid/base/health", endpoints.health.toString())
+    }
+
+    @Test
+    fun configuredHttpBaseUrlBuildsAskAndHealthEndpoints() {
+        val endpoints = requireNotNull(RemoteQuestionLibrary.endpoints("http://rag.example.invalid:8080/base/"))
+        assertEquals("http://rag.example.invalid:8080/base/api/ask", endpoints.ask.toString())
+        assertEquals("http://rag.example.invalid:8080/base/health", endpoints.health.toString())
+    }
+
+    @Test
+    fun baseUrlCanBeNormalizedForPersistentSettings() {
+        assertEquals("http://rag.example.invalid:8080/base",
+            RemoteQuestionLibrary.normalizeBaseUrl("  http://rag.example.invalid:8080/base///  "))
+        assertNull(RemoteQuestionLibrary.normalizeBaseUrl("file:///tmp/rag"))
+        assertNull(RemoteQuestionLibrary.normalizeBaseUrl("https://user@rag.example.invalid"))
+        assertTrue(RemoteQuestionLibrary.isValidBaseUrl("http://rag.example.invalid:8080"))
+        assertFalse(RemoteQuestionLibrary.isValidBaseUrl(""))
     }
 
     @Test

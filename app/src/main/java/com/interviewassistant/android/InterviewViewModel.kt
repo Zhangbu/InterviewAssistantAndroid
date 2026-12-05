@@ -36,6 +36,7 @@ internal data class InterviewState(
     val queuedQuestions: Int = 0,
     val history: List<InterviewTurn> = emptyList(),
     val remoteQuestionEnabled: Boolean = false,
+    val remoteQuestionBaseUrl: String = RemoteQuestionLibrary.configuredBaseUrl,
     val remoteQuestionStatus: String = "",
     val remoteHealthStatus: String = "",
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
@@ -54,6 +55,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             ?: savedResumes.firstOrNull()?.id,
         jd = contextPrefs.getString("jd", "") ?: "",
         remoteQuestionEnabled = contextPrefs.getBoolean("remote_question_enabled", false),
+        remoteQuestionBaseUrl = RemoteQuestionLibrary.savedBaseUrl(
+            contextPrefs.getString("remote_question_base_url", null), RemoteQuestionLibrary.configuredBaseUrl),
     ))
     internal val state = mutable.asStateFlow()
     private val settings = CredentialStore(application)
@@ -105,7 +108,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             deepSeekAsrKey = value.deepSeekAsrKey.trim(),
             model = value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, doubaoAppId = value.doubaoAppId.trim(),
             doubaoToken = value.doubaoToken.trim(), doubaoResource = value.doubaoResource.trim(), providers = profiles,
-            speechProviderId = value.speechProviderId.takeIf { it == DOUBAO_ASR_ID } ?: DEEPSEEK_ASR_ID))
+            speechProviderId = value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID,
+            offlineAsrLanguage = value.offlineAsrLanguage.takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto"))
     }.isSuccess
 
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
@@ -233,6 +237,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun setQuestion(value: String) { mutable.value = mutable.value.copy(question = value) }
 
     fun setRemoteQuestionEnabled(enabled: Boolean) {
+        if (enabled && !RemoteQuestionLibrary.isValidBaseUrl(mutable.value.remoteQuestionBaseUrl)) return
         if (!enabled) {
             healthCheckJob?.cancel()
             healthCheckJob = null
@@ -244,11 +249,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             remoteQuestionSources = emptyList())
     }
 
+    fun setRemoteQuestionBaseUrl(baseUrl: String): Boolean {
+        val normalized = if (baseUrl.isBlank()) "" else RemoteQuestionLibrary.normalizeBaseUrl(baseUrl) ?: return false
+        contextPrefs.edit().putString("remote_question_base_url", normalized).apply()
+        mutable.value = mutable.value.copy(remoteQuestionBaseUrl = normalized)
+        return true
+    }
+
     fun checkRemoteQuestionConnection() {
         if (!mutable.value.remoteQuestionEnabled || healthCheckJob?.isActive == true) return
         healthCheckJob = viewModelScope.launch {
             mutable.value = mutable.value.copy(remoteHealthStatus = "正在连接题库…")
-            val available = RemoteQuestionLibrary.checkHealthWithin() == true
+            val available = RemoteQuestionLibrary.checkHealthWithin(baseUrl = mutable.value.remoteQuestionBaseUrl) == true
             mutable.value = mutable.value.copy(remoteHealthStatus =
                 if (available) "题库连接正常" else "题库暂不可用，回答仍可继续")
             healthCheckJob = null
@@ -345,7 +357,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val projectContext = ProjectRetrieval.retrieve(activeProjects, question, current.history, topK = 3, maxChars = 6_000)
         retrievalJob = viewModelScope.launch {
             val retrieved = if (current.remoteQuestionEnabled) {
-                RemoteQuestionLibrary.retrieveWithin(question)
+                RemoteQuestionLibrary.retrieveWithin(question, baseUrl = current.remoteQuestionBaseUrl)
             } else null
             currentCoroutineContext().ensureActive()
             val remoteContext = retrieved?.context.orEmpty().take(6_000)
