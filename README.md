@@ -7,6 +7,7 @@
 **手机自己听题、自己答 —— 在手机上完成会议音频采集、问题转写与 AI 建议回答的 Android 面试辅助工具。**
 
 [![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
+[![Release automation](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml)
 [![Secret scan](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml)
 [![Release](https://img.shields.io/github/v/release/tokayye/InterviewAssistantAndroid?include_prereleases)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
 [![Downloads](https://img.shields.io/github/downloads/tokayye/InterviewAssistantAndroid/total)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
@@ -89,6 +90,60 @@ bash ./gradlew :app:assembleDebug
 ```
 
 Gradle 首次构建需要下载依赖；离线构建仅适用于依赖已缓存的环境。APK 输出路径：`app/build/outputs/apk/debug/app-debug.apk`。开发者可用 Android Studio 安装，或在已配置 Android Platform Tools 且手机已授权调试的电脑上执行 `adb install -r app/build/outputs/apk/debug/app-debug.apk`。日常手机配对、采集和使用不需要电脑连接。项目的构建与贡献说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 🤖 持续集成与发布
+
+### PR 测试包
+
+每个 Pull Request 都会自动运行单元测试、lint 并构建 Debug APK：
+
+- 打开 PR 页面 → **Checks** → **Android CI** → 找到 **Artifacts**，下载 `InterviewAssistantAndroid-<版本名>-<提交短哈希>`（内含重命名后的 APK、`build-info.txt`、`SHA256SUMS.txt`）。
+- 附件保留 **14 天**，过期后需重新触发构建。
+- `build-info.txt` 记录了源码提交、版本、签名方式、APK 的 SHA-256 和签名证书指纹，可用来确认这个包与手机上已安装的包是否同一签名。
+- 如果仓库还没有配置签名 Secrets，PR 包使用 Runner 临时生成的 debug 签名，**不能覆盖安装**到已有应用上（签名不一致）；只有配置了稳定签名密钥的包才能覆盖安装。
+
+### 用标签发布版本
+
+1. 在 `app/build.gradle.kts` 里提高 `versionName`（如 `0.2.0-beta.3`）和 `versionCode`（每次发布 +1），提交到 main。
+2. 打标签并推送：`git tag v<versionName>`，例如 `git tag v0.2.0-beta.3`，再 `git push origin v0.2.0-beta.3`。
+3. GitHub Actions 自动校验标签与 Gradle 版本一致，构建同一提交的 APK，创建**预发布（Prerelease）**，附件为版本化 APK、`SHA256SUMS.txt`、`third-party-licenses.zip`、`THIRD_PARTY_NOTICES.md`、`build-info.txt`。
+4. 发布和手机安装用的是**同一个 APK**：发布流程只构建一次，构建产物直接用于发布附件。
+
+版本规则：
+
+- 标签必须等于 `v` + `versionName`（如 `v0.2.0-beta.3`），不一致时发布流程直接失败，不创建发布。
+- 同一标签已有发布时，流程拒绝覆盖；不要删除已有发布再重发同一标签。
+- `versionCode` 每次发布必须递增，否则手机系统可能拒绝覆盖安装。
+
+### 签名配置（维护者）
+
+手机上已安装的测试包使用一个长期有效的 Android Debug 证书签名，证书 SHA-256 指纹为 `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:47:C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11`（有效期 2026-07-16 至 2056-07-08）。CI 想要产出能覆盖安装的包，必须用**同一个 keystore**签名；在仓库的 **Settings → Secrets and variables → Actions** 配置以下 Secrets：
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | 该 keystore 文件的 Base64 编码 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | key 别名 |
+| `ANDROID_KEY_PASSWORD` | key 密码 |
+
+本地 debug keystore 的默认密码与别名是 `android` / `androiddebugkey` / `android`，请先核对自己的 keystore 是否使用这些默认值。核对指纹的方法（Windows PowerShell，先确认 `keytool` 可用）：
+
+```powershell
+keytool -list -v -keystore "$env:USERPROFILE\.android\debug.keystore" -alias androiddebugkey -storepass android
+```
+
+输出的 SHA-256 指纹必须与上面的一致；不一致说明不是给手机上那个包签名的 keystore，不要拿它配置 Secrets。Base64 编码可用：
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\debug.keystore"))
+```
+
+### 已知限制
+
+- 目前所有发布都是 **Debug 签名的预发布**，不是 Google Play 的发布签名；换用新的发布签名后，旧安装必须卸载重装（数据会丢失），所以不要轻易更换签名。
+- 未配置签名 Secrets 时，发布流程会直接失败，**不会**发布一个临时签名的包。
+- 外部分叉（fork）提交的 PR 不会获得任何签名或发布 Secrets，构建产物为临时 debug 签名。
+- 发布流程只有用真实标签才能完整验证；请勿为测试创建版本标签或重复发布。
 
 ## ✅ 当前验证范围
 
