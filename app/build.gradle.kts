@@ -12,6 +12,19 @@ rootProject.file("rag.properties").takeIf { it.isFile }?.inputStream()?.use { in
 }
 val ragBaseUrl = ragProperties.getProperty("ragBaseUrl", "").trim().trimEnd('/')
 val escapedRagBaseUrl = ragBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+// Optional stable signing key for CI: when keystore.properties exists
+// (written by GitHub Actions from repository secrets), the debug build is
+// signed with that key so PR test APKs and tagged prereleases keep the same
+// certificate and can be installed over the existing app. Without the file,
+// Gradle falls back to the default debug key, exactly as before.
+// keystore.properties is gitignored; never commit a keystore or passwords.
+val keystoreProperties = Properties()
+rootProject.file("keystore.properties").takeIf { it.isFile }?.inputStream()?.use { input ->
+    keystoreProperties.load(input)
+}
+val ciStoreFile = keystoreProperties.getProperty("storeFile")
+    ?.let { rootProject.file(it) }
+    ?.takeIf { it.isFile }
 
 val shizukuVersion = "13.1.5"
 
@@ -27,6 +40,24 @@ android {
         versionCode = 8
         versionName = "0.2.0-beta.7"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
+    }
+    signingConfigs {
+        if (ciStoreFile != null) {
+            create("ci") {
+                storeFile = ciStoreFile
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (ciStoreFile != null) {
+                signingConfig = signingConfigs.getByName("ci")
+            }
+        }
     }
 
     buildFeatures {

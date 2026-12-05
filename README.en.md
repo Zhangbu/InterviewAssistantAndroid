@@ -7,6 +7,7 @@
 **Your phone listens to the questions and drafts the answers — an Android interview assistant that captures meeting audio, transcribes questions, and generates editable suggested answers, all on the phone.**
 
 [![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
+[![Release automation](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml)
 [![Secret scan](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/secrets.yml)
 [![Release](https://img.shields.io/github/v/release/tokayye/InterviewAssistantAndroid?include_prereleases)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
 [![Downloads](https://img.shields.io/github/downloads/tokayye/InterviewAssistantAndroid/total)](https://github.com/tokayye/InterviewAssistantAndroid/releases)
@@ -89,6 +90,60 @@ bash ./gradlew :app:assembleDebug
 ```
 
 The first Gradle build downloads dependencies; offline builds work only after the dependencies have been cached. The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Developers can install it with Android Studio or, on a computer configured with Android Platform Tools and an authorized debugging connection, run `adb install -r app/build/outputs/apk/debug/app-debug.apk`. Routine phone pairing, capture, and use do not require a computer connection. See [CONTRIBUTING.md](CONTRIBUTING.md) for build and contribution guidance.
+
+## 🤖 Continuous integration and releases
+
+### PR test builds
+
+Every pull request automatically runs unit tests, lint, and a Debug APK build:
+
+- Open the PR → **Checks** → **Android CI** → **Artifacts**, and download `InterviewAssistantAndroid-<versionName>-<short-sha>` (contains the renamed APK, `build-info.txt`, and `SHA256SUMS.txt`).
+- Artifacts are kept for **14 days**; after expiry, re-run the build.
+- `build-info.txt` records the source commit, version, signing mode, APK SHA-256, and signing-certificate fingerprint, so you can confirm the build uses the same signature as the app installed on the phone.
+- If the repository has no signing secrets configured, the PR build uses a temporary debug key generated on the runner and **cannot be installed over** the existing app (signature mismatch). Only builds signed with the stable key support overlay installs.
+
+### Publishing a version with a tag
+
+1. Bump `versionName` (for example `0.2.0-beta.3`) and `versionCode` (+1 per release) in `app/build.gradle.kts` and merge to main.
+2. Create and push the tag: `git tag v<versionName>`, for example `git tag v0.2.0-beta.3`, then `git push origin v0.2.0-beta.3`.
+3. GitHub Actions verifies the tag matches the Gradle version, builds the APK from that exact commit, and creates a **prerelease** with the versioned APK, `SHA256SUMS.txt`, `third-party-licenses.zip`, `THIRD_PARTY_NOTICES.md`, and `build-info.txt`.
+4. The release and the phone install use the **same APK**: the release pipeline builds once and publishes that exact artifact.
+
+Version rules:
+
+- The tag must equal `v` + `versionName` (for example `v0.2.0-beta.3`); a mismatch fails the workflow and no release is created.
+- If a release already exists for the tag, the workflow refuses to overwrite it; do not delete an existing release to republish the same tag.
+- `versionCode` must increase with every release, or Android may refuse the overlay install.
+
+### Signing setup (maintainer)
+
+The test build installed on the phone is signed with a long-lived Android Debug certificate, SHA-256 fingerprint `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:7C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11` (valid 2026-07-16 to 2056-07-08). For CI to produce overlay-installable builds, it must sign with the **same keystore**. Configure these secrets under **Settings → Secrets and variables → Actions**:
+
+| Secret | Contents |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64 encoding of that keystore file |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Key alias |
+| `ANDROID_KEY_PASSWORD` | Key password |
+
+The default credentials for a local debug keystore are `android` / `androiddebugkey` / `android`; verify your keystore actually uses them. Check the fingerprint first (Windows PowerShell, with `keytool` available):
+
+```powershell
+keytool -list -v -keystore "$env:USERPROFILE\.android\debug.keystore" -alias androiddebugkey -storepass android
+```
+
+The SHA-256 fingerprint must match the one above; if it does not, that keystore did not sign the app on the phone — do not use it for the secrets. Base64-encode it with:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\debug.keystore"))
+```
+
+### Known limitations
+
+- All current releases are **Debug-signed prereleases**, not Google Play release signing. Switching to a new release key later would require uninstalling and reinstalling (losing app data), so do not change the signing key lightly.
+- Without signing secrets, the release workflow fails outright and **never** publishes a temporarily signed APK.
+- Pull requests from external forks receive no signing or release secrets; their builds use a temporary debug signature.
+- The release pipeline can only be fully verified with a real tag; do not create version tags or republish just for testing.
 
 ## ✅ Verification scope
 
