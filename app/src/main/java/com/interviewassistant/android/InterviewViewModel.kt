@@ -196,14 +196,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             check(error == null) { error.orEmpty() }
                             parseResumeSummary(output, document.text)
                         }
-                        result.onSuccess { summary ->
-                            val latest = mutable.value
-                            saveResumes(latest.resumes.map {
-                                if (it.id == id && it.text == document.text) it.copy(aiSummary = summary) else it
-                            }, latest.selectedResumeId)
+                        val latest = mutable.value
+                        applyResumeSummaryResult(latest.resumes, id, document.text, result)?.let { updated ->
+                            saveResumes(updated, latest.selectedResumeId)
                         }
                         mutable.value = mutable.value.copy(resumeAiId = null,
-                            resumeAiError = result.exceptionOrNull()?.message.orEmpty(),
+                            resumeAiError = resumeSummaryError(error, result.exceptionOrNull()),
                             notice = if (result.isSuccess) "简历 AI 整理完成，原文已保留" else "简历 AI 整理失败，原文和已有摘要已保留")
                     }
                 } })

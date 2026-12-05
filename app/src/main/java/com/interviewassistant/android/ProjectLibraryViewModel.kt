@@ -66,10 +66,15 @@ class ProjectLibraryViewModel(application: Application) : AndroidViewModel(appli
             onToken = { token -> if (answer.length < 4_000) answer.append(token.take(4_000 - answer.length)) }, onDone = { error ->
                 main.post {
                     runCatching {
-                        if (error == null && answer.isNotBlank()) {
-                            persist(mutable.value.documents.map { if (it.id == id) it.copy(aiSummary = answer.toString()) else it })
+                        val updated = if (error == null) {
+                            applyProjectSummaryResult(mutable.value.documents, id, answer.toString())
+                        } else null
+                        if (updated != null) {
+                            persist(updated)
                             notice("项目摘要已保存")
-                        } else notice(error ?: "没有生成摘要")
+                        } else {
+                            notice(error ?: "没有生成摘要")
+                        }
                     }.onFailure { notice(it.message ?: "摘要保存失败") }
                     mutable.value = mutable.value.copy(busy = false)
                     request = null

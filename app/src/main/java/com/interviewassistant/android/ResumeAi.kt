@@ -20,6 +20,33 @@ internal fun resumeSummaryPrompt(): String = """
     Never invent facts, numbers, skills, projects or URLs. Do not fetch any links.
 """.trimIndent()
 
+internal fun applyResumeSummaryResult(
+    documents: List<ResumeDocument>,
+    id: String,
+    sourceText: String,
+    result: Result<String>,
+): List<ResumeDocument>? {
+    val summary = result.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+    if (documents.none { it.id == id && it.text == sourceText }) return null
+    return documents.map { if (it.id == id && it.text == sourceText) it.copy(aiSummary = summary) else it }
+}
+
+internal fun applyProjectSummaryResult(
+    documents: List<ProjectDocument>,
+    id: String,
+    summary: String?,
+): List<ProjectDocument>? {
+    val completedSummary = summary?.takeIf { it.isNotBlank() } ?: return null
+    if (documents.none { it.id == id }) return null
+    return documents.map { if (it.id == id) it.copy(aiSummary = completedSummary) else it }
+}
+
+internal fun resumeSummaryError(requestError: String?, parseFailure: Throwable?): String = when {
+    requestError != null -> requestError
+    parseFailure != null -> "AI 摘要格式无法识别，原文和已有摘要已保留"
+    else -> ""
+}
+
 internal fun parseResumeSummary(raw: String, source: String): String {
     val clean = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
     val data = JSONObject(clean)
