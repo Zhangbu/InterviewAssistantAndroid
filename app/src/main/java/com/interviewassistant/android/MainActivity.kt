@@ -630,7 +630,16 @@ private fun InterviewScreen(
     session.resumes.firstOrNull { it.id == summaryResumeId }?.let { document ->
         AlertDialog(onDismissRequest = { summaryResumeId = null },
             title = { Text("AI 简历摘要") },
-            text = { Text(document.aiSummary, Modifier.verticalScroll(rememberScrollState())) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (document.aiSummary.startsWith("## Summary")) {
+                        Text("这是已保存的旧版摘要。点击“重新整理”可提取没有链接的项目经历。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Text(resumeSummaryForDisplay(document.aiSummary))
+                }
+            },
             confirmButton = { TextButton(onClick = { summaryResumeId = null }) { Text("完成") } })
     }
     session.resumes.firstOrNull { it.id == previewResumeId }?.let { document ->
