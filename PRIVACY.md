@@ -6,6 +6,7 @@ Network requests occur only when the corresponding feature is used:
 
 * The selected text provider receives selected resume context, the job description, current question, retrieved local project excerpts, and recent interview context when asking for an answer. Explicit resume/project AI summaries also send the corresponding document text. Text requests use Chat Completions or Anthropic Messages according to the provider. Selecting, searching and editing models in settings are local operations. If DeepSeek is selected for transcription, audio segments are sent for recognition at `https://api.deepseek.com/v1/tools/asr` using the separately saved DeepSeek ASR key. Generation and transcription may incur service fees.
 * Doubao receives captured audio while its streaming transcription is explicitly started and configured.
+* When local offline transcription is explicitly selected, PCM is processed on-device by SenseVoice and is not sent to an ASR network service. Imported weights are stored in app-private no-backup storage; AI answers still use the configured text provider when requested.
 * Optional remote RAG, when configured by the builder and enabled by the user, receives only the current question (up to 800 characters) at `/api/ask`; it does not receive resumes, job descriptions, credentials, project documents, or conversation history. Health checks request `/health`.
 * Local project retrieval, document import, offline preview, and audio capture do not themselves contact a cloud service.
 

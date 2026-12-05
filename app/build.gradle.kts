@@ -23,8 +23,8 @@ android {
         applicationId = "com.interviewassistant.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.0-beta.2"
+        versionCode = 6
+        versionName = "0.2.0-beta.5"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
 
@@ -47,6 +47,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(files("libs/sherpa-onnx-2.0.3.aar"))
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")

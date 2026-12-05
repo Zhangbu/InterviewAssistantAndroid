@@ -105,7 +105,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             deepSeekAsrKey = value.deepSeekAsrKey.trim(),
             model = value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, doubaoAppId = value.doubaoAppId.trim(),
             doubaoToken = value.doubaoToken.trim(), doubaoResource = value.doubaoResource.trim(), providers = profiles,
-            speechProviderId = value.speechProviderId.takeIf { it == DOUBAO_ASR_ID } ?: DEEPSEEK_ASR_ID))
+            speechProviderId = value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID,
+            offlineAsrLanguage = value.offlineAsrLanguage.takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto"))
     }.isSuccess
 
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }

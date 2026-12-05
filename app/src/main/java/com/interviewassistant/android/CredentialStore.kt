@@ -98,6 +98,7 @@ internal data class Credentials(
     val activeCustomProviderId: String = "",
     val speechProviderId: String = DEEPSEEK_ASR_ID,
     val deepSeekAsrKey: String = deepSeekKey,
+    val offlineAsrLanguage: String = "auto",
 ) {
     override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
@@ -117,6 +118,7 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
             json.optString("doubaoResource").isNotBlank()) DOUBAO_ASR_ID else DEEPSEEK_ASR_ID
     },
     json.optString("deepSeekAsrKey", json.optString("deepSeekKey")),
+    json.optString("offlineAsrLanguage", "auto").takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto",
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -129,6 +131,7 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
     .put("speechProviderId", value.speechProviderId)
     .put("deepSeekAsrKey", value.deepSeekAsrKey)
+    .put("offlineAsrLanguage", value.offlineAsrLanguage)
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)

@@ -39,4 +39,29 @@ class ProviderCatalogTest {
         assertTrue(searchProviderModels("legacy-model", preset).single().configured)
         assertEquals("ep-example", searchProviderModels("ep-example", preset).single().model)
     }
+
+    @Test fun localAsrNeedsNoCloudCredentialAndSurvivesCredentialJsonRoundTrip() {
+        val local = Credentials(speechProviderId = LOCAL_ASR_ID)
+        assertEquals(null, asrConfigurationError(local))
+        assertEquals(LOCAL_ASR_ID, credentialsFromJson(credentialsToJson(local)).speechProviderId)
+    }
+
+    @Test fun localAsrNeedsNoCloudCredentialAndIsPreservedInCredentialJson() {
+        val local = Credentials(speechProviderId = LOCAL_ASR_ID, deepSeekAsrKey = "")
+
+        assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(local))
+        assertEquals(null, asrConfigurationError(local))
+        assertEquals(LOCAL_ASR_ID, credentialsFromJson(credentialsToJson(local)).speechProviderId)
+    }
+
+    @Test fun offlineAsrContinuationMergesRepeatedBoundaryWithoutDuplicatingText() {
+        assertEquals("今天讨论模型部署", mergeOfflineAsrText("今天讨论模型", "模型部署"))
+        assertEquals("hello world", mergeOfflineAsrText("hello", "world"))
+    }
+
+    @Test fun unknownSpeechProviderIsRejectedInsteadOfFallingBackToDeepSeek() {
+        val unknown = Credentials(speechProviderId = "unknown", deepSeekAsrKey = "")
+
+        assertEquals("不支持的语音转写服务", asrConfigurationError(unknown))
+    }
 }

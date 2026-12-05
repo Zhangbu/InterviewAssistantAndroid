@@ -73,6 +73,8 @@ class PlaybackCaptureService : Service() {
     private var ownsCapture = false
     private var transcription: DoubaoSession? = null
     @Volatile private var deepSeekTranscription: DeepSeekTranscription? = null
+    @Volatile private var offlineAsrTranscription: OfflineAsrTranscription? = null
+    @Volatile private var activeSpeechProviderId: String = DEEPSEEK_ASR_ID
     private var userServiceBinder: IBinder? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
     private var userServiceBound = false
@@ -184,8 +186,7 @@ class PlaybackCaptureService : Service() {
                     frames += samples.size
                     val level = peakPercent(samples, samples.size)
                     peak = maxOf(peak, level)
-                    activeTranscription?.sendAudio(samples, samples.size)
-                    deepSeekTranscription?.sendAudio(samples, samples.size)
+                    sendToSelectedAsr(samples, samples.size)
                     val snapshot = CaptureState(true, "会议音频桥接已连接", level, peak, frames, source = "BRIDGE")
                     mainExecutor.execute {
                         if (recording === alive && alive.get()) captureState.value = snapshot
@@ -373,8 +374,7 @@ class PlaybackCaptureService : Service() {
             if (!alive.get()) return
             val level = peakPercent(samples, samples.size)
             peak = maxOf(peak, level)
-            activeTranscription?.sendAudio(samples, samples.size)
-            deepSeekTranscription?.sendAudio(samples, samples.size)
+            sendToSelectedAsr(samples, samples.size)
             val message = if (source == "EMBEDDED_ADB") "内置无线 ADB 手机会议音频已连接" else "手机会议音频已连接"
             val snapshot = CaptureState(true, message, level, peak, frames, source = source)
             mainExecutor.execute {
@@ -457,8 +457,7 @@ class PlaybackCaptureService : Service() {
             frames += read
             recentPeak = maxOf(recentPeak, peakPercent(samples, read))
             peak = maxOf(peak, recentPeak)
-            activeTranscription?.sendAudio(samples, read)
-            deepSeekTranscription?.sendAudio(samples, read)
+            sendToSelectedAsr(samples, read)
             val now = SystemClock.elapsedRealtime()
             if (now - lastUpdate >= 150) {
                 val snapshot = CaptureState(true, "正在采集系统播放音频", recentPeak, peak, frames)
@@ -473,6 +472,14 @@ class PlaybackCaptureService : Service() {
 
     @Volatile private var activeTranscription: DoubaoSession? = null
 
+    private fun sendToSelectedAsr(samples: ShortArray, count: Int) {
+        when (activeSpeechProviderId) {
+            LOCAL_ASR_ID -> offlineAsrTranscription?.sendAudio(samples, count)
+            DOUBAO_ASR_ID -> activeTranscription?.sendAudio(samples, count)
+            DEEPSEEK_ASR_ID -> deepSeekTranscription?.sendAudio(samples, count)
+        }
+    }
+
     private fun startTranscription(language: String, source: String?, complete: (String?) -> Unit) {
         fun reject(message: String) {
             stopTranscription(message)
@@ -485,7 +492,8 @@ class PlaybackCaptureService : Service() {
             return reject("无法读取凭证，请在服务设置中重新配置")
         }
         asrConfigurationError(secrets)?.let { return reject(it) }
-        when (selectedSpeechProvider(secrets)) {
+        activeSpeechProviderId = selectedSpeechProvider(secrets)
+        when (activeSpeechProviderId) {
             DOUBAO_ASR_ID -> {
                 stopTranscription("正在连接豆包")
                 val session = DoubaoSession(secrets, language, complete)
@@ -493,11 +501,20 @@ class PlaybackCaptureService : Service() {
                 activeTranscription = session
                 session.connect()
             }
-            else -> {
+            DEEPSEEK_ASR_ID -> {
                 stopTranscription("正在准备 DeepSeek 转写")
                 deepSeekTranscription = DeepSeekTranscription(secrets)
                 complete(null)
             }
+            LOCAL_ASR_ID -> {
+                stopTranscription("正在准备本地离线转写")
+                val modelStore = OfflineAsrModelStore(this)
+                val modelDirectory = runCatching { modelStore.modelDirectory() }
+                    .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
+                offlineAsrTranscription = OfflineAsrTranscription(this, modelDirectory, secrets.offlineAsrLanguage)
+                complete(null)
+            }
+            else -> return reject("不支持的语音转写服务")
         }
     }
 
@@ -505,6 +522,8 @@ class PlaybackCaptureService : Service() {
         activeTranscription = null
         deepSeekTranscription?.stop()
         deepSeekTranscription = null
+        offlineAsrTranscription?.stop()
+        offlineAsrTranscription = null
         transcription?.stop()
         transcription = null
         TranscriptStore.status(message)
