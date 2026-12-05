@@ -117,7 +117,7 @@ Gradle 首次构建需要下载依赖；离线构建仅适用于依赖已缓存�
 
 ### 签名配置（维护者）
 
-手机上已安装的测试包使用一个长期有效的 Android Debug 证书签名，证书 SHA-256 指纹为 `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:47:C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11`（有效期 2026-07-16 至 2056-07-08）。CI 想要产出能覆盖安装的包，必须用**同一个 keystore**签名；在仓库的 **Settings → Secrets and variables → Actions** 配置以下 Secrets：
+手机上已安装的测试包使用一个长期有效的 Android Debug 证书签名，证书 SHA-256 指纹为 `FD:4A:E7:F9:76:1B:0E:8D:09:CC:95:E0:9E:21:C4:7C:E3:2F:00:55:CC:D3:19:E9:07:8D:37:ED:F5:63:63:11`（有效期 2026-07-16 至 2056-07-08）。CI 想要产出能覆盖安装的包，必须用**同一个 keystore**签名；在仓库的 **Settings → Secrets and variables → Actions** 配置以下 Secrets：
 
 | Secret | 内容 |
 | --- | --- |
