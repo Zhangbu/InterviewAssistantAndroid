@@ -56,6 +56,7 @@ data class CaptureState(
         expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) -> "腾讯会议音频桥接已连接"
         expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) -> "内置无线 ADB 腾讯会议音频已连接"
         expectedSource == "BRIDGE" && running && source == "MEDIA" -> "正在采集普通媒体音频；腾讯会议桥接未连接"
+        expectedSource == "EMBEDDED_ADB" && running && source == "MEDIA" -> "正在采集普通媒体音频；内置无线 ADB 会议音频未连接"
         expectedSource == "BRIDGE" && running -> message
         expectedSource == "BRIDGE" -> "等待腾讯会议音频桥接"
         hasFramesFrom(expectedSource) && peak == 0 -> "正在采集普通媒体音频，尚未检测到声音"

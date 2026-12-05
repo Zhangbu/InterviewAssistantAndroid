@@ -61,19 +61,28 @@ class ProjectLibraryViewModel(application: Application) : AndroidViewModel(appli
         if (selectedTextProvider(credentials) == null) { notice("请先配置并选择文本 AI 服务商和模型"); return }
         mutable.value = mutable.value.copy(busy = true, notice = "正在生成项目摘要")
         val answer = StringBuilder()
-        request = InterviewNetwork.requestAnswer(credentials, projectSummaryPrompt(document.text, language),
-            "Summarize the supplied project material.", { token -> if (answer.length < 4_000) answer.append(token.take(4_000 - answer.length)) }, { error ->
+        request = runCatching { InterviewNetwork.requestAnswer(credentials, projectSummaryPrompt(document.text, language),
+            "Summarize the supplied project material.", purpose = AnswerPurpose.PROJECT_SUMMARY,
+            onToken = { token -> if (answer.length < 4_000) answer.append(token.take(4_000 - answer.length)) }, onDone = { error ->
                 main.post {
                     runCatching {
-                        if (error == null && answer.isNotBlank()) {
-                            persist(mutable.value.documents.map { if (it.id == id) it.copy(aiSummary = answer.toString()) else it })
+                        val updated = if (error == null) {
+                            applyProjectSummaryResult(mutable.value.documents, id, answer.toString())
+                        } else null
+                        if (updated != null) {
+                            persist(updated)
                             notice("项目摘要已保存")
-                        } else notice(error ?: "没有生成摘要")
+                        } else {
+                            notice(error ?: "没有生成摘要")
+                        }
                     }.onFailure { notice(it.message ?: "摘要保存失败") }
                     mutable.value = mutable.value.copy(busy = false)
                     request = null
                 }
-            })
+            }) }.getOrElse {
+                mutable.value = mutable.value.copy(busy = false, notice = "项目摘要请求无法启动，请检查服务配置")
+                null
+            }
     }
 
     override fun onCleared() { request?.cancel(); super.onCleared() }

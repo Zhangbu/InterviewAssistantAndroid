@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NsdResolveQueueTest {
+    @Test fun diagnosticCategoryDistinguishesPairingFromConnectWithoutServiceNames() {
+        assertEquals("connect", AdbMdns.serviceKindFor("_adb-tls-connect._tcp"))
+        assertEquals("pairing", AdbMdns.serviceKindFor("_adb-tls-pairing._tcp"))
+        assertEquals("other", AdbMdns.serviceKindFor("_adb._tcp"))
+    }
+
     @Test fun resolvesDistinctServicesOneAtATimeInOrder() {
         val queue = NsdResolveQueue<String>()
         assertTrue(queue.offer("first", "first advertisement"))

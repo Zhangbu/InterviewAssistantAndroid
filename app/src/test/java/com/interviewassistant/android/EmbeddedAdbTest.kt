@@ -190,6 +190,16 @@ class EmbeddedAdbTest {
         )
     }
 
+    @Test fun discoveryTimeoutExplainsServiceReadinessWithoutAskingToPairAgain() {
+        val guidance = connectFailureGuidance(ConnectStage.DISCOVERY, SocketTimeoutException())
+
+        assertTrue(guidance.contains("无线调试"))
+        assertTrue(guidance.contains("Wi-Fi"))
+        assertTrue(guidance.contains("主页面"))
+        assertTrue(guidance.contains("配对身份会保留"))
+        assertFalse(guidance.contains("请重新配对"))
+    }
+
     private val apk = "/data/app/~~example==/com.interviewassistant.android-example==/base.apk"
     private val session = "0123456789abcdef0123456789abcdef"
 

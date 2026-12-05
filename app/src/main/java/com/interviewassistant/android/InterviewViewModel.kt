@@ -187,6 +187,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = current.copy(resumeAiId = id, resumeAiError = "", notice = "正在整理简历")
         resumeRequest = runCatching {
             InterviewNetwork.requestAnswer(secrets, resumeSummaryPrompt(), document.text.take(20_000),
+                purpose = AnswerPurpose.RESUME_SUMMARY,
                 onToken = { piece -> main.post { if (resumeRequestId == token) output += piece } },
                 onDone = { error -> main.post {
                     if (resumeRequestId == token) {
@@ -195,14 +196,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             check(error == null) { error.orEmpty() }
                             parseResumeSummary(output, document.text)
                         }
-                        result.onSuccess { summary ->
-                            val latest = mutable.value
-                            saveResumes(latest.resumes.map {
-                                if (it.id == id && it.text == document.text) it.copy(aiSummary = summary) else it
-                            }, latest.selectedResumeId)
+                        val latest = mutable.value
+                        applyResumeSummaryResult(latest.resumes, id, document.text, result)?.let { updated ->
+                            saveResumes(updated, latest.selectedResumeId)
                         }
                         mutable.value = mutable.value.copy(resumeAiId = null,
-                            resumeAiError = result.exceptionOrNull()?.message.orEmpty(),
+                            resumeAiError = resumeSummaryError(error, result.exceptionOrNull()),
                             notice = if (result.isSuccess) "简历 AI 整理完成，原文已保留" else "简历 AI 整理失败，原文和已有摘要已保留")
                     }
                 } })

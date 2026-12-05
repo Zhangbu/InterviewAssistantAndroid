@@ -11,10 +11,27 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 internal data class InterviewTurn(val question: String, val answer: String)
+
+internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) {
+    INTERVIEW(1_200, 0),
+    RESUME_SUMMARY(3_000, 90),
+    PROJECT_SUMMARY(2_200, 90),
+}
+
+private class AnswerFailure(message: String) : IOException(message)
+
+internal enum class AnswerResponseFormat { SERVER_SENT_EVENTS, JSON, UNSUPPORTED }
+
+internal fun answerResponseFormat(contentType: okhttp3.MediaType?): AnswerResponseFormat = when {
+    contentType?.type == "text" && contentType.subtype == "event-stream" -> AnswerResponseFormat.SERVER_SENT_EVENTS
+    contentType?.type == "application" && contentType.subtype in setOf("json", "problem+json") -> AnswerResponseFormat.JSON
+    else -> AnswerResponseFormat.UNSUPPORTED
+}
 
 internal fun interviewPrompt(resume: String, jd: String, language: String, history: List<InterviewTurn>, projectContext: String = "", remoteQuestionContext: String = ""): String {
     val outputLanguage = if (language == "zh-CN") "Use Simplified Chinese" else "Use English"
@@ -61,27 +78,116 @@ internal fun readAnswerStream(
     protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
 ) {
     val data = mutableListOf<String>()
+    var gotDone = false
+    var finishReason: String? = null
+    var sawReasoning = false
+    var sawContent = false
+    var visibleContent = false
+
+    fun dispatchEvent() {
+        if (data.isEmpty()) return
+        val event = data.joinToString("\n")
+        data.clear()
+        if (event == "[DONE]") {
+            gotDone = true
+            return
+        }
+        val json = runCatching { JSONObject(event) }.getOrElse {
+            throw AnswerFailure("${providerName} 响应格式不受支持")
+        }
+        if (json.has("error") || json.optString("type") == "error") {
+            throw AnswerFailure("$providerName 返回了服务错误")
+        }
+        if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES && json.optString("type") == "message_stop") {
+            gotDone = true
+            return
+        }
+        val choice = json.optJSONArray("choices")?.optJSONObject(0)
+        if (protocol == ProviderProtocol.OPENAI_COMPATIBLE) {
+            val delta = choice?.optJSONObject("delta")
+            if (!delta?.optString("reasoning_content").isNullOrBlank()) sawReasoning = true
+            finishReason = choice?.optString("finish_reason")?.takeIf { it.isNotBlank() && it != "null" } ?: finishReason
+        }
+        val token = when (protocol) {
+            ProviderProtocol.OPENAI_COMPATIBLE -> choice?.optJSONObject("delta")?.opt("content") as? String
+            ProviderProtocol.ANTHROPIC_MESSAGES -> json.optJSONObject("delta")
+                ?.takeIf { it.optString("type") == "text_delta" }?.optString("text")
+        }
+        if (!token.isNullOrEmpty()) {
+            sawContent = true
+            visibleContent = visibleContent || token.isNotBlank()
+            onToken(token)
+        }
+    }
+
     while (true) {
         val line = reader.readLine()
         if (line.isNullOrEmpty() && data.isNotEmpty()) {
-            val event = data.joinToString("\n")
-            data.clear()
-            if (event == "[DONE]") return
-            val json = JSONObject(event)
-            if (json.has("error") || json.optString("type") == "error") throw IOException("$providerName 返回错误")
-            if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES && json.optString("type") == "message_stop") return
-            val token = when (protocol) {
-                ProviderProtocol.OPENAI_COMPATIBLE -> json.optJSONArray("choices")?.optJSONObject(0)
-                    ?.optJSONObject("delta")?.opt("content") as? String
-                ProviderProtocol.ANTHROPIC_MESSAGES -> json.optJSONObject("delta")
-                    ?.takeIf { it.optString("type") == "text_delta" }?.optString("text")
-            }
-            if (!token.isNullOrEmpty()) onToken(token)
+            dispatchEvent()
+            if (gotDone) break
         }
-        if (line == null) break
+        if (line == null) {
+            dispatchEvent()
+            break
+        }
         if (line.startsWith("data:")) data += line.substringAfter(':').removePrefix(" ")
     }
-    throw IOException("回答中断，请重试")
+    when {
+        finishReason == "length" -> throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
+        finishReason == "content_filter" -> throw AnswerFailure("$providerName 未能生成回答，内容未通过服务端筛选")
+        finishReason == "aborted" -> throw AnswerFailure("$providerName 中断了回答生成")
+        finishReason == "insufficient_system_resource" -> throw AnswerFailure("$providerName 暂时无法完成生成，请稍后再试")
+        finishReason == "tool_calls" -> throw AnswerFailure("$providerName 返回了工具调用，没有生成可显示的正文")
+        finishReason != null && finishReason != "stop" -> throw AnswerFailure("$providerName 使用了无法处理的结束状态")
+        !visibleContent && sawReasoning && !sawContent -> throw AnswerFailure("$providerName 只返回了思考过程，没有生成可显示的正文")
+        !visibleContent -> throw AnswerFailure("$providerName 已结束请求，但没有生成可显示的正文")
+        gotDone || finishReason != null -> Unit
+        else -> throw AnswerFailure("$providerName 响应在完成前中断")
+    }
+}
+
+internal fun readAnswerJson(
+    body: String,
+    onToken: (String) -> Unit,
+    providerName: String,
+    protocol: ProviderProtocol,
+) {
+    val json = runCatching { JSONObject(body) }.getOrElse {
+        throw AnswerFailure("$providerName 响应格式不受支持")
+    }
+    if (json.has("error")) throw AnswerFailure("$providerName 返回了服务错误")
+    val finishReason: String?
+    val content: String?
+    when (protocol) {
+        ProviderProtocol.OPENAI_COMPATIBLE -> {
+            val choice = json.optJSONArray("choices")?.optJSONObject(0)
+                ?: throw AnswerFailure("$providerName 响应格式不受支持")
+            finishReason = choice.optString("finish_reason").takeIf { it.isNotBlank() && it != "null" }
+            val message = choice.optJSONObject("message")
+                ?: throw AnswerFailure("$providerName 响应格式不受支持")
+            if (!message?.optString("reasoning_content").isNullOrBlank() &&
+                (message?.opt("content") == null || message.opt("content") == JSONObject.NULL || message.opt("content") == "")) {
+                throw AnswerFailure("$providerName 只返回了思考过程，没有生成可显示的正文")
+            }
+            content = message?.opt("content") as? String
+        }
+        ProviderProtocol.ANTHROPIC_MESSAGES -> {
+            finishReason = json.optString("stop_reason").takeIf { it.isNotBlank() && it != "null" }
+            val blocks = json.optJSONArray("content")
+                ?: throw AnswerFailure("$providerName 响应格式不受支持")
+            content = (0 until blocks.length()).mapNotNull { index ->
+                blocks.optJSONObject(index)?.takeIf { it.optString("type") == "text" }?.optString("text")
+            }.joinToString("")
+        }
+    }
+    if (finishReason == "length" || finishReason == "max_tokens") {
+        throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
+    }
+    if (finishReason == "content_filter" || finishReason == "refusal") {
+        throw AnswerFailure("$providerName 未能生成回答，内容未通过服务端筛选")
+    }
+    if (content.isNullOrBlank()) throw AnswerFailure("$providerName 已结束请求，但没有生成可显示的正文")
+    onToken(content)
 }
 
 internal object InterviewNetwork {
@@ -95,7 +201,12 @@ internal object InterviewNetwork {
         .followSslRedirects(false)
         .build()
 
-    internal fun buildRequest(credentials: Credentials, system: String, question: String): Request {
+    internal fun buildRequest(
+        credentials: Credentials,
+        system: String,
+        question: String,
+        purpose: AnswerPurpose = AnswerPurpose.INTERVIEW,
+    ): Request {
         val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
         val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system))
             .put(JSONObject().put("role", "user").put("content", question))
@@ -106,10 +217,13 @@ internal object InterviewNetwork {
                     .header("Authorization", "Bearer ${provider.apiKey}")
                 JSONObject().put("model", provider.model).put("messages", messages)
                     .put("stream", true)
-                    .put(if (credentials.activeCustomProviderId == OPENAI_PRESET_ID) "max_completion_tokens" else "max_tokens", 1_200)
+                    .put(if (credentials.activeCustomProviderId == OPENAI_PRESET_ID) "max_completion_tokens" else "max_tokens", purpose.maxTokens)
                     .apply {
                         if (credentials.activeCustomProviderId == OPENAI_PRESET_ID && provider.model == "gpt-5-mini") {
                             put("reasoning_effort", "minimal")
+                        }
+                        if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID && purpose != AnswerPurpose.INTERVIEW) {
+                            put("thinking", JSONObject().put("type", "disabled"))
                         }
                     }
             }
@@ -119,21 +233,34 @@ internal object InterviewNetwork {
                     .header("anthropic-version", "2023-06-01")
                 JSONObject().put("model", provider.model).put("system", system)
                     .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", question)))
-                    .put("stream", true).put("max_tokens", 1_200)
+                    .put("stream", true).put("max_tokens", purpose.maxTokens)
             }
         }
         return builder.post(body.toString().toRequestBody("application/json".toMediaType())).build()
     }
 
-    fun requestAnswer(credentials: Credentials, system: String, question: String, onToken: (String) -> Unit, onDone: (String?) -> Unit): Call {
+    fun requestAnswer(
+        credentials: Credentials,
+        system: String,
+        question: String,
+        purpose: AnswerPurpose = AnswerPurpose.INTERVIEW,
+        onToken: (String) -> Unit,
+        onDone: (String?) -> Unit,
+    ): Call {
         val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
-        val request = buildRequest(credentials, system, question)
-        return client.newCall(request).apply {
+        val request = buildRequest(credentials, system, question, purpose)
+        val requestClient = if (purpose.timeoutSeconds > 0) client.newBuilder()
+            .callTimeout(purpose.timeoutSeconds, TimeUnit.SECONDS).build() else client
+        return requestClient.newCall(request).apply {
             activeRequests.incrementAndGet()
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     try {
-                        if (!call.isCanceled()) onDone("无法连接 ${provider.name}，请检查网络")
+                        onDone(when {
+                            call.isCanceled() -> "请求已取消，原资料和已有摘要已保留"
+                            e is InterruptedIOException -> "${provider.name} 请求超时，未能完成"
+                            else -> "无法连接 ${provider.name}，请检查网络"
+                        })
                     } finally { activeRequests.decrementAndGet() }
                 }
 
@@ -143,21 +270,24 @@ internal object InterviewNetwork {
                             onDone("${provider.name} 请求失败（HTTP ${it.code}）")
                             return
                         }
-                        var received = false
                         val status = runCatching {
-                            val responseBody = it.body ?: throw IOException("Empty body")
-                            readAnswerStream(responseBody.charStream().buffered(), { token ->
-                                received = true
-                                onToken(token)
-                            }, provider.name, provider.protocol)
+                            val responseBody = it.body ?: throw AnswerFailure("${provider.name} 未返回响应内容")
+                            when (answerResponseFormat(responseBody.contentType())) {
+                                AnswerResponseFormat.SERVER_SENT_EVENTS ->
+                                    readAnswerStream(responseBody.charStream().buffered(), onToken, provider.name, provider.protocol)
+                                AnswerResponseFormat.JSON ->
+                                    readAnswerJson(responseBody.string(), onToken, provider.name, provider.protocol)
+                                AnswerResponseFormat.UNSUPPORTED -> throw AnswerFailure("${provider.name} 响应格式不受支持")
+                            }
                         }
-                        if (!call.isCanceled()) {
-                            onDone(when {
-                                status.isFailure -> "回答中断，请重试"
-                                !received -> "${provider.name} 没有返回回答"
-                                else -> null
-                            })
-                        }
+                        val failure = status.exceptionOrNull()
+                        onDone(when {
+                            call.isCanceled() -> "请求已取消，原资料和已有摘要已保留"
+                            failure == null -> null
+                            failure is AnswerFailure -> failure.message
+                            failure is InterruptedIOException -> "${provider.name} 请求超时，未能完成"
+                            else -> "${provider.name} 响应处理中断，请检查网络"
+                        })
                     } } finally { activeRequests.decrementAndGet() }
                 }
             })
