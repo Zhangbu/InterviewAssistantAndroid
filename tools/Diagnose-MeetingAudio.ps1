@@ -28,6 +28,8 @@ function Invoke-DeviceRead([string[]]$Arguments) {
 
 $wifiAddresses = @(Invoke-DeviceRead @('shell', 'ip', '-o', '-4', 'addr', 'show', 'dev', 'wlan0', 'scope', 'global'))
 $wifiConnected = $wifiAddresses.Count -gt 0
+$connectivity = Invoke-DeviceRead @('shell', 'dumpsys', 'connectivity')
+$wifiValidated = [bool]($connectivity | Where-Object { $_ -match 'Transports: WIFI' -and $_ -match 'VALIDATED' })
 $wifiSwitch = (Invoke-DeviceRead @('shell', 'settings', 'get', 'global', 'wifi_on') | Select-Object -First 1).Trim()
 $wirelessAdb = (Invoke-DeviceRead @('shell', 'settings', 'get', 'global', 'adb_wifi_enabled') | Select-Object -First 1).Trim()
 $tlsPort = (Invoke-DeviceRead @('shell', 'getprop', 'service.adb.tls.port') | Select-Object -First 1).Trim()
@@ -64,7 +66,7 @@ $safeLogs = @(& $adb -s $Serial logcat -d -s AdbMdns:D EmbeddedAdbConnect:D 2>&1
 
 Write-Output 'Meeting audio read-only diagnostic'
 Write-Output "Authorized device: $Serial"
-Write-Output "Wi-Fi switch: $wifiSwitch; wlan0 IPv4 assigned: $($wifiConnected.ToString().ToLowerInvariant())"
+Write-Output "Wi-Fi setting: $wifiSwitch; wlan0 IPv4 assigned: $($wifiConnected.ToString().ToLowerInvariant()); Wi-Fi network validated: $($wifiValidated.ToString().ToLowerInvariant())"
 Write-Output "Wireless debugging setting: $wirelessAdb"
 Write-Output "TLS listener property present: $([bool]$tlsPort)"
 Write-Output "TLS server enable property: $(if ($tlsEnabled) { $tlsEnabled } else { '<empty>' })"
