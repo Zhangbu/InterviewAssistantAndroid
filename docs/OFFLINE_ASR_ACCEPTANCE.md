@@ -20,7 +20,8 @@
 | Full meeting playback capture E2E | Real meeting capture flow | Not tested |
 | Five-minute technical English quality | Extended natural speech sample | Not tested |
 | Release build and signing check | Release variant built unsigned; installed APK uses Android Debug certificate | Build passed; no release signing key available |
-| GitHub PR #3, CI, prerelease | Branch pushed at `7cc74ce`; PR/checks/release status | Branch update pushed; PR metadata, CI, and prerelease asset upload pending GitHub API authentication |
+| GitHub PR #3 and CI | [PR #3](https://github.com/tokayye/InterviewAssistantAndroid/pull/3) | Passed: open and unmerged; Gitleaks and both `verify` runs succeeded |
+| Beta prerelease | [v0.2.0-beta.7](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.2.0-beta.7) | Published with APK, SHA256SUMS, third-party notices and runtime license |
 
 Do not mark a device or release check passed without a saved command result. Never use private interview audio for ASR acceptance.
 
