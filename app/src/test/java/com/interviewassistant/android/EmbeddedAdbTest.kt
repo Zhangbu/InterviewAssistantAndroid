@@ -68,6 +68,30 @@ class EmbeddedAdbTest {
 
     private val own = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1))
 
+    @Test fun aCandidateThatCompletesAfterTheDeadlineCannotReportSuccess() {
+        val call = CancellableAdbCall(Executor { it.run() })
+        LocalAdbDiscovery(setOf(own)).use { discovery ->
+            assertTrue(discovery.offer(own, 37123))
+            assertThrows(SocketTimeoutException::class.java) {
+                discovery.connect(call, 100, { _, budget -> Thread.sleep(budget + 10) }) { _, _ -> }
+            }
+        }
+    }
+
+    @Test fun withdrawnCandidateCannotPublishAndDiscoveryFallsBackToAnotherService() {
+        val call = CancellableAdbCall(Executor { it.run() })
+        val attempts = mutableListOf<Int>()
+        LocalAdbDiscovery(setOf(own)).use { discovery ->
+            assertTrue(discovery.offer(own, 37123, "stale"))
+            assertTrue(discovery.offer(own, 37124, "current"))
+            discovery.connect(call, 2_000, { target, _ ->
+                attempts += target.second
+                if (target.second == 37123) discovery.remove("stale")
+            }) { _, _ -> fail("A withdrawn but authenticated service must not publish as ready") }
+        }
+        assertEquals(listOf(37123, 37124), attempts)
+    }
+
     @Test fun discoveryTriesNewPortAfterStaleEndpointFails() {
         val call = CancellableAdbCall(Executor { it.run() })
         val attempts = mutableListOf<Pair<String, Int>>()

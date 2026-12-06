@@ -366,9 +366,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectEmbedded(complete: (Boolean) -> Unit = {}) {
-        val adb = EmbeddedAdbRuntime.session(this)
-        if (adb.isConnected()) complete(true)
-        else EmbeddedAdbControls.connect(applicationContext, adbConnectPort, complete)
+        // ADB transports are process-local and can die between the UI check and service startup.
+        // Rebuild TLS on the user-initiated capture path; the paired identity remains persistent.
+        EmbeddedAdbControls.connect(applicationContext, adbConnectPort, complete)
     }
 
     private fun launchPhoneCapture(source: String) {

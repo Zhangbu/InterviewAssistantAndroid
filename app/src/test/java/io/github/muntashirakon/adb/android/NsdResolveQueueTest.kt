@@ -71,4 +71,28 @@ class NsdResolveQueueTest {
         }
         assertNull(queue.next())
     }
+
+    @Test fun serviceLostDiscardsInFlightResolveAndAllowsFreshAdvertisement() {
+        val queue = NsdResolveQueue<String>()
+        assertTrue(queue.offer("local", "old"))
+        val old = queue.next()!!
+        queue.offer("other", "pending")
+        queue.remove("other")
+        queue.remove("local")
+        assertTrue(queue.offer("local", "fresh"))
+        assertNull(queue.next())
+        assertEquals(NsdResolveQueue.Completion.DISCARDED, queue.complete(old, true))
+        assertEquals("fresh", queue.next()!!.service)
+    }
+
+    @Test fun lostQueuedServiceIsNotResolvedAfterActiveAttemptCompletes() {
+        val queue = NsdResolveQueue<String>()
+        queue.offer("active", "active")
+        val active = queue.next()!!
+        queue.offer("lost", "lost")
+        queue.remove("lost")
+        assertEquals(NsdResolveQueue.Completion.ADVANCE, queue.complete(active, false))
+        assertNull(queue.next())
+    }
+
 }

@@ -9,13 +9,16 @@ final class NsdResolveQueue<T> {
     private static final int MAX_SERVICES = 32;
     private static final int MAX_RETRIES = 2;
 
-    enum Completion { IGNORED, ADVANCE, BACKOFF }
+    enum Completion { IGNORED, DISCARDED, ADVANCE, BACKOFF }
 
     static final class Attempt<T> {
         final T service;
+        final String key;
         private final int retries;
+        private boolean lost;
 
-        Attempt(T service, int retries) {
+        Attempt(String key, T service, int retries) {
+            this.key = key;
             this.service = service;
             this.retries = retries;
         }
@@ -29,8 +32,15 @@ final class NsdResolveQueue<T> {
 
     boolean offer(String key, T service) {
         if (stopped || seen.size() >= MAX_SERVICES || !seen.add(key)) return false;
-        pending.addLast(new Attempt<>(service, 0));
+        pending.addLast(new Attempt<>(key, service, 0));
         return true;
+    }
+
+    void remove(String key) {
+        seen.remove(key);
+        pending.removeIf(attempt -> attempt.key.equals(key));
+        // Android still owns the in-flight resolve until its callback arrives.
+        if (active != null && active.key.equals(key)) active.lost = true;
     }
 
     Attempt<T> next() {
@@ -42,8 +52,9 @@ final class NsdResolveQueue<T> {
     Completion complete(Attempt<T> attempt, boolean alreadyActive) {
         if (active == null || active != attempt) return Completion.IGNORED;
         active = null;
+        if (attempt.lost) return Completion.DISCARDED;
         if (alreadyActive && attempt.retries < MAX_RETRIES) {
-            pending.addFirst(new Attempt<>(attempt.service, attempt.retries + 1));
+            pending.addFirst(new Attempt<>(attempt.key, attempt.service, attempt.retries + 1));
             backingOff = true;
             return Completion.BACKOFF;
         }

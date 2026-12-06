@@ -1,5 +1,26 @@
 # 自动发现与已配对重连：执行计划（2026-12-04）
 
+## 升级重连回归调查（2026-12-06）
+
+### 证据与定位
+
+- beta.13 / Android 14 的受控重放记录在外部调用方的 `adb-upgrade-independent-repro.json`。无线调试开启；缓存 TCP 失败后 NSD 公告两个本机端口，一个拒绝、另一个 TLS 成功。配对身份有效，候选回退成功；这不是“始终只尝试首个候选”的证据，也不能证明所有升级会话均自动恢复。
+- `EmbeddedAdbRuntime` 与 TLS manager 都是进程内状态；进程重启必然丢失 manager/socket，配对身份和缓存端口则在 app 私有持久存储中。因而 UI 原先仅显示已配对未连接是进程重启的真实状态，并非系统开关状态的可靠指示。以前用户开始收音时确实触发重连，但连接检查仅在 UI 的前置步骤；TLS 断开若发生在检查成功与 `PlaybackCaptureService` 打开 shell stream 之间，服务直接失败，不再恢复。
+- `AdbMdns.onServiceLost` 原来只对“最后解析的服务”发通知，连接候选队列不处理失效公告；已排队的旧地址可以被尝试。发现流程中超过 deadline 才返回的连接也没有二次检查截止时间。
+- 现有普通连接/重试在本次证据里成功，故不将其宣称为升级恢复回归已通过。修复验证来自 JVM host-side transport/queue 单测；没有执行手机覆盖安装或 Android 系统切换。
+
+### 代码行为与安全边界
+
+- 用户明确点击连接或开始会议收音才进行有界 TLS 重建；不在应用启动时连接、不自动开始收音。连接/发现共用 8 秒截止时间，候选仅接受当前本机地址，TLS/身份验证不降级。取消会使旧 generation 失效，用户断开仍取消连接并拆除 transport。
+- 配对证书和封装私钥不作改动；连接缓存只在当前认证 TLS 成功发布后更新。NSD service-lost 移除对应排队解析/连接端点，旧解析回调不可重新激活已移除服务；地址有多个公告 alias 时，须全部消失才撤销端点。
+- Android 未提供的无线调试授权/系统监听不能由应用绕过。若用户关闭系统无线调试或 Wi-Fi 无法发现服务，显示有限失败和系统设置提示；保持现有配对身份。
+
+### 本地回归与真机验收
+
+- Host-side tests cover cache failure followed by two candidates (first fails, second succeeds), duplicate endpoint aliases/removal, active and queued NSD service loss, elapsed total deadline, bounded candidate count, cancellation/late generation, and no stale publication. Existing queue tests cover serialized resolve, duplicate service, retries and stop callbacks. Re-run `gradlew.bat --offline :app:testDebugUnitTest`.
+- Muse: build the beta.13-derived fix commit as the next monotonic candidate, retaining the current beta.13 signing identity and application id. Before install, the caller verifies candidate versionCode > installed beta.13 and signing-certificate match; install only with `adb install -r` (never uninstall/clear). Record a non-exporting before/after check of package version and presence of the paired-identity files/preferences; do not read their contents or keys.
+- K50U acceptance: with wireless debugging still on and existing pairing retained, force-stop/launch the updated app (do not toggle system settings), leave connect-port blank, and tap start meeting capture. Verify bounded cache/NSD TLS reconnection, then stop capture. Repeat once after process restart. Do not start transcription, OCR, ASR or LLM. Also manually cancel a pending connect and tap Disconnect; ensure no later callback changes UI to connected. Any system authorization prompt is handled by the user. Current handset acceptance remains pending.
+
 范围：修复 K50U 空白连接端口的 DISCOVERY/IOException，减少重复手填。继续复用现有 TLS、配对、采音链路。用户已授权自动开发、测试和覆盖安装；不自动开启收费 ASR，不改原 PC 仓库，不提交/推送 Git。
 
 1. 调查：为 NSD 生命周期添加有限的非敏感事件计数/错误码（启动、发现、解析、本机地址过滤、取消）。不输出服务名/IP/端口/配对码/私钥。先以实际设备证据确定卡点，不将过滤代码的猜测记为已修复。
