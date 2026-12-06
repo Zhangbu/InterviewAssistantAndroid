@@ -110,3 +110,21 @@ DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不
 | 悬浮窗打不开 | 在 Android 应用特殊权限中允许「显示在其他应用上层」，返回实时页重新开启。 |
 
 更多数据流与费用说明见[隐私说明](../PRIVACY.md)；构建和依赖许可见[项目首页](../README.md)、[第三方声明](../THIRD_PARTY_NOTICES.md)及[离线 ASR 声明](THIRD_PARTY_LICENSES_OFFLINE_ASR.md)。
+
+### 岗位截图导入图解（K50U 真机）
+
+以下截图来自 beta.17 真机，DeepSeek Flash 仅作所选模型的示例；支持图片输入的其它已配置服务商使用同一流程。
+
+1. 在「准备」页的岗位 JD 区域点击「从截图识别」，使用系统图片选择器选择招聘截图或长截图（最多 8 张）。只选择图片不会调用 AI。
+
+<a href="images/ocr-jd/01-import-entry.png"><img src="images/ocr-jd/01-import-entry.png" alt="岗位 JD 的从截图识别入口，K50U 真机" width="320"></a>
+
+2. 选择处理方式。模型已配置且已明确开启图片能力时，可点「AI 识图并整理（发送截图）」；截图会发送给当前所选服务商，可能产生费用。需要离线处理时点「改用本机 OCR」。如果当前模型只支持文字，可先本机 OCR，再对识别文字使用「AI整理」。
+
+<a href="images/ocr-jd/02-recognition-options.png"><img src="images/ocr-jd/02-recognition-options.png" alt="选择 AI 直接识图或本机 OCR，发送前显示模型和费用提示" width="320"></a>
+
+3. 检查并编辑预览，核对技术名词、数字及图中底部内容。下图展示的是**本地 OCR 草稿**，可能包含错字，不是 AI 识图的输出。点「AI整理」仅发送当前识别文字；直接识图路径发送的是所选截图。只有明确点击追加或替换才更新岗位 JD，取消不会覆盖原 JD。
+
+<a href="images/ocr-jd/03-local-preview.png"><img src="images/ocr-jd/03-local-preview.png" alt="本地 OCR 草稿预览、AI 文字整理以及追加和替换岗位 JD 按钮" width="320"></a>
+
+真实 AI 识图结果也提供独立可编辑预览。所选模型必须实际支持图片；请求失败后不会自动换服务商或重复收费重试。
