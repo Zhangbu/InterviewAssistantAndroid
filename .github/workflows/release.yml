@@ -27,6 +27,7 @@ jobs:
       version_code: ${{ steps.version.outputs.version_code }}
       apk_name: ${{ steps.version.outputs.apk_name }}
       tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve and check tag
@@ -38,12 +39,16 @@ jobs:
           set -euo pipefail
           VERSION_NAME=$(grep -Po 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
           VERSION_CODE=$(grep -Po 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
+          case "$VERSION_NAME" in
+            *-*) IS_PRERELEASE=true ;;
+            *) IS_PRERELEASE=false ;;
+          esac
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="v$INPUT_VERSION"
           else
             TAG="$GITHUB_REF_NAME"
           fi
-          echo "Event: $EVENT_NAME, tag: $TAG, versionName: $VERSION_NAME, versionCode: $VERSION_CODE"
+          echo "Event: $EVENT_NAME, tag: $TAG, versionName: $VERSION_NAME, versionCode: $VERSION_CODE, prerelease: $IS_PRERELEASE"
           if [ "$TAG" != "v$VERSION_NAME" ]; then
             echo "::error::Tag $TAG does not match versionName $VERSION_NAME in app/build.gradle.kts. Expected v$VERSION_NAME."
             exit 1
@@ -53,6 +58,7 @@ jobs:
             echo "version_code=$VERSION_CODE"
             echo "apk_name=InterviewAssistantAndroid-$VERSION_NAME.apk"
             echo "tag=$TAG"
+            echo "is_prerelease=$IS_PRERELEASE"
           } >> "$GITHUB_OUTPUT"
       - name: Refuse an existing tag (manual runs)
         if: github.event_name == 'workflow_dispatch'
@@ -110,6 +116,7 @@ jobs:
       version_code: ${{ needs.validate.outputs.version_code }}
       apk_name: ${{ needs.validate.outputs.apk_name }}
       tag: ${{ needs.validate.outputs.tag }}
+      is_prerelease: ${{ needs.validate.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,6 +172,7 @@ jobs:
           VERSION_CODE: ${{ needs.validate.outputs.version_code }}
           APK_NAME: ${{ needs.validate.outputs.apk_name }}
           TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -183,10 +191,16 @@ jobs:
             echo "version_code: $VERSION_CODE"
             echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "signing_mode: stable-keystore"
+            echo "prerelease: $IS_PRERELEASE"
             echo "apk: $APK_NAME"
             echo "apk_sha256: $APK_SHA256"
             echo "signing_cert_sha256: $CERT_SHA256"
           } > dist/build-info.txt
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            RELEASE_KIND_LINE="- This is a Debug-signed prerelease for testing, not a Play release build."
+          else
+            RELEASE_KIND_LINE="- This is a formal release. It is Debug-signed with the stable test key so it installs over earlier builds; it is not a Google Play release build."
+          fi
           cat > dist/release-notes.md <<EOF
           ## InterviewAssistantAndroid $VERSION_NAME
 
@@ -194,7 +208,7 @@ jobs:
           - Source commit: \`$GITHUB_SHA\`
           - Signing: Android Debug certificate, SHA-256 fingerprint \`$CERT_SHA256\` (same key as v0.2.0-beta.2; overlay install requires the same certificate)
           - Verify the APK against \`SHA256SUMS.txt\`; third-party notices and licenses are in \`third-party-licenses.zip\`.
-          - This is a Debug-signed prerelease for testing, not a Play release build.
+          $RELEASE_KIND_LINE
           EOF
       - name: Upload release files
         uses: actions/upload-artifact@v4
@@ -224,13 +238,13 @@ jobs:
         with:
           name: release-${{ needs.build.outputs.version_name }}
           path: dist
-      - name: Create prerelease
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build.outputs.tag }}
           name: InterviewAssistantAndroid ${{ needs.build.outputs.version_name }}
           body_path: dist/release-notes.md
-          prerelease: true
+          prerelease: ${{ needs.build.outputs.is_prerelease }}
           draft: false
           generate_release_notes: false
           fail_on_unmatched_files: true

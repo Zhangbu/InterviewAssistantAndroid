@@ -16,7 +16,7 @@
 ![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.10-7F52FF?logo=kotlin&logoColor=white)
 
-[📥 下载测试 APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 中文使用教程](docs/USAGE.zh-CN.md) · [English](README.en.md)
+[📥 下载 APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 中文使用教程](docs/USAGE.zh-CN.md) · [English](README.en.md)
 
 ⭐ **如果这个项目对你有帮助，请点个 Star 支持一下！你的 Star 是我继续更新的最大动力。** ⭐
 
@@ -42,9 +42,9 @@
 - 📚 **可选远程题库**：默认关闭且默认构建不含服务地址。自行构建并配置 HTTPS 服务后才可启用；每次最多发送当前问题 800 字符，超时 2 秒后继续普通回答流程。
 - 👀 **离线预览**：用内置示例显示回答，不调用云端 API，适合先熟悉界面。
 
-## 📥 下载测试 APK
+## 📥 下载 APK
 
-前往 [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases) 下载 APK 与 `SHA256SUMS.txt`。目前提供的是 Debug 测试包；覆盖安装需与已有安装使用相同签名。若系统提示签名不一致，请先备份资料，再决定如何处理旧安装。正式发行需要维护者管理自己的发布签名。
+前往 [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases) 下载 APK 与 `SHA256SUMS.txt`。正式版本与预发布均提供 Debug 签名的 APK（同一稳定签名），覆盖安装需与已有安装使用相同签名。若系统提示签名不一致，请先备份资料，再决定如何处理旧安装。正式发行需要维护者管理自己的发布签名。
 
 ## ⚡ 快速开始
 
@@ -106,12 +106,13 @@ Gradle 首次构建需要下载依赖；离线构建仅适用于依赖已缓存�
 
 1. 在 `app/build.gradle.kts` 里提高 `versionName`（如 `0.2.0-beta.3`）和 `versionCode`（每次发布 +1），提交到 main。
 2. 打标签并推送：`git tag v<versionName>`，例如 `git tag v0.2.0-beta.3`，再 `git push origin v0.2.0-beta.3`。
-3. GitHub Actions 自动校验标签与 Gradle 版本一致，构建同一提交的 APK，创建**预发布（Prerelease）**，附件为版本化 APK、`SHA256SUMS.txt`、`third-party-licenses.zip`、`THIRD_PARTY_NOTICES.md`、`build-info.txt`。
+3. GitHub Actions 自动校验标签与 Gradle 版本一致，构建同一提交的 APK，创建发布（版本号带 `-beta` 等后缀时为预发布，正式版本号为正式发布），附件为版本化 APK、`SHA256SUMS.txt`、`third-party-licenses.zip`、`THIRD_PARTY_NOTICES.md`、`build-info.txt`。
 4. 发布和手机安装用的是**同一个 APK**：发布流程只构建一次，构建产物直接用于发布附件。
 
 版本规则：
 
 - 标签必须等于 `v` + `versionName`（如 `v0.2.0-beta.3`），不一致时发布流程直接失败，不创建发布。
+- 版本号带 `-beta`、`-rc` 等后缀时发布为预发布；无后缀的版本号（如 `0.0.1`）发布为正式版本。
 - 同一标签已有发布时，流程拒绝覆盖；不要删除已有发布再重发同一标签。
 - `versionCode` 每次发布必须递增，否则手机系统可能拒绝覆盖安装。
 
@@ -147,7 +148,7 @@ keytool -list -v -keystore "$env:USERPROFILE\.android\debug.keystore" -alias and
 
 ## ✅ 当前验证范围
 
-最新内置无线 ADB beta 在 Redmi K50 Ultra、Android 13、MIUI 14 上完成了无缓存自动发现、缓存重连、系统端口变化后的发现回退，以及仅采集启动与停止清理流程。此前用户确认 USB 拔除后可停止并重新启动采集；该拔线场景未在最新 120 项版本上单独重复。测试未启动收费语音识别或回答服务。
+最新内置无线 ADB beta 在 Redmi K50 Ultra、Android 13、MIUI 14 上完成了无缓存自动发现、缓存重连、系统端口变化后的发现回退，以及仅采集启动与停止清理流程。此前用户确认 USB 拔除后可停止并重新启动采集；该拔线场景未在最新 247 项版本上单独重复。测试未启动收费语音识别或回答服务。
 
 其它手机、Android 版本、会议应用、系统重启、Wi-Fi 地址切换、长时间英语转写和端到端收费 AI 流程尚无普遍验收结论。无线调试需要用户在系统界面开启并确认；厂商后台管理也可能中断服务。请先用「仅采集」验证自己的设备。
 
