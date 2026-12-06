@@ -31,7 +31,9 @@ class AssistCaptureReadinessTest {
 
         assertNotNull(connecting.assistAudioBlocker("BRIDGE"))
         assertNotNull(connected.assistAudioBlocker("BRIDGE"))
+        assertFalse(connected.hasAudibleSignalFrom("BRIDGE"))
         assertNull(audible.assistAudioBlocker("BRIDGE"))
+        assertTrue(audible.hasAudibleSignalFrom("BRIDGE"))
         assertFalse(connected.copy(running = false).hasFramesFrom("BRIDGE"))
     }
 }
