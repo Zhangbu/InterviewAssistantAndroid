@@ -19,3 +19,19 @@ Date / 日期：2026-12-04
 - Full offline verification passed: 120 unit tests, Debug APK assembly, and lint with zero errors. The existing 45 warnings remain maintenance work. No paid recognition or answer API was called.
 - Both READMEs, tutorials, and relative documentation links were checked. Git history secret scanning and Android build workflows are included; GitHub Actions is authoritative for remote run results.
 - This is a source-publication check, not a complete vulnerability audit or a guarantee that scanners detect every sensitive value. See the [README](../README.en.md) and [device acceptance record](EMBEDDED_ADB_BETA_ACCEPTANCE.md) for tested functionality and limitations.
+
+## 0.0.1 正式版本检查（2026-12-06）
+
+- 版本：`versionName` 0.0.1，`versionCode` 13（自 0.2.0-beta.11 / 12 递增，保证可覆盖安装）。
+- 基本功能已实现：手机端无线 ADB 采集会议音频、云端与本机离线（SenseVoice）转写、AI 建议回答与悬浮窗、简历/JD/项目资料管理、岗位 JD 截图导入（本机 OCR 与多模型 AI 识图）。
+- 检查：247 项单元测试通过，Debug APK 构建通过，Lint 0 错误（以 GitHub Actions 在 main 上的运行结果为准）；持续密钥扫描（gitleaks）通过。
+- 签名：与此前版本相同的稳定 Debug 证书（SHA-256 指纹见 README「签名配置」），可覆盖安装；不是 Google Play 发布签名。
+- 发布方式：带 `-beta` 等后缀的版本号为预发布，无后缀的正式版本号（如 0.0.1）为正式发布。
+
+## 0.0.1 formal release checks (2026-12-06)
+
+- Version: `versionName` 0.0.1, `versionCode` 13 (increased from 0.2.0-beta.11 / 12 so overlay installs keep working).
+- Core features complete: on-phone wireless-ADB meeting-audio capture, cloud and on-device offline (SenseVoice) transcription, AI suggested answers with overlay, resume/JD/project material management, and JD screenshot import (on-device OCR plus multi-model AI vision).
+- Checks: 247 unit tests pass, Debug APK assembly passes, lint reports zero errors (per GitHub Actions runs on main); continuous secret scanning (gitleaks) passes.
+- Signing: the same stable Debug certificate as earlier builds (SHA-256 fingerprint in the README signing section), so overlay installs work; not a Google Play release signing key.
+- Release kinds: versions with a suffix such as `-beta` publish as prereleases; versions without a suffix (such as 0.0.1) publish as formal releases.
