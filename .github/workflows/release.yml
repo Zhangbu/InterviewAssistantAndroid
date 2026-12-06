@@ -1,12 +1,20 @@
 name: Release
 
-# Tag-triggered prereleases. This workflow never runs on pull requests and
-# never executes untrusted PR code with secrets: only a tag pushed to this
-# repository (a maintainer action) can trigger it.
+# Prereleases, triggered either by pushing a version tag or manually from
+# the Actions tab (workflow_dispatch). This workflow never runs on pull
+# requests and never executes untrusted PR code with secrets: only a
+# maintainer action (tag push or manual run by someone with write access)
+# can trigger it.
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, matching versionName in app/build.gradle.kts (without the v prefix), e.g. 0.2.0-beta.12'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,45 +26,94 @@ jobs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
       apk_name: ${{ steps.version.outputs.apk_name }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check tag matches Gradle version
+      - name: Resolve and check tag
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           VERSION_NAME=$(grep -Po 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
           VERSION_CODE=$(grep -Po 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts)
-          echo "Tag: $TAG, versionName: $VERSION_NAME, versionCode: $VERSION_CODE"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="v$INPUT_VERSION"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          echo "Event: $EVENT_NAME, tag: $TAG, versionName: $VERSION_NAME, versionCode: $VERSION_CODE"
           if [ "$TAG" != "v$VERSION_NAME" ]; then
-            echo "::error::Tag $TAG does not match versionName $VERSION_NAME in app/build.gradle.kts. Expected tag v$VERSION_NAME."
+            echo "::error::Tag $TAG does not match versionName $VERSION_NAME in app/build.gradle.kts. Expected v$VERSION_NAME."
             exit 1
           fi
           {
             echo "version_name=$VERSION_NAME"
             echo "version_code=$VERSION_CODE"
             echo "apk_name=InterviewAssistantAndroid-$VERSION_NAME.apk"
+            echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
+      - name: Refuse an existing tag (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists. This workflow never moves or reuses a tag; bump versionName in app/build.gradle.kts first."
+            exit 1
+          fi
+          echo "Tag $TAG does not exist yet; it will be created on $GITHUB_SHA."
       - name: Refuse to overwrite an existing release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "::error::Release ${GITHUB_REF_NAME} already exists. This workflow never overwrites a release or its assets; delete it manually if you really mean to redo it."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. This workflow never overwrites a release or its assets; delete it manually if you really mean to redo it."
             exit 1
           fi
-          echo "No existing release for ${GITHUB_REF_NAME}; safe to proceed."
+          echo "No existing release for $TAG; safe to proceed."
+
+  create-tag:
+    # Manual runs only: create the tag on the commit the run was started
+    # from. Tags pushed with GITHUB_TOKEN do not retrigger this workflow;
+    # this same run continues to build and publish the release.
+    if: github.event_name == 'workflow_dispatch'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Create and push the release tag
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "$TAG"
+          echo "Created tag $TAG on $GITHUB_SHA."
 
   build:
-    needs: validate
+    needs: [validate, create-tag]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped') }}
     runs-on: ubuntu-latest
     outputs:
       version_name: ${{ needs.validate.outputs.version_name }}
       version_code: ${{ needs.validate.outputs.version_code }}
       apk_name: ${{ needs.validate.outputs.apk_name }}
+      tag: ${{ needs.validate.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -107,6 +164,7 @@ jobs:
           VERSION_NAME: ${{ needs.validate.outputs.version_name }}
           VERSION_CODE: ${{ needs.validate.outputs.version_code }}
           APK_NAME: ${{ needs.validate.outputs.apk_name }}
+          TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -119,7 +177,7 @@ jobs:
             | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
           {
             echo "repository: $GITHUB_REPOSITORY"
-            echo "tag: $GITHUB_REF_NAME"
+            echo "tag: $TAG"
             echo "commit: $GITHUB_SHA"
             echo "version_name: $VERSION_NAME"
             echo "version_code: $VERSION_CODE"
@@ -154,10 +212,11 @@ jobs:
       - name: Re-check no release exists yet
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "::error::Release ${GITHUB_REF_NAME} already exists; refusing to overwrite it."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to overwrite it."
             exit 1
           fi
       - name: Download release files
@@ -168,7 +227,7 @@ jobs:
       - name: Create prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ needs.build.outputs.tag }}
           name: InterviewAssistantAndroid ${{ needs.build.outputs.version_name }}
           body_path: dist/release-notes.md
           prerelease: true
