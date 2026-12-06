@@ -17,7 +17,7 @@ class AssistActivationFlowTest {
     @Test
     fun deepSeekPathAcknowledgesImmediatelyWithoutRemoteHandshake() {
         // DeepSeek transcription starts locally without waiting for remote connection
-        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE")
+        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE", signalDetected = true)
         val credentials = Credentials(
             deepSeekKey = "sk-test",
             model = "deepseek-chat",
@@ -40,7 +40,7 @@ class AssistActivationFlowTest {
     @Test
     fun doubaoPathRequiresAsyncWebSocketHandshakeBeforeAcknowledgment() {
         // Doubao requires remote WebSocket connection before service acknowledges
-        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE")
+        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE", signalDetected = true)
         val credentials = Credentials(
             deepSeekKey = "sk-test",
             model = "deepseek-chat",
@@ -77,7 +77,7 @@ class AssistActivationFlowTest {
         var assistStartReply: ReplyHarness? = null
         var autoAssistActive = false
         val transcriptActive = true  // Assume transcription started successfully
-        val captureReady = CaptureState(running = true, frames = 1600, source = "BRIDGE")
+        val captureReady = CaptureState(running = true, frames = 1600, source = "BRIDGE", signalDetected = true)
 
         // User taps the start button
         val reply = ReplyHarness(
@@ -165,7 +165,7 @@ class AssistActivationFlowTest {
         // Complete flow simulation with synthetic components
 
         // 1. Prerequisites met
-        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE")
+        val capture = CaptureState(running = true, frames = 1600, source = "BRIDGE", signalDetected = true)
         val credentials = Credentials("sk-test", "deepseek-chat", "", "", "")
         val resume = "测试简历内容"
         val jd = "测试岗位"

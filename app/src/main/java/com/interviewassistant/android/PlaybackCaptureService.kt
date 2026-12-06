@@ -41,26 +41,30 @@ data class CaptureState(
     val peak: Int = 0,
     val frames: Long = 0,
     val source: String = "MEDIA",
+    val signalDetected: Boolean = false,
 ) {
     internal fun hasFramesFrom(expectedSource: String): Boolean =
         running && frames > 0 && source == expectedSource
 
     internal fun assistAudioBlocker(expectedSource: String): String? = when {
-        hasFramesFrom(expectedSource) -> null
-        expectedSource == "BRIDGE" -> "手机会议音频未连接。请启动 Shizuku 并授予 shell 权限，然后重试。"
-        expectedSource == "EMBEDDED_ADB" -> "内置无线 ADB 未连接。请在本机完成无线调试配对并连接后重试。"
-        else -> "普通媒体音频未就绪。请在准备页开始普通媒体收音，播放允许采集的媒体后重试。"
+        !hasFramesFrom(expectedSource) && expectedSource == "BRIDGE" -> "手机会议收音尚未连接。请检查 Shizuku 权限并显式重试。"
+        !hasFramesFrom(expectedSource) && expectedSource == "EMBEDDED_ADB" -> "手机会议收音尚未连接。请检查无线调试连接后显式重试。"
+        !hasFramesFrom(expectedSource) -> "普通媒体收音尚未收到 PCM 帧。请重新授权并开始采集。"
+        !signalDetected -> "已收到 PCM 帧，但尚未检测到播放声音。请确认对端正在说话，再检查扬声器或蓝牙路由。"
+        else -> null
     }
 
     internal fun assistAudioStatus(expectedSource: String): String = when {
-        expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) -> "腾讯会议音频桥接已连接"
-        expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) -> "内置无线 ADB 腾讯会议音频已连接"
-        expectedSource == "BRIDGE" && running && source == "MEDIA" -> "正在采集普通媒体音频；腾讯会议桥接未连接"
-        expectedSource == "EMBEDDED_ADB" && running && source == "MEDIA" -> "正在采集普通媒体音频；内置无线 ADB 会议音频未连接"
+        expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) && signalDetected -> "Shizuku 收音服务已连接，检测到播放声音"
+        expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) && signalDetected -> "无线 ADB 收音服务已连接，检测到播放声音"
+        expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) -> "Shizuku 已传来 PCM 帧，尚未检测到播放声音"
+        expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) -> "无线 ADB 已传来 PCM 帧，尚未检测到播放声音"
+        expectedSource == "BRIDGE" && running && source == "MEDIA" -> "正在采集普通媒体音频；手机会议收音服务未连接"
+        expectedSource == "EMBEDDED_ADB" && running && source == "MEDIA" -> "正在采集普通媒体音频；手机会议收音服务未连接"
         expectedSource == "BRIDGE" && running -> message
-        expectedSource == "BRIDGE" -> "等待腾讯会议音频桥接"
-        hasFramesFrom(expectedSource) && peak == 0 -> "正在采集普通媒体音频，尚未检测到声音"
-        hasFramesFrom(expectedSource) -> "普通媒体收音已就绪，仅适用于允许采集的媒体"
+        expectedSource == "BRIDGE" -> "等待 Shizuku 手机收音服务"
+        hasFramesFrom(expectedSource) && !signalDetected -> "正在采集普通媒体音频，尚未检测到播放声音"
+        hasFramesFrom(expectedSource) -> "普通媒体收音中，已检测到播放声音"
         else -> "等待普通媒体收音"
     }
 }
@@ -162,7 +166,7 @@ class PlaybackCaptureService : Service() {
         val alive = AtomicBoolean(true)
         recording = alive
         startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        captureState.value = CaptureState(true, "正在连接会议音频桥接", source = "BRIDGE")
+        captureState.value = CaptureState(true, "正在连接手机收音服务", source = "BRIDGE")
         reader = Thread({
             try {
                 val socket = Socket()
@@ -188,7 +192,8 @@ class PlaybackCaptureService : Service() {
                     val level = peakPercent(samples, samples.size)
                     peak = maxOf(peak, level)
                     sendToSelectedAsr(samples, samples.size)
-                    val snapshot = CaptureState(true, "会议音频桥接已连接", level, peak, frames, source = "BRIDGE")
+                    val snapshot = CaptureState(true, "手机收音服务已连接", level, peak, frames,
+                        source = "BRIDGE", signalDetected = level >= MIN_SIGNAL_PERCENT)
                     mainExecutor.execute {
                         if (recording === alive && alive.get()) captureState.value = snapshot
                     }
@@ -223,7 +228,7 @@ class PlaybackCaptureService : Service() {
             }
         }.also { phoneStartupHandler.postDelayed(it, PHONE_CAPTURE_STARTUP_TIMEOUT_MS) }
         startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        captureState.value = CaptureState(true, "正在启动手机会议音频", source = "BRIDGE")
+        captureState.value = CaptureState(true, "正在启动手机收音服务", source = "BRIDGE")
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, MeetingCaptureUserService::class.java.name))
             .tag("InterviewAssistantMeetingCapture")
             .version(1)
@@ -243,10 +248,10 @@ class PlaybackCaptureService : Service() {
         val adb = EmbeddedAdbRuntime.session(this)
         startForeground(
             NOTIFICATION_ID,
-            notification("内置无线 ADB 手机会议音频"),
+            notification("内置无线 ADB 手机收音"),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
-        captureState.value = CaptureState(true, "正在通过内置无线 ADB 启动会议音频", source = "EMBEDDED_ADB")
+        captureState.value = CaptureState(true, "正在通过内置无线 ADB 启动手机收音", source = "EMBEDDED_ADB")
         if (!adb.isConnected()) {
             stopCapture("内置无线 ADB 尚未连接。请在应用中完成本机 TLS 连接后重试。")
             return
@@ -376,8 +381,9 @@ class PlaybackCaptureService : Service() {
             val level = peakPercent(samples, samples.size)
             peak = maxOf(peak, level)
             sendToSelectedAsr(samples, samples.size)
-            val message = if (source == "EMBEDDED_ADB") "内置无线 ADB 手机会议音频已连接" else "手机会议音频已连接"
-            val snapshot = CaptureState(true, message, level, peak, frames, source = source)
+            val message = if (source == "EMBEDDED_ADB") "内置无线 ADB 收音服务已连接" else "Shizuku 收音服务已连接"
+            val snapshot = CaptureState(true, message, level, peak, frames, source = source,
+                signalDetected = level >= MIN_SIGNAL_PERCENT)
             mainExecutor.execute {
                 if (recording === alive && alive.get()) {
                     phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
@@ -432,7 +438,7 @@ class PlaybackCaptureService : Service() {
 
             val alive = AtomicBoolean(true)
             recording = alive
-            captureState.value = CaptureState(running = true, message = "正在采集系统播放音频")
+            captureState.value = CaptureState(running = true, message = "正在采集系统播放音频", source = "MEDIA")
             reader = Thread({ readAudio(audio, alive) }, "InterviewPlaybackCapture").apply { start() }
         } catch (_: Exception) {
             stopCapture("无法启动播放采集。请重新授权并重试。")
@@ -461,7 +467,8 @@ class PlaybackCaptureService : Service() {
             sendToSelectedAsr(samples, read)
             val now = SystemClock.elapsedRealtime()
             if (now - lastUpdate >= 150) {
-                val snapshot = CaptureState(true, "正在采集系统播放音频", recentPeak, peak, frames)
+                val snapshot = CaptureState(true, "正在采集系统播放音频", recentPeak, peak, frames,
+                    source = "MEDIA", signalDetected = recentPeak >= MIN_SIGNAL_PERCENT)
                 mainExecutor.execute {
                     if (recording === alive && alive.get()) captureState.value = snapshot
                 }
@@ -641,6 +648,7 @@ class PlaybackCaptureService : Service() {
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = SAMPLE_RATE / 10
         private const val PHONE_CAPTURE_STARTUP_TIMEOUT_MS = 25_000L
+        private const val MIN_SIGNAL_PERCENT = 1
         private const val CHANNEL = "interview_capture"
         private const val NOTIFICATION_ID = 101
         private val captureState = MutableStateFlow(CaptureState())

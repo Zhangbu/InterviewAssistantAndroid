@@ -11,7 +11,7 @@ This tutorial covers first-time setup, preparing interview materials, checking c
 1. Install and open InterviewAssistant Android on your Android phone.
 2. On Android 11 or newer, turn on **Wireless debugging** under Developer options and connect the phone to Wi-Fi. Android 10 supports core app features, but not in-app Wireless ADB.
 3. Allow notifications when requested. A notification lets you submit the six-digit pairing code while the Android system pairing dialog is open. Android 13+ requires notification permission; Android 12+ may require you to unlock the phone before replying.
-4. On the app’s **准备** (Prepare) page, select **内置无线 ADB** (Built-in Wireless ADB) in **腾讯会议手机收音** (Tencent Meeting phone capture). Root, a PC ADB bridge, and Shizuku are not required.
+4. On the app’s **准备** (Prepare) page, select **内置无线 ADB** (Built-in Wireless ADB) in **会议收音** (Meeting audio). Root, a PC ADB bridge, and Shizuku are not required.
 
 ### Pair with Android Wireless debugging
 
@@ -26,7 +26,7 @@ Pairing is normally a one-time step. If Wireless debugging is turned off, pairin
 
 ### Shizuku fallback
 
-If the phone does not support Android 11+ built-in Wireless ADB, or built-in pairing is unavailable, select **Shizuku 备用** (Shizuku fallback) in **腾讯会议手机收音**. Install and start Shizuku using the [official Shizuku guide](https://shizuku.rikka.app/guide/setup/), then return to the app, open Shizuku, and grant shell permission. Shizuku usually needs to be started again after the phone restarts. The app itself does not require root.
+If the phone does not support Android 11+ built-in Wireless ADB, or built-in pairing is unavailable, select **Shizuku 备用** (Shizuku fallback) in **会议收音**. Install and start Shizuku using the [official Shizuku guide](https://shizuku.rikka.app/guide/setup/), then return to the app, open Shizuku, and grant shell permission. Shizuku usually needs to be started again after the phone restarts. The app itself does not require root.
 
 ## 2. Prepare interview materials and services
 
@@ -56,7 +56,7 @@ DeepSeek transcription calls `/v1/tools/asr` with the separately saved DeepSeek 
 ## 3. Check capture without using cloud services
 
 1. Confirm the meeting app is playing remote audio, and Android Wireless debugging is enabled and connected.
-2. Under **腾讯会议手机收音**, tap **仅采集腾讯会议音频** (Capture Tencent Meeting audio only) and follow the app's permission prompts. Built-in Wireless ADB uses Android's wireless debugging pairing authorization. **普通媒体收音** (ordinary media capture) is a separate path that uses Android's screen/playback capture confirmation. Allow notifications on Android 13+ when prompted.
+2. Under **会议收音**, tap **仅采集会议音频** (Capture meeting audio only) and follow the app's permission prompts. Built-in Wireless ADB uses Android's wireless debugging pairing authorization. **普通媒体收音** (ordinary media capture) is a separate path that uses Android's screen/playback capture confirmation. Playback capture is also subject to Android version and the playing app's policy. Allow notifications on Android 13+ when prompted.
 3. Check the capture status and PCM frame count. This button starts phone audio capture only; it does not start DeepSeek or Doubao transcription and does not generate an AI answer. A zero peak while the other meeting participant is silent does not necessarily indicate a connection failure; ask them to speak and check again.
 4. Tap **停止收音** (Stop capture) after checking. Tap **开始辅助** (Start assistance) only when you want live transcription and answers.
 
@@ -93,7 +93,7 @@ Use **检查题库连接** (Check library connection) to verify access. Retrieva
 | Pairing succeeded, but connection fails | Confirm Wireless debugging is still on. The connection port comes from the main Wireless debugging page, not the pairing dialog. First try automatic discovery with the manual field blank; if it fails, enter the main-page connection port. |
 | Paired, but no connect service is advertised | Confirm the phone is on Wi-Fi and Wireless debugging is on in Developer options. If the service is still absent, turn Wireless debugging off and on from that system page, wait for its IP address and connection port to appear, then retry. Ordinary media capture status does not mean meeting audio is connected. |
 | Pairing or connection port changed | Turning Wireless debugging off and on may assign new ports. The pairing port is only for pairing. If the connection port changes, clear the old value and retry discovery. |
-| Capture starts but there is no audio | Confirm the meeting is playing remote audio, Android system capture permission was granted, and background service was not restricted. Ordinary media capture and Tencent Meeting phone capture are separate paths. Try **Capture only** to inspect status, or switch to the Shizuku fallback. |
+| Capture starts but there is no audio | Confirm the remote participant is playing sound, Android system capture permission was granted, and background service was not restricted. Pairing or PCM frames do not prove remote audio arrived. Ordinary media capture and meeting capture are separate paths. Try **Capture only**, explicitly retry, or switch to the Shizuku fallback. |
 | Transcription or answer fails | Check network access, service settings, and account entitlement/quota. The default DeepSeek model is `deepseek-flash`; model availability and speech recognition access depend on your account. Doubao transcription needs a valid App ID, Token, and Resource ID. |
 | Scanned resume imports as empty | The app extracts text from PDFs and does not perform OCR. Convert the document to a PDF with selectable text or another supported text format. |
 | Overlay will not open | Allow **Display over other apps** in Android special app access, return to Live, and enable the overlay again. |

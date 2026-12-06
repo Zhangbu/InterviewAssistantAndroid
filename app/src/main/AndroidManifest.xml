@@ -1,6 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.tencent.wemeet.app" />
+        <package android:name="com.ss.android.lark" />
+        <package android:name="com.alibaba.android.rimet" />
+        <package android:name="us.zoom.videomeetings" />
+        <package android:name="com.microsoft.teams" />
+        <package android:name="com.google.android.apps.meetings" />
     </queries>
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
