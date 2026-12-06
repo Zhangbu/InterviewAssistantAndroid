@@ -28,6 +28,17 @@ class ProviderCatalogTest {
         assertEquals(DOUBAO_ASR_ID, selected.speechProviderId)
     }
 
+    @Test fun deepSeekFlashVisionAppearsInUnifiedModelPickerAndReusesLegacyCredentials() {
+        val credentials = Credentials(deepSeekKey = "existing-key", deepSeekSupportsImages = true)
+
+        val options = searchProviderModels("deepseek", credentials)
+
+        assertTrue(options.any { it.providerId == DEEPSEEK_PROVIDER_ID && it.model == DEFAULT_DEEPSEEK_MODEL })
+        assertTrue(options.any { it.providerId == DEEPSEEK_PROVIDER_ID && it.model == LEGACY_DEEPSEEK_VISION_MODEL })
+        assertEquals("existing-key", selectTextModel(credentials, DEEPSEEK_PROVIDER_ID,
+            DEFAULT_DEEPSEEK_MODEL).deepSeekKey)
+    }
+
     @Test fun pickerSearchHasEmptyAndNoResultsStates() {
         assertTrue(searchProviderModels("", Credentials()).isNotEmpty())
         assertTrue(searchProviderModels("no-provider-or-model", Credentials()).isEmpty())

@@ -32,6 +32,37 @@ class CustomProviderTest {
         assertFalse(profile.toString().contains("fake-custom-key"))
     }
 
+    @Test fun visionCapabilityIsExplicitlyStoredAndClearedWhenSelectingAnotherModel() {
+        val profile = ProviderProfile("vision", "Vision provider", "https://api.example.invalid/v1", "fake-key",
+            listOf("vision-model", "text-model"), "vision-model", supportsImages = true)
+        val credentials = Credentials(providers = listOf(profile), activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = profile.id)
+
+        assertTrue(credentialsFromJson(credentialsToJson(credentials)).providers.single().supportsImages)
+        assertEquals(false, selectTextModel(credentials, profile.id, "text-model")
+            .providers.single().supportsImages)
+    }
+
+    @Test fun geminiPresetDeclaresNativeGenerateContentProtocolAndApiOrigin() {
+        val preset = PROVIDER_PRESETS.single { it.id == GEMINI_PRESET_ID }
+
+        assertEquals(ProviderProtocol.GEMINI_GENERATE_CONTENT, preset.protocol)
+        assertEquals("https://generativelanguage.googleapis.com/v1beta", preset.baseUrl)
+    }
+
+    @Test fun geminiNativeJsonAndSseResponsesAreParsedAsText() {
+        val jsonText = StringBuilder()
+        readAnswerJson("""{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Gemini JD"}]}}]}""",
+            jsonText::append, "Gemini", ProviderProtocol.GEMINI_GENERATE_CONTENT)
+        assertEquals("Gemini JD", jsonText.toString())
+
+        val streamText = StringBuilder()
+        readAnswerStream(java.io.BufferedReader(java.io.StringReader(
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Gemini stream\"}]}}]}\n\n")),
+            streamText::append, "Gemini", ProviderProtocol.GEMINI_GENERATE_CONTENT)
+        assertEquals("Gemini stream", streamText.toString())
+    }
+
     @Test fun endpointNormalizationSupportsVersionedAndExplicitRoutes() {
         assertEquals("https://api.example.invalid/v1/chat/completions", normalizeChatCompletionsUrl("https://api.example.invalid/v1/"))
         assertEquals("https://api.example.invalid/v1/chat/completions", normalizeChatCompletionsUrl("https://api.example.invalid"))
@@ -115,7 +146,6 @@ class CustomProviderTest {
             DOUBAO_PRESET_ID to "/api/v3/chat/completions",
             QWEN_PRESET_ID to "/compatible-mode/v1/chat/completions",
             OPENAI_PRESET_ID to "/v1/chat/completions",
-            GEMINI_PRESET_ID to "/v1beta/openai/chat/completions",
         )
         for ((id, path) in paths) {
             val preset = PROVIDER_PRESETS.single { it.id == id }
@@ -128,6 +158,11 @@ class CustomProviderTest {
             val body = okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8().let(::JSONObject)
             assertEquals(id == OPENAI_PRESET_ID, body.has("max_completion_tokens"))
         }
+        val gemini = selectTextModel(Credentials(), GEMINI_PRESET_ID, "gemini-4-hydrogen")
+        val configuredGemini = putProvider(gemini, gemini.providers.single().copy(apiKey = "fake-gemini-key"))
+        val geminiRequest = InterviewNetwork.buildRequest(configuredGemini, "system", "question")
+        assertEquals("/v1beta/models/gemini-4-hydrogen:streamGenerateContent", geminiRequest.url.encodedPath)
+        assertEquals("fake-gemini-key", geminiRequest.header("x-goog-api-key"))
     }
 
     @Test fun incompleteCustomSelectionCannotFallbackAndDoubaoWorksWithoutDeepseekAsrKey() {

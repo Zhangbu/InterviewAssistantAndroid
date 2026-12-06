@@ -5,6 +5,7 @@ import java.net.URI
 internal enum class ProviderProtocol {
     OPENAI_COMPATIBLE,
     ANTHROPIC_MESSAGES,
+    GEMINI_GENERATE_CONTENT,
     UNKNOWN,
 }
 
@@ -39,13 +40,18 @@ internal const val QWEN_WORKSPACE_PLACEHOLDER = "workspace-id"
 
 internal const val ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
 internal const val ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+internal const val GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 internal const val QWEN_DEFAULT_MODEL = "qwen-plus"
 internal const val DEEPSEEK_MODELS_URL = "https://api.deepseek.com/models"
+internal const val DEEPSEEK_PRESET_ID = DEEPSEEK_PROVIDER_ID
 
 internal val PROVIDER_PRESETS = listOf(
     ProviderPreset(DOUBAO_PRESET_ID, "豆包 · 火山方舟",
         "https://ark.cn-beijing.volces.com/api/v3/chat/completions", ProviderProtocol.OPENAI_COMPATIBLE,
         listOf("doubao-seed-2-0-lite-260428"), "可填写方舟控制台显示的模型 ID 或推理接入点 ID。"),
+    ProviderPreset(DEEPSEEK_PRESET_ID, "DeepSeek",
+        "https://api.deepseek.com", ProviderProtocol.OPENAI_COMPATIBLE,
+        listOf(DEFAULT_DEEPSEEK_MODEL, LEGACY_DEEPSEEK_VISION_MODEL), "复用现有 DeepSeek Key；图片能力仅适用于明确支持的模型。"),
     ProviderPreset(QWEN_PRESET_ID, "通义千问 · 百炼",
         "https://$QWEN_WORKSPACE_PLACEHOLDER.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", ProviderProtocol.OPENAI_COMPATIBLE,
         listOf(QWEN_DEFAULT_MODEL), "请粘贴百炼控制台中与 API Key 同工作空间、同地域的兼容 Base URL。"),
@@ -56,7 +62,7 @@ internal val PROVIDER_PRESETS = listOf(
         ANTHROPIC_DEFAULT_BASE_URL, ProviderProtocol.ANTHROPIC_MESSAGES,
         listOf(ANTHROPIC_DEFAULT_MODEL, "claude-haiku-4-5")),
     ProviderPreset(GEMINI_PRESET_ID, "Google · Gemini",
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", ProviderProtocol.OPENAI_COMPATIBLE,
+        GEMINI_DEFAULT_BASE_URL, ProviderProtocol.GEMINI_GENERATE_CONTENT,
         listOf("gemini-4-hydrogen")),
 )
 
@@ -65,9 +71,11 @@ internal fun selectTextModel(credentials: Credentials, providerId: String, model
         activeProviderId = DEEPSEEK_PROVIDER_ID,
         activeCustomProviderId = "",
         model = model,
+        deepSeekSupportsImages = credentials.deepSeekSupportsImages && model == credentials.model,
     )
     val profile = editableProvider(credentials, providerId) ?: return credentials
-    val updated = profile.copy(selectedModel = model)
+    val updated = profile.copy(selectedModel = model,
+        supportsImages = model == profile.selectedModel && profile.supportsImages)
     return putProvider(credentials, updated.copy(models = availableProviderModels(updated))).copy(
         activeProviderId = CUSTOM_PROVIDER_ID,
         activeCustomProviderId = providerId,
@@ -82,12 +90,12 @@ internal fun editableProvider(credentials: Credentials, providerId: String): Pro
 internal fun searchProviderModels(query: String, credentials: Credentials): List<ProviderModelOption> {
     val normalizedQuery = query.trim()
     val deepSeekDirectory = visibleDeepSeekDirectory(credentials).toSet()
-    val deepSeek = (listOf(DEFAULT_DEEPSEEK_MODEL, credentials.model) + deepSeekDirectory)
+    val deepSeek = (listOf(DEFAULT_DEEPSEEK_MODEL, LEGACY_DEEPSEEK_VISION_MODEL, credentials.model) + deepSeekDirectory)
         .filter(String::isNotBlank).distinct().map { model ->
         ProviderModelOption(DEEPSEEK_PROVIDER_ID, "DeepSeek", model, ProviderProtocol.OPENAI_COMPATIBLE,
             credentials.deepSeekKey.isNotBlank(), model == DEFAULT_DEEPSEEK_MODEL, model in deepSeekDirectory)
     }
-    val presets = PROVIDER_PRESETS.flatMap { preset ->
+    val presets = PROVIDER_PRESETS.filterNot { it.id == DEEPSEEK_PRESET_ID }.flatMap { preset ->
         val profile = credentials.providers.firstOrNull { it.id == preset.id }
         val directory = profile?.let(::visibleProviderDirectory).orEmpty().toSet()
         (preset.models + profile?.let(::availableProviderModels).orEmpty()).distinct().map { model ->

@@ -15,6 +15,7 @@ import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.viewModels
 import androidx.core.net.toUri
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -100,6 +101,9 @@ class MainActivity : ComponentActivity() {
     }
     private val resumePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(interview::importResume)
+    }
+    private val jdImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
+        interview.prepareJdOcr(uris)
     }
 
     private fun discoverInstalledMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
@@ -228,9 +232,12 @@ class MainActivity : ComponentActivity() {
                             "text/*", "application/octet-stream")) },
                         summarizeProject = { projects.summarizeDocument(it, interview.credentials(), session.language) },
                         removeProject = projects::removeDocument,
-                        importResume = { resumePicker.launch(arrayOf("application/pdf",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            "text/*", "application/octet-stream")) },
+                         importResume = { resumePicker.launch(arrayOf("application/pdf",
+                             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                             "text/*", "application/octet-stream")) },
+                         importJdImages = {
+                             jdImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                         },
                         startCapture = ::requestCapture,
                          connectPhoneCapture = ::requestPhoneCapture,
                          phoneSource = phoneSource,
@@ -296,6 +303,11 @@ class MainActivity : ComponentActivity() {
             startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
         }
         super.onDestroy()
+    }
+
+    override fun onStop() {
+        interview.cancelJdOcr()
+        super.onStop()
     }
 
     private fun requestCapture() {
@@ -677,6 +689,7 @@ private fun InterviewScreen(
     summarizeProject: (String) -> Unit,
     removeProject: (String) -> Unit,
     importResume: () -> Unit,
+    importJdImages: () -> Unit,
     startCapture: () -> Unit,
     connectPhoneCapture: () -> Unit,
     phoneSource: String,
@@ -730,11 +743,199 @@ private fun InterviewScreen(
     }
     var showSettings by remember { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf("准备") }
+    LaunchedEffect(page) {
+        if (page != "准备") interview.cancelJdOcr()
+    }
     var mediaSelected by rememberSaveable { mutableStateOf(false) }
     val audioSource = if (mediaSelected) "MEDIA" else phoneSource
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
     var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
+    when (val ocr = session.jdOcr) {
+        JdOcrState.Hidden -> Unit
+        is JdOcrState.Selection -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("从截图识别岗位 JD") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("本机 OCR 会在设备上处理图片；AI 识图会直接发送截图，只有点击下方按钮后才发送给所选服务商。ML Kit 可能联系 Google 获取更新并发送性能使用指标。")
+                    TextButton(onClick = importJdImages) { Text("重新选择截图") }
+                    ocr.images.forEachIndexed { index, image ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("第 ${index + 1} 张 · ${image.label}", Modifier.weight(1f))
+                            TextButton(onClick = { interview.moveJdOcrImage(index, -1) }, enabled = index > 0) {
+                                Text("上移")
+                            }
+                            TextButton(onClick = { interview.moveJdOcrImage(index, 1) },
+                                enabled = index < ocr.images.lastIndex) { Text("下移") }
+                        }
+                    }
+                    if (ocr.error.isNotBlank()) Text(ocr.error, color = MaterialTheme.colorScheme.error)
+                    val credentials = interview.credentials()
+                    val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
+                    val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
+                    Text("当前文字模型：${selectedTextModelLabel(credentials) ?: "尚未选择"}",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (!aiVisionPrimary) Text(when (visionUnavailableReason) {
+                        JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "当前服务商尚未配置 Key。可在服务设置配置视觉模型；应用不会自动切换服务或发送截图。"
+                        JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "当前所选模型尚未确认支持图片输入。可在服务设置为支持图片的所选模型开启视觉能力；应用不会自动切换服务或发送截图。"
+                        JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "当前服务协议不支持图片输入。可选择并配置支持图片的模型和协议；应用不会自动切换服务或发送截图。"
+                        null -> ""
+                    },
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { showSettings = true }) { Text("服务设置 / 配置模型图片能力") }
+                    Text("长截图会分段识别。你可以先编辑预览，再决定是否填入岗位 JD。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("只有点击“AI 识图并整理（发送截图）”才会上传所选截图，可能产生费用；仅选择截图不会联网。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                val credentials = interview.credentials()
+                val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
+                val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
+                Column(horizontalAlignment = Alignment.End) {
+                    if (aiVisionPrimary) {
+                        Button(onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
+                            Text("AI 识图并整理（发送截图）")
+                        }
+                        TextButton(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                            Text("改用本机 OCR")
+                        }
+                    } else {
+                        Button(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                            Text("本机 OCR 识别")
+                        }
+                        TextButton(onClick = interview::recognizeJdImagesWithAi, enabled = false) {
+                            Text(when (visionUnavailableReason) {
+                                JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "AI 识图（先配置服务）"
+                                JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "AI 识图（先确认图片能力）"
+                                JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "AI 识图（协议不支持）"
+                                null -> "AI 识图"
+                            })
+                        }
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+        )
+        is JdOcrState.Processing -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("正在本机识别") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (ocr.totalSlices == 0 || ocr.completedSlices == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(
+                        progress = { ocr.completedSlices.toFloat() / ocr.totalSlices },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        when {
+                            ocr.totalSlices == 0 -> "正在读取图片…"
+                            ocr.completedSlices == 0 -> "正在加载模型并识别第一段…"
+                            else -> "正在识别第 ${ocr.completedSlices} / ${ocr.totalSlices} 段"
+                        },
+                    )
+                    Text("当前步骤仅在本机运行 OCR，不会上传图片或文字。取消会停止后续识别，不会修改现有 JD。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消识别") } },
+        )
+        is JdOcrState.VisionProcessing -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("AI 正在识图并整理") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("所选服务：${ocr.providerLabel}")
+                    if (ocr.totalSlices == 0 || ocr.completedSlices < ocr.totalSlices) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(if (ocr.totalSlices == 0) "正在读取并压缩截图…"
+                            else "正在准备第 ${ocr.completedSlices} / ${ocr.totalSlices} 个图片分片…")
+                    } else {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(if (ocr.output.isBlank()) "截图已准备，正在发送给 AI 服务…" else "正在接收整理结果…")
+                    }
+                    if (ocr.output.isNotBlank()) Text(ocr.output.take(1_200), Modifier.heightIn(max = 160.dp)
+                        .verticalScroll(rememberScrollState()))
+                    Text("截图正在发送给所选服务，可能产生费用。取消不会修改现有 JD 或简历。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+        )
+        is JdOcrState.Preview -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("检查识别结果") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (ocr.visionResult) "AI 识图结果 · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求"
+                        else "本地 OCR · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求")
+                    if (!ocr.visionResult) OutlinedTextField(
+                        value = ocr.draft, onValueChange = interview::updateJdOcrDraft,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 300.dp),
+                        label = { Text("原始 OCR 草稿（可编辑）") }, minLines = 6, maxLines = 12,
+                    )
+                    if (!ocr.visionResult) {
+                        Text("将识别文字发送给已配置AI，可能产生API费用",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        val selectedProvider = selectedTextProvider(interview.credentials())
+                        Text("整理服务：${selectedProvider?.let { "${it.name} · ${it.model}" } ?: "尚未配置"}",
+                            style = MaterialTheme.typography.bodySmall)
+                        if (ocr.aiError.isNotBlank()) Text(ocr.aiError, color = MaterialTheme.colorScheme.error)
+                        if (ocr.aiProcessing) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("正在整理；原始 OCR 草稿仍保留。")
+                            TextButton(onClick = interview::cancelJdAiRequest) { Text("取消 AI 整理") }
+                        }
+                        TextButton(onClick = interview::organizeJdOcrWithAi,
+                            enabled = ocr.draft.isNotBlank() && !ocr.aiProcessing) { Text("AI整理") }
+                        if (ocr.aiError.contains("服务设置") || selectedProvider == null) {
+                            TextButton(onClick = { showSettings = true }) { Text("打开服务设置") }
+                        }
+                    }
+                    if (ocr.aiDraft != null) {
+                        Text(if (ocr.visionResult) "AI 识图整理结果（可编辑）" else "AI 整理结果（可编辑）")
+                        OutlinedTextField(value = ocr.aiDraft, onValueChange = interview::updateJdOcrAiDraft,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 280.dp),
+                            label = { Text("独立 AI 结果预览") }, minLines = 5, maxLines = 12,
+                            readOnly = ocr.aiProcessing)
+                        Text("由 ${ocr.providerLabel} 生成 · 请核对是否与截图原文一致",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    val sourceAvailable = !ocr.visionResult && ocr.draft.isNotBlank()
+                    val aiAvailable = !ocr.aiDraft.isNullOrBlank()
+                    if (sourceAvailable && session.jd.isBlank()) {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                            enabled = sourceAvailable) { Text("填入 OCR 草稿") }
+                    } else if (sourceAvailable) {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.APPEND) },
+                            enabled = sourceAvailable) { Text("追加 OCR 草稿") }
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                            enabled = sourceAvailable) { Text("用 OCR 草稿替换 JD") }
+                    }
+                    if (aiAvailable && session.jd.isBlank()) {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
+                            Text("填入 AI 结果")
+                        }
+                    } else if (aiAvailable) {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.APPEND, useAiResult = true) }) {
+                            Text("追加 AI 结果")
+                        }
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
+                            Text("用 AI 结果替换 JD")
+                        }
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+        )
+    }
     if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
@@ -825,6 +1026,10 @@ private fun InterviewScreen(
                     }
                     OutlinedTextField(session.jd, interview::setJd, Modifier.fillMaxWidth(),
                         label = { Text("岗位 JD") }, minLines = 3, maxLines = 6)
+                    OutlinedButton(onClick = importJdImages, enabled = !session.autoAssist &&
+                        session.jdOcr is JdOcrState.Hidden, modifier = Modifier.fillMaxWidth()) {
+                        Text("从截图识别")
+                    }
                     TextButton(onClick = { interview.loadSample(); interview.setQuestion("") }) { Text("填入模拟资料") }
                 }
                 ProjectLibrarySection(projects, !session.autoAssist, importProject, summarizeProject, removeProject)
