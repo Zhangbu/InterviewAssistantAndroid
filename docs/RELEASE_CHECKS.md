@@ -22,7 +22,7 @@ Date / 日期：2026-12-04
 
 ## 0.0.1 正式版本检查（2026-12-06）
 
-- 版本：`versionName` 0.0.1，`versionCode` 13（自 0.2.0-beta.11 / 12 递增，保证可覆盖安装）。
+- 版本：`versionName` 0.0.1，`versionCode` 13（仅高于当时仓库的 12；低于已装机测试包的 18，不能据此保证覆盖安装）。
 - 基本功能已实现：手机端无线 ADB 采集会议音频、云端与本机离线（SenseVoice）转写、AI 建议回答与悬浮窗、简历/JD/项目资料管理、岗位 JD 截图导入（本机 OCR 与多模型 AI 识图）。
 - 检查：247 项单元测试通过，Debug APK 构建通过，Lint 0 错误（以 GitHub Actions 在 main 上的运行结果为准）；持续密钥扫描（gitleaks）通过。
 - 签名：与此前版本相同的稳定 Debug 证书（SHA-256 指纹见 README「签名配置」），可覆盖安装；不是 Google Play 发布签名。
@@ -30,8 +30,19 @@ Date / 日期：2026-12-04
 
 ## 0.0.1 formal release checks (2026-12-06)
 
-- Version: `versionName` 0.0.1, `versionCode` 13 (increased from 0.2.0-beta.11 / 12 so overlay installs keep working).
+- Version: `versionName` 0.0.1, `versionCode` 13 (higher than the repository's previous code 12, but lower than device-test code 18; this does not guarantee an upgrade over those builds).
 - Core features complete: on-phone wireless-ADB meeting-audio capture, cloud and on-device offline (SenseVoice) transcription, AI suggested answers with overlay, resume/JD/project material management, and JD screenshot import (on-device OCR plus multi-model AI vision).
 - Checks: 247 unit tests pass, Debug APK assembly passes, lint reports zero errors (per GitHub Actions runs on main); continuous secret scanning (gitleaks) passes.
 - Signing: the same stable Debug certificate as earlier builds (SHA-256 fingerprint in the README signing section), so overlay installs work; not a Google Play release signing key.
 - Release kinds: versions with a suffix such as `-beta` publish as prereleases; versions without a suffix (such as 0.0.1) publish as formal releases.
+
+
+## 后续版本修正：0.0.2 / Next-version correction
+
+- 下一个待发布源码版本为 `0.0.2`，`versionCode` 为 `19`，高于已验收的设备测试包 `0.2.0-beta.17 / 18`。版本显示名称转为正式编号时，安装版本码仍必须持续递增；签名相同也是覆盖安装的必要条件。
+- `v0.0.1` 的标签推送运行完成了构建，但 `publish` 被跳过；Actions Artifact 不是已发布的 GitHub Release。后续工作流在 build 成功且未取消时显式运行 publish，保留已有标签/Release 不覆盖检查。
+- 本次修复不移动或删除旧标签、不删除旧附件，也不触发发布。发布后需独立核对 Release 页面存在、APK/校验文件/许可附件齐全及对应准确源码；仅有工作流绿色不能证明发布成功。
+
+- The next source version is `0.0.2`, code `19`, above the accepted device test build `0.2.0-beta.17 / 18`. Android version codes must keep increasing even when display-version numbering changes. Matching signatures are also required for an upgrade.
+- The `v0.0.1` tag run built an Actions artifact but skipped publication. An artifact is not a published GitHub Release. The publication job now explicitly runs after a successful, non-cancelled build, retaining existing-tag and release overwrite guards.
+- This correction does not move/delete tags, delete assets, or trigger a release. Verify the actual Release page, APK, checksums, licenses and source commit after publishing; a green workflow alone is insufficient.

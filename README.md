@@ -46,6 +46,8 @@
 
 前往 [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases) 下载 APK 与 `SHA256SUMS.txt`。正式版本与预发布均提供 Debug 签名的 APK（同一稳定签名），覆盖安装需与已有安装使用相同签名。若系统提示签名不一致，请先备份资料，再决定如何处理旧安装。正式发行需要维护者管理自己的发布签名。
 
+覆盖安装还要求新 APK 的 `versionCode` 高于已安装版本；正式版显示名称重新编号不允许重置此计数。无法升级时先核对版本码与签名，不要卸载或清数据来解决版本问题。
+
 ## ⚡ 快速开始
 
 1. 在 Android 手机上安装并打开应用。Android 11+ 首次使用内置采集时，先在开发者选项开启「无线调试」，并允许应用通知。按 [手机端使用教程](docs/USAGE.zh-CN.md#一首次设置手机音频采集)完成系统配对。

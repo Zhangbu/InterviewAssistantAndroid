@@ -219,6 +219,9 @@ jobs:
 
   publish:
     needs: build
+    # Tag pushes intentionally skip create-tag. Override the implicit success()
+    # so that skipped ancestor does not skip publication after a successful build.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
