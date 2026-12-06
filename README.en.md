@@ -16,7 +16,7 @@
 ![Android 10+](https://img.shields.io/badge/Android-10%2B-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.10-7F52FF?logo=kotlin&logoColor=white)
 
-[📥 Download the test APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 English tutorial](docs/USAGE.en.md) · [简体中文](README.md)
+[📥 Download the APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 English tutorial](docs/USAGE.en.md) · [简体中文](README.md)
 
 ⭐ **If this project helps you, please give it a Star! Your Star is the biggest motivation to keep it updated.** ⭐
 
@@ -42,9 +42,9 @@ No more scrambling to note down questions mid-interview: the phone captures meet
 - 📚 **Optional remote question library:** Off by default, with no endpoint in the default build. It can be enabled only after building with your own HTTPS service configuration. Each lookup sends up to 800 characters of the current question and times out after two seconds before continuing the regular answer flow.
 - 👀 **Offline preview:** Show a built-in sample answer without calling a cloud API, so you can learn the interface first.
 
-## 📥 Download a test APK
+## 📥 Download the APK
 
-Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). The current package is a Debug test build. An in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
+Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). Formal releases and prereleases both ship a Debug-signed APK (same stable signing key); an in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
 ## ⚡ Quick start
 
@@ -106,12 +106,13 @@ Every pull request automatically runs unit tests, lint, and a Debug APK build:
 
 1. Bump `versionName` (for example `0.2.0-beta.3`) and `versionCode` (+1 per release) in `app/build.gradle.kts` and merge to main.
 2. Create and push the tag: `git tag v<versionName>`, for example `git tag v0.2.0-beta.3`, then `git push origin v0.2.0-beta.3`.
-3. GitHub Actions verifies the tag matches the Gradle version, builds the APK from that exact commit, and creates a **prerelease** with the versioned APK, `SHA256SUMS.txt`, `third-party-licenses.zip`, `THIRD_PARTY_NOTICES.md`, and `build-info.txt`.
+3. GitHub Actions verifies the tag matches the Gradle version, builds the APK from that exact commit, and creates a release (a prerelease when the version carries a suffix such as `-beta`, a formal release otherwise) with the versioned APK, `SHA256SUMS.txt`, `third-party-licenses.zip`, `THIRD_PARTY_NOTICES.md`, and `build-info.txt`.
 4. The release and the phone install use the **same APK**: the release pipeline builds once and publishes that exact artifact.
 
 Version rules:
 
 - The tag must equal `v` + `versionName` (for example `v0.2.0-beta.3`); a mismatch fails the workflow and no release is created.
+- A version with a suffix such as `-beta` or `-rc` is published as a prerelease; a version without a suffix (for example `0.0.1`) is published as a formal release.
 - If a release already exists for the tag, the workflow refuses to overwrite it; do not delete an existing release to republish the same tag.
 - `versionCode` must increase with every release, or Android may refuse the overlay install.
 
@@ -147,7 +148,7 @@ The SHA-256 fingerprint must match the one above; if it does not, that keystore 
 
 ## ✅ Verification scope
 
-The latest built-in Wireless ADB beta was exercised on a Redmi K50 Ultra running Android 13 and MIUI 14: uncached discovery, cached reconnection, discovery fallback after the system port changed, and capture-only startup and process cleanup were verified. The user previously confirmed stopping and restarting capture after unplugging USB; that unplugged scenario was not repeated separately on the latest 120-test build. No paid transcription or answer service was started during these checks.
+The latest built-in Wireless ADB beta was exercised on a Redmi K50 Ultra running Android 13 and MIUI 14: uncached discovery, cached reconnection, discovery fallback after the system port changed, and capture-only startup and process cleanup were verified. The user previously confirmed stopping and restarting capture after unplugging USB; that unplugged scenario was not repeated separately on the latest 247-test build. No paid transcription or answer service was started during these checks.
 
 Other phones, Android versions, meeting apps, device reboot, Wi-Fi address changes, extended English transcription, and the end-to-end paid AI flow do not have broad verification results. Wireless debugging must be enabled and confirmed by the user in Android settings; vendor background restrictions may interrupt services. Try **Capture only** on your device first.
 
