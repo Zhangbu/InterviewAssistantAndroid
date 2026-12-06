@@ -66,17 +66,17 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
             var combinedImages = ""
             sources.forEach { source ->
                 val imageSlices = mutableListOf<OcrScriptResult>()
-                source.sliceRanges.forEach { range ->
+                source.sliceRanges.forEachIndexed { sliceIndex, range ->
                     currentCoroutineContext().ensureActive()
-                    imageSlices += recognizeSlice(source, range, chinese, latin)
-                    val imageText = combineOcrImageSlices(imageSlices)
+                    imageSlices += recognizeSlice(source, range, sliceIndex, chinese, latin)
+                    val imageText = combineOcrImageSlices(imageSlices, source.uprightHeight)
                     require(imageText.length <= MAX_OCR_TEXT_CHARS) {
                         "识别内容过长，请减少图片数量后重试"
                     }
                     completedSlices += 1
                     onProgress(completedSlices, totalSlices)
                 }
-                val imageText = combineOcrImageSlices(imageSlices)
+                val imageText = combineOcrImageSlices(imageSlices, source.uprightHeight)
                 combinedImages = if (combinedImages.isEmpty()) imageText
                     else "$combinedImages\n\n$imageText"
                 require(combinedImages.length <= MAX_OCR_TEXT_CHARS) {
@@ -122,7 +122,7 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
             val maxSliceHeight = minOf(DEFAULT_SLICE_HEIGHT, MAX_SLICE_PIXELS / uprightWidth)
             require(maxSliceHeight >= MIN_SLICE_HEIGHT) { "图片宽度过大，请裁剪后重新选择" }
             val ranges = ocrSliceRanges(uprightHeight, maxSliceHeight, minOf(SLICE_OVERLAP, maxSliceHeight / 8))
-            ImageSource(decoder, rawWidth, rawHeight, orientation, rotation, flipped, ranges)
+            ImageSource(decoder, rawWidth, rawHeight, orientation, rotation, flipped, ranges, uprightHeight)
         } catch (error: Throwable) {
             decoder.recycle()
             throw error
@@ -132,6 +132,7 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
     private suspend fun recognizeSlice(
         source: ImageSource,
         uprightRange: IntRange,
+        sliceIndex: Int,
         chinese: com.google.mlkit.vision.text.TextRecognizer,
         latin: com.google.mlkit.vision.text.TextRecognizer,
     ): OcrScriptResult {
@@ -153,11 +154,16 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
         if (oriented !== decoded) decoded.recycle()
         return try {
             val input = InputImage.fromBitmap(oriented, 0)
-            val chineseText = withContext(NonCancellable) { chinese.process(input).awaitResult().text }
+            val chineseText = withContext(NonCancellable) { chinese.process(input).awaitResult() }
             currentCoroutineContext().ensureActive()
-            val latinText = withContext(NonCancellable) { latin.process(input).awaitResult().text }
+            val latinText = withContext(NonCancellable) { latin.process(input).awaitResult() }
             currentCoroutineContext().ensureActive()
-            OcrScriptResult(chineseText, latinText)
+            OcrScriptResult(
+                chinese = chineseText.text,
+                latin = latinText.text,
+                chineseLines = chineseText.toOcrLines(uprightRange.first, sliceIndex),
+                latinLines = latinText.toOcrLines(uprightRange.first, sliceIndex),
+            )
         } finally {
             oriented.recycle()
         }
@@ -170,6 +176,14 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
             if (flipped) postScale(-1f, 1f)
         }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    private fun Text.toOcrLines(sliceTop: Int, sliceIndex: Int): List<OcrTextLine> = textBlocks.flatMap { block ->
+        block.lines.mapNotNull { line ->
+            val bounds = line.boundingBox ?: return@mapNotNull null
+            OcrTextLine(line.text, sliceTop + bounds.top, sliceTop + bounds.bottom,
+                bounds.left, bounds.right, sliceIndex)
+        }
     }
 
     private suspend fun Task<Text>.awaitResult(): Text = suspendCancellableCoroutine { continuation ->
@@ -188,6 +202,7 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
         val rotation: Int,
         val flipped: Boolean,
         val sliceRanges: List<IntRange>,
+        val uprightHeight: Int,
     )
 
     private companion object {

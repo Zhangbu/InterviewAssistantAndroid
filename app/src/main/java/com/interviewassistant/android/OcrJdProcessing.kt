@@ -41,11 +41,61 @@ internal fun rawBoundsForUprightSlice(
     }
 }
 
+internal data class OcrTextLine(
+    val text: String,
+    val top: Int,
+    val bottom: Int,
+    val left: Int,
+    val right: Int,
+    val sliceIndex: Int = 0,
+)
+
+internal fun mergeOcrSliceLines(lines: List<OcrTextLine>, imageHeight: Int? = null): List<OcrTextLine> {
+    val ordered = lines.filter { it.text.isNotBlank() }.sortedBy(OcrTextLine::top)
+    val merged = mutableListOf<OcrTextLine>()
+    ordered.forEach { candidate ->
+        val duplicateIndex = merged.indexOfLast { existing -> existing.isSamePhysicalLine(candidate) }
+        if (duplicateIndex < 0) {
+            merged += candidate
+        } else if (candidate.text.length > merged[duplicateIndex].text.length) {
+            merged[duplicateIndex] = candidate
+        }
+    }
+
+    val last = merged.lastOrNull()
+    val medianHeight = merged.map { it.bottom - it.top }.sorted().let { heights ->
+        heights.getOrNull(heights.size / 2) ?: 0
+    }
+    if (last != null && imageHeight != null && medianHeight > 0 &&
+        imageHeight - last.bottom <= BOTTOM_EDGE_NOISE_MARGIN &&
+        last.bottom - last.top < medianHeight * BOTTOM_NOISE_MAX_HEIGHT_RATIO &&
+        last.right - last.left < imageWidthEstimate(merged) * BOTTOM_NOISE_MAX_WIDTH_RATIO
+    ) {
+        merged.removeAt(merged.lastIndex)
+    }
+    return merged
+}
+
+private fun OcrTextLine.isSamePhysicalLine(other: OcrTextLine): Boolean {
+    if (sliceIndex == other.sliceIndex) return false
+    val verticalOverlap = minOf(bottom, other.bottom) - maxOf(top, other.top)
+    val shorterHeight = minOf(bottom - top, other.bottom - other.top)
+    if (shorterHeight <= 0 || verticalOverlap.toFloat() / shorterHeight < MIN_LINE_VERTICAL_OVERLAP) return false
+    val horizontalOverlap = minOf(right, other.right) - maxOf(left, other.left)
+    val shorterWidth = minOf(right - left, other.right - other.left)
+    return shorterWidth > 0 && horizontalOverlap.toFloat() / shorterWidth >= MIN_LINE_HORIZONTAL_OVERLAP
+}
+
+private fun imageWidthEstimate(lines: List<OcrTextLine>): Int = lines.maxOfOrNull(OcrTextLine::right) ?: 0
+
 internal fun cleanOcrText(text: String): String = text.lineSequence()
     .map(String::trim)
     .filter(String::isNotEmpty)
-    .filterNot(String::isIsolatedHanFragment)
+    .map(String::removeOcrSeparatorBeforeHan)
     .joinToString("\n")
+
+private fun String.removeOcrSeparatorBeforeHan(): String =
+    if (startsWith('|') && getOrNull(1)?.isHanCharacter() == true) drop(1) else this
 
 internal fun mergeOcrSliceText(previous: String, next: String): String {
     val previousLines = cleanOcrText(previous).lines()
@@ -53,16 +103,17 @@ internal fun mergeOcrSliceText(previous: String, next: String): String {
     val previousOverlapLines = previousLines.takeLast(MAX_OVERLAP_LINES)
     val previousNormalizedLines = previousOverlapLines.map(String::normalizedOcrLine).toSet()
     val uniqueNextLines = nextLines.filterIndexed { index, line ->
-        if (index >= MAX_OVERLAP_LINES) return@filterIndexed true
-        val normalized = line.normalizedOcrLine()
-        normalized !in previousNormalizedLines && previousOverlapLines.none { previousLine ->
-            isNearDuplicate(previousLine.normalizedOcrLine(), normalized)
-        }
+        index >= MAX_OVERLAP_LINES || line.normalizedOcrLine() !in previousNormalizedLines
     }
     return (previousLines + uniqueNextLines).joinToString("\n")
 }
 
-internal data class OcrScriptResult(val chinese: String, val latin: String)
+internal data class OcrScriptResult(
+    val chinese: String,
+    val latin: String,
+    val chineseLines: List<OcrTextLine> = emptyList(),
+    val latinLines: List<OcrTextLine> = emptyList(),
+)
 
 internal fun combineOcrScripts(chinese: String, latin: String): String {
     val cleanChinese = cleanOcrText(chinese)
@@ -70,8 +121,15 @@ internal fun combineOcrScripts(chinese: String, latin: String): String {
     return cleanOcrText(latin).ifBlank { cleanChinese }
 }
 
-internal fun combineOcrImageSlices(slices: List<OcrScriptResult>): String {
+internal fun combineOcrImageSlices(slices: List<OcrScriptResult>, imageHeight: Int? = null): String {
     val useChinese = slices.any { slice -> cleanOcrText(slice.chinese).any(Char::isHanCharacter) }
+    val selectedLines = slices.flatMap { slice ->
+        if (useChinese) slice.chineseLines else slice.latinLines.ifEmpty { slice.chineseLines }
+    }
+    if (selectedLines.isNotEmpty()) {
+        val mergedLines = mergeOcrSliceLines(selectedLines, imageHeight)
+        return removeRecruitingScreenshotChrome(mergedLines.joinToString("\n", transform = OcrTextLine::text))
+    }
     val selectedSlices = slices.map { slice ->
         if (useChinese) cleanOcrText(slice.chinese)
         else cleanOcrText(slice.latin).ifBlank { cleanOcrText(slice.chinese) }
@@ -93,11 +151,6 @@ internal fun removeRecruitingScreenshotChrome(text: String): String {
 
 private fun String.normalizedOcrLine(): String = lowercase().filterNot(Char::isWhitespace)
 
-private fun String.isIsolatedHanFragment(): Boolean {
-    val visibleCharacters = filter(Char::isLetterOrDigit)
-    return visibleCharacters.length == 1 && visibleCharacters.single().isHanCharacter()
-}
-
 private fun String.normalizedHeader(): String = filter(Char::isLetterOrDigit)
 
 private fun String.isJobDetailsHeading(): Boolean {
@@ -112,18 +165,6 @@ private fun String.isLikelyJobDescriptionParagraph(): Boolean {
     val contentLength = count(Char::isLetterOrDigit)
     val bullet = firstOrNull()?.let { it in JD_BULLET_MARKERS } == true
     return contentLength >= if (bullet) MIN_BULLET_CONTENT_LENGTH else MIN_PARAGRAPH_CONTENT_LENGTH
-}
-
-private fun isNearDuplicate(previous: String, next: String): Boolean {
-    if (previous.length < MIN_FUZZY_OVERLAP_LENGTH || next.length < MIN_FUZZY_OVERLAP_LENGTH) return false
-    val shorter = if (previous.length <= next.length) previous else next
-    val longer = if (previous.length <= next.length) next else previous
-    if (longer.length > MAX_FUZZY_LINE_LENGTH) return false
-    return (0..longer.length - shorter.length).any { start ->
-        val overlappingText = longer.substring(start, start + shorter.length)
-        val distance = editDistance(shorter, overlappingText)
-        1f - distance.toFloat() / shorter.length >= MIN_FUZZY_SIMILARITY
-    }
 }
 
 private fun editDistance(first: String, second: String): Int {
@@ -149,9 +190,11 @@ private fun editDistance(first: String, second: String): Int {
 private fun Char.isHanCharacter(): Boolean = Character.UnicodeScript.of(code) == Character.UnicodeScript.HAN
 
 private const val MAX_OVERLAP_LINES = 8
-private const val MIN_FUZZY_OVERLAP_LENGTH = 10
-private const val MAX_FUZZY_LINE_LENGTH = 160
-private const val MIN_FUZZY_SIMILARITY = 0.78f
+private const val MIN_LINE_VERTICAL_OVERLAP = 0.55f
+private const val MIN_LINE_HORIZONTAL_OVERLAP = 0.50f
+private const val BOTTOM_EDGE_NOISE_MARGIN = 36
+private const val BOTTOM_NOISE_MAX_HEIGHT_RATIO = 0.72f
+private const val BOTTOM_NOISE_MAX_WIDTH_RATIO = 0.28f
 private const val MIN_BULLET_CONTENT_LENGTH = 8
 private const val MIN_PARAGRAPH_CONTENT_LENGTH = 18
 private const val JOB_DETAILS_HEADING = "职位详情"

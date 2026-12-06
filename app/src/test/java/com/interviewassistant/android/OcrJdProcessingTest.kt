@@ -53,9 +53,9 @@ class OcrJdProcessingTest {
     }
 
     @Test
-    fun overlappingSlicesRemoveSlightlyDifferentOcrRenderingOfTheSameLongLine() {
+    fun textOnlySliceMergeKeepsNonIdenticalLinesWithoutGeometry() {
         assertEquals(
-            "持续优化系统性能并参与生产问题分祈和技术改进。",
+            "持续优化系统性能并参与生产问题分祈和技术改进。\n与生产问題分析和技术改进。",
             mergeOcrSliceText(
                 "持续优化系统性能并参与生产问题分祈和技术改进。",
                 "|与生产问題分析和技术改进。",
@@ -64,8 +64,49 @@ class OcrJdProcessingTest {
     }
 
     @Test
-    fun isolatedSingleHanSliceFragmentIsDiscardedWithoutRemovingNormalEnglishTerms() {
-        assertEquals("企业级 REST API\n下一段内容", cleanOcrText("企业级 REST API\n|线。\n下一段内容"))
+    fun shortHanLinesAtRealTextWrapsArePreserved() {
+        assertEquals(
+            "推进需求分析、技术设计、开发、测试和上\n线。\n开发经\n验。",
+            cleanOcrText("推进需求分析、技术设计、开发、测试和上\n|线。\n开发经\n|验。"),
+        )
+    }
+
+    @Test
+    fun beta16RepeatedProductionSentenceIsDeduplicatedByItsBounds() {
+        val merged = mergeOcrSliceLines(
+            listOf(
+                OcrTextLine("持续优化系统性能、稳定性及研发效率，并参与生产问题分析和技术改进。", 1930, 1982, 20, 880, 0),
+                OcrTextLine("|与生产问題分析祈和技术改进。", 1944, 1981, 26, 865, 1),
+                OcrTextLine("任职要求", 2090, 2134, 20, 220),
+            ),
+        )
+        assertEquals(
+            listOf("持续优化系统性能、稳定性及研发效率，并参与生产问题分析和技术改进。", "任职要求"),
+            merged.map(OcrTextLine::text),
+        )
+    }
+
+    @Test
+    fun beta16SplitFinalCharactersAreKeptAndBottomEdgeNoiseIsTrimmedByGeometry() {
+        val merged = mergeOcrSliceLines(
+            listOf(
+                OcrTextLine("具备扎实的软件工程基础及丰富的后端开发经", 4000, 4044, 20, 850),
+                OcrTextLine("验，有技术负责人或核心开发人员经验。", 4047, 4091, 20, 850),
+                OcrTextLine("具有大型企业、金融或银行行业系统开发经", 4290, 4334, 20, 850),
+                OcrTextLine("验。", 4337, 4381, 20, 100),
+                OcrTextLine("En古士次", 4420, 4442, 310, 490),
+            ),
+            imageHeight = 4444,
+        )
+        assertEquals(
+            listOf(
+                "具备扎实的软件工程基础及丰富的后端开发经",
+                "验，有技术负责人或核心开发人员经验。",
+                "具有大型企业、金融或银行行业系统开发经",
+                "验。",
+            ),
+            merged.map(OcrTextLine::text),
+        )
     }
 
     @Test
@@ -82,6 +123,7 @@ class OcrJdProcessingTest {
     @Test
     fun emptyAndWhitespaceOnlyLinesAreDiscarded() {
         assertEquals("Java\n中文沟通", cleanOcrText("  \nJava  \n \t\n中文沟通\n"))
+        assertEquals("|REST API", cleanOcrText("|REST API"))
         assertTrue(cleanOcrText(" \n\t ").isEmpty())
     }
 
