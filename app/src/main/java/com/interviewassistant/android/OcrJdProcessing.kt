@@ -44,49 +44,120 @@ internal fun rawBoundsForUprightSlice(
 internal fun cleanOcrText(text: String): String = text.lineSequence()
     .map(String::trim)
     .filter(String::isNotEmpty)
+    .filterNot(String::isIsolatedHanFragment)
     .joinToString("\n")
 
 internal fun mergeOcrSliceText(previous: String, next: String): String {
     val previousLines = cleanOcrText(previous).lines()
     val nextLines = cleanOcrText(next).lines()
     val previousOverlapLines = previousLines.takeLast(MAX_OVERLAP_LINES)
-        .map(String::normalizedOcrLine)
-        .toSet()
+    val previousNormalizedLines = previousOverlapLines.map(String::normalizedOcrLine).toSet()
     val uniqueNextLines = nextLines.filterIndexed { index, line ->
-        index >= MAX_OVERLAP_LINES || line.normalizedOcrLine() !in previousOverlapLines
+        if (index >= MAX_OVERLAP_LINES) return@filterIndexed true
+        val normalized = line.normalizedOcrLine()
+        normalized !in previousNormalizedLines && previousOverlapLines.none { previousLine ->
+            isNearDuplicate(previousLine.normalizedOcrLine(), normalized)
+        }
     }
     return (previousLines + uniqueNextLines).joinToString("\n")
 }
 
+internal data class OcrScriptResult(val chinese: String, val latin: String)
+
 internal fun combineOcrScripts(chinese: String, latin: String): String {
-    val chineseLines = cleanOcrText(chinese).lines()
-    val seen = chineseLines.map(String::normalizedOcrLine).toMutableSet()
-    val additionalLatinLines = cleanOcrText(latin).lines().filter { line ->
-        val normalizedLine = line.normalizedOcrLine()
-        seen.add(normalizedLine) && chineseLines.none { chineseLine ->
-            chineseLine.containsAllLatinTermsFrom(line)
-        }
+    val cleanChinese = cleanOcrText(chinese)
+    if (cleanChinese.any(Char::isHanCharacter)) return cleanChinese
+    return cleanOcrText(latin).ifBlank { cleanChinese }
+}
+
+internal fun combineOcrImageSlices(slices: List<OcrScriptResult>): String {
+    val useChinese = slices.any { slice -> cleanOcrText(slice.chinese).any(Char::isHanCharacter) }
+    val selectedSlices = slices.map { slice ->
+        if (useChinese) cleanOcrText(slice.chinese)
+        else cleanOcrText(slice.latin).ifBlank { cleanOcrText(slice.chinese) }
     }
-    return (chineseLines + additionalLatinLines).joinToString("\n")
+    val mergedSlices = selectedSlices.fold("") { previous, next -> mergeOcrSliceText(previous, next) }
+    return removeRecruitingScreenshotChrome(mergedSlices)
+}
+
+internal fun removeRecruitingScreenshotChrome(text: String): String {
+    val lines = cleanOcrText(text).lines()
+    val detailsIndex = lines.indexOfFirst(String::isJobDetailsHeading)
+    if (detailsIndex < 0) return lines.joinToString("\n")
+
+    val bodyIndex = (detailsIndex + 1 until lines.size).firstOrNull { index ->
+        lines[index].isJobDescriptionHeading() || lines[index].isLikelyJobDescriptionParagraph()
+    } ?: return lines.joinToString("\n")
+    return lines.drop(bodyIndex).joinToString("\n")
 }
 
 private fun String.normalizedOcrLine(): String = lowercase().filterNot(Char::isWhitespace)
 
-private fun String.containsAllLatinTermsFrom(candidate: String): Boolean {
-    val candidateTerms = candidate.latinTerms()
-    val sharedTerms = latinTerms().intersect(candidateTerms)
-    return sharedTerms.size >= MIN_SHARED_LATIN_TERMS &&
-        sharedTerms.size.toFloat() / candidateTerms.size >= MIN_SHARED_LATIN_TERM_RATIO
+private fun String.isIsolatedHanFragment(): Boolean {
+    val visibleCharacters = filter(Char::isLetterOrDigit)
+    return visibleCharacters.length == 1 && visibleCharacters.single().isHanCharacter()
 }
 
-private fun String.latinTerms(): Set<String> = LATIN_TERM_REGEX.findAll(this)
-    .map { it.value.lowercase() }
-    .toSet()
+private fun String.normalizedHeader(): String = filter(Char::isLetterOrDigit)
 
-private val LATIN_TERM_REGEX = Regex("[\\p{IsLatin}\\p{N}]{2,}")
-private const val MIN_SHARED_LATIN_TERMS = 2
-private const val MIN_SHARED_LATIN_TERM_RATIO = 0.7f
+private fun String.isJobDetailsHeading(): Boolean {
+    val normalized = normalizedHeader()
+    return normalized == JOB_DETAILS_HEADING ||
+        (normalized.length == JOB_DETAILS_HEADING.length && editDistance(normalized, JOB_DETAILS_HEADING) <= 1)
+}
+
+private fun String.isJobDescriptionHeading(): Boolean = normalizedHeader() in JD_SECTION_HEADINGS
+
+private fun String.isLikelyJobDescriptionParagraph(): Boolean {
+    val contentLength = count(Char::isLetterOrDigit)
+    val bullet = firstOrNull()?.let { it in JD_BULLET_MARKERS } == true
+    return contentLength >= if (bullet) MIN_BULLET_CONTENT_LENGTH else MIN_PARAGRAPH_CONTENT_LENGTH
+}
+
+private fun isNearDuplicate(previous: String, next: String): Boolean {
+    if (previous.length < MIN_FUZZY_OVERLAP_LENGTH || next.length < MIN_FUZZY_OVERLAP_LENGTH) return false
+    val shorter = if (previous.length <= next.length) previous else next
+    val longer = if (previous.length <= next.length) next else previous
+    if (longer.length > MAX_FUZZY_LINE_LENGTH) return false
+    return (0..longer.length - shorter.length).any { start ->
+        val overlappingText = longer.substring(start, start + shorter.length)
+        val distance = editDistance(shorter, overlappingText)
+        1f - distance.toFloat() / shorter.length >= MIN_FUZZY_SIMILARITY
+    }
+}
+
+private fun editDistance(first: String, second: String): Int {
+    var previousRow = IntArray(second.length + 1) { it }
+    var currentRow = IntArray(second.length + 1)
+    for (firstIndex in first.indices) {
+        currentRow[0] = firstIndex + 1
+        for (secondIndex in second.indices) {
+            val substitutionCost = if (first[firstIndex] == second[secondIndex]) 0 else 1
+            currentRow[secondIndex + 1] = minOf(
+                currentRow[secondIndex] + 1,
+                previousRow[secondIndex + 1] + 1,
+                previousRow[secondIndex] + substitutionCost,
+            )
+        }
+        val oldPreviousRow = previousRow
+        previousRow = currentRow
+        currentRow = oldPreviousRow
+    }
+    return previousRow[second.length]
+}
+
+private fun Char.isHanCharacter(): Boolean = Character.UnicodeScript.of(code) == Character.UnicodeScript.HAN
+
 private const val MAX_OVERLAP_LINES = 8
+private const val MIN_FUZZY_OVERLAP_LENGTH = 10
+private const val MAX_FUZZY_LINE_LENGTH = 160
+private const val MIN_FUZZY_SIMILARITY = 0.78f
+private const val MIN_BULLET_CONTENT_LENGTH = 8
+private const val MIN_PARAGRAPH_CONTENT_LENGTH = 18
+private const val JOB_DETAILS_HEADING = "职位详情"
+private val JD_BULLET_MARKERS = setOf('•', '·', '●', '▪', '-', '‐', '–', '—', ',', '，', '、', '|', '.')
+private val JD_SECTION_HEADINGS = setOf("职责", "工作职责", "岗位职责", "职责描述", "职位描述",
+    "任职要求", "岗位要求", "职位要求", "加分项", "优先条件")
 
 internal fun canApplyOcrResult(requestId: Long, currentRequestId: Long, cancelled: Boolean): Boolean =
     !cancelled && requestId == currentRequestId

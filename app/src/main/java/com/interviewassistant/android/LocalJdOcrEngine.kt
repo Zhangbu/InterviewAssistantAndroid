@@ -65,17 +65,18 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
             var completedSlices = 0
             var combinedImages = ""
             sources.forEach { source ->
-                var imageText = ""
+                val imageSlices = mutableListOf<OcrScriptResult>()
                 source.sliceRanges.forEach { range ->
                     currentCoroutineContext().ensureActive()
-                    val sliceText = recognizeSlice(source, range, chinese, latin)
-                    imageText = mergeOcrSliceText(imageText, sliceText)
+                    imageSlices += recognizeSlice(source, range, chinese, latin)
+                    val imageText = combineOcrImageSlices(imageSlices)
                     require(imageText.length <= MAX_OCR_TEXT_CHARS) {
                         "识别内容过长，请减少图片数量后重试"
                     }
                     completedSlices += 1
                     onProgress(completedSlices, totalSlices)
                 }
+                val imageText = combineOcrImageSlices(imageSlices)
                 combinedImages = if (combinedImages.isEmpty()) imageText
                     else "$combinedImages\n\n$imageText"
                 require(combinedImages.length <= MAX_OCR_TEXT_CHARS) {
@@ -133,7 +134,7 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
         uprightRange: IntRange,
         chinese: com.google.mlkit.vision.text.TextRecognizer,
         latin: com.google.mlkit.vision.text.TextRecognizer,
-    ): String {
+    ): OcrScriptResult {
         val bounds = rawBoundsForUprightSlice(
             exifOrientation = source.exifOrientation,
             rawWidth = source.rawWidth,
@@ -156,7 +157,7 @@ internal class LocalJdOcrEngine(private val contentResolver: ContentResolver) {
             currentCoroutineContext().ensureActive()
             val latinText = withContext(NonCancellable) { latin.process(input).awaitResult().text }
             currentCoroutineContext().ensureActive()
-            combineOcrScripts(chineseText, latinText)
+            OcrScriptResult(chineseText, latinText)
         } finally {
             oriented.recycle()
         }
