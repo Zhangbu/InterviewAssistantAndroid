@@ -72,6 +72,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
     private var jdOcrJob: kotlinx.coroutines.Job? = null
     private var jdOcrRequestId = 0L
+    private var jdAiCall: Call? = null
 
     init {
         viewModelScope.launch {
@@ -102,6 +103,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             when (profile.protocol) {
                 ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(profile.baseUrl)
                 ProviderProtocol.ANTHROPIC_MESSAGES -> normalizeAnthropicMessagesUrl(profile.baseUrl)
+                ProviderProtocol.GEMINI_GENERATE_CONTENT -> normalizeGeminiGenerateContentUrl(profile.baseUrl,
+                    profile.selectedModel, streaming = true)
                 ProviderProtocol.UNKNOWN -> Unit // Preserve configurations from newer versions without sending their credentials.
             }
             check(profile.selectedModel in models) { "所选模型必须在模型列表中" }
@@ -239,15 +242,16 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun prepareJdOcr(uris: List<Uri>) {
-        if (mutable.value.jdOcr !is JdOcrState.Hidden) return
+        if (mutable.value.jdOcr !is JdOcrState.Hidden && mutable.value.jdOcr !is JdOcrState.Selection) return
         if (uris.isEmpty()) return
         if (uris.size > 8) {
             mutable.value = mutable.value.copy(jdOcr = JdOcrState.Selection(emptyList(), "一次最多选择 8 张图片，请重新选择。"))
             return
         }
-        mutable.value = mutable.value.copy(jdOcr = JdOcrState.Selection(
-            uris.mapIndexed { index, uri -> JdOcrImage(uri, "图片 ${index + 1}") },
-        ))
+        val images = uris.mapIndexed { index, uri -> JdOcrImage(uri, "图片 ${index + 1}") }
+        val currentSelection = mutable.value.jdOcr as? JdOcrState.Selection
+        mutable.value = mutable.value.copy(jdOcr = currentSelection?.copy(images = images, error = "")
+            ?: JdOcrState.Selection(images))
     }
 
     fun moveJdOcrImage(index: Int, direction: Int) {
@@ -294,21 +298,151 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateJdOcrDraft(text: String) {
         val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
-        mutable.value = mutable.value.copy(jdOcr = preview.copy(draft = text))
+        if (preview.aiProcessing && text != preview.draft) {
+            jdOcrRequestId += 1
+            jdAiCall?.cancel()
+            jdAiCall = null
+            mutable.value = mutable.value.copy(jdOcr = preview.copy(draft = text, aiProcessing = false,
+                aiDraft = null, aiError = "OCR 草稿已更改；AI 请求已取消。可重新点击 AI 整理。"))
+        } else mutable.value = mutable.value.copy(jdOcr = preview.copy(draft = text))
     }
 
-    internal fun confirmJdOcr(choice: JdImportChoice) {
+    fun updateJdOcrAiDraft(text: String) {
+        val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
+        if (preview.aiProcessing) return
+        mutable.value = mutable.value.copy(jdOcr = preview.copy(aiDraft = text))
+    }
+
+    fun cancelJdAiRequest() {
+        val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
+        if (!preview.aiProcessing) return
+        jdOcrRequestId += 1
+        jdAiCall?.cancel()
+        jdAiCall = null
+        mutable.value = mutable.value.copy(jdOcr = cancelJdAiPreview(preview))
+    }
+
+    fun organizeJdOcrWithAi() {
+        val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
+        if (preview.aiProcessing || preview.draft.isBlank()) return
+        val secrets = credentials()
+        val provider = selectedTextProvider(secrets)
+        if (provider == null) {
+            mutable.value = mutable.value.copy(jdOcr = preview.copy(aiError = "请先在服务设置中配置并选择文本 AI 服务商和模型。"))
+            return
+        }
+        val id = ++jdOcrRequestId
+        val sourceDraft = preview.draft
+        var output = ""
+        mutable.value = mutable.value.copy(jdOcr = preview.copy(aiDraft = "", aiProcessing = true,
+            aiError = "", providerLabel = "${provider.name} · ${provider.model}"))
+        jdAiCall = runCatching {
+            InterviewNetwork.requestAnswer(secrets, jobDescriptionOrganizationPrompt(), sourceDraft,
+                purpose = AnswerPurpose.JD_ORGANIZE,
+                onToken = { token -> main.post {
+                    val current = mutable.value.jdOcr as? JdOcrState.Preview
+                    if (requestCanUpdateJd(id, current, sourceDraft)) {
+                        output += token
+                        mutable.value = mutable.value.copy(jdOcr = current!!.copy(aiDraft = output))
+                    }
+                } }, onDone = { error -> main.post {
+                    val current = mutable.value.jdOcr as? JdOcrState.Preview
+                    if (requestCanUpdateJd(id, current, sourceDraft)) {
+                        jdAiCall = null
+                        val completed = finishJdAiPreview(current!!, sourceDraft, output, error)
+                        if (completed != null) mutable.value = mutable.value.copy(jdOcr = completed)
+                    }
+                } })
+        }.getOrElse { error ->
+            mutable.value = mutable.value.copy(jdOcr = preview.copy(aiProcessing = false,
+                aiError = error.message?.takeIf(String::isNotBlank) ?: "AI 请求配置失败，请检查服务设置。"))
+            null
+        }
+    }
+
+    fun recognizeJdImagesWithAi() {
+        val selection = mutable.value.jdOcr as? JdOcrState.Selection ?: return
+        if (selection.images.isEmpty() || jdOcrJob?.isActive == true || jdAiCall != null) return
+        val secrets = credentials()
+        val provider = selectedTextProvider(secrets)
+        if (provider == null) {
+            mutable.value = mutable.value.copy(jdOcr = selection.copy(error = "请先在服务设置中配置并选择 AI 服务商和模型。"))
+            return
+        }
+        if (!provider.supportsImages || provider.protocol == ProviderProtocol.UNKNOWN) {
+            mutable.value = mutable.value.copy(jdOcr = selection.copy(error =
+                "当前选择 ${provider.name} · ${provider.model} 未启用受支持的图片输入。请在服务设置确认并开启视觉能力，或使用本地 OCR。"))
+            return
+        }
+        val id = ++jdOcrRequestId
+        val images = selection.images
+        val providerLabel = "${provider.name} · ${provider.model}"
+        mutable.value = mutable.value.copy(jdOcr = JdOcrState.VisionProcessing(images, providerLabel))
+        jdOcrJob = viewModelScope.launch {
+            try {
+                val payload = JdVisionImageEncoder(getApplication<Application>().contentResolver).encode(images.map { it.uri }) { done, total ->
+                    main.post {
+                        val current = mutable.value.jdOcr as? JdOcrState.VisionProcessing
+                        if (requestCanUpdateVision(id, current)) mutable.value = mutable.value.copy(
+                            jdOcr = current!!.copy(completedSlices = done, totalSlices = total))
+                    }
+                }
+                if (!requestCanUpdateVision(id, mutable.value.jdOcr as? JdOcrState.VisionProcessing)) return@launch
+                val request = JdAiNetwork.buildVisionRequest(secrets, """
+                    按原图顺序读取这些招聘截图，只整理其中清晰可辨的岗位信息。保留技术名词与原有条件，不猜测模糊文字，不增加截图未写明的要求。
+                """.trimIndent(), payload)
+                val output = StringBuilder()
+                jdAiCall = InterviewNetwork.requestJdVision(request, provider,
+                    onToken = { piece -> main.post {
+                        val current = mutable.value.jdOcr as? JdOcrState.VisionProcessing
+                        if (requestCanUpdateVision(id, current)) {
+                            output.append(piece)
+                            mutable.value = mutable.value.copy(jdOcr = current!!.copy(output = output.toString()))
+                        }
+                    } }, onDone = { error -> main.post {
+                        val current = mutable.value.jdOcr as? JdOcrState.VisionProcessing
+                        if (requestCanUpdateVision(id, current)) {
+                            jdAiCall = null
+                            jdOcrJob = null
+                            mutable.value = mutable.value.copy(jdOcr = finishJdVisionResult(current!!, output.toString(), error))
+                        }
+                    } })
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (requestCanUpdateVision(id, mutable.value.jdOcr as? JdOcrState.VisionProcessing)) {
+                    val current = mutable.value.jdOcr as? JdOcrState.VisionProcessing
+                    if (current != null) mutable.value = mutable.value.copy(jdOcr = finishJdVisionResult(current,
+                        "", error.message?.takeIf(String::isNotBlank) ?: "AI 识图失败，请检查图片或服务设置后重试。"))
+                    jdOcrJob = null
+                }
+            }
+        }
+    }
+
+    private fun requestCanUpdateJd(id: Long, current: JdOcrState.Preview?, sourceDraft: String): Boolean =
+        id == jdOcrRequestId && current != null && current.aiProcessing && current.draft == sourceDraft
+
+    private fun requestCanUpdateVision(id: Long, current: JdOcrState.VisionProcessing?): Boolean =
+        id == jdOcrRequestId && current != null
+
+    internal fun confirmJdOcr(choice: JdImportChoice, useAiResult: Boolean = false) {
         val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
         if (choice == JdImportChoice.PREVIEW) return
-        setJd(applyOcrJd(mutable.value.jd, preview.draft, choice))
+        val selectedDraft = if (useAiResult) preview.aiDraft.orEmpty() else preview.draft
+        if (selectedDraft.isBlank()) return
+        setJd(applyOcrJd(mutable.value.jd, selectedDraft, choice))
         cancelJdOcr()
     }
 
     fun cancelJdOcr() {
+        val current = mutable.value.jdOcr
         jdOcrRequestId += 1
         jdOcrJob?.cancel()
         jdOcrJob = null
-        mutable.value = mutable.value.copy(jdOcr = JdOcrState.Hidden)
+        jdAiCall?.cancel()
+        jdAiCall = null
+        mutable.value = mutable.value.copy(jdOcr = cancelJdOcrState(current))
     }
 
     fun setQuestion(value: String) { mutable.value = mutable.value.copy(question = value) }

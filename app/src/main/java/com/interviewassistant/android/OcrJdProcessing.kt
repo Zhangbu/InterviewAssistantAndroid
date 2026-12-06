@@ -98,3 +98,37 @@ internal fun applyOcrJd(existing: String, recognized: String, choice: JdImportCh
         .joinToString("\n\n")
     JdImportChoice.REPLACE -> recognized.trim()
 }
+
+internal fun finishJdAiPreview(
+    preview: JdOcrState.Preview,
+    sourceDraft: String,
+    output: String,
+    error: String?,
+): JdOcrState.Preview? {
+    if (!preview.aiProcessing || preview.draft != sourceDraft) return null
+    return preview.copy(aiProcessing = false,
+        aiDraft = output.takeIf { error == null && it.isNotBlank() },
+        aiError = error ?: if (output.isBlank()) "AI 没有返回可预览的正文，请重试。" else "")
+}
+
+internal fun cancelJdAiPreview(preview: JdOcrState.Preview): JdOcrState.Preview = preview.copy(
+    aiProcessing = false,
+    aiDraft = null,
+    aiError = "已取消 AI 整理，原始 OCR 草稿已保留。",
+)
+
+internal fun finishJdVisionResult(
+    processing: JdOcrState.VisionProcessing,
+    output: String,
+    error: String?,
+): JdOcrState = if (error == null && output.isNotBlank()) {
+    JdOcrState.Preview("", processing.images.size, aiDraft = output,
+        providerLabel = processing.providerLabel, visionResult = true)
+} else {
+    JdOcrState.Selection(processing.images, error ?: "AI 没有返回可预览的正文，请重试。")
+}
+
+internal fun cancelJdOcrState(current: JdOcrState): JdOcrState = when (current) {
+    is JdOcrState.VisionProcessing -> JdOcrState.Selection(current.images, "已取消 AI 识图；原截图选择仍保留。")
+    else -> JdOcrState.Hidden
+}

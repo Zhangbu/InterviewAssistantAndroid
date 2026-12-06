@@ -26,6 +26,7 @@ internal data class ProviderProfile(
     val discoveredModels: List<String> = emptyList(),
     val discoveryCacheKey: String = "",
     val unrecognizedProtocol: String? = null,
+    val supportsImages: Boolean = false,
 ) {
     override fun toString() = "ProviderProfile(id=$id, name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], models=$models, selectedModel=$selectedModel)"
 }
@@ -36,6 +37,7 @@ internal data class TextProvider(
     val apiKey: String,
     val model: String,
     val protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
+    val supportsImages: Boolean = false,
 ) {
     override fun toString() = "TextProvider(name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], model=$model)"
 }
@@ -44,11 +46,12 @@ internal fun selectedTextProvider(credentials: Credentials): TextProvider? {
     if (credentials.activeProviderId == CUSTOM_PROVIDER_ID) {
         val profile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId } ?: return null
         if (profile.apiKey.isBlank() || profile.protocol == ProviderProtocol.UNKNOWN) return null
-        return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel, profile.protocol)
+        return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel, profile.protocol,
+            profile.supportsImages)
     }
     if (credentials.deepSeekKey.isBlank() || credentials.model.isBlank()) return null
     return TextProvider("DeepSeek", "https://api.deepseek.com/chat/completions", credentials.deepSeekKey,
-        credentials.model, ProviderProtocol.OPENAI_COMPATIBLE)
+        credentials.model, ProviderProtocol.OPENAI_COMPATIBLE, supportsImages = false)
 }
 
 internal fun normalizeChatCompletionsUrl(baseUrl: String): String {
@@ -75,6 +78,27 @@ internal fun normalizeAnthropicMessagesUrl(baseUrl: String): String {
         else -> "$path/v1/messages"
     }
     return URI("https", null, uri.host, uri.port, normalizedPath, null, null).toASCIIString()
+}
+
+internal fun normalizeGeminiGenerateContentUrl(baseUrl: String, model: String, streaming: Boolean): String {
+    val uri = runCatching { URI(baseUrl.trim()) }.getOrElse { throw IllegalArgumentException("Base URL 格式无效") }
+    require(uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) {
+        "Base URL 必须是有效的 HTTPS 地址"
+    }
+    require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) {
+        "Base URL 不能包含账号、查询参数或片段"
+    }
+    require(uri.host.equals("generativelanguage.googleapis.com", true)) {
+        "Gemini 原生图片协议仅连接 Google Generative Language API"
+    }
+    require(uri.port == -1 || uri.port == 443) { "Gemini API 必须使用标准 HTTPS 端口" }
+    require(model.isNotBlank() && model.none { it == '/' || it == ':' }) { "Gemini 模型 ID 无效" }
+    val basePath = uri.path.trimEnd('/')
+    val prefix = "/v1beta"
+    require(basePath.isEmpty() || basePath.equals(prefix, true)) { "Gemini 原生 API Base URL 必须是 v1beta 根地址" }
+    val action = if (streaming) "streamGenerateContent?alt=sse" else "generateContent"
+    return "https://generativelanguage.googleapis.com/v1beta/models/${java.net.URLEncoder.encode(model, "UTF-8")}:$action"
+        .replace("+", "%20")
 }
 
 internal const val CUSTOM_PROVIDER_ID = "custom"
@@ -122,7 +146,8 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
             item.optJSONArray("manualModels")?.let { models -> List(models.length()) { models.getString(it) } }
                 ?: item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } },
             item.optJSONArray("discoveredModels")?.let { models -> List(models.length()) { models.getString(it) } }.orEmpty(),
-            item.optString("discoveryCacheKey"), protocolName.takeIf { protocol == ProviderProtocol.UNKNOWN })
+            item.optString("discoveryCacheKey"), protocolName.takeIf { protocol == ProviderProtocol.UNKNOWN },
+            item.optBoolean("supportsImages", false))
     } }.orEmpty(), json.optString("activeProviderId", DEEPSEEK_PROVIDER_ID), json.optString("activeCustomProviderId"),
     json.optString("speechProviderId").ifBlank {
         if (json.optString("doubaoAppId").isNotBlank() && json.optString("doubaoToken").isNotBlank() &&
@@ -142,7 +167,7 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
             .put("models", org.json.JSONArray(profile.models)).put("selectedModel", profile.selectedModel)
             .put("protocol", profile.unrecognizedProtocol ?: profile.protocol.name).put("manualModels", org.json.JSONArray(profile.manualModels))
             .put("discoveredModels", org.json.JSONArray(profile.discoveredModels))
-            .put("discoveryCacheKey", profile.discoveryCacheKey))
+             .put("discoveryCacheKey", profile.discoveryCacheKey).put("supportsImages", profile.supportsImages))
     } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
     .put("speechProviderId", value.speechProviderId)
     .put("deepSeekAsrKey", value.deepSeekAsrKey)

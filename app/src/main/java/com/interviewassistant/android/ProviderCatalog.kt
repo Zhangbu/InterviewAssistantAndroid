@@ -5,6 +5,7 @@ import java.net.URI
 internal enum class ProviderProtocol {
     OPENAI_COMPATIBLE,
     ANTHROPIC_MESSAGES,
+    GEMINI_GENERATE_CONTENT,
     UNKNOWN,
 }
 
@@ -39,6 +40,7 @@ internal const val QWEN_WORKSPACE_PLACEHOLDER = "workspace-id"
 
 internal const val ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5"
 internal const val ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+internal const val GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 internal const val QWEN_DEFAULT_MODEL = "qwen-plus"
 internal const val DEEPSEEK_MODELS_URL = "https://api.deepseek.com/models"
 
@@ -56,7 +58,7 @@ internal val PROVIDER_PRESETS = listOf(
         ANTHROPIC_DEFAULT_BASE_URL, ProviderProtocol.ANTHROPIC_MESSAGES,
         listOf(ANTHROPIC_DEFAULT_MODEL, "claude-haiku-4-5")),
     ProviderPreset(GEMINI_PRESET_ID, "Google · Gemini",
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", ProviderProtocol.OPENAI_COMPATIBLE,
+        GEMINI_DEFAULT_BASE_URL, ProviderProtocol.GEMINI_GENERATE_CONTENT,
         listOf("gemini-4-hydrogen")),
 )
 
@@ -67,7 +69,8 @@ internal fun selectTextModel(credentials: Credentials, providerId: String, model
         model = model,
     )
     val profile = editableProvider(credentials, providerId) ?: return credentials
-    val updated = profile.copy(selectedModel = model)
+    val updated = profile.copy(selectedModel = model,
+        supportsImages = model == profile.selectedModel && profile.supportsImages)
     return putProvider(credentials, updated.copy(models = availableProviderModels(updated))).copy(
         activeProviderId = CUSTOM_PROVIDER_ID,
         activeCustomProviderId = providerId,

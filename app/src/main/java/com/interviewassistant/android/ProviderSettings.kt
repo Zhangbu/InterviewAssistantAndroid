@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -389,6 +390,20 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
                     Text("Claude 使用 Anthropic Messages API。", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                if (draft.protocol == ProviderProtocol.GEMINI_GENERATE_CONTENT) {
+                    Text("Gemini 使用 Google 原生 generateContent 图片协议。", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Row(Modifier.fillMaxWidth().clickable { draft = draft.copy(supportsImages = !draft.supportsImages) },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = draft.supportsImages,
+                        onCheckedChange = { draft = draft.copy(supportsImages = it) })
+                    Column {
+                        Text("所选模型支持图片输入")
+                        Text("仅在确认模型和服务协议支持视觉时开启", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "高级设置 · Base URL 与模型 ID") }
                 if (advanced) {
                     if (preset == null) SettingsField("服务商名称", draft.name) { draft = draft.copy(name = it) }
@@ -398,7 +413,10 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
                             error = "服务域名或端口已更改，请重新输入该服务的文本 API Key。"
                         } else draft = draft.copy(baseUrl = it)
                     }
-                    SettingsField("当前模型 ID", draft.selectedModel) { draft = draft.copy(selectedModel = it) }
+                    SettingsField("当前模型 ID", draft.selectedModel) {
+                        draft = draft.copy(selectedModel = it,
+                            supportsImages = draft.supportsImages && it == draft.selectedModel)
+                    }
                     SettingsField("手动模型 ID · 每行一个", modelsText, multiline = true) { modelsText = it }
                     preset?.modelHint?.takeIf(String::isNotBlank)?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -414,8 +432,13 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
             val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(), selectedModel = selected,
                 manualModels = manualModels)
             val validUrl = runCatching {
-                if (updated.protocol == ProviderProtocol.ANTHROPIC_MESSAGES) normalizeAnthropicMessagesUrl(updated.baseUrl)
-                else normalizeChatCompletionsUrl(updated.baseUrl)
+                when (updated.protocol) {
+                    ProviderProtocol.ANTHROPIC_MESSAGES -> normalizeAnthropicMessagesUrl(updated.baseUrl)
+                    ProviderProtocol.GEMINI_GENERATE_CONTENT -> normalizeGeminiGenerateContentUrl(
+                        updated.baseUrl, updated.selectedModel, streaming = true)
+                    ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(updated.baseUrl)
+                    ProviderProtocol.UNKNOWN -> throw IllegalArgumentException("服务协议未知")
+                }
             }.isSuccess
             if (!validUrl || updated.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER, true) ||
                 providerOrigin(updated.baseUrl)?.first == "api.example.com") {
