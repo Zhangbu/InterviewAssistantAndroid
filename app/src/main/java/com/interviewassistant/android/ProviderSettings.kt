@@ -38,9 +38,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import java.util.UUID
+import java.net.URI
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -225,10 +229,12 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
     )
 
-    if (showPicker) ProviderModelPicker(credentials, onDismiss = { showPicker = false }) { providerId, model ->
-        credentials = selectTextModel(credentials, providerId, model)
-        showPicker = false
-    }
+    if (showPicker) ProviderModelPicker(credentials, onDismiss = { showPicker = false },
+        onEdit = { editingProfileId = it }, onAdd = { addCustom = true }, onRefresh = { credentials = it },
+        onSelect = { providerId, model ->
+            credentials = selectTextModel(credentials, providerId, model)
+            showPicker = false
+        })
     if (editSpeech) SpeechProfileEditorDialog(credentials, { editSpeech = false }) {
         credentials = it
         editSpeech = false
@@ -249,7 +255,7 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
                 editingProfileId = null
             })
         } else {
-            credentials.providers.firstOrNull { it.id == profileId }?.let { profile ->
+            editableProvider(credentials, profileId)?.let { profile ->
                 ProviderProfileEditorDialog(profile, onDismiss = { editingProfileId = null }, onSave = { updated ->
                     credentials = putProvider(credentials, updated)
                     editingProfileId = null
@@ -260,14 +266,58 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
 }
 
 @Composable
-private fun ProviderModelPicker(credentials: Credentials, onDismiss: () -> Unit, onSelect: (String, String) -> Unit) {
+private fun ProviderModelPicker(
+    credentials: Credentials,
+    onDismiss: () -> Unit,
+    onEdit: (String) -> Unit,
+    onAdd: () -> Unit,
+    onRefresh: (Credentials) -> Unit,
+    onSelect: (String, String) -> Unit,
+) {
     var query by remember { mutableStateOf("") }
-    val options = searchProviderModels(query, credentials)
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("选择模型") },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }, text = {
+    val options = remember(query, credentials) { searchProviderModels(query, credentials) }
+    var statusProvider by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf("") }
+    var refresh by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
+    fun cancelRefresh() {
+        refresh?.cancel()
+        refresh = null
+    }
+    fun refreshGroup(id: String, profile: ProviderProfile?) {
+        if (refresh != null) return
+        statusProvider = id
+        status = "正在刷新模型目录…"
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val updated = withContext(Dispatchers.IO) {
+                    if (profile == null) refreshDeepSeekModels(credentials)
+                    else putProvider(credentials, refreshProviderModels(profile))
+                }
+                coroutineContext.ensureActive()
+                onRefresh(updated)
+                status = "目录已更新。保存服务设置后可离线搜索。"
+            } catch (failure: ModelDirectoryException) {
+                status = "${failure.message} 保留原列表与所选模型。"
+            } finally {
+                refresh = null
+            }
+        }
+        refresh = job
+        job.start()
+    }
+    val close = { cancelRefresh(); onDismiss() }
+    AlertDialog(onDismissRequest = close, title = { Text("选择模型") },
+        confirmButton = { TextButton(onClick = close) { Text("关闭") } }, text = {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("搜索服务商或模型") })
+            Text("刷新只读取目录，不调用推理。目录可见性不保证聊天权限。",
+                style = MaterialTheme.typography.bodySmall)
+            if (refresh != null) TextButton(onClick = {
+                refresh?.cancel()
+                status = "已取消刷新，保留原列表与所选模型。"
+            }) { Text("取消刷新") }
             if (options.isEmpty()) {
                 Text("没有匹配的模型。可添加自定义 OpenAI 兼容服务商。", Modifier.padding(vertical = 32.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -275,8 +325,18 @@ private fun ProviderModelPicker(credentials: Credentials, onDismiss: () -> Unit,
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
                     options.groupBy { it.providerId }.forEach { (providerId, group) ->
                         item(key = "heading-$providerId") {
+                            val profile = editableProvider(credentials, providerId)
+                            val configured = group.first().configured
+                            val supportsDirectory = profile == null || modelDiscoveryProtocol(profile) != null
                             Text(group.first().providerName, Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
                                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { onEdit(providerId) }, enabled = refresh == null) { Text("设置 / 手动 ID") }
+                                if (supportsDirectory) TextButton(onClick = { refreshGroup(providerId, profile) },
+                                    enabled = configured && refresh == null) { Text("刷新目录") }
+                            }
+                            if (!supportsDirectory) Text("此服务使用手动模型 ID 或接入点 ID。", style = MaterialTheme.typography.bodySmall)
+                            if (statusProvider == providerId) Text(status, style = MaterialTheme.typography.bodySmall)
                         }
                         items(group, key = { "${it.providerId}:${it.model}" }) { option ->
                             val selected = if (option.providerId == DEEPSEEK_PROVIDER_ID) {
@@ -284,13 +344,18 @@ private fun ProviderModelPicker(credentials: Credentials, onDismiss: () -> Unit,
                             } else credentials.activeProviderId == CUSTOM_PROVIDER_ID &&
                                 credentials.activeCustomProviderId == option.providerId &&
                                 credentials.providers.firstOrNull { it.id == option.providerId }?.selectedModel == option.model
-                            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(enabled = refresh == null) {
                                 onSelect(option.providerId, option.model)
                             }.padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(if (selected) "✓" else "", Modifier.padding(end = 12.dp), color = MaterialTheme.colorScheme.primary)
                                 Column(Modifier.weight(1f)) {
                                     Text(option.model, style = MaterialTheme.typography.bodyLarge)
-                                    Text(if (option.configured) "已配置" else "需要配置密钥",
+                                    val source = when {
+                                        option.directory -> "目录缓存"
+                                        option.preset -> "内置选项"
+                                        else -> "手动 / 已保存"
+                                    }
+                                    Text(if (option.configured) source else "$source · 需要配置密钥",
                                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -299,6 +364,7 @@ private fun ProviderModelPicker(credentials: Credentials, onDismiss: () -> Unit,
                     }
                 }
             }
+            TextButton(onClick = onAdd, enabled = refresh == null) { Text("添加自定义服务商") }
             Spacer(Modifier.padding(bottom = 8.dp))
         }
     })
@@ -309,7 +375,7 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
     var draft by remember(profile.id) { mutableStateOf(profile) }
     val preset = PROVIDER_PRESETS.firstOrNull { it.id == profile.id }
     var advanced by remember { mutableStateOf(preset == null || profile.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER)) }
-    var modelsText by remember(profile.id) { mutableStateOf(profile.models.joinToString("\n")) }
+    var modelsText by remember(profile.id) { mutableStateOf(profile.manualModels.joinToString("\n")) }
     var error by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -326,9 +392,14 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
                 TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "高级设置 · Base URL 与模型 ID") }
                 if (advanced) {
                     if (preset == null) SettingsField("服务商名称", draft.name) { draft = draft.copy(name = it) }
-                    SettingsField("HTTPS Base URL", draft.baseUrl) { draft = draft.copy(baseUrl = it) }
+                    SettingsField("HTTPS Base URL", draft.baseUrl) {
+                        if (providerOrigin(draft.baseUrl) != providerOrigin(it) && draft.apiKey.isNotEmpty()) {
+                            draft = draft.copy(baseUrl = it, apiKey = "")
+                            error = "服务域名或端口已更改，请重新输入该服务的文本 API Key。"
+                        } else draft = draft.copy(baseUrl = it)
+                    }
                     SettingsField("当前模型 ID", draft.selectedModel) { draft = draft.copy(selectedModel = it) }
-                    SettingsField("模型列表 · 每行一个", modelsText, multiline = true) { modelsText = it }
+                    SettingsField("手动模型 ID · 每行一个", modelsText, multiline = true) { modelsText = it }
                     preset?.modelHint?.takeIf(String::isNotBlank)?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -337,23 +408,32 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
             }
         },
         confirmButton = { TextButton(onClick = {
-            val models = (modelsText.lineSequence().map(String::trim).filter(String::isNotBlank).toList() + draft.selectedModel.trim())
-                .distinct()
-            val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(),
-                selectedModel = draft.selectedModel.trim(), models = models)
+            val selected = draft.selectedModel.trim()
+            val manualModels = (modelsText.lineSequence().map(String::trim).filter(String::isNotBlank).toList() +
+                listOfNotNull(selected.takeIf { it != profile.selectedModel })).distinct()
+            val updated = draft.copy(name = draft.name.trim(), baseUrl = draft.baseUrl.trim(), selectedModel = selected,
+                manualModels = manualModels)
             val validUrl = runCatching {
                 if (updated.protocol == ProviderProtocol.ANTHROPIC_MESSAGES) normalizeAnthropicMessagesUrl(updated.baseUrl)
                 else normalizeChatCompletionsUrl(updated.baseUrl)
             }.isSuccess
-            if (!validUrl || updated.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER)) {
+            if (!validUrl || updated.baseUrl.contains(QWEN_WORKSPACE_PLACEHOLDER, true) ||
+                providerOrigin(updated.baseUrl)?.first == "api.example.com") {
                 error = "请填写服务商控制台显示的有效 HTTPS Base URL。"
             } else if (updated.name.isBlank() || updated.apiKey.isBlank() || updated.selectedModel.isBlank()) {
                 error = "请填写名称、API Key、模型 ID 和有效的 HTTPS Base URL。"
-            } else onSave(updated)
+            } else if ((manualModels - profile.manualModels.toSet()).any { !isDirectoryModelId(it) } ||
+                (selected != profile.selectedModel && !isDirectoryModelId(selected))) {
+                error = "模型 ID 过长或含不可用字符。"
+            } else onSave(updated.copy(models = availableProviderModels(updated)))
         }) { Text("保存此服务商") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }
+
+private fun providerOrigin(url: String): Pair<String, Int>? = runCatching { URI(url.trim()) }.getOrNull()
+    ?.takeIf { it.scheme.equals("https", true) }
+    ?.let { uri -> uri.host?.lowercase()?.let { it to if (uri.port < 0) 443 else uri.port } }
 
 @Composable
 private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () -> Unit, onSave: (Credentials) -> Unit) {
@@ -368,6 +448,7 @@ private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () 
         } },
         confirmButton = { TextButton(onClick = {
             if (key.isBlank() || model.isBlank()) error = "请填写 API Key 和模型 ID。"
+            else if (model.trim() != credentials.model && !isDirectoryModelId(model.trim())) error = "模型 ID 过长或含不可用字符。"
             else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim()))
         }) { Text("保存") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })

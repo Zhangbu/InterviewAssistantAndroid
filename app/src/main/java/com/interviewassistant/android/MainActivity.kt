@@ -16,6 +16,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.net.toUri
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -101,6 +102,31 @@ class MainActivity : ComponentActivity() {
         uri?.let(interview::importResume)
     }
 
+    private fun discoverInstalledMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
+        .filter { platform -> platform.packageName?.let { packageName ->
+            runCatching {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }.isSuccess
+        } ?: false }
+        .toSet()
+
+    private fun openMeetingLink(value: String, packageName: String? = null) {
+        val meetingLink = MeetingLink.parse(value)
+        if (meetingLink == null) {
+            interview.notice("请输入有效的 HTTPS 会议链接。其他链接类型不会打开。")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, meetingLink.uri.toASCIIString().toUri())
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .apply { if (packageName != null) setPackage(packageName) }
+        runCatching {
+            startActivity(if (packageName == null) Intent.createChooser(intent, "选择会议应用或浏览器") else intent)
+        }.onFailure {
+            interview.notice("没有可打开此 HTTPS 链接的应用。请由你安装会议应用或浏览器后重试。")
+        }
+    }
+
     private val projectionResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val grant = result.data
         if (result.resultCode != Activity.RESULT_OK || grant == null) {
@@ -148,6 +174,7 @@ class MainActivity : ComponentActivity() {
                     val capture by PlaybackCaptureService.state.collectAsState()
                     val transcript by TranscriptStore.state.collectAsState()
                     val overlayState by OverlayService.state.collectAsState()
+                    val meetingApps = remember { discoverInstalledMeetingApps() }
 
                     // Update overlay when interview state changes
                     LaunchedEffect(session.activeQuestion, session.answer, session.generating, session.pipelineStage,
@@ -189,9 +216,11 @@ class MainActivity : ComponentActivity() {
                             pauseTranscription()
                         }
                     }
-                    InterviewScreen(
+                     InterviewScreen(
                         session, capture, transcript, interview,
                         projects = projectState,
+                        installedMeetingApps = meetingApps,
+                        openMeetingLink = ::openMeetingLink,
                         overlayEnabled = overlayState.enabled,
                         overlayError = overlayState.error,
                         importProject = { projectPicker.launch(arrayOf("application/pdf",
@@ -337,9 +366,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectEmbedded(complete: (Boolean) -> Unit = {}) {
-        val adb = EmbeddedAdbRuntime.session(this)
-        if (adb.isConnected()) complete(true)
-        else EmbeddedAdbControls.connect(applicationContext, adbConnectPort, complete)
+        // ADB transports are process-local and can die between the UI check and service startup.
+        // Rebuild TLS on the user-initiated capture path; the paired identity remains persistent.
+        EmbeddedAdbControls.connect(applicationContext, adbConnectPort, complete)
     }
 
     private fun launchPhoneCapture(source: String) {
@@ -476,7 +505,7 @@ class MainActivity : ComponentActivity() {
             phoneCapturePending = true
             phoneCaptureToken = token
             pendingPhoneSource = source
-            assistStartError = "正在手机上连接腾讯会议音频…"
+            assistStartError = "正在手机上连接会议收音服务…"
             phoneCaptureTimeout.postDelayed(Runnable {
                 failPhoneCaptureStart(token, "手机会议音频启动超时。请检查所选后端，然后重试。")
             }, PHONE_CAPTURE_TIMEOUT_MS)
@@ -594,12 +623,54 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun MeetingLinkSection(
+    installedMeetingApps: Set<MeetingPlatform>,
+    openMeetingLink: (String, String?) -> Unit,
+) {
+    var linkText by remember { mutableStateOf("") }
+    val link = MeetingLink.parse(linkText)
+    SectionCard("会议链接", "粘贴 HTTPS 链接后由你确认打开。链接不会自动访问、加入会议或发送给转写/问答服务。") {
+        OutlinedTextField(
+            value = linkText,
+            onValueChange = { linkText = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("HTTPS 会议链接") },
+            singleLine = true,
+            supportingText = {
+                Text(when {
+                    linkText.isBlank() -> "支持识别常见会议域名；链接中的内容只作为数据。"
+                    link == null -> "链接无效。仅接受 HTTPS 主机地址，不接受其他 scheme。"
+                    link.platform == MeetingPlatform.UNKNOWN -> "未识别平台（${link.host}）；可作为通用 HTTPS 链接打开。"
+                    link.platform.packageName in installedMeetingApps.map { it.packageName } ->
+                        "识别为${link.platform.label}；检测到常用客户端。是否能打开由系统链接路由决定。"
+                    else -> "识别为${link.platform.label}；未检测到常用客户端，可安装后再试，或选择浏览器。"
+                })
+            },
+        )
+        if (link != null && link.platform != MeetingPlatform.UNKNOWN && link.platform.packageName != null) {
+            OutlinedButton(
+                onClick = { openMeetingLink(linkText.trim(), link.platform.packageName) },
+                enabled = link.platform in installedMeetingApps,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("在${link.platform.label}中打开") }
+        }
+        Button(
+            onClick = { openMeetingLink(linkText.trim(), null) },
+            enabled = link != null,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("选择会议应用或浏览器") }
+    }
+}
+
+@Composable
 private fun InterviewScreen(
     session: InterviewState,
     capture: CaptureState,
     transcript: TranscriptState,
     interview: InterviewViewModel,
     projects: ProjectLibraryState,
+    installedMeetingApps: Set<MeetingPlatform>,
+    openMeetingLink: (String, String?) -> Unit,
     overlayEnabled: Boolean = false,
     overlayError: String? = null,
     importProject: () -> Unit,
@@ -760,7 +831,7 @@ private fun InterviewScreen(
                 SectionCard("回答语言", "同一场面试可随时切换，后续转写和回答使用所选语言。") {
                     LanguagePicker(session.language, changeLanguage, enabled = !assistStarting)
                 }
-                 SectionCard("腾讯会议手机收音", if (phoneSource == "BRIDGE") shizukuStatus() else "") {
+                 SectionCard("会议收音", if (phoneSource == "BRIDGE") shizukuStatus() else "") {
                      SegmentedControl(listOf("内置无线 ADB", "Shizuku 备用"),
                          if (phoneSource == "BRIDGE") "Shizuku 备用" else "内置无线 ADB") {
                          if (!capture.running && !assistStarting) {
@@ -782,19 +853,20 @@ private fun InterviewScreen(
                      }
                      Button(onClick = { mediaSelected = false; connectPhoneCapture() }, enabled = !capture.running && !assistStarting && !session.autoAssist,
                          modifier = Modifier.fillMaxWidth()) {
-                         Text("仅采集腾讯会议音频")
+                          Text("仅采集会议音频")
                      }
                      if (capture.running && capture.source == phoneSource) {
                          Text("PCM 帧：${capture.frames} · 峰值：${capture.peak}%", style = MaterialTheme.typography.bodySmall)
                          TextButton(onClick = stopCapture) { Text("停止收音") }
                      }
-                    Text("会议音频只在本机经 shell 服务转发到助手。启动转写与自动回答仍需点击「开始辅助」，会使用已配置的在线服务。")
-                }
-                SectionCard("普通媒体收音", "适用于 Android 允许播放采集的媒体。腾讯会议通话使用手机会议收音。") {
+                     Text("采集手机上会议应用播放的系统声音。需获得系统允许，且应用本身允许播放采集；麦克风通话、静音 PCM 和配对状态都不代表已收到对端声音。")
+                 }
+                 MeetingLinkSection(installedMeetingApps, openMeetingLink)
+                 SectionCard("普通媒体收音", "用于 Android 允许播放采集的其他媒体；静音帧不会被视为收音就绪。") {
                     Text(capture.message, style = MaterialTheme.typography.bodyMedium)
                      if (audioSource == "MEDIA") TextButton(onClick = { mediaSelected = false },
                         enabled = !session.autoAssist && !assistStarting) {
-                        Text("切换到腾讯会议桥接")
+                         Text("切换到会议收音")
                     }
                     if (!capture.running || (capture.source == "MEDIA" && audioSource != "MEDIA")) {
                         OutlinedButton(onClick = {

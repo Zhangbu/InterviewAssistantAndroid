@@ -7,28 +7,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AssistCaptureReadinessTest {
-    @Test fun ordinaryMediaFramesDoNotSatisfyTencentWorkflow() {
+    @Test fun silentOrdinaryMediaFramesDoNotSatisfyMeetingAudioReadiness() {
         val capture = CaptureState(running = true, frames = 1600, peak = 0, source = "MEDIA")
 
         assertNotNull(capture.assistAudioBlocker("BRIDGE"))
-        assertTrue(capture.assistAudioStatus("BRIDGE").contains("桥接未连接"))
-        assertNull(capture.assistAudioBlocker("MEDIA"))
-        assertTrue(capture.assistAudioStatus("MEDIA").contains("尚未检测到声音"))
+        assertTrue(capture.assistAudioStatus("BRIDGE").contains("手机会议收音服务未连接"))
+        assertNotNull(capture.assistAudioBlocker("MEDIA"))
+        assertTrue(capture.assistAudioStatus("MEDIA").contains("尚未检测到播放声音"))
+        assertNull(capture.copy(signalDetected = true).assistAudioBlocker("MEDIA"))
     }
 
-    @Test fun ordinaryMediaFramesAreShownAsDisconnectedFromEmbeddedMeetingBackend() {
+    @Test fun ordinaryMediaFramesAreShownAsDisconnectedFromMeetingBackend() {
         val capture = CaptureState(running = true, frames = 1600, peak = 0, source = "MEDIA")
 
         assertNotNull(capture.assistAudioBlocker("EMBEDDED_ADB"))
-        assertTrue(capture.assistAudioStatus("EMBEDDED_ADB").contains("内置无线 ADB 会议音频未连接"))
+        assertTrue(capture.assistAudioStatus("EMBEDDED_ADB").contains("手机会议收音服务未连接"))
     }
 
-    @Test fun bridgeRequiresFramesAndRunningServiceButAllowsSilence() {
+    @Test fun meetingCaptureRequiresAudiblePcmInAdditionToFrames() {
         val connecting = CaptureState(running = true, source = "BRIDGE")
         val connected = connecting.copy(frames = 1600)
+        val audible = connected.copy(signalDetected = true)
 
         assertNotNull(connecting.assistAudioBlocker("BRIDGE"))
-        assertNull(connected.assistAudioBlocker("BRIDGE"))
+        assertNotNull(connected.assistAudioBlocker("BRIDGE"))
+        assertFalse(connected.hasAudibleSignalFrom("BRIDGE"))
+        assertNull(audible.assistAudioBlocker("BRIDGE"))
+        assertTrue(audible.hasAudibleSignalFrom("BRIDGE"))
         assertFalse(connected.copy(running = false).hasFramesFrom("BRIDGE"))
     }
 }

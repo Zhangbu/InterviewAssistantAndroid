@@ -50,10 +50,15 @@ public class AdbMdns {
         void onPortChanged(@Nullable InetAddress hostAddress, int port);
     }
 
+    public interface OnAdbDaemonServiceListener {
+        void onResolved(String name, InetAddress hostAddress, int port);
+        void onLost(String name);
+    }
+
     @NonNull
     private final String mServiceType;
     @NonNull
-    private final OnAdbDaemonDiscoveredListener mAdbDaemonDiscoveredListener;
+    private final OnAdbDaemonServiceListener mServiceListener;
     private final NsdManager mNsdManager;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger mCallbackLogs = new AtomicInteger();
@@ -68,8 +73,29 @@ public class AdbMdns {
 
     public AdbMdns(@NonNull Context context, @ServiceType @NonNull String serviceType,
                    @NonNull OnAdbDaemonDiscoveredListener portChangeListener) {
+        this(context, serviceType, new OnAdbDaemonServiceListener() {
+            private String lastService;
+
+            @Override
+            public void onResolved(String name, InetAddress hostAddress, int port) {
+                lastService = name;
+                portChangeListener.onPortChanged(hostAddress, port);
+            }
+
+            @Override
+            public void onLost(String name) {
+                if (name.equals(lastService)) {
+                    lastService = null;
+                    portChangeListener.onPortChanged(null, -1);
+                }
+            }
+        });
+    }
+
+    public AdbMdns(@NonNull Context context, @ServiceType @NonNull String serviceType,
+                   @NonNull OnAdbDaemonServiceListener serviceListener) {
         mServiceType = String.format("_%s._tcp", Objects.requireNonNull(serviceType));
-        mAdbDaemonDiscoveredListener = Objects.requireNonNull(portChangeListener);
+        mServiceListener = Objects.requireNonNull(serviceListener);
         mNsdManager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
     }
 
@@ -127,7 +153,7 @@ public class AdbMdns {
         }
     }
 
-    private void publishResolved(DiscoveryListener run, NsdServiceInfo serviceInfo) {
+    private void publishResolved(String key, NsdServiceInfo serviceInfo) {
         InetAddress host = serviceInfo.getHost();
         if (host == null) {
             logCallback("REJECTED_NO_ADDRESS");
@@ -137,8 +163,7 @@ public class AdbMdns {
             // The advertised address can be Wi-Fi even when nothing is listening on loopback.
             if (NetworkInterface.getByInetAddress(host) != null) {
                 logCallback("RESOLVED_LOCAL");
-                run.serviceName = serviceInfo.getServiceName();
-                mAdbDaemonDiscoveredListener.onPortChanged(host, serviceInfo.getPort());
+                mServiceListener.onResolved(key, host, serviceInfo.getPort());
             } else {
                 logCallback("REJECTED_NONLOCAL");
             }
@@ -156,7 +181,6 @@ public class AdbMdns {
     private final class DiscoveryListener implements NsdManager.DiscoveryListener {
         private final NsdResolveQueue<NsdServiceInfo> queue = new NsdResolveQueue<>();
         private boolean started;
-        private String serviceName;
         private final Runnable retry = () -> {
             synchronized (AdbMdns.this) {
                 if (mRun != this) return;
@@ -212,9 +236,10 @@ public class AdbMdns {
         @Override
         public void onServiceLost(NsdServiceInfo serviceInfo) {
             synchronized (AdbMdns.this) {
-                if (mRun == this && serviceName != null && serviceName.equals(serviceInfo.getServiceName())) {
-                    mAdbDaemonDiscoveredListener.onPortChanged(serviceInfo.getHost(), -1);
-                }
+                String key = serviceInfo.getServiceName();
+                if (mRun != this || key == null) return;
+                queue.remove(key);
+                mServiceListener.onLost(key);
             }
         }
     }
@@ -248,8 +273,10 @@ public class AdbMdns {
         @Override
         public void onServiceResolved(NsdServiceInfo serviceInfo) {
             synchronized (AdbMdns.this) {
-                if (mRun != run || run.queue.complete(attempt, false) == NsdResolveQueue.Completion.IGNORED) return;
-                publishResolved(run, serviceInfo);
+                if (mRun != run) return;
+                NsdResolveQueue.Completion completion = run.queue.complete(attempt, false);
+                if (completion == NsdResolveQueue.Completion.IGNORED) return;
+                if (completion == NsdResolveQueue.Completion.ADVANCE) publishResolved(attempt.key, serviceInfo);
                 resolveNext(run);
             }
         }

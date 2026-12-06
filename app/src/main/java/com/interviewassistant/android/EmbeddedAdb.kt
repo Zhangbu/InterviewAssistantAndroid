@@ -24,6 +24,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.ConnectException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
@@ -158,17 +159,38 @@ internal class LocalAdbDiscovery(
     private val ready = lock.newCondition()
     private val pending = ArrayDeque<Pair<String, Int>>()
     private val seen = mutableSetOf<Pair<String, Int>>()
+    private val services = mutableMapOf<String, Pair<String, Int>>()
     private var closed = false
 
-    fun offer(address: InetAddress?, port: Int): Boolean = lock.withLock {
+    fun offer(address: InetAddress?, port: Int): Boolean = offer(address, port, "${address?.hostAddress}:$port")
+
+    fun offer(address: InetAddress?, port: Int, service: String): Boolean = lock.withLock {
         val host = address?.hostAddress ?: return false
         if (closed || seen.size >= MAX_CANDIDATES || address !in ownAddresses || port == excludedPort ||
             !PairingInput.isValidPort(port.toString())) return false
         val endpoint = host to port
+        val previous = services[service]
+        if (previous == endpoint) return false
+        if (previous != null) remove(service)
+        if (endpoint !in seen && seen.size >= MAX_CANDIDATES) return false
+        services[service] = endpoint
         if (!seen.add(endpoint)) return false
         pending.addLast(endpoint)
         ready.signal()
         return true
+    }
+
+    fun remove(service: String) = lock.withLock {
+        val endpoint = services.remove(service) ?: return
+        if (services.values.none { it == endpoint }) {
+            pending.remove(endpoint)
+            seen.remove(endpoint)
+            ready.signal()
+        }
+    }
+
+    fun contains(endpoint: Pair<String, Int>): Boolean = lock.withLock {
+        services.values.any { it == endpoint }
     }
 
     fun connect(
@@ -190,6 +212,11 @@ internal class LocalAdbDiscovery(
             }
             if (connected) {
                 call.checkActive()
+                if (!contains(candidate)) {
+                    lastFailure = ConnectException("Discovered service was withdrawn")
+                    continue
+                }
+                if (System.nanoTime() >= deadline) throw SocketTimeoutException()
                 return
             }
         }
@@ -365,6 +392,7 @@ internal class EmbeddedAdbSession(context: Context) {
 
     fun connect(call: CancellableAdbCall, connectPort: Int?, timeoutMillis: Long = DISCOVERY_TIMEOUT_MS) {
         check(paired) { "Pair this phone first" }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         val previous = synchronized(this) {
             check(pendingCall === call)
             connectedState.value = false
@@ -385,8 +413,11 @@ internal class EmbeddedAdbSession(context: Context) {
         val cachedHost = if (cachedPort != null) preferredLocalHost() else null
         var failedCachedPort: Int? = null
         if (cachedPort != null && cachedHost != null) {
+            val remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remainingMillis < 2) throw SocketTimeoutException()
             val connected = tryAdbEndpoint(call, {
-                connectToLocalPort(call, cachedHost to cachedPort, "CACHE", budgetMillis = ENDPOINT_TIMEOUT_MS)
+                connectToLocalPort(call, cachedHost to cachedPort, "CACHE",
+                    budgetMillis = minOf(remainingMillis, ENDPOINT_TIMEOUT_MS))
             }) { stage, error ->
                 Log.d(CONNECT_TAG, "source=CACHE event=FALLBACK ${connectDiagnostic(stage, error)}")
                 synchronized(this) {
@@ -398,7 +429,9 @@ internal class EmbeddedAdbSession(context: Context) {
         }
         call.checkActive()
         call.connectStage = ConnectStage.DISCOVERY
-        connectDiscovered(call, failedCachedPort, timeoutMillis)
+        val remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+        if (remainingMillis < 2) throw SocketTimeoutException()
+        connectDiscovered(call, failedCachedPort, remainingMillis)
     }
 
     private fun connectToLocalPort(
@@ -524,9 +557,17 @@ internal class EmbeddedAdbSession(context: Context) {
     private fun connectDiscovered(call: CancellableAdbCall, failedCachedPort: Int?, timeoutMillis: Long) {
         val candidates = LocalAdbDiscovery(ownAddresses().toSet(), failedCachedPort)
         Log.d(CONNECT_TAG, "source=NSD kind=connect event=WAITING timeoutMs=$timeoutMillis")
-        val discovery = AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_CONNECT) { address, port ->
-            if (candidates.offer(address, port)) Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_ACCEPTED")
-        }
+        val discovery = AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_CONNECT,
+            object : AdbMdns.OnAdbDaemonServiceListener {
+                override fun onResolved(name: String, address: InetAddress, port: Int) {
+                    if (candidates.offer(address, port, name)) Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_ACCEPTED")
+                }
+
+                override fun onLost(name: String) {
+                    candidates.remove(name)
+                    Log.d(CONNECT_TAG, "source=NSD event=CANDIDATE_REMOVED")
+                }
+            })
         if (!call.register(candidates)) throw InterruptedException()
         try {
             call.checkActive()

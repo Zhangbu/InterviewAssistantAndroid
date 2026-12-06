@@ -22,6 +22,10 @@ internal data class ProviderProfile(
     val models: List<String>,
     val selectedModel: String,
     val protocol: ProviderProtocol = ProviderProtocol.OPENAI_COMPATIBLE,
+    val manualModels: List<String> = models,
+    val discoveredModels: List<String> = emptyList(),
+    val discoveryCacheKey: String = "",
+    val unrecognizedProtocol: String? = null,
 ) {
     override fun toString() = "ProviderProfile(id=$id, name=$name, baseUrl=$baseUrl, apiKey=[REDACTED], models=$models, selectedModel=$selectedModel)"
 }
@@ -39,7 +43,7 @@ internal data class TextProvider(
 internal fun selectedTextProvider(credentials: Credentials): TextProvider? {
     if (credentials.activeProviderId == CUSTOM_PROVIDER_ID) {
         val profile = credentials.providers.firstOrNull { it.id == credentials.activeCustomProviderId } ?: return null
-        if (profile.apiKey.isBlank()) return null
+        if (profile.apiKey.isBlank() || profile.protocol == ProviderProtocol.UNKNOWN) return null
         return TextProvider(profile.name, profile.baseUrl, profile.apiKey, profile.selectedModel, profile.protocol)
     }
     if (credentials.deepSeekKey.isBlank() || credentials.model.isBlank()) return null
@@ -99,6 +103,8 @@ internal data class Credentials(
     val speechProviderId: String = DEEPSEEK_ASR_ID,
     val deepSeekAsrKey: String = deepSeekKey,
     val offlineAsrLanguage: String = "auto",
+    val deepSeekDiscoveredModels: List<String> = emptyList(),
+    val deepSeekDiscoveryCacheKey: String = "",
 ) {
     override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
@@ -108,10 +114,15 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optString("doubaoAppId"), json.optString("doubaoToken"), json.optString("doubaoResource"),
     json.optJSONArray("providers")?.let { array -> List(array.length()) { index ->
         val item = array.getJSONObject(index)
+        val protocolName = if (item.has("protocol")) item.opt("protocol") as? String else ProviderProtocol.OPENAI_COMPATIBLE.name
+        val protocol = ProviderProtocol.entries.firstOrNull { it.name == protocolName } ?: ProviderProtocol.UNKNOWN
         ProviderProfile(item.getString("id"), item.getString("name"), item.getString("baseUrl"), item.getString("apiKey"),
             item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } }, item.getString("selectedModel"),
-            runCatching { ProviderProtocol.valueOf(item.optString("protocol", ProviderProtocol.OPENAI_COMPATIBLE.name)) }
-                .getOrDefault(ProviderProtocol.OPENAI_COMPATIBLE))
+            protocol,
+            item.optJSONArray("manualModels")?.let { models -> List(models.length()) { models.getString(it) } }
+                ?: item.getJSONArray("models").let { models -> List(models.length()) { models.getString(it) } },
+            item.optJSONArray("discoveredModels")?.let { models -> List(models.length()) { models.getString(it) } }.orEmpty(),
+            item.optString("discoveryCacheKey"), protocolName.takeIf { protocol == ProviderProtocol.UNKNOWN })
     } }.orEmpty(), json.optString("activeProviderId", DEEPSEEK_PROVIDER_ID), json.optString("activeCustomProviderId"),
     json.optString("speechProviderId").ifBlank {
         if (json.optString("doubaoAppId").isNotBlank() && json.optString("doubaoToken").isNotBlank() &&
@@ -119,6 +130,8 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     },
     json.optString("deepSeekAsrKey", json.optString("deepSeekKey")),
     json.optString("offlineAsrLanguage", "auto").takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto",
+    json.optJSONArray("deepSeekDiscoveredModels")?.let { models -> List(models.length()) { models.getString(it) } }.orEmpty(),
+    json.optString("deepSeekDiscoveryCacheKey"),
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -127,11 +140,15 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     .put("providers", org.json.JSONArray().also { array -> value.providers.forEach { profile ->
         array.put(JSONObject().put("id", profile.id).put("name", profile.name).put("baseUrl", profile.baseUrl).put("apiKey", profile.apiKey)
             .put("models", org.json.JSONArray(profile.models)).put("selectedModel", profile.selectedModel)
-            .put("protocol", profile.protocol.name))
+            .put("protocol", profile.unrecognizedProtocol ?: profile.protocol.name).put("manualModels", org.json.JSONArray(profile.manualModels))
+            .put("discoveredModels", org.json.JSONArray(profile.discoveredModels))
+            .put("discoveryCacheKey", profile.discoveryCacheKey))
     } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
     .put("speechProviderId", value.speechProviderId)
     .put("deepSeekAsrKey", value.deepSeekAsrKey)
     .put("offlineAsrLanguage", value.offlineAsrLanguage)
+    .put("deepSeekDiscoveredModels", org.json.JSONArray(value.deepSeekDiscoveredModels))
+    .put("deepSeekDiscoveryCacheKey", value.deepSeekDiscoveryCacheKey)
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)
