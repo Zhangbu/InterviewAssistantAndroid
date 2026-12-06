@@ -15,6 +15,7 @@ import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.viewModels
 import androidx.core.net.toUri
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -100,6 +101,9 @@ class MainActivity : ComponentActivity() {
     }
     private val resumePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(interview::importResume)
+    }
+    private val jdImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
+        interview.prepareJdOcr(uris)
     }
 
     private fun discoverInstalledMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
@@ -228,9 +232,12 @@ class MainActivity : ComponentActivity() {
                             "text/*", "application/octet-stream")) },
                         summarizeProject = { projects.summarizeDocument(it, interview.credentials(), session.language) },
                         removeProject = projects::removeDocument,
-                        importResume = { resumePicker.launch(arrayOf("application/pdf",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            "text/*", "application/octet-stream")) },
+                         importResume = { resumePicker.launch(arrayOf("application/pdf",
+                             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                             "text/*", "application/octet-stream")) },
+                         importJdImages = {
+                             jdImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                         },
                         startCapture = ::requestCapture,
                          connectPhoneCapture = ::requestPhoneCapture,
                          phoneSource = phoneSource,
@@ -296,6 +303,11 @@ class MainActivity : ComponentActivity() {
             startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
         }
         super.onDestroy()
+    }
+
+    override fun onStop() {
+        interview.cancelJdOcr()
+        super.onStop()
     }
 
     private fun requestCapture() {
@@ -677,6 +689,7 @@ private fun InterviewScreen(
     summarizeProject: (String) -> Unit,
     removeProject: (String) -> Unit,
     importResume: () -> Unit,
+    importJdImages: () -> Unit,
     startCapture: () -> Unit,
     connectPhoneCapture: () -> Unit,
     phoneSource: String,
@@ -730,11 +743,98 @@ private fun InterviewScreen(
     }
     var showSettings by remember { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf("准备") }
+    LaunchedEffect(page) {
+        if (page != "准备") interview.cancelJdOcr()
+    }
     var mediaSelected by rememberSaveable { mutableStateOf(false) }
     val audioSource = if (mediaSelected) "MEDIA" else phoneSource
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
     var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
+    when (val ocr = session.jdOcr) {
+        JdOcrState.Hidden -> Unit
+        is JdOcrState.Selection -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("从截图识别岗位 JD") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("按列表顺序识别。图片和识别文字不会上传；ML Kit 可能联系 Google 获取更新并发送性能使用指标，识别可离线运行。")
+                    ocr.images.forEachIndexed { index, image ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("第 ${index + 1} 张 · ${image.label}", Modifier.weight(1f))
+                            TextButton(onClick = { interview.moveJdOcrImage(index, -1) }, enabled = index > 0) {
+                                Text("上移")
+                            }
+                            TextButton(onClick = { interview.moveJdOcrImage(index, 1) },
+                                enabled = index < ocr.images.lastIndex) { Text("下移") }
+                        }
+                    }
+                    if (ocr.error.isNotBlank()) Text(ocr.error, color = MaterialTheme.colorScheme.error)
+                    Text("长截图会分段识别。你可以先编辑预览，再决定是否填入岗位 JD。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = { TextButton(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                Text("开始识别")
+            } },
+            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+        )
+        is JdOcrState.Processing -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("正在本机识别") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (ocr.totalSlices == 0 || ocr.completedSlices == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(
+                        progress = { ocr.completedSlices.toFloat() / ocr.totalSlices },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        when {
+                            ocr.totalSlices == 0 -> "正在读取图片…"
+                            ocr.completedSlices == 0 -> "正在加载模型并识别第一段…"
+                            else -> "正在识别第 ${ocr.completedSlices} / ${ocr.totalSlices} 段"
+                        },
+                    )
+                    Text("图片和识别文字不会上传。取消会停止后续识别，不会修改现有 JD。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消识别") } },
+        )
+        is JdOcrState.Preview -> AlertDialog(
+            onDismissRequest = interview::cancelJdOcr,
+            title = { Text("检查识别结果") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求")
+                    OutlinedTextField(
+                        value = ocr.draft,
+                        onValueChange = interview::updateJdOcrDraft,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 360.dp),
+                        label = { Text("可编辑的岗位 JD 草稿") },
+                        minLines = 6,
+                        maxLines = 14,
+                    )
+                }
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    if (session.jd.isBlank()) {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                            enabled = ocr.draft.isNotBlank()) { Text("填入岗位 JD") }
+                    } else {
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.APPEND) },
+                            enabled = ocr.draft.isNotBlank()) { Text("追加到现有 JD") }
+                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                            enabled = ocr.draft.isNotBlank()) { Text("替换现有 JD") }
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+        )
+    }
     if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
@@ -825,6 +925,10 @@ private fun InterviewScreen(
                     }
                     OutlinedTextField(session.jd, interview::setJd, Modifier.fillMaxWidth(),
                         label = { Text("岗位 JD") }, minLines = 3, maxLines = 6)
+                    OutlinedButton(onClick = importJdImages, enabled = !session.autoAssist &&
+                        session.jdOcr is JdOcrState.Hidden, modifier = Modifier.fillMaxWidth()) {
+                        Text("从截图识别")
+                    }
                     TextButton(onClick = { interview.loadSample(); interview.setQuestion("") }) { Text("填入模拟资料") }
                 }
                 ProjectLibrarySection(projects, !session.autoAssist, importProject, summarizeProject, removeProject)

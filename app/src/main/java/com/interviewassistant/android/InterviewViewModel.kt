@@ -40,6 +40,7 @@ internal data class InterviewState(
     val remoteQuestionStatus: String = "",
     val remoteHealthStatus: String = "",
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
+    val jdOcr: JdOcrState = JdOcrState.Hidden,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
 }
@@ -69,6 +70,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var resumeRequestId = 0L
     private val questions = QuestionQueue().apply { baseline(TranscriptStore.state.value.finalizedCount) }
     private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+    private var jdOcrJob: kotlinx.coroutines.Job? = null
+    private var jdOcrRequestId = 0L
 
     init {
         viewModelScope.launch {
@@ -234,6 +237,80 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = mutable.value.copy(jd = value)
         contextPrefs.edit().putString("jd", value).apply()
     }
+
+    fun prepareJdOcr(uris: List<Uri>) {
+        if (mutable.value.jdOcr !is JdOcrState.Hidden) return
+        if (uris.isEmpty()) return
+        if (uris.size > 8) {
+            mutable.value = mutable.value.copy(jdOcr = JdOcrState.Selection(emptyList(), "一次最多选择 8 张图片，请重新选择。"))
+            return
+        }
+        mutable.value = mutable.value.copy(jdOcr = JdOcrState.Selection(
+            uris.mapIndexed { index, uri -> JdOcrImage(uri, "图片 ${index + 1}") },
+        ))
+    }
+
+    fun moveJdOcrImage(index: Int, direction: Int) {
+        val selection = mutable.value.jdOcr as? JdOcrState.Selection ?: return
+        val destination = index + direction
+        if (index !in selection.images.indices || destination !in selection.images.indices) return
+        val images = selection.images.toMutableList().apply {
+            add(destination, removeAt(index))
+        }
+        mutable.value = mutable.value.copy(jdOcr = selection.copy(images = images))
+    }
+
+    fun recognizeJdImages() {
+        val selection = mutable.value.jdOcr as? JdOcrState.Selection ?: return
+        if (selection.images.isEmpty() || jdOcrJob?.isActive == true) return
+        val requestId = ++jdOcrRequestId
+        val images = selection.images
+        mutable.value = mutable.value.copy(jdOcr = JdOcrState.Processing(0, 0))
+        jdOcrJob = viewModelScope.launch {
+            try {
+                val text = LocalJdOcrEngine(getApplication<Application>().contentResolver).recognize(images.map { it.uri }) { completed, total ->
+                    main.post {
+                        if (canApplyOcrResult(requestId, jdOcrRequestId, cancelled = false) &&
+                            mutable.value.jdOcr is JdOcrState.Processing) {
+                            mutable.value = mutable.value.copy(jdOcr = JdOcrState.Processing(completed, total))
+                        }
+                    }
+                }
+                if (canApplyOcrResult(requestId, jdOcrRequestId, cancelled = false)) {
+                    mutable.value = mutable.value.copy(jdOcr = if (text.isBlank()) {
+                        JdOcrState.Selection(images, "没有识别到文字。请重新选择清晰、未遮挡的截图。")
+                    } else JdOcrState.Preview(text, images.size))
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (canApplyOcrResult(requestId, jdOcrRequestId, cancelled = false)) {
+                    val message = error.message?.takeIf(String::isNotBlank) ?: "请检查图片后重试"
+                    mutable.value = mutable.value.copy(jdOcr = JdOcrState.Selection(images, "识别失败：$message"))
+                }
+            }
+        }
+    }
+
+    fun updateJdOcrDraft(text: String) {
+        val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
+        mutable.value = mutable.value.copy(jdOcr = preview.copy(draft = text))
+    }
+
+    internal fun confirmJdOcr(choice: JdImportChoice) {
+        val preview = mutable.value.jdOcr as? JdOcrState.Preview ?: return
+        if (choice == JdImportChoice.PREVIEW) return
+        setJd(applyOcrJd(mutable.value.jd, preview.draft, choice))
+        cancelJdOcr()
+    }
+
+    fun cancelJdOcr() {
+        jdOcrRequestId += 1
+        jdOcrJob?.cancel()
+        jdOcrJob = null
+        mutable.value = mutable.value.copy(jdOcr = JdOcrState.Hidden)
+    }
+
     fun setQuestion(value: String) { mutable.value = mutable.value.copy(question = value) }
 
     fun setRemoteQuestionEnabled(enabled: Boolean) {

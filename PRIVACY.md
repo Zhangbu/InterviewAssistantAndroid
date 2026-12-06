@@ -18,4 +18,6 @@ Phone capture runs after the user starts capture or assist through embedded ADB 
 
 The Android file picker supports PDF, DOCX, TXT, and Markdown for resumes and project documents. PDF text extraction does not perform OCR. Imported document text remains in app-private storage until removed or app data is cleared. Online summary and answer actions send document content as described above.
 
+When the user explicitly selects recruiting screenshots for local job-description OCR, the bundled ML Kit Chinese and Latin recognizers process image pixels and extracted text on-device. The app does not upload or cache those images or OCR results. Under Google's [ML Kit Terms](https://developers.google.com/ml-kit/terms), the SDK may contact Google for fixes, model updates, and compatibility information and may send performance and usage metrics; recognition itself uses the bundled models and can run without a network connection. The SDK terms and third-party entry are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 Network providers have their own privacy policies, retention practices, and fees. Review them before entering personal information or configuring credentials. This project does not operate a hosted service.
