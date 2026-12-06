@@ -109,6 +109,8 @@ Gradle 首次构建需要下载依赖；离线构建仅适用于依赖已缓存�
 3. GitHub Actions 自动校验标签与 Gradle 版本一致，构建同一提交的 APK，创建**预发布（Prerelease）**，附件为版本化 APK、`SHA256SUMS.txt`、`third-party-licenses.zip`、`THIRD_PARTY_NOTICES.md`、`build-info.txt`。
 4. 发布和手机安装用的是**同一个 APK**：发布流程只构建一次，构建产物直接用于发布附件。
 
+也可以不用命令行：打开 GitHub 网页 **Actions → Release → Run workflow**，在 `version` 填版本号（不带 `v`，必须与 Gradle 的 `versionName` 一致），工作流会在当前 main 上自动建标签并走同一条发布流程。标签已存在或同名发布已存在时，流程会直接失败，不会覆盖。
+
 版本规则：
 
 - 标签必须等于 `v` + `versionName`（如 `v0.2.0-beta.3`），不一致时发布流程直接失败，不创建发布。
