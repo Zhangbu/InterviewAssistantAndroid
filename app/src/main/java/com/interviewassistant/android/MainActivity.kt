@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
         uri?.let(interview::importResume)
     }
 
-    private fun installedMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
+    private fun discoverInstalledMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
         .filter { platform -> platform.packageName?.let { packageName ->
             runCatching {
                 @Suppress("DEPRECATION")
@@ -174,6 +174,7 @@ class MainActivity : ComponentActivity() {
                     val capture by PlaybackCaptureService.state.collectAsState()
                     val transcript by TranscriptStore.state.collectAsState()
                     val overlayState by OverlayService.state.collectAsState()
+                    val meetingApps = remember { discoverInstalledMeetingApps() }
 
                     // Update overlay when interview state changes
                     LaunchedEffect(session.activeQuestion, session.answer, session.generating, session.pipelineStage,
@@ -218,7 +219,7 @@ class MainActivity : ComponentActivity() {
                      InterviewScreen(
                         session, capture, transcript, interview,
                         projects = projectState,
-                        installedMeetingApps = installedMeetingApps(),
+                        installedMeetingApps = meetingApps,
                         openMeetingLink = ::openMeetingLink,
                         overlayEnabled = overlayState.enabled,
                         overlayError = overlayState.error,
