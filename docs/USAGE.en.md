@@ -111,20 +111,14 @@ Use **检查题库连接** (Check library connection) to verify access. Retrieva
 
 See [PRIVACY.md](../PRIVACY.md) for data flows and costs, and the [project home](../README.en.md), [third-party notices](../THIRD_PARTY_NOTICES.md), and [offline ASR notice](THIRD_PARTY_LICENSES_OFFLINE_ASR.md) for build and license information.
 
-### Screenshot-to-JD walkthrough (K50U device)
+### Screenshot-to-JD walkthrough
 
-These are real beta.17 device screenshots. DeepSeek Flash is the selected model in this example; other configured providers with image-capable models use the same flow.
+DeepSeek Flash is used as the model example; other configured providers follow the same explicit send and preview-confirmation flow when their selected model supports images.
 
 1. Under the job description on the Preparation tab, tap **从截图识别** (Import from screenshots). Select up to eight recruiting screenshots or long screenshots with Android's picker. Selecting images alone does not call AI.
 
-<a href="images/ocr-jd/01-import-entry.png"><img src="images/ocr-jd/01-import-entry.png" alt="Screenshot import entry under the job description on a real K50U" width="320"></a>
-
 2. Choose a route. When the selected model is configured and image input has been explicitly enabled, **AI 识图并整理（发送截图）** sends the selected screenshots to that provider and may incur API charges. Choose **改用本机 OCR** for local recognition. A text-only model can organize text after local OCR.
 
-<a href="images/ocr-jd/02-recognition-options.png"><img src="images/ocr-jd/02-recognition-options.png" alt="AI image recognition and local OCR choices with selected model and upload cost notice" width="320"></a>
-
-3. Review and edit the result, including technical terms, numbers and the bottom of long screenshots. The image below shows a **local OCR draft**, which may contain recognition errors; it is not an AI vision result. **AI整理** sends only the current recognized text. Direct AI vision sends the selected images. Only an explicit Append or Replace action updates the JD; Cancel preserves it.
-
-<a href="images/ocr-jd/03-local-preview.png"><img src="images/ocr-jd/03-local-preview.png" alt="Editable local OCR draft with AI text organization, Append and Replace JD actions" width="320"></a>
+3. Review and edit the result, including technical terms, numbers and the bottom of long screenshots. A local OCR draft may contain recognition errors; it is separate from the AI vision result. **AI整理** sends only the current recognized text. Direct AI vision sends the selected images. Only an explicit Append or Replace action updates the JD; Cancel preserves it.
 
 AI vision results have their own editable preview. The selected model must actually support images. Failed requests do not automatically switch providers or trigger another billable attempt.
