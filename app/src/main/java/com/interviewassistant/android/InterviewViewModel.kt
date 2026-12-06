@@ -364,14 +364,19 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val selection = mutable.value.jdOcr as? JdOcrState.Selection ?: return
         if (selection.images.isEmpty() || jdOcrJob?.isActive == true || jdAiCall != null) return
         val secrets = credentials()
+        val unavailableReason = jdImageVisionUnavailableReason(secrets)
+        if (unavailableReason != null) {
+            val message = when (unavailableReason) {
+                JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "请先配置当前服务商的 API Key。"
+                JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "当前所选模型尚未确认支持图片输入；请在服务设置确认后再试，或改用本机 OCR。"
+                JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "当前服务协议不支持图片输入；请改用本机 OCR 或选择支持图片的服务。"
+            }
+            mutable.value = mutable.value.copy(jdOcr = selection.copy(error = message))
+            return
+        }
         val provider = selectedTextProvider(secrets)
         if (provider == null) {
             mutable.value = mutable.value.copy(jdOcr = selection.copy(error = "请先在服务设置中配置并选择 AI 服务商和模型。"))
-            return
-        }
-        if (!provider.supportsImages || provider.protocol == ProviderProtocol.UNKNOWN) {
-            mutable.value = mutable.value.copy(jdOcr = selection.copy(error =
-                "当前选择 ${provider.name} · ${provider.model} 未启用受支持的图片输入。请在服务设置确认并开启视觉能力，或使用本地 OCR。"))
             return
         }
         val id = ++jdOcrRequestId
@@ -388,9 +393,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 if (!requestCanUpdateVision(id, mutable.value.jdOcr as? JdOcrState.VisionProcessing)) return@launch
-                val request = JdAiNetwork.buildVisionRequest(secrets, """
-                    按原图顺序读取这些招聘截图，只整理其中清晰可辨的岗位信息。保留技术名词与原有条件，不猜测模糊文字，不增加截图未写明的要求。
-                """.trimIndent(), payload)
+                val request = JdAiNetwork.buildVisionRequest(secrets,
+                    "请按系统要求读取这些招聘截图，并输出岗位 JD 正文。", payload)
                 val output = StringBuilder()
                 jdAiCall = InterviewNetwork.requestJdVision(request, provider,
                     onToken = { piece -> main.post {

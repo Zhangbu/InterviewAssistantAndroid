@@ -772,24 +772,52 @@ private fun InterviewScreen(
                         }
                     }
                     if (ocr.error.isNotBlank()) Text(ocr.error, color = MaterialTheme.colorScheme.error)
-                    val selectedProvider = selectedTextProvider(interview.credentials())
-                    Text("当前文字模型：${selectedProvider?.let { "${it.name} · ${it.model}" } ?: "尚未配置"}",
+                    val credentials = interview.credentials()
+                    val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
+                    val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
+                    Text("当前文字模型：${selectedTextModelLabel(credentials) ?: "尚未选择"}",
                         style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { showSettings = true }) { Text("服务设置 / 选择视觉模型") }
+                    if (!aiVisionPrimary) Text(when (visionUnavailableReason) {
+                        JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "当前服务商尚未配置 Key。可在服务设置配置视觉模型；应用不会自动切换服务或发送截图。"
+                        JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "当前所选模型尚未确认支持图片输入。可在服务设置为支持图片的所选模型开启视觉能力；应用不会自动切换服务或发送截图。"
+                        JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "当前服务协议不支持图片输入。可选择并配置支持图片的模型和协议；应用不会自动切换服务或发送截图。"
+                        null -> ""
+                    },
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = { showSettings = true }) { Text("服务设置 / 配置模型图片能力") }
                     Text("长截图会分段识别。你可以先编辑预览，再决定是否填入岗位 JD。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("AI 识图会把所选截图发送给上方显示的 AI 服务，可能产生费用；只有点击按钮后才发送。",
+                    Text("只有点击“AI 识图并整理（发送截图）”才会上传所选截图，可能产生费用；仅选择截图不会联网。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
             },
-            confirmButton = { Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
-                    Text("本机 OCR 识别")
+            confirmButton = {
+                val credentials = interview.credentials()
+                val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
+                val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
+                Column(horizontalAlignment = Alignment.End) {
+                    if (aiVisionPrimary) {
+                        Button(onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
+                            Text("AI 识图并整理（发送截图）")
+                        }
+                        TextButton(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                            Text("改用本机 OCR")
+                        }
+                    } else {
+                        Button(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                            Text("本机 OCR 识别")
+                        }
+                        TextButton(onClick = interview::recognizeJdImagesWithAi, enabled = false) {
+                            Text(when (visionUnavailableReason) {
+                                JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "AI 识图（先配置服务）"
+                                JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "AI 识图（先确认图片能力）"
+                                JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "AI 识图（协议不支持）"
+                                null -> "AI 识图"
+                            })
+                        }
+                    }
                 }
-                TextButton(onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
-                    Text("AI 识图并整理")
-                }
-            } },
+            },
             dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
         )
         is JdOcrState.Processing -> AlertDialog(

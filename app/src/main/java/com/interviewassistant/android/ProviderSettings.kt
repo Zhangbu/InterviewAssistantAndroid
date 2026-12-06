@@ -462,17 +462,37 @@ private fun providerOrigin(url: String): Pair<String, Int>? = runCatching { URI(
 private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () -> Unit, onSave: (Credentials) -> Unit) {
     var key by remember { mutableStateOf(credentials.deepSeekKey) }
     var model by remember { mutableStateOf(credentials.model) }
+    var supportsImages by remember { mutableStateOf(
+        credentials.deepSeekSupportsImages && supportsDeepSeekVision(credentials.model),
+    ) }
     var error by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("配置 DeepSeek") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SettingsField("API Key", key, secret = true) { key = it }
-            SettingsField("模型 ID", model) { model = it }
+            SettingsField("模型 ID", model) {
+                if (it.trim() != model.trim()) supportsImages = false
+                model = it
+            }
+            Row(Modifier.fillMaxWidth().clickable(enabled = supportsDeepSeekVision(model)) {
+                supportsImages = !supportsImages
+            }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = supportsImages, enabled = supportsDeepSeekVision(model),
+                    onCheckedChange = { supportsImages = it })
+                Column {
+                    Text("所选模型支持图片输入")
+                    Text(if (supportsDeepSeekVision(model)) "deepseek-flash（及官方仍接受的旧别名）支持 Chat Completions 图片输入；仅确认后用于识图"
+                        else "此 DeepSeek 模型未列为支持图片输入，不能启用视觉请求",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
         } },
         confirmButton = { TextButton(onClick = {
             if (key.isBlank() || model.isBlank()) error = "请填写 API Key 和模型 ID。"
             else if (model.trim() != credentials.model && !isDirectoryModelId(model.trim())) error = "模型 ID 过长或含不可用字符。"
-            else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim()))
+            else onSave(credentials.copy(deepSeekKey = key.trim(), model = model.trim(),
+                deepSeekSupportsImages = supportsImages && supportsDeepSeekVision(model)))
         }) { Text("保存") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }

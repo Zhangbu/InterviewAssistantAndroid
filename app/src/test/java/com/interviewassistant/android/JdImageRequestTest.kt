@@ -2,6 +2,7 @@ package com.interviewassistant.android
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,6 +21,64 @@ class JdImageRequestTest {
     private val image: JdAiImage
         get() = JdAiImage(javaClass.getResourceAsStream("/synthetic-recruiting-screenshot.jpg")!!.use { it.readBytes() },
             "image/jpeg")
+
+    @Test fun deepSeekFlashUsesItsExistingOpenAiCompatibleKeyAndBase64ImagePayload() {
+        val credentials = Credentials(
+            deepSeekKey = "existing-deepseek-key",
+            model = DEFAULT_DEEPSEEK_MODEL,
+            deepSeekSupportsImages = true,
+        )
+
+        val request = JdAiNetwork.buildVisionRequest(credentials, "Read this screenshot", listOf(image))
+        val body = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())
+        val content = body.getJSONArray("messages").getJSONObject(1).getJSONArray("content")
+
+        assertEquals("https://api.deepseek.com/chat/completions", request.url.toString())
+        assertEquals("Bearer existing-deepseek-key", request.header("Authorization"))
+        assertEquals(DEFAULT_DEEPSEEK_MODEL, body.getString("model"))
+        assertEquals("data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(image.bytes),
+            content.getJSONObject(1).getJSONObject("image_url").getString("url"))
+    }
+
+    @Test fun deepSeekFlashVisionRequestDispatchesOnlyToItsOfficialHostInMockTransport() {
+        val credentials = Credentials(
+            deepSeekKey = "existing-deepseek-key",
+            model = DEFAULT_DEEPSEEK_MODEL,
+            deepSeekSupportsImages = true,
+        )
+        val seen = AtomicReference<okhttp3.Request>()
+        val finished = CountDownLatch(1)
+        val error = AtomicReference<String?>()
+        val mockClient = OkHttpClient.Builder().addInterceptor { chain ->
+            seen.set(chain.request())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .header("Content-Type", "application/json")
+                .body("""{"choices":[{"finish_reason":"stop","message":{"content":"Backend Engineer JD"}}]}"""
+                    .toResponseBody("application/json".toMediaType())).build()
+        }.build()
+
+        InterviewNetwork.requestJdVision(JdAiNetwork.buildVisionRequest(credentials, "Read", listOf(image)),
+            selectedTextProvider(credentials)!!, onToken = {}, onDone = { error.set(it); finished.countDown() },
+            requestClient = mockClient)
+
+        assertTrue("mock DeepSeek response should finish", finished.await(5, TimeUnit.SECONDS))
+        assertEquals("api.deepseek.com", seen.get().url.host)
+        assertEquals("Bearer existing-deepseek-key", seen.get().header("Authorization"))
+        assertEquals(null, error.get())
+    }
+
+    @Test fun deepSeekVisionIsLimitedToDocumentedModelAndExplicitConfirmation() {
+        val keyConfigured = Credentials(deepSeekKey = "existing-key", model = DEFAULT_DEEPSEEK_MODEL)
+        val anotherDeepSeekModel = keyConfigured.copy(model = "deepseek-chat", deepSeekSupportsImages = true)
+        val unconfirmedLegacyVisionModel = keyConfigured.copy(deepSeekSupportsImages = false)
+
+        assertFalse(selectedTextProvider(keyConfigured)!!.supportsImages)
+        assertFalse(selectedTextProvider(anotherDeepSeekModel)!!.supportsImages)
+        assertFalse(selectedTextProvider(unconfirmedLegacyVisionModel)!!.supportsImages)
+        assertThrows(IllegalArgumentException::class.java) {
+            JdAiNetwork.buildVisionRequest(anotherDeepSeekModel, "Read", listOf(image))
+        }
+    }
 
     @Test fun imageRequestsRequireAnExplicitlyEnabledSelectedModel() {
         val profile = ProviderProfile("custom", "Selected", "https://selected.example/v1", "selected-key",

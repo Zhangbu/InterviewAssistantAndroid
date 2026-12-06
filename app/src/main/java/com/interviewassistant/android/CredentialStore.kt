@@ -13,6 +13,10 @@ import javax.crypto.spec.GCMParameterSpec
 import java.net.URI
 
 internal const val DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+internal const val LEGACY_DEEPSEEK_VISION_MODEL = "deepseek-v4-flash-vision-exp"
+
+internal fun supportsDeepSeekVision(model: String): Boolean =
+    model.trim() == DEFAULT_DEEPSEEK_MODEL || model.trim() == LEGACY_DEEPSEEK_VISION_MODEL
 
 internal data class ProviderProfile(
     val id: String,
@@ -51,7 +55,8 @@ internal fun selectedTextProvider(credentials: Credentials): TextProvider? {
     }
     if (credentials.deepSeekKey.isBlank() || credentials.model.isBlank()) return null
     return TextProvider("DeepSeek", "https://api.deepseek.com/chat/completions", credentials.deepSeekKey,
-        credentials.model, ProviderProtocol.OPENAI_COMPATIBLE, supportsImages = false)
+        credentials.model, ProviderProtocol.OPENAI_COMPATIBLE,
+        supportsImages = credentials.deepSeekSupportsImages && supportsDeepSeekVision(credentials.model))
 }
 
 internal fun normalizeChatCompletionsUrl(baseUrl: String): String {
@@ -129,6 +134,7 @@ internal data class Credentials(
     val offlineAsrLanguage: String = "auto",
     val deepSeekDiscoveredModels: List<String> = emptyList(),
     val deepSeekDiscoveryCacheKey: String = "",
+    val deepSeekSupportsImages: Boolean = false,
 ) {
     override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
@@ -157,6 +163,7 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optString("offlineAsrLanguage", "auto").takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto",
     json.optJSONArray("deepSeekDiscoveredModels")?.let { models -> List(models.length()) { models.getString(it) } }.orEmpty(),
     json.optString("deepSeekDiscoveryCacheKey"),
+    json.optBoolean("deepSeekSupportsImages", false),
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -174,6 +181,7 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     .put("offlineAsrLanguage", value.offlineAsrLanguage)
     .put("deepSeekDiscoveredModels", org.json.JSONArray(value.deepSeekDiscoveredModels))
     .put("deepSeekDiscoveryCacheKey", value.deepSeekDiscoveryCacheKey)
+    .put("deepSeekSupportsImages", value.deepSeekSupportsImages && supportsDeepSeekVision(value.model))
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)
