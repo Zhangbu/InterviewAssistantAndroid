@@ -109,6 +109,8 @@ Every pull request automatically runs unit tests, lint, and a Debug APK build:
 3. GitHub Actions verifies the tag matches the Gradle version, builds the APK from that exact commit, and creates a **prerelease** with the versioned APK, `SHA256SUMS.txt`, `third-party-licenses.zip`, `THIRD_PARTY_NOTICES.md`, and `build-info.txt`.
 4. The release and the phone install use the **same APK**: the release pipeline builds once and publishes that exact artifact.
 
+No command line needed if you prefer the web UI: open **Actions → Release → Run workflow**, enter the version in `version` (without the `v`; it must match the Gradle `versionName`), and the workflow creates the tag on the current main and runs the same release pipeline. If the tag or a release with that name already exists, the workflow fails instead of overwriting anything.
+
 Version rules:
 
 - The tag must equal `v` + `versionName` (for example `v0.2.0-beta.3`); a mismatch fails the workflow and no release is created.
