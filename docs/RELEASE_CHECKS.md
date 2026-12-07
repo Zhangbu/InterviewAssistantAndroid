@@ -54,3 +54,10 @@ Date / 日期：2026-12-04
 - 对于 `0.0.5 / 24` 候选版，更新器使用 `build-info.txt` 的 `version_code` 判断是否可升级。两份 APK 的摘要见 `SHA256SUMS.txt`，相关许可随发布提供。本次发布核验涵盖构建、元数据与附件，真机升级单独验收。
 - Branch `release/v0.0.2` is based on `eddd283b1eb2c1018afee815b1282a5d7191b67a`, which includes in-app updates from PR #20. Both the standard APK and the full APK bundling SenseVoice use version `0.0.2`, version code `25`, and the stable Debug test certificate.
 - The updater on candidate `0.0.5 / 24` uses `version_code` in `build-info.txt` to determine update eligibility. `SHA256SUMS.txt` lists both APK digests, and the release includes third-party license files. Device upgrade acceptance is separate from build, metadata, and asset verification.
+
+## v0.0.3 本地权限复核 / Local permission verification
+
+- 基线为已发布的 v0.0.2（`6cf7e82`，版本提交在 `release/v0.0.2`，包含 `eddd283` 的应用功能）。v0.0.2 两份 APK 都含有 `READ_EXTERNAL_STORAGE`、`WRITE_EXTERNAL_STORAGE` 和 `READ_PHONE_STATE`。合并报告将写存储和读手机状态归因于 SPAKE2 Android AAR 的旧目标 SDK 兼容规则，读存储由写存储连带引入。
+- `:app:verifyDebugManifestPermissions` 检查构建生成的合并清单。检查在旧清单上报出三项权限，加入移除声明后通过。另用 `aapt dump permissions` 复核标准和完整 APK。真机资料导入、会议采集和模型推理需分别验证。
+- The baseline is published v0.0.2 (`6cf7e82` on `release/v0.0.2`), which includes the app functionality from `eddd283`. Both v0.0.2 APKs contained `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, and `READ_PHONE_STATE`. The merger report attributes storage write and phone state to the SPAKE2 Android AAR's legacy target SDK compatibility rules. Storage write in turn implied storage read.
+- `:app:verifyDebugManifestPermissions` checks the generated merged manifest. It reported all three permissions on the original manifest and passed after adding the removal declarations. Use `aapt dump permissions` to verify both packaged APKs. Device imports, meeting capture, and model inference require separate checks.
