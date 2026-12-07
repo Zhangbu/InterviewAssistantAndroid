@@ -37,12 +37,13 @@ Date / 日期：2026-12-04
 - Release kinds: versions with a suffix such as `-beta` publish as prereleases; versions without a suffix (such as 0.0.1) publish as formal releases.
 
 
-## 后续版本修正：0.0.2 / Next-version correction
+## 0.0.1 发布结果 / Publication outcome
 
-- 下一个待发布源码版本为 `0.0.2`，`versionCode` 为 `19`，高于已验收的设备测试包 `0.2.0-beta.17 / 18`。版本显示名称转为正式编号时，安装版本码仍必须持续递增；签名相同也是覆盖安装的必要条件。
-- `v0.0.1` 的标签推送运行完成了构建，但 `publish` 被跳过；Actions Artifact 不是已发布的 GitHub Release。后续工作流在 build 成功且未取消时显式运行 publish，保留已有标签/Release 不覆盖检查。
-- 本次修复不移动或删除旧标签、不删除旧附件，也不触发发布。发布后需独立核对 Release 页面存在、APK/校验文件/许可附件齐全及对应准确源码；仅有工作流绿色不能证明发布成功。
+- `0.0.1 / 13` 已于 2026-12-06 正式发布，标签 `v0.0.1` 指向 `5317d9cb72af1653c4d74dcf35753774ed473b7a`。发布任务已实际成功，APK、校验文件、许可证和构建信息均已核对；旧版本 Release 与标签已按维护者授权清理。
+- 发布记录：[Release](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.1) · [成功运行](https://github.com/tokayye/InterviewAssistantAndroid/actions/runs/47652008850)。
+- 此 PR 保持 `0.0.1 / 13`，不触发重新发布。已装测试包 `0.2.0-beta.17 / 18` 的设备无法直接用版本码 13 覆盖；本次未卸载、清数据或降级用户手机。
+- 后续 Release 标题只用标签名，例如 `v0.0.2`；标题简化不改变版本、APK 文件名、签名或已有 Release。
 
-- The next source version is `0.0.2`, code `19`, above the accepted device test build `0.2.0-beta.17 / 18`. Android version codes must keep increasing even when display-version numbering changes. Matching signatures are also required for an upgrade.
-- The `v0.0.1` tag run built an Actions artifact but skipped publication. An artifact is not a published GitHub Release. The publication job now explicitly runs after a successful, non-cancelled build, retaining existing-tag and release overwrite guards.
-- This correction does not move/delete tags, delete assets, or trigger a release. Verify the actual Release page, APK, checksums, licenses and source commit after publishing; a green workflow alone is insufficient.
+- `0.0.1 / 13` was formally published on 2026-12-06. Tag `v0.0.1` points to `5317d9cb72af1653c4d74dcf35753774ed473b7a`; publication succeeded and the required assets, checksums, certificate and build metadata were verified. Older releases and tags were removed with maintainer authorization.
+- This PR keeps `0.0.1 / 13` and does not republish it. A device running test build `0.2.0-beta.17 / 18` cannot upgrade to version code 13. No user device was uninstalled, cleared or downgraded.
+- Future Release titles use only the tag, such as `v0.0.2`. This naming convention does not change APK filenames, versions, certificates or existing releases.
