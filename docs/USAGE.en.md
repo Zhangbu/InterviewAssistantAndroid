@@ -132,3 +132,13 @@ AI vision has a separate editable preview. One real DeepSeek Flash sample produc
 ### Incomplete AI vision output
 
 When output reaches a token limit, visible text is retained in an editable preview and explicitly marked as incomplete. If there is no visible text, the app still reports an error. Only an explicit Append or Replace action changes the JD. The built-in DeepSeek vision route disables thinking and allows 8192 output tokens; other providers retain their existing request budgets. The app does not automatically retry billable requests or switch providers.
+
+## In-app updates
+
+Open **服务设置 → App 更新** (Service settings → App updates) to check GitHub Releases manually. The app also checks periodically in the background after launch. The default channel includes stable releases. Turn on **包含测试版** (Include test releases) to see prereleases. **稍后** postpones reminders and **跳过此版本** suppresses automatic reminders for that release.
+
+Before downloading, review the version, plain-text release notes, package type, and size. Choose Standard if your offline model is already installed. The larger Full offline package bundles the official model for initial setup. An in-place update preserves app data and installed models. Confirm the expected data use before downloading on a metered network.
+
+Older releases may omit the Android version code. The app marks the version as unconfirmed. If an asset has a verifiable checksum, you can choose to download it and let the app assess the APK's actual version code. If a checksum is unavailable, open the GitHub release page. When GitHub is unreachable or rate-limited, you can retry manually later. Interrupted downloads start again from the beginning.
+
+The app makes installation available after verifying the APK's checksum, package name, version and signing certificate. If permission is needed, Android opens its **Install unknown apps** settings. Return to the app, tap Install again, and confirm in the Android installer. An incompatible certificate or a version code that has not increased prevents installation. Save your work and end any active capture, transcription, or answer generation before installing.

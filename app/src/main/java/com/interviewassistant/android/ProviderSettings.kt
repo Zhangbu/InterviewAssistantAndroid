@@ -50,7 +50,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -> Unit) {
+internal fun ProviderSettingsDialog(interview: InterviewViewModel, openUpdates: () -> Unit, dismiss: () -> Unit) {
     var credentials by remember { mutableStateOf(interview.credentials()) }
     var showPicker by remember { mutableStateOf(false) }
     var editingProfileId by remember { mutableStateOf<String?>(null) }
@@ -73,6 +73,9 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
         title = { Text("服务设置") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                OutlinedButton(onClick = openUpdates, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("App 更新")
+                }
                 Text("回答、简历摘要和项目摘要会将所需资料发送给当前文本服务商。打开模型列表和编辑设置不会请求服务商。")
                 SettingsGroup("文本 AI") {
                     Text("模型", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -166,6 +166,24 @@ jobs:
             > "$GITHUB_WORKSPACE/keystore.properties"
       - name: Run unit tests, build, and lint
         run: bash ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Build the full APK with the pinned offline model
+        env:
+          APK_NAME: ${{ needs.validate.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist "$RUNNER_TEMP/offline-model"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/$APK_NAME"
+          MANIFEST=app/src/main/assets/sensevoice.properties
+          MODEL_URL=$(sed -n 's/^archive.url=//p' "$MANIFEST")
+          MODEL_SHA=$(sed -n 's/^archive.sha256=//p' "$MANIFEST")
+          MODEL_DIR=$(sed -n 's/^archive.directory=//p' "$MANIFEST")
+          ARCHIVE="$RUNNER_TEMP/offline-model.tar.bz2"
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 "$MODEL_URL" -o "$ARCHIVE"
+          printf '%s  %s\n' "$MODEL_SHA" "$ARCHIVE" | sha256sum --check
+          tar -xjf "$ARCHIVE" -C "$RUNNER_TEMP/offline-model" \
+            "$MODEL_DIR/model.int8.onnx" "$MODEL_DIR/tokens.txt" "$MODEL_DIR/LICENSE"
+          bash ./gradlew :app:assembleDebug -PofflineModelDir="$RUNNER_TEMP/offline-model/$MODEL_DIR"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME%.apk}-offline.apk"
       - name: Package release files
         env:
           VERSION_NAME: ${{ needs.validate.outputs.version_name }}
@@ -176,13 +194,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/$APK_NAME"
+          FULL_APK="${APK_NAME%.apk}-offline.apk"
           cp THIRD_PARTY_NOTICES.md dist/
-          (cd dist && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          (cd dist && sha256sum "$APK_NAME" "$FULL_APK" > SHA256SUMS.txt)
           zip -r -q dist/third-party-licenses.zip licenses THIRD_PARTY_NOTICES.md LICENSE
           APK_SHA256=$(sha256sum "dist/$APK_NAME" | cut -d' ' -f1)
-          CERT_SHA256=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "dist/$APK_NAME" \
-            | awk -F': ' '/certificate SHA-256 digest/{print $2; exit}')
+          SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          CERTS=$("$SIGNER" verify --print-certs "dist/$APK_NAME" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          FULL_CERTS=$("$SIGNER" verify --print-certs "dist/$FULL_APK" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          test -n "$CERTS"
+          test "$CERTS" = "$FULL_CERTS"
+          CERT_SHA256="$CERTS"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          for PACKAGE in "$APK_NAME" "$FULL_APK"; do
+            BADGING=$("$AAPT" dump badging "dist/$PACKAGE")
+            grep -F "package: name='com.interviewassistant.android' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" <<< "$BADGING"
+          done
           {
             echo "repository: $GITHUB_REPOSITORY"
             echo "tag: $TAG"
@@ -207,7 +234,8 @@ jobs:
           - Version name: \`$VERSION_NAME\` · version code: \`$VERSION_CODE\`
           - Source commit: \`$GITHUB_SHA\`
           - Signing: Android Debug certificate, SHA-256 fingerprint \`$CERT_SHA256\` (same key as v0.2.0-beta.2; overlay install requires the same certificate)
-          - Verify the APK against \`SHA256SUMS.txt\`; third-party notices and licenses are in \`third-party-licenses.zip\`.
+           - Standard APK: \`$APK_NAME\`. Full APK with the pinned offline speech model: \`$FULL_APK\`.
+           - Verify either APK against \`SHA256SUMS.txt\`; third-party notices and licenses are in \`third-party-licenses.zip\`.
           $RELEASE_KIND_LINE
           EOF
       - name: Upload release files
@@ -251,6 +279,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/InterviewAssistantAndroid-${{ needs.build.outputs.version_name }}.apk
+            dist/InterviewAssistantAndroid-${{ needs.build.outputs.version_name }}-offline.apk
             dist/SHA256SUMS.txt
             dist/third-party-licenses.zip
             dist/THIRD_PARTY_NOTICES.md
