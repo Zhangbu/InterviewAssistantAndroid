@@ -518,7 +518,7 @@ class PlaybackCaptureService : Service() {
             }
             LOCAL_ASR_ID -> {
                 stopTranscription("正在准备本地离线转写")
-                val modelStore = OfflineAsrModelStore(this)
+                val modelStore = OfflineAsrModelStore.get(this)
                 val modelDirectory = runCatching { modelStore.modelDirectory() }
                     .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
                 offlineAsrTranscription = OfflineAsrTranscription(this, modelDirectory, secrets.offlineAsrLanguage)

@@ -55,12 +55,12 @@
 
 ### 本机离线转写
 
-1. 在「语音转写」选择「本地离线」。该选择需要手动保存；应用不会因云端失败而自动切换。
-2. 从 [sherpa-onnx SenseVoice 官方页面](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html)下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2`，在可信电脑上解压。
-3. 使用 Android 文件选择器一次选择解压目录中的 `model.int8.onnx`、`tokens.txt` 和 `LICENSE`。应用会在本机校验文件大小、模型和 tokens SHA-256 及许可来源，再启用模型；至少需要 245 MiB 可用空间，更换模型时还需额外容纳现有模型。导入或校验失败时已安装模型会保留，导入过程可取消。
-4. 选择识别语言（自动、中文、英语、日语、韩语或粤语），保存服务设置。开始辅助后，PCM 只送入本机 SenseVoice；AI 回答仍由配置的云文本模型生成，因此回答功能需要网络。
+1. 首次使用可打开准备页的「设置引导」。开启系统无线调试后点「开始配对」，在系统中打开「使用配对码配对设备」。保持系统弹窗打开，从助手通知输入六位码。配对成功会自动连接。通知被折叠时先展开，通知被关闭时可从引导进入通知设置。助手通知五分钟有效，使用系统当前显示的配对码。手动的配对弹窗端口和无线调试主页面连接端口在「高级选项」。
+2. 标准 APK 已包含转写引擎。在「设置引导」或服务设置的「本地离线」点「一键下载并启用离线转写」。这一步需要联网，下载 163,002,883 字节，需约 400 MiB 可用空间。按流量计费的网络需另行确认。取消或失败后从头下载。完整 APK 首次打开会从包内校验并安装模型，需约 245 MiB 可用空间，可在断网下完成。可点「启用本地离线转写」保存选择。
+3. 手动导入仍可用。下载官方归档并解压，一次选择 `model.int8.onnx`、`tokens.txt` 和 `LICENSE`。应用校验固定大小和 SHA-256，再启用模型。升级、取消或校验失败会保留已安装的模型。 [sherpa-onnx SenseVoice 官方页面](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html)
+4. 可在服务设置选择识别语言并保存。启用本地转写仅更改后续转写使用的引擎；文本回答仍使用选定的文本服务。TLS 连接、PCM 帧和声音检测分别显示。「仅检查会议收音」不启动转写或回答。
 
-模型不会随 APK 提供。SenseVoiceSmall 模型卡将许可标为 `other` 并链接 FunASR Model License。请保留 SenseVoiceSmall 名称，并注明 Tongyi Lab / Alibaba Group、FunASR 及 sherpa-onnx 转换来源。运行库许可和模型来源见[离线 ASR 第三方声明](THIRD_PARTY_LICENSES_OFFLINE_ASR.md)。
+SenseVoiceSmall 权重适用 FunASR 模型开源协议。保留 SenseVoiceSmall 名称，并注明 Tongyi Lab / Alibaba Group、FunASR 和 sherpa-onnx 转换来源。 [许可、校验清单及双包构建步骤](THIRD_PARTY_LICENSES_OFFLINE_ASR.md)
 
 DeepSeek 转写调用 `/v1/tools/asr`，使用单独保存的 DeepSeek Key，不由当前文本服务商决定。账户需具备该接口权限；只有聊天权限时，请配置可用的豆包转写或选择本地离线，亦可手动输入。自定义文本 Key 不会发送给 DeepSeek ASR。
 

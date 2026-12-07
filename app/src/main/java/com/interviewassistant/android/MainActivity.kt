@@ -10,6 +10,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ResultReceiver
+import android.os.SystemClock
+import android.provider.Settings
 import android.widget.Toast
 import android.net.Uri
 import androidx.activity.ComponentActivity
@@ -60,11 +62,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
@@ -84,10 +88,16 @@ class MainActivity : ComponentActivity() {
     private var phoneSource by mutableStateOf("EMBEDDED_ADB")
     private var adbConnectPort by mutableStateOf("")
     private var pairingPort: Int? = null
+    private var showSetup by mutableStateOf(false)
+    private var settingsRevision by mutableStateOf(0)
+    private var localModeRevision by mutableStateOf(0)
+    private val modelStore by lazy { OfflineAsrModelStore.get(this) }
+    private val setupPreferences by lazy { getSharedPreferences("first_run_setup", MODE_PRIVATE) }
     private var shizukuPermissionPending = false
     private val phoneCaptureTimeout = Handler(Looper.getMainLooper())
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, result ->
         shizukuPermissionPending = false
+        settingsRevision++
         val message = if (result == PackageManager.PERMISSION_GRANTED) {
             "Shizuku shell 权限已授予。点击「开始辅助」重试。"
         } else {
@@ -153,13 +163,23 @@ class MainActivity : ComponentActivity() {
         requestProjection()
     }
     private val pairingNotificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) showPairingNotification() else interview.notice("请允许通知，以便在系统配对弹窗打开时输入配对码。")
+        settingsRevision++
+        if (granted) showPairingNotification()
+        else {
+            EmbeddedAdbControls.message.value = "未授予通知权限。请在通知设置中允许后再开始配对。"
+            EmbeddedAdbControls.needsAttention.value = true
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         phoneSource = getSharedPreferences("capture_backend", MODE_PRIVATE).getString("phone", "EMBEDDED_ADB")
             .takeIf { it == "BRIDGE" } ?: "EMBEDDED_ADB"
+        showSetup = savedInstanceState?.getBoolean("show_first_run_setup") ?: (
+            !setupPreferences.getBoolean("seen", false) && !PlaybackCaptureService.state.value.running &&
+                (!isCaptureSetupReady() || !modelStore.state.value.installed)
+            )
+        modelStore.installBundled()
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         if (intent.getBooleanExtra("audio_bridge", false)) {
             startForegroundService(captureIntent(PlaybackCaptureService.ACTION_BRIDGE))
@@ -244,6 +264,7 @@ class MainActivity : ComponentActivity() {
                          phoneSource = phoneSource,
                          choosePhoneSource = ::choosePhoneSource,
                          embeddedControls = { EmbeddedAdbPanel(capture, session.autoAssist || phoneCapturePending) },
+                        openSetup = { showSetup = true },
                         shizukuStatus = ::shizukuStatus,
                         openShizuku = ::openShizuku,
                         openShizukuGuide = ::openShizukuGuide,
@@ -286,9 +307,20 @@ class MainActivity : ComponentActivity() {
                         toggleOverlay = ::toggleOverlay,
                         showOverlay = { setOverlayVisible(true) },
                     )
+                    if (showSetup) SetupDialog(capture, session.autoAssist || phoneCapturePending)
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        settingsRevision++
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("show_first_run_setup", showSetup)
     }
 
     override fun onDestroy() {
@@ -352,11 +384,14 @@ class MainActivity : ComponentActivity() {
 
     private fun requestPhoneCapture() {
         if (phoneSource == "EMBEDDED_ADB") {
-            embeddedSetupBlocker()?.let { interview.notice(it); return }
+            embeddedSetupBlocker()?.let { showSetup = true; interview.notice(it); return }
             if (PlaybackCaptureService.state.value.running || EmbeddedAdbControls.busy.value) return
-            connectEmbedded { if (it) runCatching { launchPhoneCapture("EMBEDDED_ADB") }.onFailure {
-                interview.notice("无法启动采集，请保持应用在前台。")
-            } }
+            connectEmbedded { connected ->
+                if (connected) runCatching { launchPhoneCapture("EMBEDDED_ADB") }.onFailure {
+                    interview.notice("无法启动采集，请保持应用在前台。")
+                }
+                else showSetup = true
+            }
             return
         }
         when {
@@ -377,7 +412,7 @@ class MainActivity : ComponentActivity() {
 
     private fun embeddedSetupBlocker(): String? = when {
         Build.VERSION.SDK_INT < 30 -> "内置无线 ADB 需要 Android 11 或更高版本。请选择 Shizuku 备用。"
-        !EmbeddedAdbRuntime.session(this).paired -> "请先在准备页完成内置无线 ADB 配对。"
+        !EmbeddedAdbRuntime.session(this).paired -> "请先完成内置无线 ADB 配对。"
         !adbConnectPort.isBlank() && !PairingInput.isValidPort(adbConnectPort.trim()) -> "请输入系统无线调试主页面的有效连接端口。"
         else -> null
     }
@@ -400,51 +435,135 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showPairingNotification() {
-        val notifications = getSystemService(android.app.NotificationManager::class.java)
-        if (!notifications.areNotificationsEnabled()) {
-            interview.notice("请在系统设置允许本应用发送配对通知。")
-            return
-        }
-        EmbeddedAdbControls.showPairing(applicationContext, pairingPort)
-        openWirelessSettings()
+        if (EmbeddedAdbControls.showPairing(applicationContext, pairingPort)) openWirelessSettings()
+    }
+
+    private fun openPairingNotificationSettings() {
+        val manager = getSystemService(android.app.NotificationManager::class.java)
+        val action = if (manager.areNotificationsEnabled()) Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS
+            else Settings.ACTION_APP_NOTIFICATION_SETTINGS
+        runCatching { startActivity(Intent(action).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, EmbeddedAdbControls.CHANNEL)) }
+            .onFailure { interview.notice("请打开系统应用通知设置，允许面试助手的无线调试配对通知。") }
+    }
+
+    private fun isCaptureSetupReady(): Boolean = if (phoneSource == "BRIDGE") {
+        Shizuku.pingBinder() && hasShizukuPermission()
+    } else Build.VERSION.SDK_INT >= 30 && EmbeddedAdbRuntime.session(this).paired
+
+    @Composable
+    private fun SetupDialog(capture: CaptureState, locked: Boolean) {
+        val busy by EmbeddedAdbControls.busy.collectAsState()
+        val message by EmbeddedAdbControls.message.collectAsState()
+        val needsAttention by EmbeddedAdbControls.needsAttention.collectAsState()
+        val connected by EmbeddedAdbRuntime.session(this).connected.collectAsState()
+        val setupReady = remember(settingsRevision, busy, message, connected, phoneSource) { isCaptureSetupReady() }
+        val localSelected = remember(localModeRevision) { interview.credentials().speechProviderId == LOCAL_ASR_ID }
+        FirstRunSetupDialog(
+            captureReady = setupReady && (phoneSource != "EMBEDDED_ADB" || !needsAttention),
+            captureBusy = busy || (capture.running && capture.source == phoneSource && capture.frames == 0L),
+            captureNeedsAttention = phoneSource == "EMBEDDED_ADB" && needsAttention,
+            store = modelStore,
+            localSelected = localSelected,
+            selectLocal = { if (interview.selectLocalTranscription()) localModeRevision++ },
+            captureControls = {
+                if (phoneSource == "EMBEDDED_ADB") {
+                    EmbeddedAdbPanel(capture, locked, inSetup = true)
+                    if (!setupReady && !busy && !capture.running && !locked) {
+                        TextButton(onClick = { choosePhoneSource("BRIDGE") }) { Text("使用 Shizuku 备用") }
+                    }
+                } else if (!setupReady) {
+                    Text(shizukuStatus())
+                    OutlinedButton(onClick = ::openShizuku, modifier = Modifier.fillMaxWidth()) { Text("打开 Shizuku") }
+                    OutlinedButton(onClick = ::requestShizukuPermission, modifier = Modifier.fillMaxWidth()) { Text("授予 Shizuku 权限") }
+                    if (Build.VERSION.SDK_INT >= 30) TextButton(onClick = { choosePhoneSource("EMBEDDED_ADB") }) {
+                        Text("返回无线调试配对")
+                    }
+                }
+                if (setupReady) {
+                    if (capture.source == phoneSource && capture.running) {
+                        Text(capture.assistAudioStatus(phoneSource), style = MaterialTheme.typography.bodySmall)
+                        if (!locked) TextButton(onClick = { startService(captureIntent(PlaybackCaptureService.ACTION_STOP)) }) {
+                            Text("停止采集检查")
+                        }
+                    } else if (!capture.running && !busy && !locked) {
+                        OutlinedButton(onClick = ::requestPhoneCapture, modifier = Modifier.fillMaxWidth()) { Text("仅检查会议收音") }
+                    }
+                }
+                Text("配对和连接只使用系统授权。收音检查只采集 PCM 音频，不启动转写或 AI 回答。",
+                    style = MaterialTheme.typography.bodySmall)
+            },
+            close = {
+                setupPreferences.edit().putBoolean("seen", true).apply()
+                showSetup = false
+            },
+        )
     }
 
     @Composable
-    private fun EmbeddedAdbPanel(capture: CaptureState, locked: Boolean) {
+    private fun EmbeddedAdbPanel(capture: CaptureState, locked: Boolean, inSetup: Boolean = false) {
         val message by EmbeddedAdbControls.message.collectAsState()
         val busy by EmbeddedAdbControls.busy.collectAsState()
         val adb = EmbeddedAdbRuntime.session(this)
         val connected by adb.connected.collectAsState()
-        var manualPairPort by remember { mutableStateOf("") }
+        val deadline by EmbeddedAdbControls.pairingDeadline.collectAsState()
+        val seconds by produceState(0L, deadline) {
+            while (deadline > 0) {
+                value = ((deadline - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
+                if (value == 0L) break
+                delay(1000)
+            }
+        }
+        val notificationsAvailable = remember(settingsRevision, busy) { EmbeddedAdbControls.notificationsAvailable(this) }
+        val needsAttention by EmbeddedAdbControls.needsAttention.collectAsState()
+        var manualPairPort by rememberSaveable { mutableStateOf("") }
+        var advanced by rememberSaveable { mutableStateOf(false) }
         if (Build.VERSION.SDK_INT < 30) {
             Text("需要 Android 11 或更高版本。请选择 Shizuku 备用。")
             return
         }
         Text(if (connected) "本机 TLS 已连接" else if (adb.paired) "有本地配对身份，尚未连接" else "尚未配对")
         if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
-        OutlinedButton(onClick = ::openWirelessSettings) { Text("打开系统开发者选项") }
-        OutlinedTextField(manualPairPort, { manualPairPort = it }, Modifier.fillMaxWidth(),
-            enabled = !busy && !locked, singleLine = true, label = { Text("配对端口（可选）") })
-        OutlinedButton(enabled = !busy && !locked && !capture.running &&
-            (manualPairPort.isEmpty() || PairingInput.isValidPort(manualPairPort)), onClick = {
-            pairingPort = manualPairPort.toIntOrNull()
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                pairingNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else showPairingNotification()
-        }) { Text("开始配对") }
-        OutlinedTextField(adbConnectPort, { adbConnectPort = it }, Modifier.fillMaxWidth(),
-            enabled = !busy && !locked, singleLine = true, label = { Text("连接端口（可选）") },
-            isError = adbConnectPort.isNotBlank() && !PairingInput.isValidPort(adbConnectPort.trim()))
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (deadline > 0) Text("配对通知剩余 ${seconds / 60} 分 ${seconds % 60} 秒", style = MaterialTheme.typography.bodySmall)
+        if ((!adb.paired || advanced || !inSetup || needsAttention) && !capture.running) {
+            if (!adb.paired) Text("先开启系统无线调试。开始配对后，在系统里打开「使用配对码配对设备」，保持弹窗打开，从助手通知输入六位码。")
+            OutlinedButton(onClick = ::openWirelessSettings, modifier = Modifier.fillMaxWidth()) { Text("打开系统开发者选项") }
+            if (!notificationsAvailable || deadline > 0) {
+                Text(if (notificationsAvailable) "找不到通知时，请展开已折叠的通知或检查配对类别。" else "配对需要应用通知及「无线调试配对」类别。")
+                TextButton(onClick = ::openPairingNotificationSettings) { Text("打开配对通知设置") }
+            }
+            if (!adb.paired || advanced || !inSetup) {
+                OutlinedButton(enabled = !busy && !locked &&
+                    (manualPairPort.isEmpty() || PairingInput.isValidPort(manualPairPort)), onClick = {
+                    pairingPort = manualPairPort.toIntOrNull()
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        pairingNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else showPairingNotification()
+                }, modifier = Modifier.fillMaxWidth()) { Text(if (adb.paired) "重新配对" else "开始配对") }
+            }
+        }
+        if (!capture.running && (!connected || !inSetup)) TextButton(onClick = { advanced = !advanced }) {
+            Text(if (advanced) "收起高级选项" else "高级选项")
+        }
+        if (advanced && !capture.running) {
+            OutlinedTextField(manualPairPort, { manualPairPort = it }, Modifier.fillMaxWidth(),
+                enabled = !busy && !locked, singleLine = true, label = { Text("配对弹窗端口（备用）") })
+            OutlinedTextField(adbConnectPort, { adbConnectPort = it }, Modifier.fillMaxWidth(),
+                enabled = !busy && !locked, singleLine = true, label = { Text("无线调试主页面端口（备用）") },
+                isError = adbConnectPort.isNotBlank() && !PairingInput.isValidPort(adbConnectPort.trim()))
+        }
+        if (!inSetup || (!connected && adb.paired && advanced)) {
             TextButton(enabled = !busy && !locked && !capture.running && embeddedSetupBlocker() == null,
                 onClick = { EmbeddedAdbControls.connect(applicationContext, adbConnectPort) }) { Text("连接 / 重试") }
+        }
+        if (busy || connected || capture.source == "EMBEDDED_ADB" && capture.running) {
             TextButton(enabled = busy || connected || capture.source == "EMBEDDED_ADB" && capture.running, onClick = {
                 if (capture.source == "EMBEDDED_ADB" && capture.running) startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
                 if (phoneCapturePending) failPhoneCaptureStart(phoneCaptureToken, "已取消无线 ADB 启动。")
                 EmbeddedAdbControls.disconnect(applicationContext)
             }) { Text(if (busy) "取消" else "断开") }
         }
-        TextButton(enabled = !busy && !locked && !capture.running && adb.paired,
+        if (!inSetup && advanced) TextButton(enabled = !busy && !locked && !capture.running && adb.paired,
             onClick = { EmbeddedAdbControls.disconnect(applicationContext, forget = true) }) { Text("忘记本地身份") }
     }
 
@@ -507,9 +626,15 @@ class MainActivity : ComponentActivity() {
             .putExtra(PlaybackCaptureService.EXTRA_LANGUAGE, language)
             .putExtra(PlaybackCaptureService.EXTRA_SOURCE, source)
 
-    private fun startAssist(source: String): List<String> {
+    private fun startAssist(source: String): List<String>? {
         if (assistStartup.isPending || interview.state.value.autoAssist) return emptyList()
         val capture = PlaybackCaptureService.state.value
+        val missingModel = interview.credentials().speechProviderId == LOCAL_ASR_ID && !modelStore.state.value.installed
+        val missingCapture = source != "MEDIA" && !capture.hasFramesFrom(source) && !isCaptureSetupReady()
+        if (missingCapture || missingModel) {
+            showSetup = true
+            return null
+        }
         if (source != "MEDIA" && !capture.hasFramesFrom(source)) {
             val blockers = interview.assistSetupNotices()
             if (blockers.isNotEmpty()) return blockers
@@ -531,7 +656,10 @@ class MainActivity : ComponentActivity() {
                 if (source == "EMBEDDED_ADB") {
                     connectEmbedded { connected ->
                         if (phoneCaptureToken == token) {
-                            if (!connected) failPhoneCaptureStart(token, EmbeddedAdbControls.message.value)
+                            if (!connected) {
+                                failPhoneCaptureStart(token, EmbeddedAdbControls.message.value)
+                                showSetup = true
+                            }
                             else runCatching { launchPhoneCapture(source) }.onFailure {
                                 failPhoneCaptureStart(token, "无法启动采集，请保持应用在前台。")
                             }
@@ -705,6 +833,7 @@ private fun InterviewScreen(
     phoneSource: String,
     choosePhoneSource: (String) -> Unit,
     embeddedControls: @Composable () -> Unit,
+    openSetup: () -> Unit,
     shizukuStatus: () -> String,
     openShizuku: () -> Unit,
     openShizukuGuide: () -> Unit,
@@ -712,7 +841,7 @@ private fun InterviewScreen(
     stopCapture: () -> Unit,
     assistStarting: Boolean,
     assistStartError: String,
-    startAssist: (String) -> List<String>,
+    startAssist: (String) -> List<String>?,
     pauseAssist: () -> Unit,
     changeLanguage: (String) -> Unit,
     toggleOverlay: () -> Unit = {},
@@ -965,7 +1094,7 @@ private fun InterviewScreen(
     )
     val audioStatus = capture.assistAudioStatus(audioSource)
     fun beginAssist() {
-        startNotices = startAssist(audioSource)
+        startNotices = startAssist(audioSource) ?: return
         if (startNotices.isEmpty()) page = "实时"
     }
     if (startNotices.isNotEmpty()) AlertDialog(
@@ -1004,6 +1133,7 @@ private fun InterviewScreen(
         }
         Column(Modifier.weight(1f).fillMaxWidth().align(Alignment.CenterHorizontally).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (page == "准备") {
+                TextButton(onClick = openSetup) { Text("设置引导") }
                 SectionCard("本场资料", "回答会结合你的经历和岗位要求。资料保存在本机。") {
                     OutlinedButton(onClick = importResume, enabled = !session.importingResume && !session.autoAssist,
                         modifier = Modifier.fillMaxWidth()) {
