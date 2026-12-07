@@ -1,0 +1,19 @@
+package com.interviewassistant.android
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+
+class InterviewApplication : Application(), ViewModelStoreOwner {
+    override val viewModelStore = ViewModelStore()
+
+    internal val interviewSession by lazy {
+        ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(this))
+            .get(InterviewViewModel::class.java)
+    }
+}
+
+internal val Context.interviewSession: InterviewViewModel
+    get() = (applicationContext as InterviewApplication).interviewSession

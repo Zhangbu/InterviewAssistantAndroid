@@ -7,8 +7,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 data class OverlayState(
     val enabled: Boolean = false,
@@ -18,21 +21,26 @@ data class OverlayState(
 
 class OverlayService : Service() {
     private var overlayWindow: OverlayWindowManager? = null
+    private val scope = MainScope()
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch { interviewSession.state.collect(::updateContent) }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_SHOW -> showOverlay()
             ACTION_HIDE -> hideOverlay()
             ACTION_STOP -> stopOverlay()
-            ACTION_UPDATE -> {
-                val question = intent.getStringExtra("question") ?: ""
-                val answer = intent.getStringExtra("answer") ?: ""
-                val generating = intent.getBooleanExtra("generating", false)
-                val status = intent.getStringExtra("status") ?: ""
-                updateContent(question, answer, generating, status)
-            }
+            ACTION_UPDATE -> overlayWindow?.updateContent(
+                intent.getStringExtra("question").orEmpty(),
+                intent.getStringExtra("answer").orEmpty(),
+                intent.getBooleanExtra("generating", false),
+                intent.getStringExtra("status").orEmpty(),
+            )
             else -> stopSelf()
         }
         return START_NOT_STICKY
@@ -47,14 +55,15 @@ class OverlayService : Service() {
             }
             window.show()
             overlayWindow = window
+            updateContent(interviewSession.state.value)
             overlayState.value = OverlayState(enabled = true)
         }.onFailure {
             stopOverlay("无法显示悬浮窗，请检查悬浮窗权限后重试")
         }
     }
 
-    private fun updateContent(question: String, answer: String, generating: Boolean, status: String) {
-        overlayWindow?.updateContent(question, answer, generating, status)
+    private fun updateContent(state: InterviewState) {
+        overlayWindow?.updateContent(state.activeQuestion, state.answer, state.generating, state.answerStatus)
     }
 
     private fun hideOverlay() {
@@ -73,8 +82,8 @@ class OverlayService : Service() {
     }
 
     private fun notifyPause() {
-        // Send pause signal to the interview service
         val intent = captureIntent(PlaybackCaptureService.ACTION_PAUSE_TRANSCRIPTION)
+            .putExtra(PlaybackCaptureService.EXTRA_PAUSE_REASON, "overlay_pause")
         startService(intent)
     }
 
@@ -98,6 +107,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        scope.cancel()
         // F-01: never call remove() here — the close-button path may have already removed
         // the view via stopOverlay()'s handler task. hide() is idempotent and cannot
         // double-remove or re-enter onCloseCallback.

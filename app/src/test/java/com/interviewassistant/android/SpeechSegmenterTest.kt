@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechSegmenterTest {
+    @Test fun senseVoiceControlTokensDoNotCreateTextOrEraseTechnicalContent() {
+        assertEquals("", mergeOfflineAsrText("", "<|zh|><|NEUTRAL|><|Speech|><|withitn|>"))
+        assertEquals("解释 C++ 的 std::vector<T> 和 <|custom|>", mergeOfflineAsrText("",
+            "<|zh|><|Speech|>解释 C++ 的 std::vector<T> 和 <|custom|><|withitn|>"))
+        assertEquals("继续讲 JVM", mergeOfflineAsrText("继续讲 JVM", "<|nospeech|><|BGM|>"))
+    }
     @Test fun hardCutMarksContinuationAndSilenceEndsItWithoutAudioUpload() {
         val segments = mutableListOf<SpeechSegment>()
         val gate = SpeechSegmenter(segments::add)
@@ -27,6 +33,20 @@ class SpeechSegmenterTest {
         feed(gate, 1, 2000)
         feed(gate, 40, 0)
         assertTrue(segments.isEmpty())
+    }
+
+    @Test fun lowBackgroundNoiseAndNaturalPausePreserveOneUtterance() {
+        val segments = mutableListOf<SpeechSegment>()
+        val gate = SpeechSegmenter(segments::add)
+        val noise = ShortArray(320) { if (it % 2 == 0) 90 else -90 }
+        repeat(50) { gate.accept(noise, noise.size) }
+        assertTrue(segments.isEmpty())
+        feed(gate, 12, 900)
+        repeat(23) { gate.accept(noise, noise.size) }
+        assertTrue(segments.isEmpty())
+        feed(gate, 12, 1100)
+        repeat(35) { gate.accept(noise, noise.size) }
+        assertFalse(segments.single().continuation)
     }
 
     @Test fun waitingThroughSilenceAutomaticallyEmitsTheNextSpeechForAsr() {

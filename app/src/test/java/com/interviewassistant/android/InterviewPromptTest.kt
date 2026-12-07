@@ -7,6 +7,17 @@ import org.json.JSONObject
 import org.junit.Assert.fail
 import java.io.IOException
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
+import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 
 class InterviewPromptTest {
@@ -65,14 +76,89 @@ class InterviewPromptTest {
     }
 
     @Test
-    fun interviewRequestKeepsExistingThinkingDefaultsAndTokenBudget() {
+    fun deepSeekInterviewDisablesThinkingWithinExistingTokenBudget() {
         val request = InterviewNetwork.buildRequest(Credentials(deepSeekKey = "synthetic-key"), "Synthetic system", "Synthetic question")
         val buffer = okio.Buffer()
         request.body!!.writeTo(buffer)
         val body = JSONObject(buffer.readUtf8())
 
-        assertFalse(body.has("thinking"))
+        assertEquals("disabled", body.getJSONObject("thinking").getString("type"))
         assertEquals(1_200, body.getInt("max_tokens"))
+    }
+
+    @Test
+    fun streamFailuresPreserveVisibleTextAcrossProtocols() {
+        val fixtures = listOf(
+            Triple(ProviderProtocol.OPENAI_COMPATIBLE,
+                """{"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}""", "长度上限"),
+            Triple(ProviderProtocol.ANTHROPIC_MESSAGES,
+                """{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}""", "完成前中断"),
+            Triple(ProviderProtocol.GEMINI_GENERATE_CONTENT,
+                """{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"hidden"},{"text":"partial"}]}}]}""", "长度上限"),
+        )
+        for ((protocol, fixture, reason) in fixtures) {
+            val output = StringBuilder()
+            val failure = org.junit.Assert.assertThrows(IOException::class.java) {
+                readAnswerStream("data: $fixture\n\n".reader().buffered(), { output.append(it) }, protocol = protocol)
+            }
+            assertTrue(failure.message.orEmpty().contains(reason))
+            assertEquals("partial", output.toString())
+        }
+    }
+
+    @Test
+    fun abortedJsonPreservesPartialTextAndFails() {
+        val output = StringBuilder()
+        val failure = org.junit.Assert.assertThrows(IOException::class.java) {
+            readAnswerJson("""{"choices":[{"finish_reason":"aborted","message":{"content":"partial"}}]}""",
+                { output.append(it) }, "Synthetic provider", ProviderProtocol.OPENAI_COMPATIBLE)
+        }
+        assertEquals("partial", output.toString())
+        assertTrue(failure.message.orEmpty().contains("中断了回答生成"))
+    }
+
+    @Test
+    fun failedAnswerKeepsTranscriptionEnabledAndMakesPartialTextRetryable() {
+        val state = InterviewState(autoAssist = true, generating = true,
+            activeQuestion = "Synthetic question", answer = "Partial answer", queuedQuestions = 2)
+        val failed = state.withAnswerFailure("响应在完成前中断")
+
+        assertTrue(failed.autoAssist)
+        assertFalse(failed.generating)
+        assertEquals(2, failed.queuedQuestions)
+        assertEquals(state.activeQuestion, failed.activeQuestion)
+        assertEquals(state.answer, failed.answer)
+        assertTrue(failed.answerStatus.contains("响应在完成前中断"))
+    }
+
+    @Test
+    fun answerNetworkReportsTimeoutAfterDeliveringPartialText() {
+        val frame = Buffer().writeUtf8("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+        val source = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (frame.exhausted()) throw SocketTimeoutException()
+                return frame.read(sink, byteCount)
+            }
+            override fun timeout() = Timeout.NONE
+            override fun close() = Unit
+        }.buffer()
+        val body = object : ResponseBody() {
+            override fun contentType() = "text/event-stream".toMediaType()
+            override fun contentLength() = -1L
+            override fun source() = source
+        }
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body).build()
+        }.build()
+        val completed = CountDownLatch(1)
+        val output = StringBuilder()
+        var failure: String? = null
+        InterviewNetwork.requestAnswer(Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = { output.append(it) }, onDone = { failure = it; completed.countDown() }, requestClient = client)
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        assertEquals("partial", output.toString())
+        assertTrue(failure.orEmpty().contains("请求超时"))
     }
 
     @Test

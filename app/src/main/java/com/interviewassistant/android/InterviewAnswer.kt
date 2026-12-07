@@ -26,6 +26,21 @@ internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) 
 
 private class AnswerFailure(message: String) : IOException(message)
 
+private fun answerFinishFailure(reason: String?, provider: String, sawReasoning: Boolean): AnswerFailure? {
+    val message = when (reason) {
+        "length", "max_tokens" -> if (sawReasoning) {
+            "思考和正文达到长度上限，回答未完成。请重试或切换到非思考模型"
+        } else "输出达到长度上限，回答未完成。请重试或缩短问题和上下文"
+        "content_filter", "refusal" -> "未能生成回答，内容未通过服务端筛选"
+        "aborted" -> "中断了回答生成"
+        "insufficient_system_resource" -> "暂时无法完成生成，请稍后再试"
+        "tool_calls", "tool_use" -> "返回了工具调用，回答未完成"
+        null, "stop", "end_turn", "stop_sequence" -> return null
+        else -> "使用了无法处理的结束状态"
+    }
+    return AnswerFailure("$provider $message")
+}
+
 internal enum class AnswerResponseFormat { SERVER_SENT_EVENTS, JSON, UNSUPPORTED }
 
 internal fun answerResponseFormat(contentType: okhttp3.MediaType?): AnswerResponseFormat = when {
@@ -89,7 +104,6 @@ internal fun readAnswerStream(
     var gotDone = false
     var finishReason: String? = null
     var sawReasoning = false
-    var sawContent = false
     var visibleContent = false
 
     fun dispatchEvent() {
@@ -118,6 +132,7 @@ internal fun readAnswerStream(
             finishReason = choice?.optString("finish_reason")?.takeIf { it.isNotBlank() && it != "null" } ?: finishReason
         }
         if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) {
+            if (json.optJSONObject("delta")?.optString("type") == "thinking_delta") sawReasoning = true
             finishReason = when (val reason = json.optJSONObject("delta")?.optString("stop_reason")) {
                 "end_turn", "stop_sequence" -> "stop"
                 "max_tokens" -> "length"
@@ -143,14 +158,10 @@ internal fun readAnswerStream(
             ProviderProtocol.ANTHROPIC_MESSAGES -> json.optJSONObject("delta")
                 ?.takeIf { it.optString("type") == "text_delta" }?.optString("text")
             ProviderProtocol.GEMINI_GENERATE_CONTENT -> geminiCandidate?.optJSONObject("content")
-                ?.optJSONArray("parts")?.let { parts ->
-                    (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.optString("text") }
-                        .joinToString("")
-                }
+                ?.optJSONArray("parts")?.visibleGeminiText { sawReasoning = true }
             ProviderProtocol.UNKNOWN -> throw AnswerFailure("不支持此文本服务协议")
         }
         if (!token.isNullOrEmpty()) {
-            sawContent = true
             visibleContent = visibleContent || token.isNotBlank()
             onToken(token)
         }
@@ -160,7 +171,7 @@ internal fun readAnswerStream(
         val line = reader.readLine()
         if (line.isNullOrEmpty() && data.isNotEmpty()) {
             dispatchEvent()
-            if (gotDone) break
+            if (gotDone || finishReason != null) break
         }
         if (line == null) {
             dispatchEvent()
@@ -168,17 +179,19 @@ internal fun readAnswerStream(
         }
         if (line.startsWith("data:")) data += line.substringAfter(':').removePrefix(" ")
     }
+    answerFinishFailure(finishReason, providerName, sawReasoning)?.let { throw it }
     when {
-        finishReason == "length" -> throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
-        finishReason == "content_filter" -> throw AnswerFailure("$providerName 未能生成回答，内容未通过服务端筛选")
-        finishReason == "aborted" -> throw AnswerFailure("$providerName 中断了回答生成")
-        finishReason == "insufficient_system_resource" -> throw AnswerFailure("$providerName 暂时无法完成生成，请稍后再试")
-        finishReason == "tool_calls" -> throw AnswerFailure("$providerName 返回了工具调用，没有生成可显示的正文")
-        finishReason != null && finishReason != "stop" -> throw AnswerFailure("$providerName 使用了无法处理的结束状态")
-        !visibleContent && sawReasoning && !sawContent -> throw AnswerFailure("$providerName 只返回了思考过程，没有生成可显示的正文")
+        !gotDone && finishReason == null -> throw AnswerFailure("$providerName 响应在完成前中断")
+        !visibleContent && sawReasoning -> throw AnswerFailure("$providerName 只返回了思考过程，没有生成可显示的正文")
         !visibleContent -> throw AnswerFailure("$providerName 已结束请求，但没有生成可显示的正文")
-        gotDone || finishReason != null -> Unit
-        else -> throw AnswerFailure("$providerName 响应在完成前中断")
+    }
+}
+
+private fun JSONArray.visibleGeminiText(onThought: () -> Unit): String = buildString {
+    for (index in 0 until length()) {
+        val part = optJSONObject(index) ?: continue
+        if (part.optBoolean("thought")) onThought()
+        else (part.opt("text") as? String)?.let { append(it) }
     }
 }
 
@@ -194,6 +207,7 @@ internal fun readAnswerJson(
     if (json.has("error")) throw AnswerFailure("$providerName 返回了服务错误")
     val finishReason: String?
     val content: String?
+    var sawReasoning = false
     when (protocol) {
         ProviderProtocol.OPENAI_COMPATIBLE -> {
             val choice = json.optJSONArray("choices")?.optJSONObject(0)
@@ -201,18 +215,20 @@ internal fun readAnswerJson(
             finishReason = choice.optString("finish_reason").takeIf { it.isNotBlank() && it != "null" }
             val message = choice.optJSONObject("message")
                 ?: throw AnswerFailure("$providerName 响应格式不受支持")
-            if (!message?.optString("reasoning_content").isNullOrBlank() &&
-                (message?.opt("content") == null || message.opt("content") == JSONObject.NULL || message.opt("content") == "")) {
-                throw AnswerFailure("$providerName 只返回了思考过程，没有生成可显示的正文")
-            }
-            content = message?.opt("content") as? String
+            sawReasoning = (message.opt("reasoning_content") as? String)?.isNotBlank() == true
+            content = message.opt("content") as? String
         }
         ProviderProtocol.ANTHROPIC_MESSAGES -> {
             finishReason = json.optString("stop_reason").takeIf { it.isNotBlank() && it != "null" }
             val blocks = json.optJSONArray("content")
                 ?: throw AnswerFailure("$providerName 响应格式不受支持")
             content = (0 until blocks.length()).mapNotNull { index ->
-                blocks.optJSONObject(index)?.takeIf { it.optString("type") == "text" }?.optString("text")
+                val block = blocks.optJSONObject(index)
+                when (block?.optString("type")) {
+                    "thinking", "redacted_thinking" -> { sawReasoning = true; null }
+                    "text" -> block.optString("text")
+                    else -> null
+                }
             }.joinToString("")
         }
         ProviderProtocol.GEMINI_GENERATE_CONTENT -> {
@@ -227,21 +243,17 @@ internal fun readAnswerJson(
                 null, "", "null" -> null
                 else -> "unknown"
             }
-            content = candidate?.optJSONObject("content")?.optJSONArray("parts")?.let { parts ->
-                (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.optString("text") }.joinToString("")
-            }
+            content = candidate?.optJSONObject("content")?.optJSONArray("parts")
+                ?.visibleGeminiText { sawReasoning = true }
         }
         ProviderProtocol.UNKNOWN -> throw AnswerFailure("不支持此文本服务协议")
     }
-    if (finishReason == "length" || finishReason == "max_tokens") {
-        if (!content.isNullOrBlank()) onToken(content)
-        throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
+    if (!content.isNullOrBlank()) onToken(content)
+    answerFinishFailure(finishReason, providerName, sawReasoning)?.let { throw it }
+    if (content.isNullOrBlank()) {
+        val reason = if (sawReasoning) "只返回了思考过程" else "已结束请求"
+        throw AnswerFailure("$providerName $reason，没有生成可显示的正文")
     }
-    if (finishReason == "content_filter" || finishReason == "refusal") {
-        throw AnswerFailure("$providerName 未能生成回答，内容未通过服务端筛选")
-    }
-    if (content.isNullOrBlank()) throw AnswerFailure("$providerName 已结束请求，但没有生成可显示的正文")
-    onToken(content)
 }
 
 internal object InterviewNetwork {
@@ -276,7 +288,7 @@ internal object InterviewNetwork {
                         if (credentials.activeCustomProviderId == OPENAI_PRESET_ID && provider.model == "gpt-5-mini") {
                             put("reasoning_effort", "minimal")
                         }
-                        if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID && purpose != AnswerPurpose.INTERVIEW) {
+                        if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) {
                             put("thinking", JSONObject().put("type", "disabled"))
                         }
                     }
