@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.viewModels
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -79,6 +80,13 @@ class MainActivity : ComponentActivity() {
 
     private val interview get() = interviewSession
     private val projects by viewModels<ProjectLibraryViewModel>()
+    private val updates by viewModels<AppUpdateViewModel>()
+    private val updateSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        updates.settingsReturned()
+    }
+    private val updateInstaller = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        updates.installerReturned()
+    }
     private var assistStartReply by mutableStateOf<ResultReceiver?>(null)
     private val assistStartup = AssistStartup()
     private var assistStartError by mutableStateOf("")
@@ -173,6 +181,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        updates.initialize()
         phoneSource = getSharedPreferences("capture_backend", MODE_PRIVATE).getString("phone", "EMBEDDED_ADB")
             .takeIf { it == "BRIDGE" } ?: "EMBEDDED_ADB"
         showSetup = savedInstanceState?.getBoolean("show_first_run_setup") ?: (
@@ -198,6 +207,12 @@ class MainActivity : ComponentActivity() {
                     val capture by PlaybackCaptureService.state.collectAsState()
                     val transcript by TranscriptStore.state.collectAsState()
                     val overlayState by OverlayService.state.collectAsState()
+                    val updateState by updates.state.collectAsState()
+                    var showUpdates by rememberSaveable { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        delay(2_000)
+                        updates.check(manual = false)
+                    }
                     val meetingApps = remember { discoverInstalledMeetingApps() }
 
                      LaunchedEffect(capture.running, capture.frames, capture.source, capture.message) {
@@ -243,6 +258,9 @@ class MainActivity : ComponentActivity() {
                          choosePhoneSource = ::choosePhoneSource,
                          embeddedControls = { EmbeddedAdbPanel(capture, session.autoAssist || phoneCapturePending) },
                         openSetup = { showSetup = true },
+                        openUpdates = { updates.hideReminder(); showUpdates = true },
+                        updateReminder = updateState.remind && !capture.running && !transcript.active &&
+                            !session.generating && !session.autoAssist && !phoneCapturePending && !showSetup,
                         shizukuStatus = ::shizukuStatus,
                         openShizuku = ::openShizuku,
                         openShizukuGuide = ::openShizukuGuide,
@@ -288,8 +306,29 @@ class MainActivity : ComponentActivity() {
                         showOverlay = { setOverlayVisible(true) },
                     )
                     if (showSetup) SetupDialog(capture, session.autoAssist || phoneCapturePending)
+                    if (showUpdates) AppUpdateDialog(updates, updateState, openPage = { url ->
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
+                            .onFailure { Toast.makeText(this, "无法打开 GitHub 发布页", Toast.LENGTH_SHORT).show() }
+                    }, install = {
+                        updates.install(
+                            blocker = { if (showUpdates) updateInstallBlocker() else "请返回 App 更新页面后再次点击安装。" },
+                            openSettings = { updateSettings.launch(it) }, openInstaller = { updateInstaller.launch(it) },
+                        )
+                    }, dismiss = { showUpdates = false })
                 }
             }
+        }
+    }
+
+    private fun updateInstallBlocker(): String? {
+        val session = interview.state.value
+        return when {
+            PlaybackCaptureService.state.value.running || TranscriptStore.state.value.active ||
+                session.autoAssist || session.generating || assistStartReply != null || phoneCapturePending ->
+                "正在采集、转写或生成回答。请先保存工作并结束本场会话，再安装更新。"
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || isDestroyed ->
+                "请返回 App 更新页面后再次点击安装。"
+            else -> null
         }
     }
 
@@ -778,6 +817,8 @@ private fun InterviewScreen(
     choosePhoneSource: (String) -> Unit,
     embeddedControls: @Composable () -> Unit,
     openSetup: () -> Unit,
+    openUpdates: () -> Unit,
+    updateReminder: Boolean,
     shizukuStatus: () -> String,
     openShizuku: () -> Unit,
     openShizukuGuide: () -> Unit,
@@ -1025,7 +1066,10 @@ private fun InterviewScreen(
             },
         )
     }
-    if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
+    if (showSettings) ProviderSettingsDialog(interview, openUpdates = {
+        showSettings = false
+        openUpdates()
+    }) { showSettings = false }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("清空本场问答？") },
@@ -1063,7 +1107,7 @@ private fun InterviewScreen(
             Column(Modifier.weight(1f).padding(top = 12.dp)) {
                 Text("面试助手", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             }
-            TextButton(onClick = { showSettings = true }) { Text("服务设置") }
+            TextButton(onClick = { showSettings = true }) { Text(if (updateReminder) "服务设置 · 有更新" else "服务设置") }
         }
         SegmentedControl(listOf("准备", "实时", "历史"), page) { page = it }
         if (page == "准备") {
