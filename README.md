@@ -1,10 +1,24 @@
 <div align="center">
 
-![InterviewAssistant Android](docs/assets/banner.png)
-
 # InterviewAssistant Android
 
 **手机自己听题、自己答 —— 在手机上完成会议音频采集、问题转写与 AI 建议回答的 Android 面试辅助工具。**
+
+</div>
+
+## ⚡ 三步看到首个结果
+
+1. **安装**：[下载最新版 APK](https://github.com/tokayye/InterviewAssistantAndroid/releases/latest)，在 Android 10+ 手机上安装并打开。
+2. **打开示例**：在「准备」页向下滚动，点击「离线预览回答 · 不调用 API」。
+3. **看到结果**：应用会切到「实时」页，显示一句结论和三条要点的示例回答。
+
+这条体验路径无需 API Key、简历或会议配对，展示的是固定示例，不会调用 AI 服务。
+
+**开始真实面试辅助？** 先导入简历、填写岗位 JD，再配置文字模型与转写方式；手机会议收音需 Android 11+ 和无线调试配对。按[中文使用教程](docs/USAGE.zh-CN.md)完成设置，在线 AI 请求可能产生费用。
+
+<div align="center">
+
+![InterviewAssistant Android](docs/assets/banner.png)
 
 [![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
 [![Release automation](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml)
@@ -17,10 +31,6 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.10-7F52FF?logo=kotlin&logoColor=white)
 
 [📥 下载 APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 中文使用教程](docs/USAGE.zh-CN.md) · [English](README.en.md)
-
-⭐ **如果这个项目对你有帮助，请点个 Star 支持一下！你的 Star 是我继续更新的最大动力。** ⭐
-
-[![Star this repo](https://img.shields.io/github/stars/tokayye/InterviewAssistantAndroid?style=for-the-badge&logo=github&label=Star%20this%20repo)](https://github.com/tokayye/InterviewAssistantAndroid)
 
 </div>
 
@@ -48,7 +58,7 @@
 
 覆盖安装还要求新 APK 的 `versionCode` 高于已安装版本；正式版显示名称重新编号不允许重置此计数。无法升级时先核对版本码与签名，不要卸载或清数据来解决版本问题。
 
-## ⚡ 快速开始
+## ⚙️ 真实面试配置
 
 1. 在 Android 手机上安装并打开应用。Android 11+ 首次使用内置采集时，先在开发者选项开启「无线调试」，并允许应用通知。按 [手机端使用教程](docs/USAGE.zh-CN.md#一首次设置手机音频采集)完成系统配对。
 2. 在「准备」页导入简历、填写本场岗位 JD，并按需导入项目资料。仅预览文件、填写资料、运行本地项目检索或离线预览不需要 API 凭证。
