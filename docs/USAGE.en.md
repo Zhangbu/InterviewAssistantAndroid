@@ -4,6 +4,12 @@
 
 This tutorial covers first-time setup, preparing interview materials, checking capture only, live assistance, and stopping a session. The app interface currently uses Chinese labels; answer language can be set to **普通话** (Mandarin) or **English**.
 
+## Installation permission notices
+
+Both v0.0.2 APKs declared legacy storage read, storage write, and phone state permissions. The manifest merger report traced them to Android's compatibility rules for the SPAKE2 dependency's legacy SDK level. The v0.0.3 build removes all three and checks the merged manifest during assembly. Resume and model imports use the system file picker, and JD screenshots use the system photo picker. Model and app update downloads use app-private directories. The system installer still asks for confirmation before installing an update.
+
+The app requests audio recording and notification permissions as needed. Playback capture uses system consent, and the floating window requires permission to display over other apps. Xiaomi devices may still show recording, notification, or unverified developer notices. Developer verification (ADV) is handled separately.
+
 ## 1. Set up phone audio capture
 
 ### Prepare the phone

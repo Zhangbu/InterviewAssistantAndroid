@@ -1,5 +1,8 @@
+import com.android.build.api.artifact.SingleArtifact
 import java.util.Properties
 import java.security.MessageDigest
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 plugins {
     id("com.android.application") version "8.9.2"
@@ -83,8 +86,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 24
-        versionName = "0.0.5"
+        versionCode = 26
+        versionName = "0.0.3"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
     signingConfigs {
@@ -122,6 +125,39 @@ kotlin {
     jvmToolchain(21)
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name.replaceFirstChar { it.uppercaseChar() }
+    val mergedManifest = variant.artifacts.get(SingleArtifact.MERGED_MANIFEST)
+    val verifyPermissions = tasks.register("verify${variantName}ManifestPermissions") {
+        inputs.file(mergedManifest)
+        doLast {
+            val forbiddenPermissions = setOf(
+                "android.permission.READ_EXTERNAL_STORAGE",
+                "android.permission.WRITE_EXTERNAL_STORAGE",
+                "android.permission.READ_PHONE_STATE",
+            )
+            val manifest = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+            }.newDocumentBuilder().parse(mergedManifest.get().asFile)
+            val children = manifest.documentElement.childNodes
+            val unexpected = (0 until children.length).mapNotNull { index ->
+                val element = children.item(index) as? Element ?: return@mapNotNull null
+                if (element.localName != "uses-permission" && !element.localName.startsWith("uses-permission-sdk-")) {
+                    return@mapNotNull null
+                }
+                element.getAttributeNS("http://schemas.android.com/apk/res/android", "name")
+                    .takeIf { it in forbiddenPermissions }
+            }.toSortedSet()
+            check(unexpected.isEmpty()) {
+                "Unexpected legacy permissions in ${variant.name} merged manifest: ${unexpected.joinToString()}"
+            }
+        }
+    }
+    tasks.matching { it.name == "assemble$variantName" || it.name == "check" }.configureEach {
+        dependsOn(verifyPermissions)
     }
 }
 

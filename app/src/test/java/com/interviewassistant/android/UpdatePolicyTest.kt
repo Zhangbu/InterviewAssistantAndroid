@@ -53,12 +53,12 @@ class UpdatePolicyTest {
     }
 
     @Test fun fetchesVerifiedMetadataAndFullPackageChecksumWithoutFetchingApks() {
-        val version = "0.0.5"
+        val version = "0.0.2"
         val standard = "InterviewAssistantAndroid-$version.apk"
         val full = "InterviewAssistantAndroid-$version-offline.apk"
         val apkHash = "a".repeat(64)
         val fullHash = "b".repeat(64)
-        val info = "repository: ${UpdatePolicy.REPOSITORY}\ntag: v$version\nversion_name: $version\nversion_code: 24\nprerelease: false\napk: $standard\n"
+        val info = "repository: ${UpdatePolicy.REPOSITORY}\ntag: v$version\nversion_name: $version\nversion_code: 25\nprerelease: false\napk: $standard\n"
         val checksum = "$apkHash  $standard\r\n$fullHash *$full\r\n"
         val release = release(version, assets = listOf(
             asset(version, standard, 400, apkHash), asset(version, full, 500, null),
@@ -77,13 +77,14 @@ class UpdatePolicyTest {
                 else -> error("Unexpected request $path")
             })
         }
-        val offer = client.check(installed, false, UpdateRequest())!!
-        assertEquals(24L, offer.versionCode)
+        val candidate = installed.copy(versionName = "0.0.5", versionCode = 24)
+        val offer = client.check(candidate, false, UpdateRequest())!!
+        assertEquals(25L, offer.versionCode)
         assertEquals(listOf(standard, full), offer.packages.map { it.name })
         assertEquals(listOf(apkHash, fullHash), offer.packages.map { it.sha256 })
         assertEquals(listOf("releases", "build-info.txt", "SHA256SUMS.txt"), visited)
-        assertNull(client.check(installed.copy(versionCode = 24), false, UpdateRequest()))
-        assertNull(client.check(installed.copy(versionCode = 25), false, UpdateRequest()))
+        assertNull(client.check(candidate.copy(versionCode = 25), false, UpdateRequest()))
+        assertNull(client.check(candidate.copy(versionCode = 26), false, UpdateRequest()))
     }
 
     @Test fun missingVersionCodeStaysUnknownAndMissingChecksumLeavesOnlyReleasePage() {
