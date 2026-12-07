@@ -113,12 +113,18 @@ See [PRIVACY.md](../PRIVACY.md) for data flows and costs, and the [project home]
 
 ### Screenshot-to-JD walkthrough
 
-DeepSeek Flash is used as the model example; other configured providers follow the same explicit send and preview-confirmation flow when their selected model supports images.
+DeepSeek Flash appears only as an example. The app uses the vision protocol supported by the currently selected provider. AI vision is available only when the selected model is configured and supports image input.
 
-1. Under the job description on the Preparation tab, tap **从截图识别** (Import from screenshots). Select up to eight recruiting screenshots or long screenshots with Android's picker. Selecting images alone does not call AI.
+1. Under the job description on the Preparation tab, tap **从截图识别** (Import from screenshots), then choose up to eight recruiting screenshots or long screenshots with Android's system photo picker. Selecting images alone does not call AI.
 
-2. Choose a route. When the selected model is configured and image input has been explicitly enabled, **AI 识图并整理（发送截图）** sends the selected screenshots to that provider and may incur API charges. Choose **改用本机 OCR** for local recognition. A text-only model can organize text after local OCR.
+<a href="images/ocr-jd/01-import-entry.png"><img src="images/ocr-jd/01-import-entry.png" alt="Screenshot import entry under the job description on a K50U running beta 17" width="360"></a>
 
-3. Review and edit the result, including technical terms, numbers and the bottom of long screenshots. A local OCR draft may contain recognition errors; it is separate from the AI vision result. **AI整理** sends only the current recognized text. Direct AI vision sends the selected images. Only an explicit Append or Replace action updates the JD; Cancel preserves it.
+2. Choose a route. When the selected model is configured and supports image input, **AI 识图并整理（发送截图）** is the primary route. After confirmation, the selected images are sent to that provider and may incur API charges. Choose **改用本机 OCR** as the local fallback. DeepSeek, Doubao/Volcengine Ark, Qwen/DashScope, OpenAI, Anthropic/Claude, Gemini and custom OpenAI-compatible services can use their supported vision protocols when the selected model and account support images.
 
-AI vision results have their own editable preview. The selected model must actually support images. Failed requests do not automatically switch providers or trigger another billable attempt.
+<a href="images/ocr-jd/02-recognition-options.png"><img src="images/ocr-jd/02-recognition-options.png" alt="Actual beta 17 dialog with the send-images AI route and local OCR fallback" width="360"></a>
+
+3. Review and edit the preview, checking technical terms, numbers and the bottom of long screenshots. The image below shows a **local OCR draft**, including real recognition errors; it is not an AI vision result. **AI整理** sends only the current OCR text. Direct AI vision sends the selected images. The existing JD changes only after an explicit **Append OCR draft** or **Replace JD with OCR draft** action; Cancel preserves it.
+
+<a href="images/ocr-jd/03-local-preview.png"><img src="images/ocr-jd/03-local-preview.png" alt="Editable local OCR draft with AI text organization, append and replace JD actions" width="360"></a>
+
+AI vision has a separate editable preview. One real DeepSeek Flash sample produced 7 responsibilities, 9 requirements and 1 preferred qualification. This confirms that sample only; it is not an accuracy guarantee for other images or providers. Failed requests do not automatically switch providers or retry a billable request.
