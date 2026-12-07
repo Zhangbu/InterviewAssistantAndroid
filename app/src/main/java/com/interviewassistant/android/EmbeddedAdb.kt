@@ -284,7 +284,7 @@ internal object EmbeddedAdbCommand {
 }
 
 /** Stores the certificate in app-private storage and an AES-GCM wrapped PKCS#8 key beside it. */
-private class EmbeddedAdbIdentity(private val context: Context) {
+internal class EmbeddedAdbIdentity(private val context: Context) {
     private val certificateFile = File(context.filesDir, "embedded-adb-cert.der")
     private val encryptedKeyFile = File(context.filesDir, "embedded-adb-key.bin")
 

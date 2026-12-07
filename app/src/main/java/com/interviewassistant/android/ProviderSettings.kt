@@ -25,7 +25,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,8 +41,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 import java.net.URI
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -50,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -> Unit) {
     var credentials by remember { mutableStateOf(interview.credentials()) }
     var showPicker by remember { mutableStateOf(false) }
@@ -58,20 +58,7 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
     var editSpeech by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val modelStore = remember(context) { OfflineAsrModelStore(context.applicationContext) }
-    DisposableEffect(modelStore) {
-        onDispose { modelStore.cancelImport() }
-    }
-    var modelState by remember { mutableStateOf(modelStore.state) }
-    val importModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) scope.launch {
-            error = ""
-            runCatching {
-                withContext(Dispatchers.IO) { modelStore.import(uris) { modelState = it } }
-            }.onFailure { error = it.message ?: "模型导入失败" }
-        }
-    }
+    val modelStore = remember(context) { OfflineAsrModelStore.get(context) }
     val session by interview.state.collectAsState()
     var remoteEnabled by remember { mutableStateOf(session.remoteQuestionEnabled) }
     var remoteBaseUrl by remember { mutableStateOf(session.remoteQuestionBaseUrl) }
@@ -115,7 +102,7 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
                 SettingsGroup("语音转写") {
                     Text("转写服务与文本回答分别配置", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(DEEPSEEK_ASR_ID to "DeepSeek ASR", DOUBAO_ASR_ID to "豆包语音", LOCAL_ASR_ID to "本地离线").forEach { entry ->
                             FilterChip(selected = credentials.speechProviderId == entry.first,
                                 onClick = { credentials = credentials.copy(speechProviderId = entry.first) },
@@ -123,31 +110,17 @@ internal fun ProviderSettingsDialog(interview: InterviewViewModel, dismiss: () -
                         }
                     }
                     if (credentials.speechProviderId == LOCAL_ASR_ID) {
-                        Text("模型只在本机运行；切换到本地模式后，采集音频不会发送到云端转写服务。首次使用请导入官方 SenseVoice int8 模型。",
+                        Text("模型只在本机运行。使用本地模式时，音频仅在本机转写。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        listOf("auto" to "自动", "zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语", "yue" to "粤语")
-                            .chunked(3).forEach { row ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    row.forEach { (code, label) ->
-                                        FilterChip(selected = credentials.offlineAsrLanguage == code,
-                                            onClick = { credentials = credentials.copy(offlineAsrLanguage = code) }, label = { Text(label) })
-                                    }
-                                }
+                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("auto" to "自动", "zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语", "yue" to "粤语").forEach { (code, label) ->
+                                FilterChip(selected = credentials.offlineAsrLanguage == code,
+                                    onClick = { credentials = credentials.copy(offlineAsrLanguage = code) }, label = { Text(label) })
                             }
-                        Text(modelState.message, style = MaterialTheme.typography.bodySmall)
-                        Text("SenseVoiceSmall int8 · 模型约 228 MiB · 至少 245 MiB 可用空间（更换模型时另计现有模型占用）",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (modelState.importing) {
-                            val progress = if (modelState.totalBytes > 0) modelState.copiedBytes.toFloat() / modelState.totalBytes else 0f
-                            androidx.compose.material3.LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                            OutlinedButton(onClick = modelStore::cancelImport, modifier = Modifier.fillMaxWidth()) { Text("取消导入") }
-                        } else {
-                            OutlinedButton(onClick = { importModel.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
-                                Text(if (modelState.installed) "更换离线模型" else "导入离线模型文件")
-                            }
-                            Text("在文件选择器中同时选择 model.int8.onnx、tokens.txt 和 LICENSE。", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        OfflineModelControls(modelStore, localSelected = true, selectLocal = {
+                            if (!interview.selectLocalTranscription()) error = "模型已安装。请重新保存本地转写设置。"
+                        }, allowReplace = true)
                     }
                     val speechError = asrConfigurationError(credentials)
                     if (credentials.speechProviderId != LOCAL_ASR_ID) {

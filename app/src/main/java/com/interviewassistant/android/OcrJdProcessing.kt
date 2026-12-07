@@ -213,6 +213,8 @@ internal fun applyOcrJd(existing: String, recognized: String, choice: JdImportCh
     JdImportChoice.REPLACE -> recognized.trim()
 }
 
+internal fun isJdOutputLimitError(error: String?): Boolean = error?.contains("输出达到长度上限") == true
+
 internal fun finishJdAiPreview(
     preview: JdOcrState.Preview,
     sourceDraft: String,
@@ -221,7 +223,7 @@ internal fun finishJdAiPreview(
 ): JdOcrState.Preview? {
     if (!preview.aiProcessing || preview.draft != sourceDraft) return null
     return preview.copy(aiProcessing = false,
-        aiDraft = output.takeIf { error == null && it.isNotBlank() },
+        aiDraft = output.takeIf { (error == null || isJdOutputLimitError(error)) && it.isNotBlank() },
         aiError = error ?: if (output.isBlank()) "AI 没有返回可预览的正文，请重试。" else "")
 }
 
@@ -235,9 +237,9 @@ internal fun finishJdVisionResult(
     processing: JdOcrState.VisionProcessing,
     output: String,
     error: String?,
-): JdOcrState = if (error == null && output.isNotBlank()) {
+): JdOcrState = if ((error == null || isJdOutputLimitError(error)) && output.isNotBlank()) {
     JdOcrState.Preview("", processing.images.size, aiDraft = output,
-        providerLabel = processing.providerLabel, visionResult = true)
+        providerLabel = processing.providerLabel, visionResult = true, aiError = error.orEmpty())
 } else {
     JdOcrState.Selection(processing.images, error ?: "AI 没有返回可预览的正文，请重试。")
 }

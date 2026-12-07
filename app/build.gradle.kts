@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application") version "8.9.2"
@@ -27,6 +28,51 @@ val ciStoreFile = keystoreProperties.getProperty("storeFile")
     ?.takeIf { it.isFile }
 
 val shizukuVersion = "13.1.5"
+val offlineModelDir = providers.gradleProperty("offlineModelDir")
+if (offlineModelDir.isPresent) {
+    val source = rootProject.file(offlineModelDir.get())
+    val manifestFile = layout.projectDirectory.file("src/main/assets/sensevoice.properties").asFile
+    val names = listOf("model.int8.onnx", "tokens.txt", "LICENSE")
+    val generated = layout.buildDirectory.dir("generated/offline-model-assets")
+    val prepareOfflineModel by tasks.registering(Sync::class) {
+        inputs.file(manifestFile)
+        inputs.files(names.map { source.resolve(it) })
+        into(generated)
+        from(source) {
+            include(names)
+            into("offline-sensevoice")
+        }
+        // Sync skips empty sources. A separate task below validates even a missing directory.
+    }
+    val verifyOfflineModel by tasks.registering {
+        inputs.file(manifestFile)
+        inputs.files(names.map { source.resolve(it) })
+        doLast {
+            val manifest = Properties().apply { manifestFile.inputStream().use(::load) }
+            names.forEach { name ->
+                val file = source.resolve(name)
+                check(file.isFile && file.length() == manifest.getProperty("$name.bytes").toLong()) {
+                    "Offline APK requires the official $name with the exact pinned size"
+                }
+                val sha = MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        sha.update(buffer, 0, count)
+                    }
+                }
+                check(sha.digest().joinToString("") { "%02x".format(it) } == manifest.getProperty("$name.sha256")) {
+                    "Offline APK rejected $name: SHA-256 does not match the pinned model"
+                }
+            }
+        }
+    }
+    prepareOfflineModel.configure { dependsOn(verifyOfflineModel) }
+    tasks.named("preBuild") { dependsOn(prepareOfflineModel) }
+    android.sourceSets.getByName("main").assets.srcDir(generated)
+}
 
 android {
     namespace = "com.interviewassistant.android"
@@ -37,8 +83,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 13
-        versionName = "0.0.1"
+        versionCode = 21
+        versionName = "0.0.2"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
     signingConfigs {
@@ -64,6 +110,7 @@ android {
         compose = true
         buildConfig = true
     }
+    androidResources { noCompress += "onnx" }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -93,6 +140,7 @@ dependencies {
     implementation("org.conscrypt:conscrypt-android:2.5.3")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.apache.commons:commons-compress:1.28.0")
 
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 

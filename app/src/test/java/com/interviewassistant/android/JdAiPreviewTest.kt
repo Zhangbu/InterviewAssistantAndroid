@@ -80,4 +80,30 @@ class JdAiPreviewTest {
         assertTrue(selection.error.contains("取消"))
     }
 
+
+    @Test fun truncatedVisionRetainsVisibleTextAndWarningForManualReview() {
+        val processing = JdOcrState.VisionProcessing(emptyList(), "DeepSeek")
+        val warning = "DeepSeek 输出达到长度上限，回答可能不完整。请缩短材料后重试"
+        val result = finishJdVisionResult(processing, "职责一：开发 API", warning)
+        assertTrue(result is JdOcrState.Preview)
+        val preview = result as JdOcrState.Preview
+        assertEquals("职责一：开发 API", preview.aiDraft)
+        assertEquals(warning, preview.aiError)
+        assertTrue(preview.visionResult)
+    }
+
+    @Test fun truncatedOrganizationRetainsRawDraftAndPartialAiResult() {
+        val original = JdOcrState.Preview("original OCR", 1, aiProcessing = true)
+        val result = finishJdAiPreview(original, "original OCR", "职责一", "AI 输出达到长度上限")
+        assertEquals("original OCR", result?.draft)
+        assertEquals("职责一", result?.aiDraft)
+        assertTrue(result!!.aiError.contains("长度上限"))
+    }
+
+    @Test fun truncationWithNoVisibleBodyNeverCreatesEmptyPreview() {
+        val result = finishJdVisionResult(JdOcrState.VisionProcessing(emptyList(), "DeepSeek"),
+            "", "DeepSeek 输出达到长度上限")
+        assertTrue(result is JdOcrState.Selection)
+    }
+
 }

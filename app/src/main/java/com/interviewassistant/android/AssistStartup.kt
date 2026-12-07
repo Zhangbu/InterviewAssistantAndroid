@@ -13,6 +13,9 @@ internal class AssistStartup {
         return ++generation
     }
 
+    fun finishOnFirstPcm(token: Long, capture: CaptureState, source: String): Boolean =
+        capture.hasFramesFrom(source) && finish(token)
+
     fun finish(token: Long): Boolean {
         if (!pending || token != generation) return false
         pending = false

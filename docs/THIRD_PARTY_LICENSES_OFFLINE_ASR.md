@@ -22,8 +22,26 @@ The full Apache License 2.0 text is available at https://www.apache.org/licenses
 - `model.int8.onnx` SHA-256: `c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51`
 - `tokens.txt` SHA-256: `f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc`
 
-The app does not bundle model weights. Users import the official exported `model.int8.onnx`, `tokens.txt`, and its `LICENSE` reference file. The importer checks the pinned model/token hashes and preserves the source license reference. Model weights are governed by the model card's license, separately from the FunASR toolkit's MIT license and sherpa-onnx runtime license. Keep the SenseVoiceSmall name and attribution when using or sharing the weights.
+- `LICENSE` reference SHA-256: `221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17`
+
+The standard APK includes the runtime and supports an explicit HTTPS download or manual import. The optional full APK also includes the official `model.int8.onnx`, `tokens.txt`, and `LICENSE` reference. Both build and app validation check the pinned sizes and hashes in `app/src/main/assets/sensevoice.properties`. The APK includes a copy of the FunASR model agreement. Maintain the SenseVoiceSmall name and the Tongyi Lab / Alibaba Group, FunASR, and sherpa-onnx attribution when redistributing the weights.
 
 ## Full model license text
 
-The upstream agreement is maintained at https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE and may be revised by its authors. Read that source before redistributing model weights. The model package itself carries a pointer to the agreement rather than a copy of its full text.
+The upstream agreement may be revised by its authors. Its section 2.2 requires attribution and preservation of model names. [FunASR Model Open Source License Agreement](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)
+
+## Build both APKs
+
+Use the same checkout, Android toolchain and debug or CI signing configuration for both builds. The APKs share the app ID and version. Copy the first APK before the second build because both commands use the existing Gradle output path. A clean rebuild with the same Gradle and Android SDK versions uses the same pinned weights.
+
+```sh
+./gradlew :app:assembleDebug
+mkdir -p dist
+cp app/build/outputs/apk/debug/app-debug.apk dist/InterviewAssistantAndroid-0.0.2.apk
+
+# Obtain and extract the pinned official archive outside the repository first.
+./gradlew :app:assembleDebug -PofflineModelDir=/absolute/path/to/extracted/sensevoice-directory
+cp app/build/outputs/apk/debug/app-debug.apk dist/InterviewAssistantAndroid-0.0.2-offline.apk
+```
+
+On Windows use `gradlew.bat` and quote the `-PofflineModelDir=…` argument if the path contains spaces. The explicit full build fails on missing or mismatched files. Add `--offline` when Gradle dependencies are already cached. Downloading the source archive is a separate network step. The full APK stores the 239,233,841-byte ONNX model uncompressed and adds approximately 228 MiB to the standard APK. Keep generated packages and model weights outside Git.

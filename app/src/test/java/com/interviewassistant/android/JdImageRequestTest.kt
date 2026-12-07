@@ -280,4 +280,43 @@ class JdImageRequestTest {
         assertTrue(finished.await(5, TimeUnit.SECONDS))
         assertTrue(error.get().orEmpty().contains("已取消"))
     }
+
+    @Test fun deepSeekOcrUsesNonThinkingBudgetWithoutChangingOtherRequestPurposes() {
+        val credentials = Credentials(deepSeekKey = "test-key", model = DEFAULT_DEEPSEEK_MODEL,
+            deepSeekSupportsImages = true)
+        val request = JdAiNetwork.buildVisionRequest(credentials, "Read", listOf(image))
+        val body = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())
+        assertEquals("disabled", body.getJSONObject("thinking").getString("type"))
+        assertEquals(8192, body.getInt("max_tokens"))
+        assertEquals(1200, AnswerPurpose.INTERVIEW.maxTokens)
+    }
+
+    @Test fun truncatedJsonReturnsVisibleContentBeforeReportingIncompleteOutput() {
+        val tokens = StringBuilder()
+        val error = assertThrows(IOException::class.java) {
+            readAnswerJson("""{"choices":[{"finish_reason":"length","message":{"content":"职责一"}}]}""",
+                { tokens.append(it) }, "DeepSeek", ProviderProtocol.OPENAI_COMPATIBLE)
+        }
+        assertEquals("职责一", tokens.toString())
+        assertTrue(error.message!!.contains("输出达到长度上限"))
+    }
+
+
+    @Test fun anthropicTruncatedStreamReportsLimitWithoutLosingVisibleText() {
+        val stream = """data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"职责一"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}
+
+data: {"type":"message_stop"}
+
+"""
+        val tokens = StringBuilder()
+        val error = assertThrows(IOException::class.java) {
+            readAnswerStream(stream.reader().buffered(), { tokens.append(it) }, "Claude",
+                ProviderProtocol.ANTHROPIC_MESSAGES)
+        }
+        assertEquals("职责一", tokens.toString())
+        assertTrue(error.message!!.contains("输出达到长度上限"))
+    }
+
 }

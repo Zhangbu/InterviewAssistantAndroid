@@ -78,7 +78,7 @@ class OfflineAsrDeviceTest {
     }
 
     private fun newSession(language: String): OfflineAsrTranscription {
-        val directory = OfflineAsrModelStore(context).modelDirectory()
+        val directory = OfflineAsrModelStore.get(context).modelDirectory()
         return OfflineAsrTranscription(context, directory, language)
     }
 

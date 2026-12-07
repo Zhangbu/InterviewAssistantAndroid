@@ -119,6 +119,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             offlineAsrLanguage = value.offlineAsrLanguage.takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto"))
     }.isSuccess
 
+    internal fun selectLocalTranscription(): Boolean = runCatching {
+        // The running recorder keeps its existing engine. Only update the choice for the next start.
+        settings.save(settings.load().copy(speechProviderId = LOCAL_ASR_ID))
+    }.onFailure { notice("模型已安装，但无法保存本地转写选择。请在服务设置重试。") }.isSuccess
+
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
     fun setLanguage(value: String) {
         mutable.value = mutable.value.copy(language = value)

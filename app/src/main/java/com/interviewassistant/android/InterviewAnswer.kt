@@ -117,6 +117,15 @@ internal fun readAnswerStream(
             if (!delta?.optString("reasoning_content").isNullOrBlank()) sawReasoning = true
             finishReason = choice?.optString("finish_reason")?.takeIf { it.isNotBlank() && it != "null" } ?: finishReason
         }
+        if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) {
+            finishReason = when (val reason = json.optJSONObject("delta")?.optString("stop_reason")) {
+                "end_turn", "stop_sequence" -> "stop"
+                "max_tokens" -> "length"
+                "refusal" -> "content_filter"
+                null, "", "null" -> finishReason
+                else -> reason
+            }
+        }
         if (protocol == ProviderProtocol.GEMINI_GENERATE_CONTENT) {
             finishReason = when (geminiCandidate?.optString("finishReason")) {
                 "STOP" -> "stop"
@@ -225,6 +234,7 @@ internal fun readAnswerJson(
         ProviderProtocol.UNKNOWN -> throw AnswerFailure("不支持此文本服务协议")
     }
     if (finishReason == "length" || finishReason == "max_tokens") {
+        if (!content.isNullOrBlank()) onToken(content)
         throw AnswerFailure("$providerName 输出达到长度上限，回答可能不完整。请缩短材料后重试")
     }
     if (finishReason == "content_filter" || finishReason == "refusal") {
