@@ -45,7 +45,7 @@ class OfflineAsrDeviceTest {
             repeat(48) { feedUtterance(session, sample) }
 
             awaitCondition("offline queue did not report its 32 segment limit") {
-                TranscriptStore.state.value.status == "离线转写积压过多，已暂停"
+                TranscriptStore.state.value.stage == AssistPipelineStage.ASR_ERROR
             }
             assertFalse(TranscriptStore.state.value.active)
             session.stop()
@@ -79,7 +79,7 @@ class OfflineAsrDeviceTest {
 
     private fun newSession(language: String): OfflineAsrTranscription {
         val directory = OfflineAsrModelStore.get(context).modelDirectory()
-        return OfflineAsrTranscription(context, directory, language)
+        return OfflineAsrTranscription(directory, language)
     }
 
     private fun feedUtterance(session: OfflineAsrTranscription, samples: ShortArray) {

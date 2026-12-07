@@ -50,6 +50,21 @@ class QuestionQueueTest {
             assertTrue("Should recognize ordinary spoken prompt: $it", isUsefulQuestion(it))
         }
     }
+
+    @Test fun firstSpokenJucPromptSubmitsExactlyOnce() {
+        val queue = QuestionQueue()
+        val finals = listOf("聊一聊什么是 JUC。")
+        queue.collectCorrected(finals, 1, "")
+        assertEquals(finals.single(), queue.next())
+        queue.collectCorrected(finals, 1, "")
+        assertNull(queue.next())
+    }
+
+    @Test fun topicFirstInterrogativeIsRecognizedWithoutQuestionMark() {
+        assertTrue(isUsefulQuestion("Java JUC 是什么。"))
+        assertFalse(isUsefulQuestion("我知道 Java JUC 是什么。"))
+        assertFalse(isUsefulQuestion("先聊一聊，大家今天都到了。"))
+    }
     @Test fun statementsAndAcknowledgmentsDoNotTriggerRequests() {
         listOf("我们主要使用 Java 和 MySQL", "你刚才提到了缓存", "这个项目需要高可用", "面试现在开始",
             "I work on the payments team", "We use Redis for caching", "You mentioned indexes", "That makes sense", "Thanks.", "嗯").forEach {
