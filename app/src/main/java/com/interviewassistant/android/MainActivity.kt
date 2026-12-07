@@ -77,7 +77,7 @@ class MainActivity : ComponentActivity() {
         private const val PHONE_CAPTURE_TIMEOUT_MS = 52_000L
     }
 
-    private val interview by viewModels<InterviewViewModel>()
+    private val interview get() = interviewSession
     private val projects by viewModels<ProjectLibraryViewModel>()
     private var assistStartReply by mutableStateOf<ResultReceiver?>(null)
     private val assistStartup = AssistStartup()
@@ -181,7 +181,7 @@ class MainActivity : ComponentActivity() {
             )
         modelStore.installBundled()
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
-        if (intent.getBooleanExtra("audio_bridge", false)) {
+        if (savedInstanceState == null && intent.getBooleanExtra("audio_bridge", false)) {
             startForegroundService(captureIntent(PlaybackCaptureService.ACTION_BRIDGE))
         }
         setContent {
@@ -200,24 +200,6 @@ class MainActivity : ComponentActivity() {
                     val overlayState by OverlayService.state.collectAsState()
                     val meetingApps = remember { discoverInstalledMeetingApps() }
 
-                    // Update overlay when interview state changes
-                    LaunchedEffect(session.activeQuestion, session.answer, session.generating, session.pipelineStage,
-                        overlayState.enabled) {
-                        if (overlayState.enabled) {
-                            updateOverlay(session.activeQuestion, session.answer, session.generating,
-                                session.pipelineStage.label)
-                        }
-                    }
-
-                     LaunchedEffect(session.autoAssist, transcript.active, assistStartReply) {
-                         if (!interview.state.value.autoAssist && transcript.active && !assistStartup.isPending) pauseTranscription()
-                     }
-                     LaunchedEffect(transcript.active) {
-                         if (!transcript.active && interview.state.value.autoAssist && !assistStartup.isPending) {
-                             interview.setAutoAssist(false)
-                             interview.notice(transcript.status)
-                         }
-                     }
                      LaunchedEffect(capture.running, capture.frames, capture.source, capture.message) {
                          val currentCapture = PlaybackCaptureService.state.value
                          val token = phoneCaptureToken
@@ -236,10 +218,6 @@ class MainActivity : ComponentActivity() {
                              currentCapture.message != "尚未开始采集") {
                              failPhoneCaptureStart(token, currentCapture.message)
                          }
-                         if (!currentCapture.running && interview.state.value.autoAssist && !assistStartup.isPending) {
-                            interview.setAutoAssist(false)
-                            pauseTranscription()
-                        }
                     }
                      InterviewScreen(
                         session, capture, transcript, interview,
@@ -277,7 +255,6 @@ class MainActivity : ComponentActivity() {
                               phoneCaptureToken = null
                               assistStartReply = null
                               assistStartError = ""
-                            interview.setAutoAssist(false)
                             startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
                         },
                           assistStarting = assistStartReply != null || phoneCapturePending,
@@ -292,10 +269,13 @@ class MainActivity : ComponentActivity() {
                               phoneCaptureToken = null
                               assistStartReply = null
                               assistStartError = ""
-                            interview.setAutoAssist(false)
-                            if (wasConnectingCapture) startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
-                            else pauseTranscription()
-                        },
+                             if (wasConnectingCapture) startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
+                             else pauseTranscription()
+                         },
+                         stopAnswer = {
+                             interview.cancel()
+                             if (TranscriptStore.state.value.active) pauseTranscription("answer_cancelled")
+                         },
                         changeLanguage = {
                             if (assistStartReply == null) {
                                 interview.setLanguage(it)
@@ -324,8 +304,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        // A recreated/closed screen must not leave paid transcription running unseen.
-        val wasStarting = assistStartup.isPending
+        android.util.Log.i("InterviewLifecycle", "activity_destroy changingConfiguration=$isChangingConfigurations " +
+            "finishing=$isFinishing transcriptActive=${TranscriptStore.state.value.active}")
         if (phoneCapturePending && pendingPhoneSource == "EMBEDDED_ADB") EmbeddedAdbControls.disconnect(applicationContext)
         assistStartup.cancel()
         phoneCaptureTimeout.removeCallbacksAndMessages(null)
@@ -333,12 +313,6 @@ class MainActivity : ComponentActivity() {
         phoneCaptureToken = null
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         assistStartReply = null
-        interview.setAutoAssist(false)
-        if (wasStarting || TranscriptStore.state.value.active) pauseTranscription()
-        // Stop overlay when activity is destroyed
-        if (OverlayService.state.value.enabled) {
-            startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
-        }
         super.onDestroy()
     }
 
@@ -378,8 +352,9 @@ class MainActivity : ComponentActivity() {
 
     private fun captureIntent(action: String) = Intent(this, PlaybackCaptureService::class.java).setAction(action)
 
-    private fun pauseTranscription() {
-        startService(captureIntent(PlaybackCaptureService.ACTION_PAUSE_TRANSCRIPTION))
+    private fun pauseTranscription(reason: String = "user_pause") {
+        startService(captureIntent(PlaybackCaptureService.ACTION_PAUSE_TRANSCRIPTION)
+            .putExtra(PlaybackCaptureService.EXTRA_PAUSE_REASON, reason))
     }
 
     private fun requestPhoneCapture() {
@@ -686,32 +661,14 @@ class MainActivity : ComponentActivity() {
 
         val token = checkNotNull(assistStartup.begin())
         assistStartError = ""
-        val timeout = Runnable {
-            if (assistStartup.finish(token)) {
-                assistStartReply = null
-                assistStartError = "启动转写超时，请检查网络和服务配置后重试"
-                PlaybackCaptureService.recordAssistStart(source, "none", "timeout")
-                pauseTranscription()
-                interview.notice(assistStartError)
-            }
-        }
-        Handler(Looper.getMainLooper()).postDelayed(timeout, 15_000)
-
         val reply = object : ResultReceiver(Handler(Looper.getMainLooper())) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
                 if (assistStartReply !== this || !assistStartup.finish(token)) return
-                Handler(Looper.getMainLooper()).removeCallbacks(timeout)
                 assistStartReply = null
-                PlaybackCaptureService.recordAssistStart(source, "none", "ack:$resultCode")
                 val capture = PlaybackCaptureService.state.value
                 val transcript = TranscriptStore.state.value
-                if (resultCode == 0 && capture.hasFramesFrom(source) && transcript.active) {
+                if (resultCode == 0) {
                     assistStartError = ""
-                    interview.setAutoAssist(true)
-                    if (!interview.state.value.autoAssist) {
-                        pauseTranscription()
-                        Toast.makeText(this@MainActivity, interview.state.value.notice, Toast.LENGTH_LONG).show()
-                    }
                 } else {
                     val notice = resultData?.getString(PlaybackCaptureService.EXTRA_ERROR)
                         ?: if (!capture.running && capture.source == source) capture.message
@@ -731,7 +688,6 @@ class MainActivity : ComponentActivity() {
             emptyList<String>()
         }.getOrElse {
             assistStartup.cancel()
-            Handler(Looper.getMainLooper()).removeCallbacks(timeout)
             assistStartReply = null
             assistStartError = "无法启动转写服务，请保持应用可见后重试"
             listOf("无法启动转写服务，请保持应用可见后重试")
@@ -758,18 +714,6 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
-    private fun updateOverlay(question: String, answer: String, generating: Boolean, status: String) {
-        if (OverlayService.state.value.enabled) {
-            val intent = Intent(this, OverlayService::class.java).apply {
-                action = OverlayService.ACTION_UPDATE
-                putExtra("question", question)
-                putExtra("answer", answer)
-                putExtra("generating", generating)
-                putExtra("status", status)
-            }
-            startService(intent)
-        }
-    }
 }
 
 @Composable
@@ -843,6 +787,7 @@ private fun InterviewScreen(
     assistStartError: String,
     startAssist: (String) -> List<String>?,
     pauseAssist: () -> Unit,
+    stopAnswer: () -> Unit,
     changeLanguage: (String) -> Unit,
     toggleOverlay: () -> Unit = {},
     showOverlay: () -> Unit = {},
@@ -1231,7 +1176,7 @@ private fun InterviewScreen(
                 TextButton(onClick = { interview.preview(); page = "实时" }) { Text("离线预览回答 · 不调用 API") }
             } else if (page == "实时") {
                 SectionCard(if (session.generating) "正在生成回答" else "建议回答", "") {
-                    Text("状态：${session.pipelineStage.label}", style = MaterialTheme.typography.bodySmall,
+                    Text("状态：${session.answerStatus}", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     if (session.remoteQuestionStatus.isNotBlank()) Text(session.remoteQuestionStatus,
@@ -1251,11 +1196,15 @@ private fun InterviewScreen(
                         }
                     }
                     if (session.queuedQuestions > 0) Text("还有 ${session.queuedQuestions} 个问题等待回答", style = MaterialTheme.typography.bodySmall)
-                    if (session.generating) TextButton(onClick = interview::cancel) { Text("停止当前回答") }
+                    if (session.generating) TextButton(onClick = stopAnswer) { Text("停止当前回答") }
+                    if (session.answerError.isNotBlank()) {
+                        OutlinedButton(onClick = interview::retryAnswer) { Text("重试本题") }
+                    }
                 }
                 SectionCard("实时辅助", when {
                     session.autoAssist && transcript.stage == AssistPipelineStage.WAITING_FOR_SPEECH &&
                         !capture.hasAudibleSignalFrom(audioSource) -> "辅助已开启，等待播放声音"
+                    session.autoAssist && session.answerError.isNotBlank() -> "转写仍在继续，新问题等待当前回答处理"
                     session.autoAssist -> "聆听问题并自动生成回答"
                     assistStarting -> "正在启动转写…"
                     else -> audioStatus

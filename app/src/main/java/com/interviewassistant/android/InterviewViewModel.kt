@@ -28,6 +28,7 @@ internal data class InterviewState(
     val jd: String = "",
     val question: String = "",
     val answer: String = "",
+    val answerError: String = "",
     val activeQuestion: String = "",
     val notice: String = "",
     val generating: Boolean = false,
@@ -43,6 +44,13 @@ internal data class InterviewState(
     val jdOcr: JdOcrState = JdOcrState.Hidden,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
+    val answerStatus get() = if (answerError.isBlank()) pipelineStage.label else {
+        val status = if (answer.isBlank()) "回答生成失败" else "回答未完成，已保留收到的正文"
+        "$status · $answerError"
+    }
+
+    fun withAnswerFailure(reason: String) = copy(generating = false, answerError = reason,
+        pipelineStage = AssistPipelineStage.ANSWER_ERROR)
 }
 
 class InterviewViewModel(application: Application) : AndroidViewModel(application) {
@@ -78,6 +86,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             TranscriptStore.state.collect { transcript ->
                 if (mutable.value.autoAssist) {
+                    if (!transcript.active) {
+                        android.util.Log.i("InterviewLifecycle", "transcription_inactive")
+                        setAutoAssist(false)
+                        notice(transcript.status)
+                        return@collect
+                    }
                     val newFinalizedSpeech = transcript.finalizedCount > observedTranscriptCount
                     observedTranscriptCount = transcript.finalizedCount
                     questions.collectCorrected(transcript.finalized, transcript.finalizedCount, normalizationHints())
@@ -516,6 +530,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun preview() {
         if (mutable.value.generating) return
+        if (mutable.value.answerError.isNotBlank()) return notice("请先重试当前回答，或提交另一个问题")
         mutable.value = mutable.value.copy(answer = mockAnswer(mutable.value.language), activeQuestion = "离线示例",
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "离线示例（固定模拟回答）")
     }
@@ -533,6 +548,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun submit(transcript: TranscriptState, latestTranscript: Boolean = false) {
         if (!configured()) return
+        if (!mutable.value.generating && mutable.value.answerError.isNotBlank()) {
+            val replacement = if (latestTranscript) correctedFinalized(transcript).lastOrNull().orEmpty()
+                else mutable.value.question
+            if (replacement.isBlank()) return notice("请重试本题，或输入要回答的新问题")
+            startAnswer(replacement.trim(), preservePartial = replacement.trim() == mutable.value.activeQuestion)
+            return
+        }
         if (latestTranscript) {
             val latest = correctedFinalized(transcript).lastOrNull()?.trim().orEmpty()
             if (latest.isBlank()) return notice("还没有可提交的定稿转写；请等待识别完成")
@@ -552,11 +574,17 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun drain() {
-        if (mutable.value.generating) return
+        if (mutable.value.generating || mutable.value.answerError.isNotBlank()) return
         val question = questions.next() ?: return
         startAnswer(question)
     }
-    private fun startAnswer(question: String) {
+    internal fun retryAnswer() {
+        val current = mutable.value
+        if (current.generating || current.answerError.isBlank() || current.activeQuestion.isBlank() || !configured()) return
+        startAnswer(current.activeQuestion, preservePartial = true)
+    }
+
+    private fun startAnswer(question: String, preservePartial: Boolean = false) {
         val current = mutable.value
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
@@ -567,7 +595,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         healthCheckJob = null
         request?.cancel()
         request = null
-        mutable.value = current.copy(generating = true, answer = "", activeQuestion = question,
+        mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
+            answerError = "", activeQuestion = question,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
@@ -597,26 +626,27 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 onToken = { token -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         output += token
-                        mutable.value = mutable.value.copy(answer = output, activeQuestion = question)
+                        if (!preservePartial || output.isNotBlank()) {
+                            mutable.value = mutable.value.copy(answer = output, activeQuestion = question)
+                        }
                     }
                 } }, onDone = { error -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         request = null
                         val completed = mutable.value
-                        mutable.value = completed.copy(generating = false, notice = error.orEmpty(),
-                            pipelineStage = if (error == null) AssistPipelineStage.ANSWER_DELIVERED else AssistPipelineStage.ANSWER_ERROR,
-                            history = if (error == null) (completed.history + InterviewTurn(question, output)).takeLast(30) else completed.history,
-                            question = if (error == null && completed.question == question) "" else completed.question)
-                        if (error == null) drain() else {
-                            questions.clear()
-                            mutable.value = mutable.value.copy(autoAssist = false, queuedQuestions = 0)
+                        if (error == null) {
+                            mutable.value = completed.copy(generating = false, notice = "",
+                                pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
+                                history = (completed.history + InterviewTurn(question, output)).takeLast(30),
+                                question = if (completed.question == question) "" else completed.question)
+                            drain()
+                        } else {
+                            mutable.value = completed.withAnswerFailure(error)
                         }
                     }
                 } })
             }.getOrElse {
-            questions.clear()
-            mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0,
-                pipelineStage = AssistPipelineStage.ANSWER_ERROR, notice = "请求配置无效，请检查模型和凭证")
+            mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
             null
             }
         }
@@ -629,7 +659,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         request?.cancel()
         request = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
-        mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0,
+        mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
+            pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
     }
 

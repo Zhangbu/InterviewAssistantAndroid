@@ -58,6 +58,10 @@ internal object TranscriptStore {
         transcript.value = transcript.value.copy(status = message, active = false, partial = "")
     }
 
+    @Synchronized fun invalidate() {
+        generation++
+    }
+
     @Synchronized fun update(id: Long, transform: (TranscriptState) -> TranscriptState) {
         if (id == generation) transcript.value = transform(transcript.value)
     }

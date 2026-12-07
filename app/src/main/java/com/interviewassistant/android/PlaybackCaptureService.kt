@@ -78,6 +78,7 @@ class PlaybackCaptureService : Service() {
     private var reader: Thread? = null
     private var recording = AtomicBoolean(false)
     private var ownsCapture = false
+    private var transcriptionStarts = 0
     private var transcription: DoubaoSession? = null
     @Volatile private var deepSeekTranscription: DeepSeekTranscription? = null
     @Volatile private var offlineAsrTranscription: OfflineAsrTranscription? = null
@@ -89,6 +90,11 @@ class PlaybackCaptureService : Service() {
     @Volatile private var embeddedAdbStream: AdbStream? = null
     private val phoneStartupHandler = Handler(Looper.getMainLooper())
     private var phoneStartupTimeout: Runnable? = null
+    private var assistStartup: PendingAssistStartup? = null
+
+    private class PendingAssistStartup(val reply: ResultReceiver, val source: String?) {
+        lateinit var timeout: Runnable
+    }
 
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -99,24 +105,24 @@ class PlaybackCaptureService : Service() {
                 return
             }
             runCatching { startPhoneBridgeReader(service, session) }
-                .onFailure { stopCapture("手机会议音频启动失败：${it.message ?: "请检查 Shizuku 授权后重试"}") }
+                .onFailure { stopCapture("手机会议音频启动失败，请检查 Shizuku 授权后重试", "shizuku_start_failed") }
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
             userServiceBinder = null
-            if (ownsCapture && captureState.value.source == "BRIDGE") stopCapture("Shizuku shell 服务已断开，请重新启动 Shizuku 后重试")
+            if (ownsCapture && captureState.value.source == "BRIDGE") stopCapture("Shizuku shell 服务已断开，请重新启动 Shizuku 后重试", "shizuku_disconnected")
         }
     }
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
         mainExecutor.execute {
-            if (ownsCapture && userServiceArgs != null) stopCapture("Shizuku 已停止，请在手机上重新启动后重试")
+            if (ownsCapture && userServiceArgs != null) stopCapture("Shizuku 已停止，请在手机上重新启动后重试", "shizuku_died")
         }
     }
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            if (ownsCapture) stopCapture("系统已停止采集")
+            if (ownsCapture) stopCapture("系统已停止采集", "projection_revoked")
         }
     }
 
@@ -133,7 +139,7 @@ class PlaybackCaptureService : Service() {
         writer.println("assist attempted=${diagnostic.attempted} source=${diagnostic.source} blocked=${diagnostic.blocked} " +
             "startCallback=${diagnostic.callback} transcriptActive=${transcript.active} " +
             "pipelineStage=${transcript.stage.name} finalizedCount=${transcript.finalizedCount} " +
-            "partialPresent=${transcript.partial.isNotBlank()}")
+            "partialPresent=${transcript.partial.isNotBlank()} transcriptionStarts=$transcriptionStarts")
         val capture = captureState.value
         val stage = if (!capture.running) "STOPPED" else if (capture.frames == 0L) "STARTING" else "PCM"
         writer.println("capture running=${capture.running} source=${capture.source} backend=${capture.source} stage=$stage frames=${capture.frames} peak=${capture.peak}")
@@ -141,7 +147,7 @@ class PlaybackCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> stopCapture("已停止采集")
+            ACTION_STOP -> stopCapture("已停止采集", "user_stop")
             ACTION_BRIDGE -> if (!ownsCapture) startBridge()
             ACTION_PHONE_BRIDGE -> if (!ownsCapture) startPhoneBridge()
             ACTION_EMBEDDED_ADB_BRIDGE -> if (!ownsCapture) startEmbeddedAdbBridge()
@@ -149,12 +155,19 @@ class PlaybackCaptureService : Service() {
             ACTION_TRANSCRIBE -> {
                 @Suppress("DEPRECATION")
                 val reply = intent.getParcelableExtra<ResultReceiver>(EXTRA_START_REPLY)
-                startTranscription(intent.getStringExtra(EXTRA_LANGUAGE) ?: "zh-CN", intent.getStringExtra(EXTRA_SOURCE)) { error ->
-                    reply?.send(if (error == null) 0 else 1, Bundle().apply { putString(EXTRA_ERROR, error) })
-                }
+                requestTranscription(intent.getStringExtra(EXTRA_LANGUAGE) ?: "zh-CN",
+                    intent.getStringExtra(EXTRA_SOURCE), reply)
                 if (!ownsCapture) stopSelf(startId)
             }
             ACTION_PAUSE_TRANSCRIPTION -> {
+                val reason = when (intent.getStringExtra(EXTRA_PAUSE_REASON)) {
+                    "overlay_pause" -> "overlay_pause"
+                    "answer_cancelled" -> "answer_cancelled"
+                    else -> "user_pause"
+                }
+                android.util.Log.i("InterviewLifecycle", "transcription_pause reason=$reason")
+                cancelAssistStartup("转写已暂停")
+                interviewSession.setAutoAssist(false)
                 stopTranscription("转写已暂停")
                 if (!ownsCapture) stopSelf(startId)
             }
@@ -304,7 +317,7 @@ class PlaybackCaptureService : Service() {
             } catch (_: Exception) {
                 mainExecutor.execute {
                     if (recording === alive && alive.get()) {
-                        stopCapture("内置无线 ADB 采集启动失败或连接已断开。请重连后重试。")
+                        stopCapture("内置无线 ADB 采集启动失败或连接已断开。请重连后重试。", "embedded_adb_disconnected")
                     }
                 }
             }
@@ -490,6 +503,51 @@ class PlaybackCaptureService : Service() {
         }
     }
 
+    private fun requestTranscription(language: String, source: String?, reply: ResultReceiver?) {
+        cancelAssistStartup("转写启动已被替换")
+        if (reply == null) {
+            startTranscription(language, source) {}
+            return
+        }
+        val pending = PendingAssistStartup(reply, source)
+        pending.timeout = Runnable {
+            if (assistStartup === pending) {
+                android.util.Log.i("InterviewLifecycle", "transcription_start reason=timeout")
+                stopTranscription("转写启动超时")
+                finishAssistStartup(pending, "启动转写超时，请检查网络和服务配置后重试")
+            }
+        }
+        assistStartup = pending
+        phoneStartupHandler.postDelayed(pending.timeout, 15_000)
+        startTranscription(language, source) { error ->
+            mainExecutor.execute {
+                if (assistStartup === pending) finishAssistStartup(pending, error)
+            }
+        }
+    }
+
+    private fun finishAssistStartup(pending: PendingAssistStartup, error: String?) {
+        val startupError = error ?: when {
+            !ownsCapture || pending.source == null || !captureState.value.hasFramesFrom(pending.source) ||
+                !TranscriptStore.state.value.active ->
+                "收音或转写已经结束，请重新开始辅助"
+            else -> {
+                interviewSession.setAutoAssist(true)
+                if (interviewSession.state.value.autoAssist) null else interviewSession.state.value.notice
+            }
+        }
+        if (error == null && startupError != null) stopTranscription(startupError)
+        cancelAssistStartup(startupError)
+    }
+
+    private fun cancelAssistStartup(error: String?) {
+        val pending = assistStartup ?: return
+        assistStartup = null
+        phoneStartupHandler.removeCallbacks(pending.timeout)
+        recordAssistStart(pending.source ?: "none", "none", if (error == null) "ack:0" else "ack:1")
+        pending.reply.send(if (error == null) 0 else 1, Bundle().apply { putString(EXTRA_ERROR, error) })
+    }
+
     private fun startTranscription(language: String, source: String?, complete: (String?) -> Unit) {
         fun reject(message: String) {
             stopTranscription(message)
@@ -502,22 +560,22 @@ class PlaybackCaptureService : Service() {
             return reject("无法读取凭证，请在服务设置中重新配置")
         }
         asrConfigurationError(secrets)?.let { return reject(it) }
+        TranscriptStore.invalidate()
+        releaseAsr()
+        transcriptionStarts++
         activeSpeechProviderId = selectedSpeechProvider(secrets)
         when (activeSpeechProviderId) {
             DOUBAO_ASR_ID -> {
-                stopTranscription("正在连接豆包")
                 val session = DoubaoSession(secrets, language, complete)
                 transcription = session
                 activeTranscription = session
                 session.connect()
             }
             DEEPSEEK_ASR_ID -> {
-                stopTranscription("正在准备 DeepSeek 转写")
                 deepSeekTranscription = DeepSeekTranscription(secrets)
                 complete(null)
             }
             LOCAL_ASR_ID -> {
-                stopTranscription("正在准备本地离线转写")
                 val modelStore = OfflineAsrModelStore.get(this)
                 val modelDirectory = runCatching { modelStore.modelDirectory() }
                     .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
@@ -529,6 +587,11 @@ class PlaybackCaptureService : Service() {
     }
 
     private fun stopTranscription(message: String) {
+        TranscriptStore.status(message)
+        releaseAsr()
+    }
+
+    private fun releaseAsr() {
         activeTranscription = null
         deepSeekTranscription?.stop()
         deepSeekTranscription = null
@@ -536,21 +599,24 @@ class PlaybackCaptureService : Service() {
         offlineAsrTranscription = null
         transcription?.stop()
         transcription = null
-        TranscriptStore.status(message)
     }
 
-    private fun stopCapture(message: String) {
+    private fun stopCapture(message: String, reason: String = "capture_failed") {
         val last = captureState.value
-        releaseCapture()
+        android.util.Log.i("InterviewLifecycle", "capture_stop reason=$reason source=${last.source} frames=${last.frames}")
+        releaseCapture(message)
         captureState.value = last.copy(running = false, message = message, level = 0)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun releaseCapture() {
+    private fun releaseCapture(transcriptStatus: String) {
         if (!ownsCapture) return
         ownsCapture = false
-        stopTranscription("转写已暂停")
+        cancelAssistStartup(transcriptStatus)
+        if (TranscriptStore.state.value.active) interviewSession.notice(transcriptStatus)
+        interviewSession.setAutoAssist(false)
+        stopTranscription(transcriptStatus)
         recording.set(false)
         phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
         phoneStartupTimeout = null
@@ -617,8 +683,10 @@ class PlaybackCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        cancelAssistStartup("采集服务已结束")
         if (ownsCapture) {
-            releaseCapture()
+            android.util.Log.i("InterviewLifecycle", "capture_stop reason=service_destroyed source=${captureState.value.source}")
+            releaseCapture("采集服务已结束")
             captureState.value = captureState.value.copy(running = false, message = "采集服务已结束", level = 0)
         }
         Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
@@ -644,6 +712,7 @@ class PlaybackCaptureService : Service() {
         const val EXTRA_LANGUAGE = "language"
         const val EXTRA_SOURCE = "source"
         const val EXTRA_START_REPLY = "start_reply"
+        const val EXTRA_PAUSE_REASON = "pause_reason"
         const val EXTRA_ERROR = "error"
         const val EXTRA_RESULT = "projection_result"
         const val EXTRA_RESULT_CODE = "projection_result_code"
