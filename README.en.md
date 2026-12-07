@@ -1,10 +1,24 @@
 <div align="center">
 
-![InterviewAssistant Android](docs/assets/banner.png)
-
 # InterviewAssistant Android
 
 **Your phone listens to the questions and drafts the answers — an Android interview assistant that captures meeting audio, transcribes questions, and generates editable suggested answers, all on the phone.**
+
+</div>
+
+## ⚡ Get a first result in three steps
+
+1. **Install**: [Download the latest APK](https://github.com/tokayye/InterviewAssistantAndroid/releases/latest), install it on an Android 10+ phone, and open the app.
+2. **Open the demo**: Scroll down on **准备** (Preparation) and tap **离线预览回答 · 不调用 API** (Preview an answer offline · No API call).
+3. **See the result**: The app switches to **实时** (Live) and displays a sample answer with one conclusion and three talking points.
+
+This route needs no API key, resume, or meeting pairing. It shows a fixed sample, not an AI-generated response, and makes no AI service call.
+
+**Ready for a real interview session?** Import a resume, add a job description, and configure a text model and transcription mode. On-phone meeting capture needs Android 11+ and Wireless debugging pairing. Follow the [English tutorial](docs/USAGE.en.md); online AI requests may incur charges.
+
+<div align="center">
+
+![InterviewAssistant Android](docs/assets/banner.png)
 
 [![Android CI](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/android.yml)
 [![Release automation](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml/badge.svg)](https://github.com/tokayye/InterviewAssistantAndroid/actions/workflows/release.yml)
@@ -17,10 +31,6 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1.10-7F52FF?logo=kotlin&logoColor=white)
 
 [📥 Download the APK](https://github.com/tokayye/InterviewAssistantAndroid/releases) · [📖 English tutorial](docs/USAGE.en.md) · [简体中文](README.md)
-
-⭐ **If this project helps you, please give it a Star! Your Star is the biggest motivation to keep it updated.** ⭐
-
-[![Star this repo](https://img.shields.io/github/stars/tokayye/InterviewAssistantAndroid?style=for-the-badge&logo=github&label=Star%20this%20repo)](https://github.com/tokayye/InterviewAssistantAndroid)
 
 </div>
 
@@ -48,7 +58,7 @@ Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/
 
 An upgrade also requires a higher `versionCode` than the installed build. Changing display-version numbering must not reset this counter. Check the version code and certificate before proceeding; do not uninstall or clear data to work around a lower version code.
 
-## ⚡ Quick start
+## ⚙️ Configure a real interview session
 
 1. Install and open the app on your Android phone. For built-in capture on Android 11+, enable **Wireless debugging** in Developer options and allow app notifications. Follow the [usage tutorial](docs/USAGE.en.md#1-set-up-phone-audio-capture) to pair with Android.
 2. On the **Prepare** page, import a resume, enter the job description for this interview, and optionally import project documents. Previewing files, entering materials, local project retrieval, and offline preview do not require API credentials.
