@@ -47,3 +47,10 @@ Date / 日期：2026-12-04
 - `0.0.1 / 13` was formally published on 2026-12-06. Tag `v0.0.1` points to `5317d9cb72af1653c4d74dcf35753774ed473b7a`; publication succeeded and the required assets, checksums, certificate and build metadata were verified. Older releases and tags were removed with maintainer authorization.
 - This PR keeps `0.0.1 / 13` and does not republish it. A device running test build `0.2.0-beta.17 / 18` cannot upgrade to version code 13. No user device was uninstalled, cleared or downgraded.
 - Future Release titles use only the tag, such as `v0.0.2`. This naming convention does not change APK filenames, versions, certificates or existing releases.
+
+## v0.0.2 正式版 / Formal release
+
+- 发布分支 `release/v0.0.2` 基于 `eddd283b1eb2c1018afee815b1282a5d7191b67a`，包含 PR #20 的应用内更新。标准包和内置 SenseVoice 模型的完整包均使用版本 `0.0.2`、版本码 `25` 和稳定 Debug 测试证书。
+- 对于 `0.0.5 / 24` 候选版，更新器使用 `build-info.txt` 的 `version_code` 判断是否可升级。两份 APK 的摘要见 `SHA256SUMS.txt`，相关许可随发布提供。本次发布核验涵盖构建、元数据与附件，真机升级单独验收。
+- Branch `release/v0.0.2` is based on `eddd283b1eb2c1018afee815b1282a5d7191b67a`, which includes in-app updates from PR #20. Both the standard APK and the full APK bundling SenseVoice use version `0.0.2`, version code `25`, and the stable Debug test certificate.
+- The updater on candidate `0.0.5 / 24` uses `version_code` in `build-info.txt` to determine update eligibility. `SHA256SUMS.txt` lists both APK digests, and the release includes third-party license files. Device upgrade acceptance is separate from build, metadata, and asset verification.
