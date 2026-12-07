@@ -53,13 +53,12 @@ data class CaptureState(
         !hasFramesFrom(expectedSource) && expectedSource == "BRIDGE" -> "手机会议收音尚未连接。请检查 Shizuku 权限并显式重试。"
         !hasFramesFrom(expectedSource) && expectedSource == "EMBEDDED_ADB" -> "手机会议收音尚未连接。请检查无线调试连接后显式重试。"
         !hasFramesFrom(expectedSource) -> "普通媒体收音尚未收到 PCM 帧。请重新授权并开始采集。"
-        !hasAudibleSignalFrom(expectedSource) -> "已收到 PCM 帧，但尚未检测到播放声音。请确认对端正在说话，再检查扬声器或蓝牙路由。"
         else -> null
     }
 
     internal fun assistAudioStatus(expectedSource: String): String = when {
-        expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) && signalDetected -> "Shizuku 收音服务已连接，检测到播放声音"
-        expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) && signalDetected -> "无线 ADB 收音服务已连接，检测到播放声音"
+        expectedSource == "BRIDGE" && hasAudibleSignalFrom(expectedSource) -> "Shizuku 收音服务已连接，检测到播放声音"
+        expectedSource == "EMBEDDED_ADB" && hasAudibleSignalFrom(expectedSource) -> "无线 ADB 收音服务已连接，检测到播放声音"
         expectedSource == "BRIDGE" && hasFramesFrom(expectedSource) -> "Shizuku 已传来 PCM 帧，尚未检测到播放声音"
         expectedSource == "EMBEDDED_ADB" && hasFramesFrom(expectedSource) -> "无线 ADB 已传来 PCM 帧，尚未检测到播放声音"
         expectedSource == "BRIDGE" && running && source == "MEDIA" -> "正在采集普通媒体音频；手机会议收音服务未连接"
@@ -496,7 +495,7 @@ class PlaybackCaptureService : Service() {
             stopTranscription(message)
             complete(message)
         }
-        if (source == null || !ownsCapture || !recording.get() || !captureState.value.hasAudibleSignalFrom(source)) {
+        if (source == null || !ownsCapture || !recording.get() || !captureState.value.hasFramesFrom(source)) {
             return reject("所选音频来源未就绪，请重新连接后再开始辅助")
         }
         val secrets = runCatching { CredentialStore(this).load() }.getOrElse {

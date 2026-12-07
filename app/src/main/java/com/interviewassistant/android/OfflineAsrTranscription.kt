@@ -40,7 +40,7 @@ internal class OfflineAsrTranscription(
     }
 
     init {
-        TranscriptStore.update(generation) { it.copy(status = "正在准备本地离线转写", active = true,
+        TranscriptStore.update(generation) { it.copy(status = "本地离线转写等待播放声音", active = true,
             stage = AssistPipelineStage.WAITING_FOR_SPEECH) }
     }
 

@@ -7,6 +7,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AssistStartupTest {
+    @Test fun firstSilentPcmHandsOffToTranscriptionOnlyOnceForTheSelectedSource() {
+        val startup = AssistStartup()
+        val token = startup.begin()!!
+        val connecting = CaptureState(running = true, source = "EMBEDDED_ADB")
+        val silentPcm = connecting.copy(frames = 1600)
+
+        assertFalse(startup.finishOnFirstPcm(token, connecting, "EMBEDDED_ADB"))
+        assertFalse(startup.finishOnFirstPcm(token, silentPcm.copy(source = "MEDIA"), "EMBEDDED_ADB"))
+        assertFalse(startup.finishOnFirstPcm(token, silentPcm.copy(running = false), "EMBEDDED_ADB"))
+        assertTrue(startup.finishOnFirstPcm(token, silentPcm, "EMBEDDED_ADB"))
+        assertNull(silentPcm.assistAudioBlocker("EMBEDDED_ADB"))
+
+        val transcription = startup.begin()!!
+        assertFalse(startup.finishOnFirstPcm(token, silentPcm, "EMBEDDED_ADB"))
+        assertTrue(startup.finish(transcription))
+    }
+
+    @Test fun cancelledPhoneStartCannotHandOffLatePcmToTheNextAttempt() {
+        val startup = AssistStartup()
+        val first = startup.begin()!!
+        startup.cancel()
+        val second = startup.begin()!!
+        val silentPcm = CaptureState(running = true, frames = 1600, source = "EMBEDDED_ADB")
+
+        assertFalse(startup.finishOnFirstPcm(first, silentPcm, "EMBEDDED_ADB"))
+        assertFalse(startup.finish(first))
+        assertTrue(startup.isPending)
+        assertTrue(startup.finishOnFirstPcm(second, silentPcm, "EMBEDDED_ADB"))
+    }
+
     @Test fun quickDeepSeekAckActivatesOnceAndKeepsFirstNewQuestion() {
         val startup = AssistStartup()
         var activations = 0

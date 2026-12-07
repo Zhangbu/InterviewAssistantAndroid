@@ -198,24 +198,25 @@ class MainActivity : ComponentActivity() {
                              interview.notice(transcript.status)
                          }
                      }
-                     LaunchedEffect(capture.running, capture.frames, capture.source) {
+                     LaunchedEffect(capture.running, capture.frames, capture.source, capture.message) {
+                         val currentCapture = PlaybackCaptureService.state.value
                          val token = phoneCaptureToken
-                         if (phoneCapturePending && token != null && capture.hasFramesFrom(pendingPhoneSource)) {
+                         if (phoneCapturePending && token != null &&
+                             assistStartup.finishOnFirstPcm(token, currentCapture, pendingPhoneSource)) {
                              phoneCaptureTimeout.removeCallbacksAndMessages(null)
                              phoneCapturePending = false
                              phoneCaptureToken = null
-                             if (assistStartup.finish(token)) {
-                                 val notices = startTranscriptionAssist(pendingPhoneSource)
-                                 if (notices.isNotEmpty()) {
-                                     assistStartError = notices.joinToString("\n")
-                                     interview.notice(assistStartError)
-                                 }
+                             val notices = startTranscriptionAssist(pendingPhoneSource)
+                             if (notices.isNotEmpty()) {
+                                 assistStartError = notices.joinToString("\n")
+                                 interview.notice(assistStartError)
                              }
                          } else if (phoneCapturePending && !EmbeddedAdbControls.busy.value &&
-                             !capture.running && capture.source == pendingPhoneSource && capture.message != "尚未开始采集") {
-                             failPhoneCaptureStart(token, capture.message)
+                             !currentCapture.running && currentCapture.source == pendingPhoneSource &&
+                             currentCapture.message != "尚未开始采集") {
+                             failPhoneCaptureStart(token, currentCapture.message)
                          }
-                         if (!capture.running && interview.state.value.autoAssist && !assistStartup.isPending) {
+                         if (!currentCapture.running && interview.state.value.autoAssist && !assistStartup.isPending) {
                             interview.setAutoAssist(false)
                             pauseTranscription()
                         }
@@ -254,6 +255,7 @@ class MainActivity : ComponentActivity() {
                               phoneCapturePending = false
                               phoneCaptureToken = null
                               assistStartReply = null
+                              assistStartError = ""
                             interview.setAutoAssist(false)
                             startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
                         },
@@ -261,14 +263,17 @@ class MainActivity : ComponentActivity() {
                          assistStartError = assistStartError,
                         startAssist = ::startAssist,
                          pauseAssist = {
-                              if (phoneCapturePending && pendingPhoneSource == "EMBEDDED_ADB") EmbeddedAdbControls.disconnect(applicationContext)
+                              val wasConnectingCapture = phoneCapturePending
+                              if (wasConnectingCapture && pendingPhoneSource == "EMBEDDED_ADB") EmbeddedAdbControls.disconnect(applicationContext)
                               assistStartup.cancel()
                               phoneCaptureTimeout.removeCallbacksAndMessages(null)
                               phoneCapturePending = false
                               phoneCaptureToken = null
                               assistStartReply = null
+                              assistStartError = ""
                             interview.setAutoAssist(false)
-                            pauseTranscription()
+                            if (wasConnectingCapture) startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
+                            else pauseTranscription()
                         },
                         changeLanguage = {
                             if (assistStartReply == null) {
@@ -521,6 +526,7 @@ class MainActivity : ComponentActivity() {
             phoneCaptureTimeout.postDelayed(Runnable {
                 failPhoneCaptureStart(token, "手机会议音频启动超时。请检查所选后端，然后重试。")
             }, PHONE_CAPTURE_TIMEOUT_MS)
+            if (capture.running) return emptyList()
             return try {
                 if (source == "EMBEDDED_ADB") {
                     connectEmbedded { connected ->
@@ -557,6 +563,7 @@ class MainActivity : ComponentActivity() {
                 assistStartReply = null
                 assistStartError = "启动转写超时，请检查网络和服务配置后重试"
                 PlaybackCaptureService.recordAssistStart(source, "none", "timeout")
+                pauseTranscription()
                 interview.notice(assistStartError)
             }
         }
@@ -568,7 +575,9 @@ class MainActivity : ComponentActivity() {
                 Handler(Looper.getMainLooper()).removeCallbacks(timeout)
                 assistStartReply = null
                 PlaybackCaptureService.recordAssistStart(source, "none", "ack:$resultCode")
-                if (resultCode == 0) {
+                val capture = PlaybackCaptureService.state.value
+                val transcript = TranscriptStore.state.value
+                if (resultCode == 0 && capture.hasFramesFrom(source) && transcript.active) {
                     assistStartError = ""
                     interview.setAutoAssist(true)
                     if (!interview.state.value.autoAssist) {
@@ -577,7 +586,8 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     val notice = resultData?.getString(PlaybackCaptureService.EXTRA_ERROR)
-                        ?: TranscriptStore.state.value.status
+                        ?: if (!capture.running && capture.source == source) capture.message
+                        else capture.assistAudioBlocker(source) ?: transcript.status
                     Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
                     interview.notice(notice)
                     assistStartError = notice
@@ -1072,7 +1082,7 @@ private fun InterviewScreen(
                      Text("采集手机上会议应用播放的系统声音。需获得系统允许，且应用本身允许播放采集；麦克风通话、静音 PCM 和配对状态都不代表已收到对端声音。")
                  }
                  MeetingLinkSection(installedMeetingApps, openMeetingLink)
-                 SectionCard("普通媒体收音", "用于 Android 允许播放采集的其他媒体；静音帧不会被视为收音就绪。") {
+                 SectionCard("普通媒体收音", "用于 Android 允许播放采集的其他媒体。") {
                     Text(capture.message, style = MaterialTheme.typography.bodyMedium)
                      if (audioSource == "MEDIA") TextButton(onClick = { mediaSelected = false },
                         enabled = !session.autoAssist && !assistStarting) {
@@ -1114,6 +1124,8 @@ private fun InterviewScreen(
                     if (session.generating) TextButton(onClick = interview::cancel) { Text("停止当前回答") }
                 }
                 SectionCard("实时辅助", when {
+                    session.autoAssist && transcript.stage == AssistPipelineStage.WAITING_FOR_SPEECH &&
+                        !capture.hasAudibleSignalFrom(audioSource) -> "辅助已开启，等待播放声音"
                     session.autoAssist -> "聆听问题并自动生成回答"
                     assistStarting -> "正在启动转写…"
                     else -> audioStatus
@@ -1121,10 +1133,9 @@ private fun InterviewScreen(
                     Text(capture.message, style = MaterialTheme.typography.bodySmall)
                     LinearProgressIndicator(progress = { (capture.level / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth())
-                     Button(onClick = { if (session.autoAssist) pauseAssist() else beginAssist() },
-                        enabled = !assistStarting,
+                     Button(onClick = { if (session.autoAssist || assistStarting) pauseAssist() else beginAssist() },
                         modifier = Modifier.fillMaxWidth()) {
-                        Text(if (session.autoAssist) "暂停辅助" else if (assistStarting) "正在启动辅助…" else "开始辅助")
+                        Text(if (session.autoAssist) "暂停辅助" else if (assistStarting) "取消启动" else "开始辅助")
                      }
                      if (assistStartError.isNotBlank()) Text(assistStartError, color = MaterialTheme.colorScheme.error,
                          style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })

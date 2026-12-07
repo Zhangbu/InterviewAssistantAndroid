@@ -29,6 +29,21 @@ class SpeechSegmenterTest {
         assertTrue(segments.isEmpty())
     }
 
+    @Test fun waitingThroughSilenceAutomaticallyEmitsTheNextSpeechForAsr() {
+        val segments = mutableListOf<SpeechSegment>()
+        val segmenter = SpeechSegmenter(segments::add)
+
+        feed(segmenter, 1000, 0)
+        assertTrue(segments.isEmpty())
+
+        feed(segmenter, 20, 1200)
+        feed(segmenter, 35, 0)
+        val speech = segments.single()
+        assertFalse(speech.continuation)
+        val waveform = java.nio.ByteBuffer.wrap(speech.pcm).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        assertEquals(20 * 320, (0 until waveform.limit()).count { waveform.get(it) == 1200.toShort() })
+    }
+
     @Test fun pauseFinalizesAndListeningContinuesInOrder() {
         val segments = mutableListOf<ByteArray>()
         val gate = SpeechSegmenter { segments.add(it.pcm) }
