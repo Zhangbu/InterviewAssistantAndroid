@@ -40,7 +40,13 @@ internal object JdAiNetwork {
                 JSONObject().put("model", provider.model)
                     .put("messages", JSONArray().put(JSONObject().put("role", "system").put("content", jdAiSystemPrompt()))
                         .put(JSONObject().put("role", "user").put("content", parts)))
-                    .put("stream", true).put("max_tokens", 3_000)
+                    .put("stream", true).put("max_tokens",
+                        if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) 8_192 else 3_000)
+                    .apply {
+                        if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) {
+                            put("thinking", JSONObject().put("type", "disabled"))
+                        }
+                    }
             }
             ProviderProtocol.ANTHROPIC_MESSAGES -> {
                 request.url(normalizeAnthropicMessagesUrl(provider.baseUrl))

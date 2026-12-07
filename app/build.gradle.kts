@@ -37,8 +37,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 13
-        versionName = "0.0.1"
+        versionCode = 19
+        versionName = "0.0.2"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
     signingConfigs {

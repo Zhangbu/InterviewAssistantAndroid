@@ -128,3 +128,7 @@ DeepSeek Flash appears only as an example. The app uses the vision protocol supp
 <a href="images/ocr-jd/03-local-preview.png"><img src="images/ocr-jd/03-local-preview.png" alt="Editable local OCR draft with AI text organization, append and replace JD actions" width="360"></a>
 
 AI vision has a separate editable preview. One real DeepSeek Flash sample produced 7 responsibilities, 9 requirements and 1 preferred qualification. This confirms that sample only; it is not an accuracy guarantee for other images or providers. Failed requests do not automatically switch providers or retry a billable request.
+
+### Incomplete AI vision output
+
+When output reaches a token limit, visible text is retained in an editable preview and explicitly marked as incomplete. If there is no visible text, the app still reports an error. Only an explicit Append or Replace action changes the JD. The built-in DeepSeek vision route disables thinking and allows 8192 output tokens; other providers retain their existing request budgets. The app does not automatically retry billable requests or switch providers.

@@ -795,19 +795,20 @@ private fun InterviewScreen(
                 val credentials = interview.credentials()
                 val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
                 val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
-                Column(horizontalAlignment = Alignment.End) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.End) {
                     if (aiVisionPrimary) {
-                        Button(onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
+                        Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
                             Text("AI 识图并整理（发送截图）")
                         }
-                        TextButton(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
                             Text("改用本机 OCR")
                         }
                     } else {
-                        Button(onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
+                        Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
                             Text("本机 OCR 识别")
                         }
-                        TextButton(onClick = interview::recognizeJdImagesWithAi, enabled = false) {
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImagesWithAi, enabled = false) {
                             Text(when (visionUnavailableReason) {
                                 JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "AI 识图（先配置服务）"
                                 JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "AI 识图（先确认图片能力）"
@@ -816,9 +817,9 @@ private fun InterviewScreen(
                             })
                         }
                     }
+                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text("取消") }
                 }
             },
-            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
         )
         is JdOcrState.Processing -> AlertDialog(
             onDismissRequest = interview::cancelJdOcr,
@@ -872,6 +873,9 @@ private fun InterviewScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(if (ocr.visionResult) "AI 识图结果 · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求"
                         else "本地 OCR · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求")
+                    if (ocr.aiError.isNotBlank()) Text(
+                        if (isJdOutputLimitError(ocr.aiError)) "结果不完整，已保留返回的正文。请核对并编辑后，再决定是否填入 JD。"
+                        else ocr.aiError, color = MaterialTheme.colorScheme.error)
                     if (!ocr.visionResult) OutlinedTextField(
                         value = ocr.draft, onValueChange = interview::updateJdOcrDraft,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 300.dp),
@@ -883,7 +887,6 @@ private fun InterviewScreen(
                         val selectedProvider = selectedTextProvider(interview.credentials())
                         Text("整理服务：${selectedProvider?.let { "${it.name} · ${it.model}" } ?: "尚未配置"}",
                             style = MaterialTheme.typography.bodySmall)
-                        if (ocr.aiError.isNotBlank()) Text(ocr.aiError, color = MaterialTheme.colorScheme.error)
                         if (ocr.aiProcessing) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text("正在整理；原始 OCR 草稿仍保留。")
@@ -907,33 +910,35 @@ private fun InterviewScreen(
                 }
             },
             confirmButton = {
-                Column(horizontalAlignment = Alignment.End) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.End) {
                     val sourceAvailable = !ocr.visionResult && ocr.draft.isNotBlank()
                     val aiAvailable = !ocr.aiDraft.isNullOrBlank()
+                    val aiResultLabel = if (isJdOutputLimitError(ocr.aiError)) "不完整 AI 结果" else "AI 结果"
                     if (sourceAvailable && session.jd.isBlank()) {
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
                             enabled = sourceAvailable) { Text("填入 OCR 草稿") }
                     } else if (sourceAvailable) {
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.APPEND) },
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.APPEND) },
                             enabled = sourceAvailable) { Text("追加 OCR 草稿") }
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
                             enabled = sourceAvailable) { Text("用 OCR 草稿替换 JD") }
                     }
                     if (aiAvailable && session.jd.isBlank()) {
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
-                            Text("填入 AI 结果")
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
+                            Text("填入 $aiResultLabel")
                         }
                     } else if (aiAvailable) {
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.APPEND, useAiResult = true) }) {
-                            Text("追加 AI 结果")
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.APPEND, useAiResult = true) }) {
+                            Text("追加 $aiResultLabel")
                         }
-                        TextButton(onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
-                            Text("用 AI 结果替换 JD")
+                        TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
+                            Text("用 $aiResultLabel 替换 JD")
                         }
                     }
+                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text("取消") }
                 }
             },
-            dismissButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
         )
     }
     if (showSettings) ProviderSettingsDialog(interview) { showSettings = false }
