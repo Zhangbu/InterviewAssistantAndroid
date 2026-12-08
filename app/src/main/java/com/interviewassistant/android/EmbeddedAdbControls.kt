@@ -1,6 +1,7 @@
 package com.interviewassistant.android
 
 import android.annotation.SuppressLint
+import androidx.annotation.StringRes
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -24,7 +25,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 internal object EmbeddedAdbControls {
-    val message = MutableStateFlow("")
+    data class Message(@StringRes val resource: Int, val diagnostic: String? = null) {
+        fun render(context: Context): String = appendDiagnostic(context.getString(resource))
+
+        fun appendDiagnostic(text: String): String = diagnostic?.let { "$text ($it)" } ?: text
+    }
+
+    val message = MutableStateFlow<Message?>(null)
     val busy = MutableStateFlow(false)
     val pairingDeadline = MutableStateFlow(0L)
     val needsAttention = MutableStateFlow(false)
@@ -52,7 +59,7 @@ internal object EmbeddedAdbControls {
     fun showPairing(context: Context, port: Int?): Boolean {
         val localized = AppLocale.wrap(context)
         if (!notificationsAvailable(context)) {
-            message.value = localized.getString(R.string.adb_notifications_disabled)
+            message.value = Message(R.string.adb_notifications_disabled)
             needsAttention.value = true
             return false
         }
@@ -81,11 +88,11 @@ internal object EmbeddedAdbControls {
             .setTimeoutAfter(PAIRING_WINDOW_MS)
             .addAction(action.build()).build())
         busy.value = true
-        message.value = localized.getString(R.string.adb_waiting_for_code)
+        message.value = Message(R.string.adb_waiting_for_code)
         main.postDelayed({
             if (pairing?.token == token) {
                 cancel(context)
-                message.value = localized.getString(R.string.adb_pairing_expired)
+                message.value = Message(R.string.adb_pairing_expired)
                 needsAttention.value = true
             }
         }, PAIRING_WINDOW_MS)
@@ -93,12 +100,11 @@ internal object EmbeddedAdbControls {
     }
 
     fun submitPairing(context: Context, token: String?, reply: String?, finishReceiver: () -> Unit) {
-        val localized = AppLocale.wrap(context)
         val request = pairing
         if (request == null || token != request.token) return finishReceiver()
         if (SystemClock.elapsedRealtime() >= request.expiresAt) {
             cancel(context)
-            message.value = localized.getString(R.string.adb_pairing_expired_new_code)
+            message.value = Message(R.string.adb_pairing_expired_new_code)
             needsAttention.value = true
             return finishReceiver()
         }
@@ -108,53 +114,50 @@ internal object EmbeddedAdbControls {
         val overridePort = input.firstOrNull()?.takeIf { input.size == 2 && PairingInput.isValidPort(it) }?.toInt()
         if (code == null || !PairingInput.isValidCode(code) || (input.size != 1 && overridePort == null)) {
             busy.value = false
-            message.value = localized.getString(R.string.adb_invalid_code)
+            message.value = Message(R.string.adb_invalid_code)
             needsAttention.value = true
             return finishReceiver()
         }
-        val missingPort = localized.getString(R.string.adb_missing_pairing_port)
-        launch(context, localized.getString(R.string.adb_pairing_in_progress), localized.getString(R.string.adb_pairing_failed),
+        launch(context, R.string.adb_pairing_in_progress, R.string.adb_pairing_failed,
             receiver = finishReceiver, whenSuccessful = { receiver ->
                 connect(context, "", pairedNow = true, receiver = receiver)
             }) { adb, call ->
             val port = overridePort ?: request.port ?: adb.discoverPairingPort()
-                ?: return@launch missingPort
+                ?: return@launch Message(R.string.adb_missing_pairing_port)
             check(adb.pair(call, port, code))
-            ""
+            null
         }
     }
 
     fun connect(context: Context, portInput: String, complete: (Boolean) -> Unit = {},
                 pairedNow: Boolean = false, receiver: (() -> Unit)? = null) {
-        val localized = AppLocale.wrap(context)
         val port = try {
             PairingInput.parseOptionalPort(portInput)
         } catch (_: IllegalArgumentException) {
-            message.value = localized.getString(R.string.blocker_embedded_adb_invalid_port)
+            message.value = Message(R.string.blocker_embedded_adb_invalid_port)
             needsAttention.value = true
             complete(false)
             receiver?.invoke()
             return
         }
-        val status = localized.getString(if (pairedNow) R.string.adb_paired_connecting else R.string.adb_connecting)
-        launch(context, status, localized.getString(R.string.adb_connect_failed), complete,
+        val status = if (pairedNow) R.string.adb_paired_connecting else R.string.adb_connecting
+        launch(context, status, R.string.adb_connect_failed, complete,
             diagnoseConnect = true, receiver = receiver) { adb, call ->
             adb.connect(call, port)
-            ""
+            null
         }
     }
 
     fun disconnect(context: Context, forget: Boolean = false) {
-        val localized = AppLocale.wrap(context)
         cancel(context)
         val adb = EmbeddedAdbRuntime.session(context)
         val connection = adb.detachConnection()
         if (connection != null) worker.execute { runCatching { connection.close() } }
-        if (forget) launch(context, localized.getString(R.string.adb_forgetting_identity), localized.getString(R.string.adb_forget_failed)) { _, _ ->
+        if (forget) launch(context, R.string.adb_forgetting_identity, R.string.adb_forget_failed) { _, _ ->
             adb.forgetIdentity()
-            localized.getString(R.string.adb_identity_forgotten)
+            Message(R.string.adb_identity_forgotten)
         } else {
-            message.value = localized.getString(R.string.adb_disconnected)
+            message.value = Message(R.string.adb_disconnected)
         }
     }
 
@@ -178,42 +181,41 @@ internal object EmbeddedAdbControls {
     }
 
     private fun launch(
-        context: Context, status: String, failure: String, complete: (Boolean) -> Unit = {},
+        context: Context, @StringRes status: Int, @StringRes failure: Int, complete: (Boolean) -> Unit = {},
         diagnoseConnect: Boolean = false,
         receiver: (() -> Unit)? = null,
         whenSuccessful: (((() -> Unit)?) -> Unit)? = null,
-        block: (EmbeddedAdbSession, CancellableAdbCall) -> String,
+        block: (EmbeddedAdbSession, CancellableAdbCall) -> Message?,
     ) {
-        val localized = AppLocale.wrap(context)
         cancel(context)
         val token = generations.begin()
         val adb = EmbeddedAdbRuntime.session(context)
         val call = adb.beginCall()
         releaseReceiver = receiver
-        fun reportFailure(text: String, error: Throwable): String {
-            if (!diagnoseConnect) return text
+        fun reportFailure(@StringRes resource: Int, error: Throwable): Message {
+            if (!diagnoseConnect) return Message(resource)
             val wirelessDisabled = runCatching {
                 Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", -1) == 0
             }.getOrDefault(false)
-            if (wirelessDisabled) return localized.getString(R.string.adb_wireless_disabled)
+            if (wirelessDisabled) return Message(R.string.adb_wireless_disabled)
             val stage = call.connectStage
             val diagnostic = connectDiagnostic(stage, error)
-            val guidance = connectFailureGuidance(stage, error).ifBlank { text }
-            return "$guidance ($diagnostic)"
+            val guidance = connectFailureGuidance(stage, error) ?: resource
+            return Message(guidance, diagnostic)
         }
         busy.value = true
-        message.value = status
+        message.value = Message(status)
         operation = worker.submit {
             val result = try {
                 block(adb, call)
             } catch (error: AdbPairingRequiredException) {
-                reportFailure(localized.getString(R.string.adb_identity_rejected), error)
+                reportFailure(R.string.adb_identity_rejected, error)
             } catch (error: AdbAuthenticationFailedException) {
-                reportFailure(localized.getString(R.string.adb_identity_auth_failed), error)
+                reportFailure(R.string.adb_identity_auth_failed, error)
             } catch (error: Exception) {
                 reportFailure(failure, error)
             } catch (error: LinkageError) {
-                reportFailure(localized.getString(R.string.adb_native_init_failed), error)
+                reportFailure(R.string.adb_native_init_failed, error)
             }
             main.post {
                 if (generations.finish(token)) {
@@ -224,13 +226,13 @@ internal object EmbeddedAdbControls {
                         finishReceiver?.invoke()
                         return@post
                     }
-                    if (result.isEmpty() && whenSuccessful != null) {
+                    if (result == null && whenSuccessful != null) {
                         whenSuccessful(finishReceiver)
                         return@post
                     }
                     val isConnected = adb.isConnected()
-                    message.value = if (diagnoseConnect && result.isEmpty() && !isConnected) localized.getString(R.string.adb_connection_lost) else result
-                    needsAttention.value = message.value.isNotEmpty() && !isConnected
+                    message.value = if (diagnoseConnect && result == null && !isConnected) Message(R.string.adb_connection_lost) else result
+                    needsAttention.value = message.value != null && !isConnected
                     busy.value = false
                     finishReceiver?.invoke()
                     complete(isConnected)
@@ -240,7 +242,7 @@ internal object EmbeddedAdbControls {
         main.postDelayed({
             if (generations.finish(token)) {
                 cancel(context)
-                message.value = reportFailure(localized.getString(R.string.adb_operation_timeout), SocketTimeoutException())
+                message.value = reportFailure(R.string.adb_operation_timeout, SocketTimeoutException())
                 needsAttention.value = true
                 complete(false)
             }

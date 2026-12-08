@@ -180,7 +180,7 @@ class PlaybackCaptureService : Service() {
         ownsCapture = true
         val alive = AtomicBoolean(true)
         recording = alive
-        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        startForeground(NOTIFICATION_ID, notification(R.string.runtime_capture_notif_shizuku), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         captureState.value = CaptureState(true, "正在连接手机收音服务", source = "BRIDGE")
         reader = Thread({
             try {
@@ -242,7 +242,7 @@ class PlaybackCaptureService : Service() {
                 stopCapture("手机会议音频启动超时。请检查 Shizuku 是否仍在运行，然后重试。")
             }
         }.also { phoneStartupHandler.postDelayed(it, PHONE_CAPTURE_STARTUP_TIMEOUT_MS) }
-        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        startForeground(NOTIFICATION_ID, notification(R.string.runtime_capture_notif_shizuku), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         captureState.value = CaptureState(true, "正在启动手机收音服务", source = "BRIDGE")
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, MeetingCaptureUserService::class.java.name))
             .tag("InterviewAssistantMeetingCapture")
@@ -263,7 +263,7 @@ class PlaybackCaptureService : Service() {
         val adb = EmbeddedAdbRuntime.session(this)
         startForeground(
             NOTIFICATION_ID,
-            notification("内置无线 ADB 手机收音"),
+            notification(R.string.runtime_capture_notif_adb),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
         )
         captureState.value = CaptureState(true, "正在通过内置无线 ADB 启动手机收音", source = "EMBEDDED_ADB")
@@ -666,19 +666,20 @@ class PlaybackCaptureService : Service() {
         }
     }
 
-    private fun notification(content: String = "系统播放音频"): Notification {
-        val channel = NotificationChannel(CHANNEL, "会议音频采集", NotificationManager.IMPORTANCE_LOW)
+    private fun notification(content: Int = R.string.runtime_capture_notif_media): Notification {
+        val localized = AppLocale.wrap(applicationContext)
+        val channel = NotificationChannel(CHANNEL, localized.getString(R.string.runtime_capture_notif_channel), NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags)
         val stop = PendingIntent.getService(this, 1, Intent(this, PlaybackCaptureService::class.java).setAction(ACTION_STOP), pendingFlags)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Interview Assistant 正在采集")
-            .setContentText(content)
+            .setContentTitle(localized.getString(R.string.runtime_capture_notif_title))
+            .setContentText(localized.getString(content))
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "停止", stop).build())
+            .addAction(Notification.Action.Builder(null, localized.getString(R.string.runtime_capture_notif_stop), stop).build())
             .build()
     }
 

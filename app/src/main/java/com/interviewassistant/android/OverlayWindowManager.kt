@@ -28,12 +28,16 @@ import androidx.core.view.marginBottom
 import androidx.core.view.marginTop
 
 @SuppressLint("ClickableViewAccessibility")
-class OverlayWindowManager(private val context: Context) {
+class OverlayWindowManager(
+    private var context: Context,
+    private val onLocaleChanged: () -> Unit,
+) {
     private val windowManager = context.getSystemService(WindowManager::class.java)
     private var overlayView: View? = null
     private var params: WindowManager.LayoutParams? = null
     private var isVisible = false
     private var isCollapsed = false
+    private var localeTags = context.resources.configuration.locales.toLanguageTags()
     private val preferences = context.getSharedPreferences("overlay_customization", Context.MODE_PRIVATE)
     private var panelWidth = preferences.getInt("width", dp(380))
     private var panelHeight = preferences.getInt("height", dp(560))
@@ -425,8 +429,9 @@ class OverlayWindowManager(private val context: Context) {
         }
     }
 
-    fun updateContent(question: String, answer: String, generating: Boolean, status: String) {
-        val displayQuestion = if (question.isNotBlank()) context.getString(R.string.overlay_question_prefix, question)
+    fun updateContent(question: String, answer: String, generating: Boolean, status: String, offlinePreview: Boolean = false) {
+        val questionLabel = if (offlinePreview) context.getString(R.string.offline_preview_question) else question
+        val displayQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
             else context.getString(R.string.overlay_waiting_question)
         val questionChanged = questionText?.text != displayQuestion
         questionText?.text = displayQuestion
@@ -434,8 +439,32 @@ class OverlayWindowManager(private val context: Context) {
         answerText?.text = styledAnswer(answer.ifBlank {
             context.getString(if (generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
         })
-        statusText?.text = status
+        statusText?.text = UiMessageLocalizer.render(context, status)
         statusText?.isVisible = status.isNotBlank()
+    }
+
+    fun refreshLocale(newContext: Context, question: String, answer: String, generating: Boolean, status: String, offlinePreview: Boolean) {
+        if (!isVisible) {
+            context = newContext
+            localeTags = newContext.resources.configuration.locales.toLanguageTags()
+            return
+        }
+
+        val oldParams = params
+        val wasCollapsed = isCollapsed
+        hide()
+        context = newContext
+        localeTags = newContext.resources.configuration.locales.toLanguageTags()
+        show()
+        if (oldParams != null) {
+            params?.let { current ->
+                current.x = oldParams.x
+                current.y = oldParams.y
+                overlayView?.let { windowManager.updateViewLayout(it, current) }
+            }
+        }
+        updateCollapseState(wasCollapsed)
+        updateContent(question, answer, generating, status, offlinePreview)
     }
 
     private fun scheduleAnswerHeightUpdate() {
@@ -480,6 +509,11 @@ class OverlayWindowManager(private val context: Context) {
 
     private val configurationCallbacks = object : android.content.ComponentCallbacks {
         override fun onConfigurationChanged(newConfig: Configuration) {
+            val newLocaleTags = newConfig.locales.toLanguageTags()
+            if (newLocaleTags != localeTags) {
+                localeTags = newLocaleTags
+                onLocaleChanged()
+            }
             val bounds = availableBounds()
             panelWidth = normalizedWidth(preferences.getInt("width", panelWidth), bounds.first)
             panelHeight = normalizedHeight(preferences.getInt("height", panelHeight), bounds.second)

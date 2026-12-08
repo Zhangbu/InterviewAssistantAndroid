@@ -102,7 +102,7 @@ internal fun OfflineModelControls(
             confirmButton = { TextButton(onClick = { showLicense = false }) { Text(stringResource(R.string.action_close)) } })
     }
 
-    if (!state.installed || allowReplace || state.importing) Text(state.message, style = MaterialTheme.typography.bodySmall,
+    if (!state.installed || allowReplace || state.importing) Text(runtimeMessage(state.message), style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     if (state.importing) {
         LinearProgressIndicator(progress = { (state.copiedBytes.toDouble() / state.totalBytes).toFloat().coerceIn(0f, 1f) },

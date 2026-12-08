@@ -30,6 +30,7 @@ internal data class InterviewState(
     val answer: String = "",
     val answerError: String = "",
     val activeQuestion: String = "",
+    val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
     val pipelineStage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
@@ -531,7 +532,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun preview() {
         if (mutable.value.generating) return
         if (mutable.value.answerError.isNotBlank()) return notice("请先重试当前回答，或提交另一个问题")
-        mutable.value = mutable.value.copy(answer = mockAnswer(mutable.value.language), activeQuestion = "离线示例",
+        mutable.value = mutable.value.copy(answer = mockAnswer(mutable.value.language), activeQuestion = "", showingOfflinePreview = true,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "离线示例（固定模拟回答）")
     }
 
@@ -596,7 +597,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         request?.cancel()
         request = null
         mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
-            answerError = "", activeQuestion = question,
+            answerError = "", activeQuestion = question, showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
@@ -667,7 +668,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun resetInterview() {
         cancel()
         TranscriptStore.clear()
-        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "", history = emptyList(),
+        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "", showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }
 

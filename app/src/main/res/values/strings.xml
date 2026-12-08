@@ -451,7 +451,8 @@
     <string name="overlay_error_show_failed">Unable to display overlay. Check overlay permission and try again</string>
     <string name="overlay_error_hide_failed">Unable to close overlay, please try again</string>
     <string name="overlay_action_expand">Expand</string>
-    <string name="overlay_header_title">Suggested answer</string>
+    <string name="overlay_header_title">Answer</string>
+    <string name="offline_preview_question">Offline preview</string>
     <string name="overlay_action_pause">Pause</string>
     <string name="overlay_action_adjust">Adjust</string>
     <string name="overlay_action_collapse">Hide</string>
@@ -467,4 +468,41 @@
     <string name="overlay_auto_height_off">Auto height: Off</string>
     <string name="overlay_label_min_height">Min height</string>
     <string name="overlay_label_height">Height</string>
+
+    <!-- Runtime capture and transcription states -->
+    <string name="runtime_capture_not_started">Capture has not started</string>
+    <string name="runtime_capture_waiting_media">Waiting for standard media audio</string>
+    <string name="runtime_capture_media_active">Capturing system playback audio</string>
+    <string name="runtime_capture_ended">Capture service ended</string>
+    <string name="runtime_capture_media_signal">Standard media audio is active; playback detected</string>
+    <string name="runtime_capture_media_silent">Capturing standard media audio; no playback detected yet</string>
+    <string name="runtime_capture_shizuku_disconnected">Phone meeting audio is not connected. Check Shizuku permission and retry.</string>
+    <string name="runtime_capture_adb_disconnected">Phone meeting audio is not connected. Check Wireless debugging and retry.</string>
+    <string name="runtime_capture_no_frames">No standard media audio frames received. Grant permission again and start capture.</string>
+    <string name="runtime_capture_shizuku_signal">Shizuku audio service connected; playback detected</string>
+    <string name="runtime_capture_adb_signal">Wireless ADB audio service connected; playback detected</string>
+    <string name="runtime_capture_shizuku_silent">Shizuku PCM frames received; no playback detected yet</string>
+    <string name="runtime_capture_adb_silent">Wireless ADB PCM frames received; no playback detected yet</string>
+    <string name="runtime_capture_phone_backend_missing">Capturing standard media audio; phone meeting audio service is not connected</string>
+    <string name="runtime_capture_waiting_shizuku">Waiting for Shizuku phone audio service</string>
+    <string name="runtime_capture_connecting_phone">Connecting to phone audio service</string>
+    <string name="runtime_capture_phone_connected">Phone audio service connected</string>
+    <string name="runtime_capture_starting_phone">Starting phone audio service</string>
+    <string name="runtime_capture_starting_adb">Starting phone audio through built-in Wireless ADB</string>
+    <string name="runtime_capture_adb_connected">Built-in Wireless ADB phone audio service connected</string>
+    <string name="runtime_capture_shizuku_connected">Shizuku phone audio service connected</string>
+    <string name="runtime_transcription_paused">Transcription paused</string>
+    <string name="runtime_transcription_not_started">Transcription has not started</string>
+    <string name="runtime_asr_loading">Loading the local offline model. You can start speaking.</string>
+    <string name="runtime_asr_local_private">Local offline transcription is running. Audio is not uploaded.</string>
+    <string name="runtime_asr_waiting_speech">Recognizing locally; waiting for more speech</string>
+    <string name="runtime_asr_running">Local offline transcription is running</string>
+    <string name="runtime_asr_no_speech">No speech recognized in this segment; local transcription continues</string>
+    <string name="runtime_asr_paused">Local transcription paused</string>
+    <string name="runtime_asr_deepseek_listening">DeepSeek is listening continuously and transcribes after pauses</string>
+    <string name="runtime_asr_deepseek_transcribing">DeepSeek is transcribing while continuing to listen</string>
+    <string name="runtime_asr_deepseek_ready">DeepSeek is listening continuously</string>
+    <string name="runtime_asr_doubao_connecting">Connecting to Doubao</string>
+    <string name="runtime_asr_transcribing">Transcribing</string>
+    <string name="runtime_asr_no_text">No text was recognized in this segment</string>
 </resources>

@@ -85,8 +85,8 @@ internal fun AppUpdateDialog(
                 if (state.phase == UpdatePhase.CHECKING || state.phase == UpdatePhase.VERIFYING) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                if (state.notice.isNotBlank()) Text(state.notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                if (state.error.isNotBlank()) Text(state.error, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                if (state.notice.isNotBlank()) Text(runtimeMessage(state.notice), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                if (state.error.isNotBlank()) Text(runtimeMessage(state.error), Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     color = MaterialTheme.colorScheme.error)
                 if (offer != null) {
                     val release = offer.release

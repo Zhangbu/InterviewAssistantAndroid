@@ -46,6 +46,7 @@ class OverlayService : Service() {
                 intent.getBooleanExtra("generating", false),
                 intent.getStringExtra("status").orEmpty(),
             )
+            ACTION_REFRESH_LOCALE -> refreshLocale()
             else -> stopSelf()
         }
         return START_NOT_STICKY
@@ -54,7 +55,7 @@ class OverlayService : Service() {
     private fun showOverlay() {
         runCatching {
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
-            val window = overlayWindow ?: OverlayWindowManager(this).apply {
+            val window = overlayWindow ?: OverlayWindowManager(this, ::refreshLocale).apply {
                 onCloseCallback = { stopOverlay() }
                 onPauseCallback = ::notifyPause
             }
@@ -68,7 +69,21 @@ class OverlayService : Service() {
     }
 
     private fun updateContent(state: InterviewState) {
-        overlayWindow?.updateContent(state.activeQuestion, state.answer, state.generating, state.answerStatus)
+        overlayWindow?.updateContent(state.activeQuestion, state.answer, state.generating, state.answerStatus, state.showingOfflinePreview)
+    }
+
+    private fun refreshLocale() {
+        val window = overlayWindow ?: return
+        val state = interviewSession.state.value
+        runCatching {
+            window.refreshLocale(
+                AppLocale.wrap(applicationContext), state.activeQuestion, state.answer, state.generating,
+                state.answerStatus, state.showingOfflinePreview,
+            )
+            startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
+        }.onFailure {
+            stopOverlay(getString(R.string.overlay_error_show_failed))
+        }
     }
 
     private fun hideOverlay() {
@@ -96,7 +111,8 @@ class OverlayService : Service() {
 
     // F-03: minimal foreground notification so the overlay service survives backgrounding
     private fun overlayNotification(): Notification {
-        val channel = NotificationChannel(OVERLAY_CHANNEL, getString(R.string.overlay_channel_name), NotificationManager.IMPORTANCE_LOW)
+        val localized = AppLocale.wrap(applicationContext)
+        val channel = NotificationChannel(OVERLAY_CHANNEL, localized.getString(R.string.overlay_channel_name), NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(
@@ -104,8 +120,8 @@ class OverlayService : Service() {
         )
         return Notification.Builder(this, OVERLAY_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(getString(R.string.overlay_notif_title))
-            .setContentText(getString(R.string.overlay_notif_text))
+            .setContentTitle(localized.getString(R.string.overlay_notif_title))
+            .setContentText(localized.getString(R.string.overlay_notif_text))
             .setContentIntent(open)
             .setOngoing(true)
             .build()
@@ -128,6 +144,7 @@ class OverlayService : Service() {
         const val ACTION_HIDE = "hide_overlay"
         const val ACTION_STOP = "stop_overlay"
         const val ACTION_UPDATE = "update_overlay"
+        const val ACTION_REFRESH_LOCALE = "refresh_overlay_locale"
 
         private const val OVERLAY_CHANNEL = "interview_overlay"
         private const val OVERLAY_NOTIFICATION_ID = 102

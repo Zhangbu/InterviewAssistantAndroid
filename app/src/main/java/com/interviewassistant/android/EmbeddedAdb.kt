@@ -251,12 +251,12 @@ internal fun connectDiagnostic(stage: ConnectStage, error: Throwable): String {
     return "stage=${stage.name} error=$errorClass"
 }
 
-internal fun connectFailureGuidance(stage: ConnectStage, error: Throwable): String {
-    if (stage != ConnectStage.DISCOVERY) return ""
+internal fun connectFailureGuidance(stage: ConnectStage, error: Throwable): Int? {
+    if (stage != ConnectStage.DISCOVERY) return null
     return if (error is SocketTimeoutException) {
-        "未发现本机无线 ADB 连接服务。请打开系统设置 → 开发者选项 → 无线调试，确认开关已开启且手机已连接 Wi-Fi，然后回助手点「连接 / 重试」。系统无线调试主页面显示连接端口后，也可填写该端口重试。已保存的本地配对身份会保留。"
+        R.string.runtime_adb_discovery_missing
     } else {
-        "本机无线 ADB 自动发现未完成。请检查系统设置中的无线调试开关和当前 Wi-Fi 连接，再点「连接 / 重试」。仅在系统无线调试主页面显示连接端口后填写该端口。已保存的本地配对身份会保留。"
+        R.string.runtime_adb_discovery_failed
     }
 }
 

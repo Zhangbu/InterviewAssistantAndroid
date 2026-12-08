@@ -452,6 +452,7 @@
     <string name="overlay_error_hide_failed">无法关闭悬浮窗，请重试</string>
     <string name="overlay_action_expand">展开</string>
     <string name="overlay_header_title">建议回答</string>
+    <string name="offline_preview_question">离线示例</string>
     <string name="overlay_action_pause">暂停</string>
     <string name="overlay_action_adjust">调整</string>
     <string name="overlay_action_collapse">收起</string>
@@ -467,4 +468,41 @@
     <string name="overlay_auto_height_off">自动增高：关</string>
     <string name="overlay_label_min_height">最小高度</string>
     <string name="overlay_label_height">高度</string>
+
+    <!-- Runtime capture and transcription states -->
+    <string name="runtime_capture_not_started">尚未开始采集</string>
+    <string name="runtime_capture_waiting_media">等待普通媒体收音</string>
+    <string name="runtime_capture_media_active">正在采集系统播放音频</string>
+    <string name="runtime_capture_ended">采集服务已结束</string>
+    <string name="runtime_capture_media_signal">普通媒体收音中，已检测到播放声音</string>
+    <string name="runtime_capture_media_silent">正在采集普通媒体音频，尚未检测到播放声音</string>
+    <string name="runtime_capture_shizuku_disconnected">手机会议收音尚未连接。请检查 Shizuku 权限并显式重试。</string>
+    <string name="runtime_capture_adb_disconnected">手机会议收音尚未连接。请检查无线调试连接后显式重试。</string>
+    <string name="runtime_capture_no_frames">普通媒体收音尚未收到 PCM 帧。请重新授权并开始采集。</string>
+    <string name="runtime_capture_shizuku_signal">Shizuku 收音服务已连接，检测到播放声音</string>
+    <string name="runtime_capture_adb_signal">无线 ADB 收音服务已连接，检测到播放声音</string>
+    <string name="runtime_capture_shizuku_silent">Shizuku 已传来 PCM 帧，尚未检测到播放声音</string>
+    <string name="runtime_capture_adb_silent">无线 ADB 已传来 PCM 帧，尚未检测到播放声音</string>
+    <string name="runtime_capture_phone_backend_missing">正在采集普通媒体音频；手机会议收音服务未连接</string>
+    <string name="runtime_capture_waiting_shizuku">等待 Shizuku 手机收音服务</string>
+    <string name="runtime_capture_connecting_phone">正在连接手机收音服务</string>
+    <string name="runtime_capture_phone_connected">手机收音服务已连接</string>
+    <string name="runtime_capture_starting_phone">正在启动手机收音服务</string>
+    <string name="runtime_capture_starting_adb">正在通过内置无线 ADB 启动手机收音</string>
+    <string name="runtime_capture_adb_connected">内置无线 ADB 手机收音服务已连接</string>
+    <string name="runtime_capture_shizuku_connected">Shizuku 手机收音服务已连接</string>
+    <string name="runtime_transcription_paused">转写已暂停</string>
+    <string name="runtime_transcription_not_started">尚未开始转写</string>
+    <string name="runtime_asr_loading">正在加载本地离线模型，可开始说话</string>
+    <string name="runtime_asr_local_private">本地离线转写中，音频不会上传</string>
+    <string name="runtime_asr_waiting_speech">本地识别中，等待后续语音</string>
+    <string name="runtime_asr_running">本地离线转写中</string>
+    <string name="runtime_asr_no_speech">本段未识别到语音；本地离线转写中</string>
+    <string name="runtime_asr_paused">本地转写已暂停</string>
+    <string name="runtime_asr_deepseek_listening">DeepSeek 连续收听中，停顿后自动转写</string>
+    <string name="runtime_asr_deepseek_transcribing">DeepSeek 正在转写，继续收听中</string>
+    <string name="runtime_asr_deepseek_ready">DeepSeek 连续收听中</string>
+    <string name="runtime_asr_doubao_connecting">正在连接豆包</string>
+    <string name="runtime_asr_transcribing">正在转写</string>
+    <string name="runtime_asr_no_text">本段没有识别出文字</string>
 </resources>

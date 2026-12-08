@@ -87,7 +87,12 @@ class MainActivity : ComponentActivity() {
     private fun changeUiLanguage(language: AppLanguage) {
         if (AppLocale.load(this) == language) return
         AppLocale.save(applicationContext, language)
-        recreate()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            if (OverlayService.state.value.enabled) {
+                startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_REFRESH_LOCALE))
+            }
+            recreate()
+        }
     }
 
     private val interview get() = interviewSession
@@ -186,7 +191,7 @@ class MainActivity : ComponentActivity() {
         settingsRevision++
         if (granted) showPairingNotification()
         else {
-            EmbeddedAdbControls.message.value = getString(R.string.notice_pairing_notification_denied)
+            EmbeddedAdbControls.message.value = EmbeddedAdbControls.Message(R.string.notice_pairing_notification_denied)
             EmbeddedAdbControls.needsAttention.value = true
         }
     }
@@ -501,7 +506,7 @@ class MainActivity : ComponentActivity() {
                         TextButton(onClick = { choosePhoneSource("BRIDGE") }) { Text(stringResource(R.string.action_use_shizuku_fallback)) }
                     }
                 } else if (!setupReady) {
-                    Text(shizukuStatus())
+                    Text(runtimeMessage(shizukuStatus()))
                     OutlinedButton(onClick = ::openShizuku, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_open_shizuku)) }
                     OutlinedButton(onClick = ::requestShizukuPermission, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_grant_shizuku_short)) }
                     if (Build.VERSION.SDK_INT >= 30) TextButton(onClick = { choosePhoneSource("EMBEDDED_ADB") }) {
@@ -510,7 +515,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (setupReady) {
                     if (capture.source == phoneSource && capture.running) {
-                        Text(capture.assistAudioStatus(phoneSource), style = MaterialTheme.typography.bodySmall)
+                        Text(runtimeMessage(capture.assistAudioStatus(phoneSource)), style = MaterialTheme.typography.bodySmall)
                         if (!locked) TextButton(onClick = { startService(captureIntent(PlaybackCaptureService.ACTION_STOP)) }) {
                             Text(stringResource(R.string.action_stop_capture_check))
                         }
@@ -555,7 +560,7 @@ class MainActivity : ComponentActivity() {
             adb.paired -> stringResource(R.string.adb_status_paired_not_connected)
             else -> stringResource(R.string.adb_status_not_paired)
         })
-        if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
+        message?.let { Text(it.appendDiagnostic(stringResource(it.resource)), style = MaterialTheme.typography.bodySmall) }
         if (deadline > 0) Text(stringResource(R.string.adb_pairing_countdown, seconds / 60, seconds % 60), style = MaterialTheme.typography.bodySmall)
         if ((!adb.paired || advanced || !inSetup || needsAttention) && !capture.running) {
             if (!adb.paired) Text(stringResource(R.string.adb_pairing_guide))
@@ -689,7 +694,7 @@ class MainActivity : ComponentActivity() {
                     connectEmbedded { connected ->
                         if (phoneCaptureToken == token) {
                             if (!connected) {
-                                failPhoneCaptureStart(token, EmbeddedAdbControls.message.value)
+                                failPhoneCaptureStart(token, EmbeddedAdbControls.message.value?.render(this).orEmpty())
                                 showSetup = true
                             }
                             else runCatching { launchPhoneCapture(source) }.onFailure {
@@ -794,8 +799,8 @@ private fun MeetingLinkSection(
                     link == null -> stringResource(R.string.meeting_link_hint_invalid)
                     link.platform == MeetingPlatform.UNKNOWN -> stringResource(R.string.meeting_link_hint_unknown, link.host)
                     link.platform.packageName in installedMeetingApps.map { it.packageName } ->
-                        stringResource(R.string.meeting_link_hint_installed, link.platform.label)
-                    else -> stringResource(R.string.meeting_link_hint_not_installed, link.platform.label)
+                        stringResource(R.string.meeting_link_hint_installed, runtimeMessage(link.platform.label))
+                    else -> stringResource(R.string.meeting_link_hint_not_installed, runtimeMessage(link.platform.label))
                 })
             },
         )
@@ -804,7 +809,7 @@ private fun MeetingLinkSection(
                 onClick = { openMeetingLink(linkText.trim(), link.platform.packageName) },
                 enabled = link.platform in installedMeetingApps,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text(stringResource(R.string.action_open_in_platform, link.platform.label)) }
+            ) { Text(stringResource(R.string.action_open_in_platform, runtimeMessage(link.platform.label))) }
         }
         Button(
             onClick = { openMeetingLink(linkText.trim(), null) },
@@ -909,7 +914,7 @@ private fun InterviewScreen(
                     TextButton(onClick = importJdImages) { Text(stringResource(R.string.action_reselect_screenshots)) }
                     ocr.images.forEachIndexed { index, image ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(R.string.jd_ocr_image_item, index + 1, image.label), Modifier.weight(1f))
+                            Text(stringResource(R.string.jd_ocr_image_item, index + 1, runtimeMessage(image.label)), Modifier.weight(1f))
                             TextButton(onClick = { interview.moveJdOcrImage(index, -1) }, enabled = index > 0) {
                                 Text(stringResource(R.string.action_move_up))
                             }
@@ -917,7 +922,7 @@ private fun InterviewScreen(
                                 enabled = index < ocr.images.lastIndex) { Text(stringResource(R.string.action_move_down)) }
                         }
                     }
-                    if (ocr.error.isNotBlank()) Text(ocr.error, color = MaterialTheme.colorScheme.error)
+                    if (ocr.error.isNotBlank()) Text(runtimeMessage(ocr.error), color = MaterialTheme.colorScheme.error)
                     val credentials = interview.credentials()
                     val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
                     val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
@@ -1020,7 +1025,7 @@ private fun InterviewScreen(
                     Text(stringResource(if (ocr.visionResult) R.string.jd_preview_vision_meta else R.string.jd_preview_ocr_meta, ocr.imageCount))
                     if (ocr.aiError.isNotBlank()) Text(
                         if (isJdOutputLimitError(ocr.aiError)) stringResource(R.string.jd_preview_truncated_notice)
-                        else ocr.aiError, color = MaterialTheme.colorScheme.error)
+                         else runtimeMessage(ocr.aiError), color = MaterialTheme.colorScheme.error)
                     if (!ocr.visionResult) OutlinedTextField(
                         value = ocr.draft, onValueChange = interview::updateJdOcrDraft,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 300.dp),
@@ -1108,7 +1113,7 @@ private fun InterviewScreen(
         }) { Text(stringResource(R.string.action_confirm_clear_history)) } },
         dismissButton = { TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.action_keep)) } },
     )
-    val audioStatus = capture.assistAudioStatus(audioSource)
+    val audioStatus = runtimeMessage(capture.assistAudioStatus(audioSource))
     fun beginAssist() {
         startNotices = startAssist(audioSource) ?: return
         if (startNotices.isEmpty()) page = "live"
@@ -1116,7 +1121,7 @@ private fun InterviewScreen(
     if (startNotices.isNotEmpty()) AlertDialog(
         onDismissRequest = { startNotices = emptyList() },
         title = { Text(stringResource(R.string.dialog_cannot_start_assist_title)) },
-        text = { Text(startNotices.joinToString("\n\n")) },
+        text = { Text(runtimeMessage(startNotices.joinToString("\n\n"))) },
         confirmButton = { TextButton(onClick = {
             startNotices = emptyList()
             page = "prepare"
@@ -1151,7 +1156,7 @@ private fun InterviewScreen(
                     else -> R.string.action_start_assist
                 }))
             }
-            if (assistStartError.isNotBlank()) Text(assistStartError, color = MaterialTheme.colorScheme.error,
+            if (assistStartError.isNotBlank()) Text(runtimeMessage(assistStartError), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
         Column(Modifier.weight(1f).fillMaxWidth().align(Alignment.CenterHorizontally).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1189,7 +1194,7 @@ private fun InterviewScreen(
                         }
                     }
                     if (session.resumeAiError.isNotBlank()) {
-                        Text(session.resumeAiError, color = MaterialTheme.colorScheme.error,
+                        Text(runtimeMessage(session.resumeAiError), color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall)
                     }
                     OutlinedTextField(session.jd, interview::setJd, Modifier.fillMaxWidth(),
@@ -1204,7 +1209,7 @@ private fun InterviewScreen(
                 SectionCard(stringResource(R.string.section_answer_language_title), stringResource(R.string.section_answer_language_subtitle)) {
                     LanguagePicker(session.language, changeLanguage, enabled = !assistStarting)
                 }
-                 SectionCard(stringResource(R.string.section_meeting_capture_title), if (phoneSource == "BRIDGE") shizukuStatus() else "") {
+                 SectionCard(stringResource(R.string.section_meeting_capture_title), if (phoneSource == "BRIDGE") runtimeMessage(shizukuStatus()) else "") {
                      SegmentedControl(
                          listOf("EMBEDDED_ADB" to stringResource(R.string.backend_embedded_adb), "BRIDGE" to stringResource(R.string.backend_shizuku)),
                          if (phoneSource == "BRIDGE") "BRIDGE" else "EMBEDDED_ADB",
@@ -1238,7 +1243,7 @@ private fun InterviewScreen(
                  }
                  MeetingLinkSection(installedMeetingApps, openMeetingLink)
                  SectionCard(stringResource(R.string.section_media_capture_title), stringResource(R.string.section_media_capture_subtitle)) {
-                    Text(capture.message, style = MaterialTheme.typography.bodyMedium)
+                    Text(runtimeMessage(capture.message), style = MaterialTheme.typography.bodyMedium)
                      if (audioSource == "MEDIA") TextButton(onClick = { mediaSelected = false },
                         enabled = !session.autoAssist && !assistStarting) {
                          Text(stringResource(R.string.action_switch_to_meeting_capture))
@@ -1256,13 +1261,16 @@ private fun InterviewScreen(
                 TextButton(onClick = { interview.preview(); page = "live" }) { Text(stringResource(R.string.action_offline_preview_answer)) }
             } else if (page == "live") {
                 SectionCard(stringResource(if (session.generating) R.string.section_generating_answer_title else R.string.section_suggested_answer_title), "") {
-                    Text(stringResource(R.string.label_status_prefix, session.answerStatus), style = MaterialTheme.typography.bodySmall,
+                    Text(stringResource(R.string.label_status_prefix, runtimeMessage(session.answerStatus)), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    if (session.remoteQuestionStatus.isNotBlank()) Text(session.remoteQuestionStatus,
+                    if (session.remoteQuestionStatus.isNotBlank()) Text(runtimeMessage(session.remoteQuestionStatus),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(stringResource(R.string.label_current_question_prefix,
-                        session.activeQuestion.ifBlank { transcript.finalized.lastOrNull() ?: stringResource(R.string.placeholder_waiting_question) }),
+                        if (session.showingOfflinePreview) stringResource(R.string.offline_preview_question)
+                        else session.activeQuestion.ifBlank {
+                            transcript.finalized.lastOrNull() ?: stringResource(R.string.placeholder_waiting_question)
+                        }),
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     if (session.generating) LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(session.answer.ifBlank { stringResource(R.string.placeholder_answer_empty) },
@@ -1290,7 +1298,7 @@ private fun InterviewScreen(
                     assistStarting -> stringResource(R.string.live_status_starting_asr)
                     else -> audioStatus
                 }) {
-                    Text(capture.message, style = MaterialTheme.typography.bodySmall)
+                    Text(runtimeMessage(capture.message), style = MaterialTheme.typography.bodySmall)
                     LinearProgressIndicator(progress = { (capture.level / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth())
                      Button(onClick = { if (session.autoAssist || assistStarting) pauseAssist() else beginAssist() },
@@ -1301,7 +1309,7 @@ private fun InterviewScreen(
                             else -> R.string.action_start_assist
                         }))
                      }
-                     if (assistStartError.isNotBlank()) Text(assistStartError, color = MaterialTheme.colorScheme.error,
+                     if (assistStartError.isNotBlank()) Text(runtimeMessage(assistStartError), color = MaterialTheme.colorScheme.error,
                          style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     Text(stringResource(R.string.hint_start_assist_billing),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1332,7 +1340,7 @@ private fun InterviewScreen(
                     Text(stringResource(if (showDetails) R.string.action_collapse_transcript_input else R.string.action_expand_transcript_input))
                 }
                 if (showDetails) {
-                SectionCard(stringResource(R.string.section_heard_questions_title), transcript.status) {
+                SectionCard(stringResource(R.string.section_heard_questions_title), runtimeMessage(transcript.status)) {
                     val latest = transcript.finalized.takeLast(3).joinToString("\n")
                     val corrected = interview.correctedFinalized(transcript).takeLast(3).joinToString("\n")
                     Text(stringResource(R.string.label_raw_transcript), style = MaterialTheme.typography.labelMedium,
@@ -1371,7 +1379,7 @@ private fun InterviewScreen(
             if (session.notice.isNotBlank()) Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-            ) { Text(session.notice, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium) }
+            ) { Text(runtimeMessage(session.notice), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium) }
         }
     }
 }
@@ -1412,7 +1420,7 @@ private fun ProjectLibrarySection(
     SectionCard(stringResource(R.string.section_projects_title), stringResource(R.string.section_projects_subtitle)) {
         OutlinedButton(onClick = importProject, enabled = editable && !projects.busy,
             modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_import_project)) }
-        if (projects.notice.isNotBlank()) Text(projects.notice, style = MaterialTheme.typography.bodySmall)
+        if (projects.notice.isNotBlank()) Text(runtimeMessage(projects.notice), style = MaterialTheme.typography.bodySmall)
         projects.documents.forEach { document ->
             Text(document.name, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

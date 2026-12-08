@@ -19,6 +19,14 @@ class AppLocaleTest {
     }
 
     @Test
+    fun picksFirstSupportedLocaleFromPlatformLocaleList() {
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.fromTags(""))
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.fromTags("fr-FR"))
+        assertEquals(AppLanguage.EN, AppLanguage.fromTags("en-US,zh-Hans-CN"))
+        assertEquals(AppLanguage.ZH_CN, AppLanguage.fromTags("fr-FR,zh-Hans-CN"))
+    }
+
+    @Test
     fun mapsAppLanguageToJavaLocale() {
         assertNull(AppLocale.localeFor(AppLanguage.SYSTEM))
         assertEquals(Locale.SIMPLIFIED_CHINESE, AppLocale.localeFor(AppLanguage.ZH_CN))

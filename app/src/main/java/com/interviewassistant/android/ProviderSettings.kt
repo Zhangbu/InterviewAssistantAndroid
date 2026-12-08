@@ -219,9 +219,9 @@ internal fun ProviderSettingsDialog(
                         enabled = remoteEnabled && RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl)) {
                         Text(stringResource(R.string.action_check_remote_connection))
                     }
-                    if (session.remoteHealthStatus.isNotBlank()) Text(session.remoteHealthStatus)
+                    if (session.remoteHealthStatus.isNotBlank()) Text(runtimeMessage(session.remoteHealthStatus))
                 }
-                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+                if (error.isNotBlank()) Text(runtimeMessage(error), color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
@@ -312,7 +312,8 @@ private fun ProviderModelPicker(
                 onRefresh(updated)
                 status = context.getString(R.string.picker_directory_updated)
             } catch (failure: ModelDirectoryException) {
-                status = context.getString(R.string.picker_directory_failed, failure.message.orEmpty())
+                status = context.getString(R.string.picker_directory_failed,
+                    UiMessageLocalizer.render(AppLocale.wrap(context.applicationContext), failure.message.orEmpty()))
             } finally {
                 refresh = null
             }
@@ -342,7 +343,9 @@ private fun ProviderModelPicker(
                             val profile = editableProvider(credentials, providerId)
                             val configured = group.first().configured
                             val supportsDirectory = profile == null || modelDiscoveryProtocol(profile) != null
-                            Text(group.first().providerName, Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                             val providerName = group.first().providerName
+                             val heading = if (PROVIDER_PRESETS.any { it.id == providerId }) runtimeMessage(providerName) else providerName
+                             Text(heading, Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
                                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextButton(onClick = { onEdit(providerId) }, enabled = refresh == null) { Text(stringResource(R.string.action_settings_manual_id)) }
@@ -436,7 +439,7 @@ private fun ProviderProfileEditorDialog(profile: ProviderProfile, onDismiss: () 
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+                if (error.isNotBlank()) Text(runtimeMessage(error), color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = { TextButton(onClick = {
@@ -501,7 +504,7 @@ private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () 
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+            if (error.isNotBlank()) Text(runtimeMessage(error), color = MaterialTheme.colorScheme.error)
         } },
         confirmButton = { TextButton(onClick = {
             if (key.isBlank() || model.isBlank()) error = context.getString(R.string.error_deepseek_key_model_required)
