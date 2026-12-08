@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import kotlinx.coroutines.MainScope
@@ -22,6 +23,10 @@ data class OverlayState(
 class OverlayService : Service() {
     private var overlayWindow: OverlayWindowManager? = null
     private val scope = MainScope()
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,7 +63,7 @@ class OverlayService : Service() {
             updateContent(interviewSession.state.value)
             overlayState.value = OverlayState(enabled = true)
         }.onFailure {
-            stopOverlay("无法显示悬浮窗，请检查悬浮窗权限后重试")
+            stopOverlay(getString(R.string.overlay_error_show_failed))
         }
     }
 
@@ -72,7 +77,7 @@ class OverlayService : Service() {
 
     private fun stopOverlay(error: String? = null) {
         if (runCatching { overlayWindow?.hide() }.isFailure) {
-            overlayState.value = overlayState.value.copy(error = "无法关闭悬浮窗，请重试")
+            overlayState.value = overlayState.value.copy(error = getString(R.string.overlay_error_hide_failed))
             return
         }
         overlayWindow = null
@@ -91,7 +96,7 @@ class OverlayService : Service() {
 
     // F-03: minimal foreground notification so the overlay service survives backgrounding
     private fun overlayNotification(): Notification {
-        val channel = NotificationChannel(OVERLAY_CHANNEL, "悬浮窗", NotificationManager.IMPORTANCE_LOW)
+        val channel = NotificationChannel(OVERLAY_CHANNEL, getString(R.string.overlay_channel_name), NotificationManager.IMPORTANCE_LOW)
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(
@@ -99,8 +104,8 @@ class OverlayService : Service() {
         )
         return Notification.Builder(this, OVERLAY_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Interview Assistant 悬浮窗已开启")
-            .setContentText("回答建议正在显示")
+            .setContentTitle(getString(R.string.overlay_notif_title))
+            .setContentText(getString(R.string.overlay_notif_text))
             .setContentIntent(open)
             .setOngoing(true)
             .build()

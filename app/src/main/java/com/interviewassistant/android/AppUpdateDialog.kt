@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -51,34 +52,34 @@ internal fun AppUpdateDialog(
 
     AlertDialog(
         onDismissRequest = dismiss,
-        title = { Text("App 更新") },
+        title = { Text(stringResource(R.string.update_dialog_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("当前版本 ${state.installedVersion}")
+                Text(stringResource(R.string.update_current_version, state.installedVersion))
                 Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .toggleable(state.includeTests, enabled = idle, role = Role.Switch, onValueChange = vm::setIncludeTests)
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("包含测试版")
-                            Text(if (state.includeTests) "正式版和预发布" else "仅正式版", style = MaterialTheme.typography.bodySmall)
+                            Text(stringResource(R.string.update_include_prereleases))
+                            Text(stringResource(if (state.includeTests) R.string.update_channel_all else R.string.update_channel_stable), style = MaterialTheme.typography.bodySmall)
                         }
                         Switch(state.includeTests, onCheckedChange = null, enabled = idle)
                     }
                 }
                 OutlinedButton(onClick = { vm.check(manual = true) }, modifier = action,
-                    enabled = idle && state.readyVersion == null) { Text("检查更新") }
+                    enabled = idle && state.readyVersion == null) { Text(stringResource(R.string.action_check_updates)) }
                 when (state.phase) {
-                    UpdatePhase.CHECKING -> Text("正在检查 GitHub Releases…")
+                    UpdatePhase.CHECKING -> Text(stringResource(R.string.update_phase_checking))
                     UpdatePhase.DOWNLOADING -> {
                         LinearProgressIndicator(progress = { state.downloaded.toFloat() / state.total.coerceAtLeast(1) },
                             modifier = Modifier.fillMaxWidth())
-                        Text("已下载 ${size(state.downloaded)} / ${size(state.total)}")
-                        OutlinedButton(onClick = vm::cancelDownload, modifier = action) { Text("取消下载") }
+                        Text(stringResource(R.string.update_downloaded_progress, size(state.downloaded), size(state.total)))
+                        OutlinedButton(onClick = vm::cancelDownload, modifier = action) { Text(stringResource(R.string.action_cancel_download)) }
                     }
-                    UpdatePhase.VERIFYING -> Text("正在校验 APK…")
-                    UpdatePhase.INSTALLER -> Text("等待 Android 系统安装确认")
+                    UpdatePhase.VERIFYING -> Text(stringResource(R.string.update_phase_verifying))
+                    UpdatePhase.INSTALLER -> Text(stringResource(R.string.update_phase_installer))
                     UpdatePhase.IDLE -> Unit
                 }
                 if (state.phase == UpdatePhase.CHECKING || state.phase == UpdatePhase.VERIFYING) {
@@ -89,45 +90,46 @@ internal fun AppUpdateDialog(
                     color = MaterialTheme.colorScheme.error)
                 if (offer != null) {
                     val release = offer.release
-                    val channel = if (release.prerelease) "测试版" else "正式版"
+                    val channel = stringResource(if (release.prerelease) R.string.update_channel_beta_label else R.string.update_channel_stable_label)
                     Text("${release.version} · $channel", style = MaterialTheme.typography.titleMedium)
                     if (offer.versionCode == null && state.readyVersion == null) {
-                        Text("发布缺少可确认的版本代码，能否升级以校验后的 APK 为准。")
+                        Text(stringResource(R.string.update_missing_version_code))
                     }
                     if (release.notes.isNotBlank()) Text(release.notes, style = MaterialTheme.typography.bodySmall)
-                    if (offer.packages.isEmpty()) Text("此发布没有可校验的 APK 附件，可打开 GitHub 发布页查看。")
+                    if (offer.packages.isEmpty()) Text(stringResource(R.string.update_no_verifiable_apk))
                     if (state.readyVersion == null) {
                         offer.packages.forEach { asset ->
-                            val label = if (asset.name == release.fullName) "离线完整包（含模型）" else "标准包"
+                            val label = stringResource(if (asset.name == release.fullName) R.string.update_package_full else R.string.update_package_standard)
                             OutlinedButton(onClick = { confirm = asset }, modifier = action, enabled = idle) {
-                                Text("下载$label · ${size(asset.bytes)}")
+                                Text(stringResource(R.string.action_download_package, label, size(asset.bytes)))
                             }
                         }
-                        if (offer.packages.isNotEmpty()) Text("已安装离线模型时可选标准包。", style = MaterialTheme.typography.bodySmall)
+                        if (offer.packages.isNotEmpty()) Text(stringResource(R.string.update_standard_enough_hint), style = MaterialTheme.typography.bodySmall)
                     } else {
-                        Text("APK 已校验 · 版本代码 ${state.readyVersion}。安装由 Android 系统确认。")
-                        Button(onClick = install, modifier = action, enabled = idle) { Text("安装更新") }
+                        Text(stringResource(R.string.update_apk_verified, state.readyVersion))
+                        Button(onClick = install, modifier = action, enabled = idle) { Text(stringResource(R.string.action_install_update)) }
                     }
-                    TextButton(onClick = { openPage(release.page) }, modifier = action) { Text("查看 GitHub 发布页") }
+                    TextButton(onClick = { openPage(release.page) }, modifier = action) { Text(stringResource(R.string.action_open_github_release)) }
                     if (idle) {
-                        TextButton(onClick = { vm.defer(skip = false); dismiss() }, modifier = action) { Text("稍后") }
-                        TextButton(onClick = { vm.defer(skip = true); dismiss() }, modifier = action) { Text("跳过此版本") }
+                        TextButton(onClick = { vm.defer(skip = false); dismiss() }, modifier = action) { Text(stringResource(R.string.action_later)) }
+                        TextButton(onClick = { vm.defer(skip = true); dismiss() }, modifier = action) { Text(stringResource(R.string.action_skip_version)) }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = dismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("关闭") } },
+        confirmButton = { TextButton(onClick = dismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.action_close)) } },
     )
     confirm?.let { asset ->
         val metered = vm.isMetered()
-        val title = if (metered) "通过计费网络下载？" else "下载更新？"
-        val label = if (asset.name == offer?.release?.fullName) "离线完整包" else "标准包"
+        val title = stringResource(if (metered) R.string.update_confirm_metered_title else R.string.update_confirm_download_title)
+        val label = stringResource(if (asset.name == offer?.release?.fullName) R.string.update_package_full_short else R.string.update_package_standard)
+        val suffix = if (metered) stringResource(R.string.update_confirm_metered_suffix) else ""
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text(title) },
-            text = { Text("$label · ${size(asset.bytes)}${if (metered) "。此下载可能产生流量费用。" else ""}") },
-            confirmButton = { TextButton(onClick = { confirm = null; vm.download(asset, meteredApproved = metered) }) { Text("确认下载") } },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } },
+            text = { Text("$label · ${size(asset.bytes)}$suffix") },
+            confirmButton = { TextButton(onClick = { confirm = null; vm.download(asset, meteredApproved = metered) }) { Text(stringResource(R.string.action_confirm_download)) } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text(stringResource(R.string.action_cancel)) } },
         )
     }
 }

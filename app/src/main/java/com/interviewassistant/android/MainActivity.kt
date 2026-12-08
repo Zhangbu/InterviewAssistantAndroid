@@ -2,6 +2,7 @@ package com.interviewassistant.android
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -68,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import rikka.shizuku.Shizuku
@@ -76,6 +78,16 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val SHIZUKU_PERMISSION_REQUEST = 6724
         private const val PHONE_CAPTURE_TIMEOUT_MS = 52_000L
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocale.wrap(newBase))
+    }
+
+    private fun changeUiLanguage(language: AppLanguage) {
+        if (AppLocale.load(this) == language) return
+        AppLocale.save(applicationContext, language)
+        recreate()
     }
 
     private val interview get() = interviewSession
@@ -107,9 +119,9 @@ class MainActivity : ComponentActivity() {
         shizukuPermissionPending = false
         settingsRevision++
         val message = if (result == PackageManager.PERMISSION_GRANTED) {
-            "Shizuku shell 权限已授予。点击「开始辅助」重试。"
+            getString(R.string.notice_shizuku_granted)
         } else {
-            "Shizuku shell 权限未授予。请在 Shizuku 授权提示中允许后重试。"
+            getString(R.string.notice_shizuku_denied)
         }
         assistStartError = message
         interview.notice(message)
@@ -136,35 +148,35 @@ class MainActivity : ComponentActivity() {
     private fun openMeetingLink(value: String, packageName: String? = null) {
         val meetingLink = MeetingLink.parse(value)
         if (meetingLink == null) {
-            interview.notice("请输入有效的 HTTPS 会议链接。其他链接类型不会打开。")
+            interview.notice(getString(R.string.notice_invalid_meeting_link))
             return
         }
         val intent = Intent(Intent.ACTION_VIEW, meetingLink.uri.toASCIIString().toUri())
             .addCategory(Intent.CATEGORY_BROWSABLE)
             .apply { if (packageName != null) setPackage(packageName) }
         runCatching {
-            startActivity(if (packageName == null) Intent.createChooser(intent, "选择会议应用或浏览器") else intent)
+            startActivity(if (packageName == null) Intent.createChooser(intent, getString(R.string.chooser_meeting_app)) else intent)
         }.onFailure {
-            interview.notice("没有可打开此 HTTPS 链接的应用。请由你安装会议应用或浏览器后重试。")
+            interview.notice(getString(R.string.notice_no_app_for_link))
         }
     }
 
     private val projectionResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val grant = result.data
         if (result.resultCode != Activity.RESULT_OK || grant == null) {
-            interview.notice("未授予系统播放音频采集权限")
+            interview.notice(getString(R.string.notice_projection_denied))
             return@registerForActivityResult
         }
         val intent = captureIntent(PlaybackCaptureService.ACTION_CAPTURE)
             .putExtra(PlaybackCaptureService.EXTRA_RESULT_CODE, result.resultCode)
             .putExtra(PlaybackCaptureService.EXTRA_RESULT, grant)
         runCatching { startForegroundService(intent) }
-            .onFailure { interview.notice("无法启动前台采集，请保持应用可见后重试") }
+            .onFailure { interview.notice(getString(R.string.notice_cannot_start_foreground_capture)) }
     }
 
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) requestNotificationThenProjection()
-        else interview.notice("Android 的播放音频采集需要录音权限")
+        else interview.notice(getString(R.string.notice_record_audio_required))
     }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -174,7 +186,7 @@ class MainActivity : ComponentActivity() {
         settingsRevision++
         if (granted) showPairingNotification()
         else {
-            EmbeddedAdbControls.message.value = "未授予通知权限。请在通知设置中允许后再开始配对。"
+            EmbeddedAdbControls.message.value = getString(R.string.notice_pairing_notification_denied)
             EmbeddedAdbControls.needsAttention.value = true
         }
     }
@@ -304,14 +316,16 @@ class MainActivity : ComponentActivity() {
                         },
                         toggleOverlay = ::toggleOverlay,
                         showOverlay = { setOverlayVisible(true) },
+                        uiLanguage = AppLocale.load(this),
+                        changeUiLanguage = ::changeUiLanguage,
                     )
                     if (showSetup) SetupDialog(capture, session.autoAssist || phoneCapturePending)
                     if (showUpdates) AppUpdateDialog(updates, updateState, openPage = { url ->
                         runCatching { startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
-                            .onFailure { Toast.makeText(this, "无法打开 GitHub 发布页", Toast.LENGTH_SHORT).show() }
+                            .onFailure { Toast.makeText(this, getString(R.string.toast_cannot_open_github_release), Toast.LENGTH_SHORT).show() }
                     }, install = {
                         updates.install(
-                            blocker = { if (showUpdates) updateInstallBlocker() else "请返回 App 更新页面后再次点击安装。" },
+                            blocker = { if (showUpdates) updateInstallBlocker() else getString(R.string.update_blocker_return_to_dialog) },
                             openSettings = { updateSettings.launch(it) }, openInstaller = { updateInstaller.launch(it) },
                         )
                     }, dismiss = { showUpdates = false })
@@ -325,9 +339,9 @@ class MainActivity : ComponentActivity() {
         return when {
             PlaybackCaptureService.state.value.running || TranscriptStore.state.value.active ||
                 session.autoAssist || session.generating || assistStartReply != null || phoneCapturePending ->
-                "正在采集、转写或生成回答。请先保存工作并结束本场会话，再安装更新。"
+                getString(R.string.update_blocker_active_session)
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || isDestroyed ->
-                "请返回 App 更新页面后再次点击安装。"
+                getString(R.string.update_blocker_return_to_dialog)
             else -> null
         }
     }
@@ -402,7 +416,7 @@ class MainActivity : ComponentActivity() {
             if (PlaybackCaptureService.state.value.running || EmbeddedAdbControls.busy.value) return
             connectEmbedded { connected ->
                 if (connected) runCatching { launchPhoneCapture("EMBEDDED_ADB") }.onFailure {
-                    interview.notice("无法启动采集，请保持应用在前台。")
+                    interview.notice(getString(R.string.notice_cannot_start_capture_foreground))
                 }
                 else showSetup = true
             }
@@ -410,10 +424,10 @@ class MainActivity : ComponentActivity() {
         }
         when {
             !Shizuku.pingBinder() -> interview.notice(shizukuStatus())
-            !hasShizukuPermission() -> interview.notice("请先点击「授予 Shizuku 权限」，再连接会议音频。")
+            !hasShizukuPermission() -> interview.notice(getString(R.string.notice_grant_shizuku_first))
             else -> runCatching {
                 checkNotNull(startForegroundService(captureIntent(PlaybackCaptureService.ACTION_PHONE_BRIDGE)))
-            }.onFailure { interview.notice("无法启动手机会议音频。请保持助手在前台后重试。") }
+            }.onFailure { interview.notice(getString(R.string.notice_cannot_start_phone_audio)) }
         }
     }
 
@@ -425,9 +439,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun embeddedSetupBlocker(): String? = when {
-        Build.VERSION.SDK_INT < 30 -> "内置无线 ADB 需要 Android 11 或更高版本。请选择 Shizuku 备用。"
-        !EmbeddedAdbRuntime.session(this).paired -> "请先完成内置无线 ADB 配对。"
-        !adbConnectPort.isBlank() && !PairingInput.isValidPort(adbConnectPort.trim()) -> "请输入系统无线调试主页面的有效连接端口。"
+        Build.VERSION.SDK_INT < 30 -> getString(R.string.blocker_embedded_adb_android_11)
+        !EmbeddedAdbRuntime.session(this).paired -> getString(R.string.blocker_embedded_adb_not_paired)
+        !adbConnectPort.isBlank() && !PairingInput.isValidPort(adbConnectPort.trim()) -> getString(R.string.blocker_embedded_adb_invalid_port)
         else -> null
     }
 
@@ -445,7 +459,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openWirelessSettings() {
         runCatching { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
-            .onFailure { interview.notice("请手动打开系统设置 → 开发者选项 → 无线调试。") }
+            .onFailure { interview.notice(getString(R.string.notice_open_wireless_settings_manually)) }
     }
 
     private fun showPairingNotification() {
@@ -458,7 +472,7 @@ class MainActivity : ComponentActivity() {
             else Settings.ACTION_APP_NOTIFICATION_SETTINGS
         runCatching { startActivity(Intent(action).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             .putExtra(Settings.EXTRA_CHANNEL_ID, EmbeddedAdbControls.CHANNEL)) }
-            .onFailure { interview.notice("请打开系统应用通知设置，允许面试助手的无线调试配对通知。") }
+            .onFailure { interview.notice(getString(R.string.notice_open_notification_settings_manually)) }
     }
 
     private fun isCaptureSetupReady(): Boolean = if (phoneSource == "BRIDGE") {
@@ -484,27 +498,27 @@ class MainActivity : ComponentActivity() {
                 if (phoneSource == "EMBEDDED_ADB") {
                     EmbeddedAdbPanel(capture, locked, inSetup = true)
                     if (!setupReady && !busy && !capture.running && !locked) {
-                        TextButton(onClick = { choosePhoneSource("BRIDGE") }) { Text("使用 Shizuku 备用") }
+                        TextButton(onClick = { choosePhoneSource("BRIDGE") }) { Text(stringResource(R.string.action_use_shizuku_fallback)) }
                     }
                 } else if (!setupReady) {
                     Text(shizukuStatus())
-                    OutlinedButton(onClick = ::openShizuku, modifier = Modifier.fillMaxWidth()) { Text("打开 Shizuku") }
-                    OutlinedButton(onClick = ::requestShizukuPermission, modifier = Modifier.fillMaxWidth()) { Text("授予 Shizuku 权限") }
+                    OutlinedButton(onClick = ::openShizuku, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_open_shizuku)) }
+                    OutlinedButton(onClick = ::requestShizukuPermission, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_grant_shizuku_short)) }
                     if (Build.VERSION.SDK_INT >= 30) TextButton(onClick = { choosePhoneSource("EMBEDDED_ADB") }) {
-                        Text("返回无线调试配对")
+                        Text(stringResource(R.string.action_back_to_wireless_pairing))
                     }
                 }
                 if (setupReady) {
                     if (capture.source == phoneSource && capture.running) {
                         Text(capture.assistAudioStatus(phoneSource), style = MaterialTheme.typography.bodySmall)
                         if (!locked) TextButton(onClick = { startService(captureIntent(PlaybackCaptureService.ACTION_STOP)) }) {
-                            Text("停止采集检查")
+                            Text(stringResource(R.string.action_stop_capture_check))
                         }
                     } else if (!capture.running && !busy && !locked) {
-                        OutlinedButton(onClick = ::requestPhoneCapture, modifier = Modifier.fillMaxWidth()) { Text("仅检查会议收音") }
+                        OutlinedButton(onClick = ::requestPhoneCapture, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_check_meeting_capture_only)) }
                     }
                 }
-                Text("配对和连接只使用系统授权。收音检查只采集 PCM 音频，不启动转写或 AI 回答。",
+                Text(stringResource(R.string.setup_capture_privacy_note),
                     style = MaterialTheme.typography.bodySmall)
             },
             close = {
@@ -533,18 +547,22 @@ class MainActivity : ComponentActivity() {
         var manualPairPort by rememberSaveable { mutableStateOf("") }
         var advanced by rememberSaveable { mutableStateOf(false) }
         if (Build.VERSION.SDK_INT < 30) {
-            Text("需要 Android 11 或更高版本。请选择 Shizuku 备用。")
+            Text(stringResource(R.string.adb_panel_android_11_required))
             return
         }
-        Text(if (connected) "本机 TLS 已连接" else if (adb.paired) "有本地配对身份，尚未连接" else "尚未配对")
+        Text(when {
+            connected -> stringResource(R.string.adb_status_connected)
+            adb.paired -> stringResource(R.string.adb_status_paired_not_connected)
+            else -> stringResource(R.string.adb_status_not_paired)
+        })
         if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
-        if (deadline > 0) Text("配对通知剩余 ${seconds / 60} 分 ${seconds % 60} 秒", style = MaterialTheme.typography.bodySmall)
+        if (deadline > 0) Text(stringResource(R.string.adb_pairing_countdown, seconds / 60, seconds % 60), style = MaterialTheme.typography.bodySmall)
         if ((!adb.paired || advanced || !inSetup || needsAttention) && !capture.running) {
-            if (!adb.paired) Text("先开启系统无线调试。开始配对后，在系统里打开「使用配对码配对设备」，保持弹窗打开，从助手通知输入六位码。")
-            OutlinedButton(onClick = ::openWirelessSettings, modifier = Modifier.fillMaxWidth()) { Text("打开系统开发者选项") }
+            if (!adb.paired) Text(stringResource(R.string.adb_pairing_guide))
+            OutlinedButton(onClick = ::openWirelessSettings, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_open_dev_options)) }
             if (!notificationsAvailable || deadline > 0) {
-                Text(if (notificationsAvailable) "找不到通知时，请展开已折叠的通知或检查配对类别。" else "配对需要应用通知及「无线调试配对」类别。")
-                TextButton(onClick = ::openPairingNotificationSettings) { Text("打开配对通知设置") }
+                Text(stringResource(if (notificationsAvailable) R.string.adb_notif_hint_expand else R.string.adb_notif_hint_required))
+                TextButton(onClick = ::openPairingNotificationSettings) { Text(stringResource(R.string.action_open_pairing_notif_settings)) }
             }
             if (!adb.paired || advanced || !inSetup) {
                 OutlinedButton(enabled = !busy && !locked &&
@@ -553,32 +571,32 @@ class MainActivity : ComponentActivity() {
                     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                         pairingNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else showPairingNotification()
-                }, modifier = Modifier.fillMaxWidth()) { Text(if (adb.paired) "重新配对" else "开始配对") }
+                }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(if (adb.paired) R.string.action_pair_again else R.string.action_start_pairing)) }
             }
         }
         if (!capture.running && (!connected || !inSetup)) TextButton(onClick = { advanced = !advanced }) {
-            Text(if (advanced) "收起高级选项" else "高级选项")
+            Text(stringResource(if (advanced) R.string.action_hide_advanced else R.string.action_show_advanced))
         }
         if (advanced && !capture.running) {
             OutlinedTextField(manualPairPort, { manualPairPort = it }, Modifier.fillMaxWidth(),
-                enabled = !busy && !locked, singleLine = true, label = { Text("配对弹窗端口（备用）") })
+                enabled = !busy && !locked, singleLine = true, label = { Text(stringResource(R.string.label_manual_pair_port)) })
             OutlinedTextField(adbConnectPort, { adbConnectPort = it }, Modifier.fillMaxWidth(),
-                enabled = !busy && !locked, singleLine = true, label = { Text("无线调试主页面端口（备用）") },
+                enabled = !busy && !locked, singleLine = true, label = { Text(stringResource(R.string.label_manual_connect_port)) },
                 isError = adbConnectPort.isNotBlank() && !PairingInput.isValidPort(adbConnectPort.trim()))
         }
         if (!inSetup || (!connected && adb.paired && advanced)) {
             TextButton(enabled = !busy && !locked && !capture.running && embeddedSetupBlocker() == null,
-                onClick = { EmbeddedAdbControls.connect(applicationContext, adbConnectPort) }) { Text("连接 / 重试") }
+                onClick = { EmbeddedAdbControls.connect(applicationContext, adbConnectPort) }) { Text(stringResource(R.string.action_connect_retry)) }
         }
         if (busy || connected || capture.source == "EMBEDDED_ADB" && capture.running) {
             TextButton(enabled = busy || connected || capture.source == "EMBEDDED_ADB" && capture.running, onClick = {
                 if (capture.source == "EMBEDDED_ADB" && capture.running) startService(captureIntent(PlaybackCaptureService.ACTION_STOP))
-                if (phoneCapturePending) failPhoneCaptureStart(phoneCaptureToken, "已取消无线 ADB 启动。")
+                if (phoneCapturePending) failPhoneCaptureStart(phoneCaptureToken, getString(R.string.notice_embedded_adb_cancelled))
                 EmbeddedAdbControls.disconnect(applicationContext)
-            }) { Text(if (busy) "取消" else "断开") }
+            }) { Text(stringResource(if (busy) R.string.action_cancel else R.string.action_disconnect)) }
         }
         if (!inSetup && advanced) TextButton(enabled = !busy && !locked && !capture.running && adb.paired,
-            onClick = { EmbeddedAdbControls.disconnect(applicationContext, forget = true) }) { Text("忘记本地身份") }
+            onClick = { EmbeddedAdbControls.disconnect(applicationContext, forget = true) }) { Text(stringResource(R.string.action_forget_identity)) }
     }
 
     private fun hasShizukuPermission(): Boolean = runCatching {
@@ -600,7 +618,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openShizukuGuide() {
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/guide/setup/"))) }
-            .onFailure { interview.notice("请在浏览器打开 https://shizuku.rikka.app/guide/setup/") }
+            .onFailure { interview.notice(getString(R.string.notice_open_shizuku_guide)) }
     }
 
     private fun requestShizukuPermission() {
@@ -610,7 +628,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (hasShizukuPermission()) {
-            interview.notice("Shizuku shell 权限已授予。可以连接会议音频。")
+            interview.notice(getString(R.string.notice_shizuku_already_granted))
             return
         }
         if (shizukuPermissionPending) return
@@ -618,7 +636,7 @@ class MainActivity : ComponentActivity() {
         runCatching { Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST) }
             .onFailure {
                 shizukuPermissionPending = false
-                interview.notice("无法请求 Shizuku 权限。请确认 Shizuku 正在运行，然后重试。")
+                interview.notice(getString(R.string.notice_shizuku_request_failed))
             }
     }
 
@@ -652,18 +670,18 @@ class MainActivity : ComponentActivity() {
         if (source != "MEDIA" && !capture.hasFramesFrom(source)) {
             val blockers = interview.assistSetupNotices()
             if (blockers.isNotEmpty()) return blockers
-            if (capture.running && capture.source != source) return listOf("请先停止正在使用的音频来源。")
+            if (capture.running && capture.source != source) return listOf(getString(R.string.blocker_stop_other_audio_source))
             if (source == "BRIDGE" && (!Shizuku.pingBinder() || !hasShizukuPermission())) return listOf(shizukuStatus())
             if (source == "EMBEDDED_ADB") embeddedSetupBlocker()?.let { return listOf(it) }
-            if (source == "EMBEDDED_ADB" && EmbeddedAdbControls.busy.value) return listOf("请等待或取消当前无线 ADB 操作。")
+            if (source == "EMBEDDED_ADB" && EmbeddedAdbControls.busy.value) return listOf(getString(R.string.blocker_embedded_adb_busy))
 
             val token = checkNotNull(assistStartup.begin())
             phoneCapturePending = true
             phoneCaptureToken = token
             pendingPhoneSource = source
-            assistStartError = "正在手机上连接会议收音服务…"
+            assistStartError = getString(R.string.status_connecting_phone_capture)
             phoneCaptureTimeout.postDelayed(Runnable {
-                failPhoneCaptureStart(token, "手机会议音频启动超时。请检查所选后端，然后重试。")
+                failPhoneCaptureStart(token, getString(R.string.error_phone_capture_timeout))
             }, PHONE_CAPTURE_TIMEOUT_MS)
             if (capture.running) return emptyList()
             return try {
@@ -675,14 +693,14 @@ class MainActivity : ComponentActivity() {
                                 showSetup = true
                             }
                             else runCatching { launchPhoneCapture(source) }.onFailure {
-                                failPhoneCaptureStart(token, "无法启动采集，请保持应用在前台。")
+                                failPhoneCaptureStart(token, getString(R.string.notice_cannot_start_capture_foreground))
                             }
                         }
                     }
                 } else launchPhoneCapture(source)
                 emptyList<String>()
             } catch (_: Exception) {
-                failPhoneCaptureStart(token, "无法启动手机会议音频服务，请保持助手在前台后重试。")
+                failPhoneCaptureStart(token, getString(R.string.error_phone_capture_start_failed))
                 listOf(assistStartError)
             }
         }
@@ -728,8 +746,9 @@ class MainActivity : ComponentActivity() {
         }.getOrElse {
             assistStartup.cancel()
             assistStartReply = null
-            assistStartError = "无法启动转写服务，请保持应用可见后重试"
-            listOf("无法启动转写服务，请保持应用可见后重试")
+            val message = getString(R.string.error_transcription_start_failed)
+            assistStartError = message
+            listOf(message)
         }
     }
 
@@ -738,14 +757,14 @@ class MainActivity : ComponentActivity() {
     private fun setOverlayVisible(visible: Boolean) {
         if (visible && !OverlayPermissionHelper.canDrawOverlays(this)) {
             runCatching { OverlayPermissionHelper.requestOverlayPermission(this) }
-                .onSuccess { overlayNotice("请授予悬浮窗权限，返回后再点击开启") }
-                .onFailure { overlayNotice("无法打开权限设置，请在系统设置中授予悬浮窗权限") }
+                .onSuccess { overlayNotice(getString(R.string.notice_overlay_permission_prompt)) }
+                .onFailure { overlayNotice(getString(R.string.notice_overlay_permission_open_failed)) }
             return
         }
         if (visible == OverlayService.state.value.enabled) return
         val action = if (visible) OverlayService.ACTION_SHOW else OverlayService.ACTION_STOP
         runCatching { checkNotNull(startService(Intent(this, OverlayService::class.java).setAction(action))) }
-            .onFailure { overlayNotice("无法${if (visible) "开启" else "关闭"}悬浮窗，请重试") }
+            .onFailure { overlayNotice(getString(if (visible) R.string.notice_overlay_enable_failed else R.string.notice_overlay_disable_failed)) }
     }
 
     private fun overlayNotice(message: String) {
@@ -762,21 +781,21 @@ private fun MeetingLinkSection(
 ) {
     var linkText by remember { mutableStateOf("") }
     val link = MeetingLink.parse(linkText)
-    SectionCard("会议链接", "粘贴 HTTPS 链接后由你确认打开。链接不会自动访问、加入会议或发送给转写/问答服务。") {
+    SectionCard(stringResource(R.string.section_meeting_link_title), stringResource(R.string.section_meeting_link_subtitle)) {
         OutlinedTextField(
             value = linkText,
             onValueChange = { linkText = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("HTTPS 会议链接") },
+            label = { Text(stringResource(R.string.label_https_meeting_link)) },
             singleLine = true,
             supportingText = {
                 Text(when {
-                    linkText.isBlank() -> "支持识别常见会议域名；链接中的内容只作为数据。"
-                    link == null -> "链接无效。仅接受 HTTPS 主机地址，不接受其他 scheme。"
-                    link.platform == MeetingPlatform.UNKNOWN -> "未识别平台（${link.host}）；可作为通用 HTTPS 链接打开。"
+                    linkText.isBlank() -> stringResource(R.string.meeting_link_hint_empty)
+                    link == null -> stringResource(R.string.meeting_link_hint_invalid)
+                    link.platform == MeetingPlatform.UNKNOWN -> stringResource(R.string.meeting_link_hint_unknown, link.host)
                     link.platform.packageName in installedMeetingApps.map { it.packageName } ->
-                        "识别为${link.platform.label}；检测到常用客户端。是否能打开由系统链接路由决定。"
-                    else -> "识别为${link.platform.label}；未检测到常用客户端，可安装后再试，或选择浏览器。"
+                        stringResource(R.string.meeting_link_hint_installed, link.platform.label)
+                    else -> stringResource(R.string.meeting_link_hint_not_installed, link.platform.label)
                 })
             },
         )
@@ -785,13 +804,13 @@ private fun MeetingLinkSection(
                 onClick = { openMeetingLink(linkText.trim(), link.platform.packageName) },
                 enabled = link.platform in installedMeetingApps,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("在${link.platform.label}中打开") }
+            ) { Text(stringResource(R.string.action_open_in_platform, link.platform.label)) }
         }
         Button(
             onClick = { openMeetingLink(linkText.trim(), null) },
             enabled = link != null,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("选择会议应用或浏览器") }
+        ) { Text(stringResource(R.string.chooser_meeting_app)) }
     }
 }
 
@@ -832,44 +851,46 @@ private fun InterviewScreen(
     changeLanguage: (String) -> Unit,
     toggleOverlay: () -> Unit = {},
     showOverlay: () -> Unit = {},
+    uiLanguage: AppLanguage = AppLanguage.SYSTEM,
+    changeUiLanguage: (AppLanguage) -> Unit = {},
 ) {
     var previewResumeId by rememberSaveable { mutableStateOf<String?>(null) }
     var removeResumeId by rememberSaveable { mutableStateOf<String?>(null) }
     var summaryResumeId by rememberSaveable { mutableStateOf<String?>(null) }
     session.resumes.firstOrNull { it.id == summaryResumeId }?.let { document ->
         AlertDialog(onDismissRequest = { summaryResumeId = null },
-            title = { Text("AI 简历摘要") },
+            title = { Text(stringResource(R.string.dialog_resume_summary_title)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (document.aiSummary.startsWith("## Summary")) {
-                        Text("这是已保存的旧版摘要。点击“重新整理”可提取没有链接的项目经历。",
+                        Text(stringResource(R.string.hint_legacy_resume_summary),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Text(resumeSummaryForDisplay(document.aiSummary))
                 }
             },
-            confirmButton = { TextButton(onClick = { summaryResumeId = null }) { Text("完成") } })
+            confirmButton = { TextButton(onClick = { summaryResumeId = null }) { Text(stringResource(R.string.action_done)) } })
     }
     session.resumes.firstOrNull { it.id == previewResumeId }?.let { document ->
         AlertDialog(onDismissRequest = { previewResumeId = null },
             title = { Text(document.name) },
             text = { Text(document.text, Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = { previewResumeId = null }) { Text("完成") } })
+            confirmButton = { TextButton(onClick = { previewResumeId = null }) { Text(stringResource(R.string.action_done)) } })
     }
     session.resumes.firstOrNull { it.id == removeResumeId }?.let { document ->
         AlertDialog(onDismissRequest = { removeResumeId = null },
-            title = { Text("移除 ${document.name}？") },
+            title = { Text(stringResource(R.string.dialog_remove_item_title, document.name)) },
             confirmButton = { TextButton(onClick = {
                 interview.removeResume(document.id)
                 removeResumeId = null
-            }) { Text("移除") } },
-            dismissButton = { TextButton(onClick = { removeResumeId = null }) { Text("取消") } })
+            }) { Text(stringResource(R.string.action_remove)) } },
+            dismissButton = { TextButton(onClick = { removeResumeId = null }) { Text(stringResource(R.string.action_cancel)) } })
     }
     var showSettings by remember { mutableStateOf(false) }
-    var page by rememberSaveable { mutableStateOf("准备") }
+    var page by rememberSaveable { mutableStateOf("prepare") }
     LaunchedEffect(page) {
-        if (page != "准备") interview.cancelJdOcr()
+        if (page != "prepare") interview.cancelJdOcr()
     }
     var mediaSelected by rememberSaveable { mutableStateOf(false) }
     val audioSource = if (mediaSelected) "MEDIA" else phoneSource
@@ -880,39 +901,39 @@ private fun InterviewScreen(
         JdOcrState.Hidden -> Unit
         is JdOcrState.Selection -> AlertDialog(
             onDismissRequest = interview::cancelJdOcr,
-            title = { Text("从截图识别岗位 JD") },
+            title = { Text(stringResource(R.string.jd_ocr_selection_title)) },
             text = {
                 Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("本机 OCR 会在设备上处理图片；AI 识图会直接发送截图，只有点击下方按钮后才发送给所选服务商。ML Kit 可能联系 Google 获取更新并发送性能使用指标。")
-                    TextButton(onClick = importJdImages) { Text("重新选择截图") }
+                    Text(stringResource(R.string.jd_ocr_selection_notice))
+                    TextButton(onClick = importJdImages) { Text(stringResource(R.string.action_reselect_screenshots)) }
                     ocr.images.forEachIndexed { index, image ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("第 ${index + 1} 张 · ${image.label}", Modifier.weight(1f))
+                            Text(stringResource(R.string.jd_ocr_image_item, index + 1, image.label), Modifier.weight(1f))
                             TextButton(onClick = { interview.moveJdOcrImage(index, -1) }, enabled = index > 0) {
-                                Text("上移")
+                                Text(stringResource(R.string.action_move_up))
                             }
                             TextButton(onClick = { interview.moveJdOcrImage(index, 1) },
-                                enabled = index < ocr.images.lastIndex) { Text("下移") }
+                                enabled = index < ocr.images.lastIndex) { Text(stringResource(R.string.action_move_down)) }
                         }
                     }
                     if (ocr.error.isNotBlank()) Text(ocr.error, color = MaterialTheme.colorScheme.error)
                     val credentials = interview.credentials()
                     val aiVisionPrimary = jdImagePrimaryAction(credentials) == JdImagePrimaryAction.AI_VISION
                     val visionUnavailableReason = jdImageVisionUnavailableReason(credentials)
-                    Text("当前文字模型：${selectedTextModelLabel(credentials) ?: "尚未选择"}",
+                    Text(stringResource(R.string.jd_ocr_current_model, selectedTextModelLabel(credentials) ?: stringResource(R.string.jd_ocr_model_unselected)),
                         style = MaterialTheme.typography.bodySmall)
                     if (!aiVisionPrimary) Text(when (visionUnavailableReason) {
-                        JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "当前服务商尚未配置 Key。可在服务设置配置视觉模型；应用不会自动切换服务或发送截图。"
-                        JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "当前所选模型尚未确认支持图片输入。可在服务设置为支持图片的所选模型开启视觉能力；应用不会自动切换服务或发送截图。"
-                        JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "当前服务协议不支持图片输入。可选择并配置支持图片的模型和协议；应用不会自动切换服务或发送截图。"
+                        JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> stringResource(R.string.jd_ocr_vision_key_missing)
+                        JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> stringResource(R.string.jd_ocr_vision_not_enabled)
+                        JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> stringResource(R.string.jd_ocr_vision_protocol_unsupported)
                         null -> ""
                     },
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    TextButton(onClick = { showSettings = true }) { Text("服务设置 / 配置模型图片能力") }
-                    Text("长截图会分段识别。你可以先编辑预览，再决定是否填入岗位 JD。",
+                    TextButton(onClick = { showSettings = true }) { Text(stringResource(R.string.action_open_settings_vision)) }
+                    Text(stringResource(R.string.jd_ocr_long_screenshot_hint),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("只有点击“AI 识图并整理（发送截图）”才会上传所选截图，可能产生费用；仅选择截图不会联网。",
+                    Text(stringResource(R.string.jd_ocr_upload_cost_warning),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -924,31 +945,31 @@ private fun InterviewScreen(
                     horizontalAlignment = Alignment.End) {
                     if (aiVisionPrimary) {
                         Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImagesWithAi, enabled = ocr.images.isNotEmpty()) {
-                            Text("AI 识图并整理（发送截图）")
+                            Text(stringResource(R.string.action_ai_vision_organize))
                         }
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
-                            Text("改用本机 OCR")
+                            Text(stringResource(R.string.action_use_local_ocr_instead))
                         }
                     } else {
                         Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImages, enabled = ocr.images.isNotEmpty()) {
-                            Text("本机 OCR 识别")
+                            Text(stringResource(R.string.action_local_ocr_recognize))
                         }
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::recognizeJdImagesWithAi, enabled = false) {
                             Text(when (visionUnavailableReason) {
-                                JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> "AI 识图（先配置服务）"
-                                JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> "AI 识图（先确认图片能力）"
-                                JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> "AI 识图（协议不支持）"
-                                null -> "AI 识图"
+                                JdImageVisionUnavailableReason.PROVIDER_KEY_MISSING -> stringResource(R.string.action_ai_vision_need_config)
+                                JdImageVisionUnavailableReason.MODEL_IMAGE_INPUT_NOT_ENABLED -> stringResource(R.string.action_ai_vision_need_image_flag)
+                                JdImageVisionUnavailableReason.PROTOCOL_UNSUPPORTED -> stringResource(R.string.action_ai_vision_unsupported)
+                                null -> stringResource(R.string.action_ai_vision_short)
                             })
                         }
                     }
-                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text("取消") }
+                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text(stringResource(R.string.action_cancel)) }
                 }
             },
         )
         is JdOcrState.Processing -> AlertDialog(
             onDismissRequest = interview::cancelJdOcr,
-            title = { Text("正在本机识别") },
+            title = { Text(stringResource(R.string.jd_ocr_processing_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (ocr.totalSlices == 0 || ocr.completedSlices == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -958,78 +979,78 @@ private fun InterviewScreen(
                     )
                     Text(
                         when {
-                            ocr.totalSlices == 0 -> "正在读取图片…"
-                            ocr.completedSlices == 0 -> "正在加载模型并识别第一段…"
-                            else -> "正在识别第 ${ocr.completedSlices} / ${ocr.totalSlices} 段"
+                            ocr.totalSlices == 0 -> stringResource(R.string.jd_ocr_reading_images)
+                            ocr.completedSlices == 0 -> stringResource(R.string.jd_ocr_loading_first_slice)
+                            else -> stringResource(R.string.jd_ocr_progress_slice, ocr.completedSlices, ocr.totalSlices)
                         },
                     )
-                    Text("当前步骤仅在本机运行 OCR，不会上传图片或文字。取消会停止后续识别，不会修改现有 JD。",
+                    Text(stringResource(R.string.jd_ocr_processing_hint),
                         style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消识别") } },
+            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text(stringResource(R.string.action_cancel_ocr)) } },
         )
         is JdOcrState.VisionProcessing -> AlertDialog(
             onDismissRequest = interview::cancelJdOcr,
-            title = { Text("AI 正在识图并整理") },
+            title = { Text(stringResource(R.string.jd_vision_processing_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("所选服务：${ocr.providerLabel}")
+                    Text(stringResource(R.string.jd_vision_provider_label, ocr.providerLabel))
                     if (ocr.totalSlices == 0 || ocr.completedSlices < ocr.totalSlices) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(if (ocr.totalSlices == 0) "正在读取并压缩截图…"
-                            else "正在准备第 ${ocr.completedSlices} / ${ocr.totalSlices} 个图片分片…")
+                        Text(if (ocr.totalSlices == 0) stringResource(R.string.jd_vision_compressing)
+                            else stringResource(R.string.jd_vision_preparing_slice, ocr.completedSlices, ocr.totalSlices))
                     } else {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(if (ocr.output.isBlank()) "截图已准备，正在发送给 AI 服务…" else "正在接收整理结果…")
+                        Text(if (ocr.output.isBlank()) stringResource(R.string.jd_vision_sending) else stringResource(R.string.jd_vision_receiving))
                     }
                     if (ocr.output.isNotBlank()) Text(ocr.output.take(1_200), Modifier.heightIn(max = 160.dp)
                         .verticalScroll(rememberScrollState()))
-                    Text("截图正在发送给所选服务，可能产生费用。取消不会修改现有 JD 或简历。",
+                    Text(stringResource(R.string.jd_vision_processing_hint),
                         style = MaterialTheme.typography.bodySmall)
                 }
             },
-            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text("取消") } },
+            confirmButton = { TextButton(onClick = interview::cancelJdOcr) { Text(stringResource(R.string.action_cancel)) } },
         )
         is JdOcrState.Preview -> AlertDialog(
             onDismissRequest = interview::cancelJdOcr,
-            title = { Text("检查识别结果") },
+            title = { Text(stringResource(R.string.jd_preview_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (ocr.visionResult) "AI 识图结果 · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求"
-                        else "本地 OCR · 来自 ${ocr.imageCount} 张图片 · 内容仅作为岗位要求")
+                    Text(stringResource(if (ocr.visionResult) R.string.jd_preview_vision_meta else R.string.jd_preview_ocr_meta, ocr.imageCount))
                     if (ocr.aiError.isNotBlank()) Text(
-                        if (isJdOutputLimitError(ocr.aiError)) "结果不完整，已保留返回的正文。请核对并编辑后，再决定是否填入 JD。"
+                        if (isJdOutputLimitError(ocr.aiError)) stringResource(R.string.jd_preview_truncated_notice)
                         else ocr.aiError, color = MaterialTheme.colorScheme.error)
                     if (!ocr.visionResult) OutlinedTextField(
                         value = ocr.draft, onValueChange = interview::updateJdOcrDraft,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp, max = 300.dp),
-                        label = { Text("原始 OCR 草稿（可编辑）") }, minLines = 6, maxLines = 12,
+                        label = { Text(stringResource(R.string.label_raw_ocr_draft)) }, minLines = 6, maxLines = 12,
                     )
                     if (!ocr.visionResult) {
-                        Text("将识别文字发送给已配置AI，可能产生API费用",
+                        Text(stringResource(R.string.jd_preview_ai_cost_warning),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         val selectedProvider = selectedTextProvider(interview.credentials())
-                        Text("整理服务：${selectedProvider?.let { "${it.name} · ${it.model}" } ?: "尚未配置"}",
+                        Text(stringResource(R.string.jd_preview_organizer_provider,
+                            selectedProvider?.let { "${it.name} · ${it.model}" } ?: stringResource(R.string.status_not_configured)),
                             style = MaterialTheme.typography.bodySmall)
                         if (ocr.aiProcessing) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("正在整理；原始 OCR 草稿仍保留。")
-                            TextButton(onClick = interview::cancelJdAiRequest) { Text("取消 AI 整理") }
+                            Text(stringResource(R.string.jd_preview_ai_organizing))
+                            TextButton(onClick = interview::cancelJdAiRequest) { Text(stringResource(R.string.action_cancel_ai_organize)) }
                         }
                         TextButton(onClick = interview::organizeJdOcrWithAi,
-                            enabled = ocr.draft.isNotBlank() && !ocr.aiProcessing) { Text("AI整理") }
+                            enabled = ocr.draft.isNotBlank() && !ocr.aiProcessing) { Text(stringResource(R.string.action_ai_organize)) }
                         if (ocr.aiError.contains("服务设置") || selectedProvider == null) {
-                            TextButton(onClick = { showSettings = true }) { Text("打开服务设置") }
+                            TextButton(onClick = { showSettings = true }) { Text(stringResource(R.string.action_open_service_settings)) }
                         }
                     }
                     if (ocr.aiDraft != null) {
-                        Text(if (ocr.visionResult) "AI 识图整理结果（可编辑）" else "AI 整理结果（可编辑）")
+                        Text(stringResource(if (ocr.visionResult) R.string.label_ai_vision_result else R.string.label_ai_organized_result))
                         OutlinedTextField(value = ocr.aiDraft, onValueChange = interview::updateJdOcrAiDraft,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 280.dp),
-                            label = { Text("独立 AI 结果预览") }, minLines = 5, maxLines = 12,
+                            label = { Text(stringResource(R.string.label_ai_result_preview)) }, minLines = 5, maxLines = 12,
                             readOnly = ocr.aiProcessing)
-                        Text("由 ${ocr.providerLabel} 生成 · 请核对是否与截图原文一致",
+                        Text(stringResource(R.string.jd_preview_generated_by, ocr.providerLabel),
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -1039,65 +1060,71 @@ private fun InterviewScreen(
                     horizontalAlignment = Alignment.End) {
                     val sourceAvailable = !ocr.visionResult && ocr.draft.isNotBlank()
                     val aiAvailable = !ocr.aiDraft.isNullOrBlank()
-                    val aiResultLabel = if (isJdOutputLimitError(ocr.aiError)) "不完整 AI 结果" else "AI 结果"
+                    val aiResultLabel = stringResource(if (isJdOutputLimitError(ocr.aiError)) R.string.label_incomplete_ai_result else R.string.label_ai_result)
                     if (sourceAvailable && session.jd.isBlank()) {
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
-                            enabled = sourceAvailable) { Text("填入 OCR 草稿") }
+                            enabled = sourceAvailable) { Text(stringResource(R.string.action_fill_ocr_draft)) }
                     } else if (sourceAvailable) {
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.APPEND) },
-                            enabled = sourceAvailable) { Text("追加 OCR 草稿") }
+                            enabled = sourceAvailable) { Text(stringResource(R.string.action_append_ocr_draft)) }
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE) },
-                            enabled = sourceAvailable) { Text("用 OCR 草稿替换 JD") }
+                            enabled = sourceAvailable) { Text(stringResource(R.string.action_replace_with_ocr_draft)) }
                     }
                     if (aiAvailable && session.jd.isBlank()) {
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
-                            Text("填入 $aiResultLabel")
+                            Text(stringResource(R.string.action_fill_ai_result, aiResultLabel))
                         }
                     } else if (aiAvailable) {
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.APPEND, useAiResult = true) }) {
-                            Text("追加 $aiResultLabel")
+                            Text(stringResource(R.string.action_append_ai_result, aiResultLabel))
                         }
                         TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = { interview.confirmJdOcr(JdImportChoice.REPLACE, useAiResult = true) }) {
-                            Text("用 $aiResultLabel 替换 JD")
+                            Text(stringResource(R.string.action_replace_with_ai_result, aiResultLabel))
                         }
                     }
-                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text("取消") }
+                    TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = interview::cancelJdOcr) { Text(stringResource(R.string.action_cancel)) }
                 }
             },
         )
     }
-    if (showSettings) ProviderSettingsDialog(interview, openUpdates = {
-        showSettings = false
-        openUpdates()
-    }) { showSettings = false }
+    if (showSettings) ProviderSettingsDialog(
+        interview = interview,
+        uiLanguage = uiLanguage,
+        changeUiLanguage = changeUiLanguage,
+        openUpdates = {
+            showSettings = false
+            openUpdates()
+        },
+        dismiss = { showSettings = false },
+    )
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
-        title = { Text("清空本场问答？") },
-        text = { Text("清空转写和回答历史，保留简历、岗位 JD 与服务设置。") },
+        title = { Text(stringResource(R.string.dialog_clear_history_title)) },
+        text = { Text(stringResource(R.string.dialog_clear_history_text)) },
         confirmButton = { TextButton(onClick = {
             interview.setAutoAssist(false)
             interview.resetInterview()
             confirmClear = false
-        }) { Text("清空问答") } },
-        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("保留") } },
+        }) { Text(stringResource(R.string.action_confirm_clear_history)) } },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.action_keep)) } },
     )
     val audioStatus = capture.assistAudioStatus(audioSource)
     fun beginAssist() {
         startNotices = startAssist(audioSource) ?: return
-        if (startNotices.isEmpty()) page = "实时"
+        if (startNotices.isEmpty()) page = "live"
     }
     if (startNotices.isNotEmpty()) AlertDialog(
         onDismissRequest = { startNotices = emptyList() },
-        title = { Text("暂时无法开始辅助") },
+        title = { Text(stringResource(R.string.dialog_cannot_start_assist_title)) },
         text = { Text(startNotices.joinToString("\n\n")) },
         confirmButton = { TextButton(onClick = {
             startNotices = emptyList()
-            page = "准备"
-        }) { Text("返回准备") } },
+            page = "prepare"
+        }) { Text(stringResource(R.string.action_back_to_prepare)) } },
         dismissButton = { TextButton(onClick = {
             startNotices = emptyList()
             showSettings = true
-        }) { Text("服务设置") } },
+        }) { Text(stringResource(R.string.nav_settings)) } },
     )
     Column(
         Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 20.dp),
@@ -1105,52 +1132,59 @@ private fun InterviewScreen(
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f).padding(top = 12.dp)) {
-                Text("面试助手", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             }
-            TextButton(onClick = { showSettings = true }) { Text(if (updateReminder) "服务设置 · 有更新" else "服务设置") }
+            TextButton(onClick = { showSettings = true }) { Text(stringResource(if (updateReminder) R.string.nav_settings_update else R.string.nav_settings)) }
         }
-        SegmentedControl(listOf("准备", "实时", "历史"), page) { page = it }
-        if (page == "准备") {
+        SegmentedControl(
+            listOf("prepare" to stringResource(R.string.tab_prepare), "live" to stringResource(R.string.tab_live), "history" to stringResource(R.string.tab_history)),
+            page,
+        ) { page = it }
+        if (page == "prepare") {
             Text(audioStatus, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Button(onClick = { if (session.autoAssist) page = "实时" else beginAssist() },
+            Button(onClick = { if (session.autoAssist) page = "live" else beginAssist() },
                 enabled = !assistStarting, modifier = Modifier.fillMaxWidth()) {
-                Text(if (session.autoAssist) "查看实时辅助" else if (assistStarting) "正在启动辅助…" else "开始辅助")
+                Text(stringResource(when {
+                    session.autoAssist -> R.string.action_view_live_assist
+                    assistStarting -> R.string.action_starting_assist
+                    else -> R.string.action_start_assist
+                }))
             }
             if (assistStartError.isNotBlank()) Text(assistStartError, color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
         Column(Modifier.weight(1f).fillMaxWidth().align(Alignment.CenterHorizontally).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            if (page == "准备") {
-                TextButton(onClick = openSetup) { Text("设置引导") }
-                SectionCard("本场资料", "回答会结合你的经历和岗位要求。资料保存在本机。") {
+            if (page == "prepare") {
+                TextButton(onClick = openSetup) { Text(stringResource(R.string.action_setup_guide)) }
+                SectionCard(stringResource(R.string.section_materials_title), stringResource(R.string.section_materials_subtitle)) {
                     OutlinedButton(onClick = importResume, enabled = !session.importingResume && !session.autoAssist,
                         modifier = Modifier.fillMaxWidth()) {
-                        Text(if (session.importingResume) "正在提取简历正文…" else "导入简历")
+                        Text(stringResource(if (session.importingResume) R.string.status_importing_resume else R.string.action_import_resume))
                     }
-                    if (session.resumes.isEmpty()) Text("支持 PDF、DOCX、TXT 和 Markdown。")
+                    if (session.resumes.isEmpty()) Text(stringResource(R.string.hint_resume_formats))
                     session.resumes.forEach { document ->
                         Text(document.name, fontWeight = FontWeight.SemiBold)
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { interview.selectResume(document.id) },
                                 enabled = document.id != session.selectedResumeId && !session.autoAssist) {
-                                Text(if (document.id == session.selectedResumeId) "本场使用" else "用于本场")
+                                Text(stringResource(if (document.id == session.selectedResumeId) R.string.resume_selected_badge else R.string.action_select_resume))
                             }
-                            TextButton(onClick = { previewResumeId = document.id }) { Text("预览") }
+                            TextButton(onClick = { previewResumeId = document.id }) { Text(stringResource(R.string.action_preview)) }
                             TextButton(onClick = { removeResumeId = document.id },
-                                enabled = !session.autoAssist && !session.importingResume) { Text("移除") }
+                                enabled = !session.autoAssist && !session.importingResume) { Text(stringResource(R.string.action_remove)) }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { interview.summarizeResume(document.id) },
                                 enabled = session.resumeAiId == null && !session.autoAssist) {
-                                Text(when {
-                                    session.resumeAiId == document.id -> "整理中…"
-                                    document.aiSummary.isBlank() -> "生成 AI 摘要"
-                                    else -> "重新整理"
-                                })
+                                Text(stringResource(when {
+                                    session.resumeAiId == document.id -> R.string.status_summarizing_resume
+                                    document.aiSummary.isBlank() -> R.string.action_generate_ai_summary
+                                    else -> R.string.action_regenerate_summary
+                                }))
                             }
                             if (document.aiSummary.isNotBlank()) {
-                                TextButton(onClick = { summaryResumeId = document.id }) { Text("查看摘要") }
+                                TextButton(onClick = { summaryResumeId = document.id }) { Text(stringResource(R.string.action_view_summary)) }
                             }
                         }
                     }
@@ -1159,98 +1193,101 @@ private fun InterviewScreen(
                             style = MaterialTheme.typography.bodySmall)
                     }
                     OutlinedTextField(session.jd, interview::setJd, Modifier.fillMaxWidth(),
-                        label = { Text("岗位 JD") }, minLines = 3, maxLines = 6)
+                        label = { Text(stringResource(R.string.label_job_description)) }, minLines = 3, maxLines = 6)
                     OutlinedButton(onClick = importJdImages, enabled = !session.autoAssist &&
                         session.jdOcr is JdOcrState.Hidden, modifier = Modifier.fillMaxWidth()) {
-                        Text("从截图识别")
+                        Text(stringResource(R.string.action_recognize_from_screenshots))
                     }
-                    TextButton(onClick = { interview.loadSample(); interview.setQuestion("") }) { Text("填入模拟资料") }
+                    TextButton(onClick = { interview.loadSample(); interview.setQuestion("") }) { Text(stringResource(R.string.action_load_sample_materials)) }
                 }
                 ProjectLibrarySection(projects, !session.autoAssist, importProject, summarizeProject, removeProject)
-                SectionCard("回答语言", "同一场面试可随时切换，后续转写和回答使用所选语言。") {
+                SectionCard(stringResource(R.string.section_answer_language_title), stringResource(R.string.section_answer_language_subtitle)) {
                     LanguagePicker(session.language, changeLanguage, enabled = !assistStarting)
                 }
-                 SectionCard("会议收音", if (phoneSource == "BRIDGE") shizukuStatus() else "") {
-                     SegmentedControl(listOf("内置无线 ADB", "Shizuku 备用"),
-                         if (phoneSource == "BRIDGE") "Shizuku 备用" else "内置无线 ADB") {
+                 SectionCard(stringResource(R.string.section_meeting_capture_title), if (phoneSource == "BRIDGE") shizukuStatus() else "") {
+                     SegmentedControl(
+                         listOf("EMBEDDED_ADB" to stringResource(R.string.backend_embedded_adb), "BRIDGE" to stringResource(R.string.backend_shizuku)),
+                         if (phoneSource == "BRIDGE") "BRIDGE" else "EMBEDDED_ADB",
+                     ) {
                          if (!capture.running && !assistStarting) {
                              mediaSelected = false
-                             choosePhoneSource(if (it == "Shizuku 备用") "BRIDGE" else "EMBEDDED_ADB")
+                             choosePhoneSource(it)
                          }
                      }
                      if (phoneSource == "EMBEDDED_ADB") embeddedControls() else {
-                    Text("在手机安装并启动 Shizuku 后，可由助手在手机启动音频采集。Android 11+ 可通过无线调试启动；手机重启后需重新启动 Shizuku。")
+                    Text(stringResource(R.string.shizuku_description))
                     OutlinedButton(onClick = openShizuku, modifier = Modifier.fillMaxWidth()) {
-                        Text("打开 Shizuku")
+                        Text(stringResource(R.string.action_open_shizuku))
                     }
                     TextButton(onClick = openShizukuGuide) {
-                        Text("查看官方安装与无线调试步骤")
+                        Text(stringResource(R.string.action_open_shizuku_guide))
                     }
                      OutlinedButton(onClick = requestShizukuPermission, modifier = Modifier.fillMaxWidth()) {
-                         Text("授予 Shizuku shell 权限")
+                         Text(stringResource(R.string.action_grant_shizuku_shell))
                      }
                      }
                      Button(onClick = { mediaSelected = false; connectPhoneCapture() }, enabled = !capture.running && !assistStarting && !session.autoAssist,
                          modifier = Modifier.fillMaxWidth()) {
-                          Text("仅采集会议音频")
+                          Text(stringResource(R.string.action_capture_meeting_only))
                      }
                      if (capture.running && capture.source == phoneSource) {
-                         Text("PCM 帧：${capture.frames} · 峰值：${capture.peak}%", style = MaterialTheme.typography.bodySmall)
-                         TextButton(onClick = stopCapture) { Text("停止收音") }
+                         Text(stringResource(R.string.status_pcm_metrics, capture.frames, capture.peak), style = MaterialTheme.typography.bodySmall)
+                         TextButton(onClick = stopCapture) { Text(stringResource(R.string.action_stop_capture)) }
                      }
-                     Text("采集手机上会议应用播放的系统声音。需获得系统允许，且应用本身允许播放采集；麦克风通话、静音 PCM 和配对状态都不代表已收到对端声音。")
+                     Text(stringResource(R.string.hint_meeting_capture_limits))
                  }
                  MeetingLinkSection(installedMeetingApps, openMeetingLink)
-                 SectionCard("普通媒体收音", "用于 Android 允许播放采集的其他媒体。") {
+                 SectionCard(stringResource(R.string.section_media_capture_title), stringResource(R.string.section_media_capture_subtitle)) {
                     Text(capture.message, style = MaterialTheme.typography.bodyMedium)
                      if (audioSource == "MEDIA") TextButton(onClick = { mediaSelected = false },
                         enabled = !session.autoAssist && !assistStarting) {
-                         Text("切换到会议收音")
+                         Text(stringResource(R.string.action_switch_to_meeting_capture))
                     }
                     if (!capture.running || (capture.source == "MEDIA" && audioSource != "MEDIA")) {
                         OutlinedButton(onClick = {
                              mediaSelected = true
                             if (!capture.running) startCapture()
                         }, enabled = !assistStarting && !session.autoAssist, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (capture.running) "使用当前普通媒体收音" else "采集普通媒体音频")
+                            Text(stringResource(if (capture.running) R.string.action_use_current_media_capture else R.string.action_capture_media_audio))
                         }
                     }
-                    Text("普通媒体收音不会自动启动转写。", style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.hint_media_capture_no_asr), style = MaterialTheme.typography.bodySmall)
                 }
-                TextButton(onClick = { interview.preview(); page = "实时" }) { Text("离线预览回答 · 不调用 API") }
-            } else if (page == "实时") {
-                SectionCard(if (session.generating) "正在生成回答" else "建议回答", "") {
-                    Text("状态：${session.answerStatus}", style = MaterialTheme.typography.bodySmall,
+                TextButton(onClick = { interview.preview(); page = "live" }) { Text(stringResource(R.string.action_offline_preview_answer)) }
+            } else if (page == "live") {
+                SectionCard(stringResource(if (session.generating) R.string.section_generating_answer_title else R.string.section_suggested_answer_title), "") {
+                    Text(stringResource(R.string.label_status_prefix, session.answerStatus), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     if (session.remoteQuestionStatus.isNotBlank()) Text(session.remoteQuestionStatus,
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("本题：" + session.activeQuestion.ifBlank { transcript.finalized.lastOrNull() ?: "等待问题" },
+                    Text(stringResource(R.string.label_current_question_prefix,
+                        session.activeQuestion.ifBlank { transcript.finalized.lastOrNull() ?: stringResource(R.string.placeholder_waiting_question) }),
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     if (session.generating) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text(session.answer.ifBlank { "回答会显示在这里。你也可以手动输入问题，或使用离线预览。" },
+                    Text(session.answer.ifBlank { stringResource(R.string.placeholder_answer_empty) },
                         style = MaterialTheme.typography.bodyLarge,
                         fontFamily = if (session.answer.contains("```")) FontFamily.Monospace else FontFamily.Default)
                     if (session.remoteQuestionSources.isNotEmpty()) {
-                        Text("题库来源", style = MaterialTheme.typography.labelMedium,
+                        Text(stringResource(R.string.label_remote_sources), style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         session.remoteQuestionSources.forEach { source ->
                             Text("${source.title} · ${source.path}", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    if (session.queuedQuestions > 0) Text("还有 ${session.queuedQuestions} 个问题等待回答", style = MaterialTheme.typography.bodySmall)
-                    if (session.generating) TextButton(onClick = stopAnswer) { Text("停止当前回答") }
+                    if (session.queuedQuestions > 0) Text(stringResource(R.string.status_queued_questions, session.queuedQuestions), style = MaterialTheme.typography.bodySmall)
+                    if (session.generating) TextButton(onClick = stopAnswer) { Text(stringResource(R.string.action_stop_current_answer)) }
                     if (session.answerError.isNotBlank()) {
-                        OutlinedButton(onClick = interview::retryAnswer) { Text("重试本题") }
+                        OutlinedButton(onClick = interview::retryAnswer) { Text(stringResource(R.string.action_retry_question)) }
                     }
                 }
-                SectionCard("实时辅助", when {
+                SectionCard(stringResource(R.string.section_live_assist_title), when {
                     session.autoAssist && transcript.stage == AssistPipelineStage.WAITING_FOR_SPEECH &&
-                        !capture.hasAudibleSignalFrom(audioSource) -> "辅助已开启，等待播放声音"
-                    session.autoAssist && session.answerError.isNotBlank() -> "转写仍在继续，新问题等待当前回答处理"
-                    session.autoAssist -> "聆听问题并自动生成回答"
-                    assistStarting -> "正在启动转写…"
+                        !capture.hasAudibleSignalFrom(audioSource) -> stringResource(R.string.live_status_waiting_audio)
+                    session.autoAssist && session.answerError.isNotBlank() -> stringResource(R.string.live_status_answer_error_waiting)
+                    session.autoAssist -> stringResource(R.string.live_status_listening)
+                    assistStarting -> stringResource(R.string.live_status_starting_asr)
                     else -> audioStatus
                 }) {
                     Text(capture.message, style = MaterialTheme.typography.bodySmall)
@@ -1258,72 +1295,76 @@ private fun InterviewScreen(
                         modifier = Modifier.fillMaxWidth())
                      Button(onClick = { if (session.autoAssist || assistStarting) pauseAssist() else beginAssist() },
                         modifier = Modifier.fillMaxWidth()) {
-                        Text(if (session.autoAssist) "暂停辅助" else if (assistStarting) "取消启动" else "开始辅助")
+                        Text(stringResource(when {
+                            session.autoAssist -> R.string.action_pause_assist
+                            assistStarting -> R.string.action_cancel_start
+                            else -> R.string.action_start_assist
+                        }))
                      }
                      if (assistStartError.isNotBlank()) Text(assistStartError, color = MaterialTheme.colorScheme.error,
                          style = MaterialTheme.typography.bodySmall, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    Text("开始辅助会启用在线转写和 DeepSeek 自动回答，按服务计费。",
+                    Text(stringResource(R.string.hint_start_assist_billing),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     LanguagePicker(session.language, changeLanguage, enabled = !assistStarting)
-                    if (capture.running) TextButton(onClick = stopCapture) { Text("结束收音与辅助") }
+                    if (capture.running) TextButton(onClick = stopCapture) { Text(stringResource(R.string.action_stop_capture_and_assist)) }
                 }
-                SectionCard("悬浮窗显示", "在其他应用（如腾讯会议）上方显示回答，支持拖动、收起和暂停。") {
+                SectionCard(stringResource(R.string.section_overlay_title), stringResource(R.string.section_overlay_subtitle)) {
                     OutlinedButton(onClick = toggleOverlay, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (overlayEnabled) "关闭悬浮窗" else "开启悬浮窗")
+                        Text(stringResource(if (overlayEnabled) R.string.action_disable_overlay else R.string.action_enable_overlay))
                     }
                     if (!overlayEnabled) {
-                        Text("首次使用需授予悬浮窗权限。点击后按系统提示操作。",
+                        Text(stringResource(R.string.hint_overlay_permission),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (overlayEnabled) {
-                        Text("悬浮窗已开启，可切换到其他应用查看。",
+                        Text(stringResource(R.string.status_overlay_active),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary)
                     }
                     if (overlayError != null) Text(overlayError, color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     TextButton(onClick = { interview.preview(); showOverlay() }, enabled = !session.generating) {
-                        Text("离线预览悬浮窗 · 不调用 API")
+                        Text(stringResource(R.string.action_offline_preview_overlay))
                     }
                 }
                 TextButton(onClick = { showDetails = !showDetails }) {
-                    Text(if (showDetails) "收起转写与手动输入" else "展开转写与手动输入")
+                    Text(stringResource(if (showDetails) R.string.action_collapse_transcript_input else R.string.action_expand_transcript_input))
                 }
                 if (showDetails) {
-                SectionCard("听到的问题", transcript.status) {
+                SectionCard(stringResource(R.string.section_heard_questions_title), transcript.status) {
                     val latest = transcript.finalized.takeLast(3).joinToString("\n")
                     val corrected = interview.correctedFinalized(transcript).takeLast(3).joinToString("\n")
-                    Text("原始转写", style = MaterialTheme.typography.labelMedium,
+                    Text(stringResource(R.string.label_raw_transcript), style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(latest.ifBlank { "等待转写定稿…" }, style = MaterialTheme.typography.bodyMedium)
+                    Text(latest.ifBlank { stringResource(R.string.placeholder_waiting_transcript) }, style = MaterialTheme.typography.bodyMedium)
                     if (corrected.isNotBlank() && corrected != latest) {
-                        Text("校正后 · 用于分类与回答", style = MaterialTheme.typography.labelMedium,
+                        Text(stringResource(R.string.label_corrected_transcript), style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary)
                         Text(corrected, style = MaterialTheme.typography.bodyMedium)
                     }
                     if (transcript.partial.isNotBlank()) Text(transcript.partial,
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(session.question, interview::setQuestion, Modifier.fillMaxWidth(),
-                        label = { Text("手动补充问题") }, minLines = 2, maxLines = 5)
+                        label = { Text(stringResource(R.string.label_manual_question)) }, minLines = 2, maxLines = 5)
                     Button(onClick = { interview.submit(transcript) }, enabled = !session.generating,
-                        modifier = Modifier.fillMaxWidth()) { Text("提交本题") }
+                        modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_submit_question)) }
                     OutlinedButton(onClick = { interview.submit(transcript, latestTranscript = true) },
                         enabled = !session.generating, modifier = Modifier.fillMaxWidth()) {
-                        Text("按最新转写回答")
+                        Text(stringResource(R.string.action_answer_latest_transcript))
                     }
-                    TextButton(onClick = interview::preview, enabled = !session.generating) { Text("离线预览 · 不调用 API") }
+                    TextButton(onClick = interview::preview, enabled = !session.generating) { Text(stringResource(R.string.action_offline_preview_short)) }
                 }
                 }
             } else {
-                SectionCard("本场问答", "保留最近的问答，帮助衔接追问。") {
-                    if (session.history.isEmpty()) Text("还没有问答记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SectionCard(stringResource(R.string.section_history_title), stringResource(R.string.section_history_subtitle)) {
+                    if (session.history.isEmpty()) Text(stringResource(R.string.placeholder_no_history), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     session.history.asReversed().forEachIndexed { index, turn ->
                         Text("${session.history.size - index}. ${turn.question}", fontWeight = FontWeight.SemiBold)
                         Text(turn.answer, style = MaterialTheme.typography.bodyLarge)
                     }
                     TextButton(onClick = { confirmClear = true }, enabled = !session.generating && !session.autoAssist) {
-                        Text("清空本场问答", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.action_clear_history), color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -1349,42 +1390,42 @@ private fun ProjectLibrarySection(
     projects.documents.firstOrNull { it.id == previewId }?.let { document ->
         AlertDialog(
             onDismissRequest = { previewId = null },
-            title = { Text(if (showSummary) "项目 AI 摘要" else document.name) },
+            title = { Text(if (showSummary) stringResource(R.string.dialog_project_summary_title) else document.name) },
             text = {
                 Text(if (showSummary) document.aiSummary else document.text,
                     Modifier.verticalScroll(rememberScrollState()))
             },
-            confirmButton = { TextButton(onClick = { previewId = null }) { Text("完成") } },
+            confirmButton = { TextButton(onClick = { previewId = null }) { Text(stringResource(R.string.action_done)) } },
         )
     }
     projects.documents.firstOrNull { it.id == removeId }?.let { document ->
         AlertDialog(
             onDismissRequest = { removeId = null },
-            title = { Text("移除 ${document.name}？") },
+            title = { Text(stringResource(R.string.dialog_remove_item_title, document.name)) },
             confirmButton = { TextButton(onClick = {
                 removeProject(document.id)
                 removeId = null
-            }) { Text("移除") } },
-            dismissButton = { TextButton(onClick = { removeId = null }) { Text("取消") } },
+            }) { Text(stringResource(R.string.action_remove)) } },
+            dismissButton = { TextButton(onClick = { removeId = null }) { Text(stringResource(R.string.action_cancel)) } },
         )
     }
-    SectionCard("项目资料", "回答项目问题时，助手会从这里查找相关资料。") {
+    SectionCard(stringResource(R.string.section_projects_title), stringResource(R.string.section_projects_subtitle)) {
         OutlinedButton(onClick = importProject, enabled = editable && !projects.busy,
-            modifier = Modifier.fillMaxWidth()) { Text("导入项目资料") }
+            modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_import_project)) }
         if (projects.notice.isNotBlank()) Text(projects.notice, style = MaterialTheme.typography.bodySmall)
         projects.documents.forEach { document ->
             Text(document.name, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { showSummary = false; previewId = document.id }) { Text("预览") }
+                TextButton(onClick = { showSummary = false; previewId = document.id }) { Text(stringResource(R.string.action_preview)) }
                 TextButton(onClick = { removeId = document.id },
-                    enabled = editable && !projects.busy) { Text("移除") }
+                    enabled = editable && !projects.busy) { Text(stringResource(R.string.action_remove)) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = { summarizeProject(document.id) }, enabled = editable && !projects.busy) {
-                    Text(if (document.aiSummary.isBlank()) "生成项目摘要" else "重新整理")
+                    Text(stringResource(if (document.aiSummary.isBlank()) R.string.action_generate_project_summary else R.string.action_regenerate_summary))
                 }
                 if (document.aiSummary.isNotBlank()) {
-                    TextButton(onClick = { showSummary = true; previewId = document.id }) { Text("查看摘要") }
+                    TextButton(onClick = { showSummary = true; previewId = document.id }) { Text(stringResource(R.string.action_view_summary)) }
                 }
             }
         }
@@ -1404,22 +1445,22 @@ private fun SectionCard(title: String, subtitle: String, content: @Composable ()
 }
 
 @Composable
-private fun SegmentedControl(options: List<String>, selected: String, enabled: Boolean = true, select: (String) -> Unit) {
+private fun SegmentedControl(options: List<Pair<String, String>>, selected: String, enabled: Boolean = true, select: (String) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            options.forEach { option ->
+            options.forEach { (key, label) ->
                 Surface(
-                    color = if (selected == option) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    color = if (selected == key) MaterialTheme.colorScheme.surface else Color.Transparent,
                     shape = RoundedCornerShape(9.dp),
-                    shadowElevation = if (selected == option) 1.dp else 0.dp,
-                    modifier = Modifier.weight(1f).selectable(selected == option, enabled = enabled, role = Role.Tab,
-                        onClick = { select(option) }),
+                    shadowElevation = if (selected == key) 1.dp else 0.dp,
+                    modifier = Modifier.weight(1f).selectable(selected == key, enabled = enabled, role = Role.Tab,
+                        onClick = { select(key) }),
                 ) {
                     androidx.compose.foundation.layout.Box(Modifier.heightIn(min = 44.dp).padding(8.dp),
                         contentAlignment = Alignment.Center) {
-                        Text(option, style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (selected == option) FontWeight.SemiBold else FontWeight.Normal)
+                        Text(label, style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected == key) FontWeight.SemiBold else FontWeight.Normal)
                     }
                 }
             }
@@ -1429,7 +1470,10 @@ private fun SegmentedControl(options: List<String>, selected: String, enabled: B
 
 @Composable
 private fun LanguagePicker(language: String, change: (String) -> Unit, enabled: Boolean) {
-    SegmentedControl(listOf("普通话", "English"), if (language == "zh-CN") "普通话" else "English", enabled) {
-        change(if (it == "普通话") "zh-CN" else "en-US")
-    }
+    SegmentedControl(
+        listOf("zh-CN" to stringResource(R.string.answer_language_mandarin), "en-US" to stringResource(R.string.answer_language_english)),
+        if (language == "zh-CN") "zh-CN" else "en-US",
+        enabled,
+        change,
+    )
 }

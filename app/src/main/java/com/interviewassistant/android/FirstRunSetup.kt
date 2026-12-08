@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -38,28 +39,28 @@ internal fun FirstRunSetupDialog(
     val ready = captureReady && model.installed
     AlertDialog(
         onDismissRequest = close,
-        title = { Text("首次设置") },
+        title = { Text(stringResource(R.string.setup_dialog_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SetupStatus("会议收音准备", when {
-                    captureBusy -> "操作中"
-                    captureReady -> "已就绪"
-                    captureNeedsAttention -> "需要处理"
-                    else -> "未完成"
-                })
+                SetupStatus(stringResource(R.string.setup_step_capture), stringResource(when {
+                    captureBusy -> R.string.setup_status_busy
+                    captureReady -> R.string.setup_status_ready
+                    captureNeedsAttention -> R.string.setup_status_attention
+                    else -> R.string.setup_status_incomplete
+                }))
                 captureControls()
-                SetupStatus("离线转写准备", when {
-                    model.importing -> "操作中"
-                    model.installed -> "已就绪"
-                    model.message == "尚未安装离线模型" -> "未完成"
-                    else -> "需要处理"
-                })
+                SetupStatus(stringResource(R.string.setup_step_offline_asr), stringResource(when {
+                    model.importing -> R.string.setup_status_busy
+                    model.installed -> R.string.setup_status_ready
+                    model.message == "尚未安装离线模型" -> R.string.setup_status_incomplete
+                    else -> R.string.setup_status_attention
+                }))
                 OfflineModelControls(store, localSelected, selectLocal)
-                SetupStatus("检查完成", if (ready) "已就绪" else "未完成")
-                if (ready) Text("可以返回准备页。开始辅助前，请按需选择回答服务并填写本场资料。")
+                SetupStatus(stringResource(R.string.setup_step_complete), stringResource(if (ready) R.string.setup_status_ready else R.string.setup_status_incomplete))
+                if (ready) Text(stringResource(R.string.setup_ready_hint))
             }
         },
-        confirmButton = { TextButton(onClick = close) { Text(if (ready) "完成" else "稍后设置") } },
+        confirmButton = { TextButton(onClick = close) { Text(stringResource(if (ready) R.string.action_done else R.string.action_setup_later)) } },
     )
 }
 
@@ -86,19 +87,19 @@ internal fun OfflineModelControls(
     }
     if (confirmMetered) AlertDialog(
         onDismissRequest = { confirmMetered = false },
-        title = { Text("允许按流量下载？") },
-        text = { Text("模型需要下载 ${formatModelBytes(store.downloadBytes)}。运营商可能收取流量费。") },
+        title = { Text(stringResource(R.string.model_metered_title)) },
+        text = { Text(stringResource(R.string.model_metered_text, formatModelBytes(store.downloadBytes))) },
         confirmButton = { TextButton(onClick = {
             confirmMetered = false
             store.download(allowMetered = true, enabled = selectLocal)
-        }) { Text("确认下载") } },
-        dismissButton = { TextButton(onClick = { confirmMetered = false }) { Text("取消") } },
+        }) { Text(stringResource(R.string.action_confirm_download)) } },
+        dismissButton = { TextButton(onClick = { confirmMetered = false }) { Text(stringResource(R.string.action_cancel)) } },
     )
     if (showLicense) {
         val agreement = remember(context) { context.assets.open("SenseVoice-MODEL-LICENSE.txt").bufferedReader().use { it.readText() } }
-        AlertDialog(onDismissRequest = { showLicense = false }, title = { Text("FunASR 模型开源协议") },
+        AlertDialog(onDismissRequest = { showLicense = false }, title = { Text(stringResource(R.string.model_license_title)) },
             text = { Text(agreement, modifier = Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = { showLicense = false }) { Text("关闭") } })
+            confirmButton = { TextButton(onClick = { showLicense = false }) { Text(stringResource(R.string.action_close)) } })
     }
 
     if (!state.installed || allowReplace || state.importing) Text(state.message, style = MaterialTheme.typography.bodySmall,
@@ -106,40 +107,41 @@ internal fun OfflineModelControls(
     if (state.importing) {
         LinearProgressIndicator(progress = { (state.copiedBytes.toDouble() / state.totalBytes).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth())
-        Text("${state.copiedBytes} / ${state.totalBytes} 字节", style = MaterialTheme.typography.bodySmall)
-        OutlinedButton(onClick = store::cancelImport, modifier = Modifier.fillMaxWidth()) { Text("取消模型安装") }
+        Text(stringResource(R.string.model_bytes_progress, state.copiedBytes, state.totalBytes), style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = store::cancelImport, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_cancel_model_install)) }
         return
     }
     if (state.installed && !localSelected) {
-        OutlinedButton(onClick = selectLocal, modifier = Modifier.fillMaxWidth()) { Text("启用本地离线转写") }
+        OutlinedButton(onClick = selectLocal, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_enable_offline_asr)) }
     }
     if (!state.installed) {
-        Text("转写引擎已随应用安装。SenseVoiceSmall int8（2024-07-17）用于本机转写，无需账号或 API Key。文本回答使用另行选择的服务。")
+        Text(stringResource(R.string.model_engine_intro))
         if (store.bundled) {
             OutlinedButton(onClick = store::installBundled, modifier = Modifier.fillMaxWidth()) {
-                Text("从安装包校验并安装模型")
+                Text(stringResource(R.string.action_install_bundled_model))
             }
         } else {
-            Text("下载 ${formatModelBytes(store.downloadBytes)}，需要 ${formatModelBytes(store.requiredDownloadBytes)} 可用空间。当前可用 ${formatModelBytes(store.availableBytes())}。失败或取消后需重新下载。")
+            Text(stringResource(R.string.model_download_space_info,
+                formatModelBytes(store.downloadBytes), formatModelBytes(store.requiredDownloadBytes), formatModelBytes(store.availableBytes())))
             Button(onClick = {
                 networkMessage = ""
                 when (store.network()) {
-                    ModelNetwork.OFFLINE -> networkMessage = "没有可用网络。可连接网络后重试，或手动导入。"
+                    ModelNetwork.OFFLINE -> networkMessage = context.getString(R.string.model_network_offline)
                     ModelNetwork.METERED -> confirmMetered = true
                     ModelNetwork.UNMETERED -> store.download(allowMetered = false, enabled = selectLocal)
                 }
-            }, modifier = Modifier.fillMaxWidth()) { Text("一键下载并启用离线转写") }
+            }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.action_one_tap_download_model)) }
         }
         if (networkMessage.isNotBlank()) Text(networkMessage, color = MaterialTheme.colorScheme.error)
-        Text("模型来源：Tongyi Lab / Alibaba Group · sherpa-onnx 官方转换包。许可：FunASR 模型开源协议。",
+        Text(stringResource(R.string.model_source_license_note),
             style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = { showLicense = true }) { Text("查看模型许可") }
+        TextButton(onClick = { showLicense = true }) { Text(stringResource(R.string.action_view_model_license)) }
     }
     if (!state.installed || allowReplace) {
         OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (state.installed) "手动更换模型文件" else "手动导入模型文件")
+            Text(stringResource(if (state.installed) R.string.action_replace_model_manual else R.string.action_import_model_manual))
         }
-        Text("同时选择官方包内的 model.int8.onnx、tokens.txt 和 LICENSE。", style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.model_manual_files_hint), style = MaterialTheme.typography.bodySmall)
     }
 }
 

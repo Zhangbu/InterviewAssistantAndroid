@@ -1,0 +1,470 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">面试助手</string>
+
+    <!-- Common actions -->
+    <string name="action_done">完成</string>
+    <string name="action_close">关闭</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_save">保存</string>
+    <string name="action_edit">编辑</string>
+    <string name="action_delete">删除</string>
+    <string name="action_remove">移除</string>
+    <string name="action_preview">预览</string>
+    <string name="action_keep">保留</string>
+    <string name="action_later">稍后</string>
+    <string name="action_confirm_download">确认下载</string>
+
+    <!-- UI language -->
+    <string name="ui_language_title">界面语言</string>
+    <string name="ui_language_subtitle">在简体中文与英文之间切换应用界面语言。</string>
+    <string name="ui_language_system">跟随系统</string>
+    <string name="ui_language_zh_cn">简体中文</string>
+    <string name="ui_language_en">English</string>
+
+    <!-- Main navigation & header -->
+    <string name="nav_settings">服务设置</string>
+    <string name="nav_settings_update">服务设置 · 有更新</string>
+    <string name="tab_prepare">准备</string>
+    <string name="tab_live">实时</string>
+    <string name="tab_history">历史</string>
+    <string name="action_setup_guide">设置引导</string>
+    <string name="action_start_assist">开始辅助</string>
+    <string name="action_starting_assist">正在启动辅助…</string>
+    <string name="action_view_live_assist">查看实时辅助</string>
+    <string name="action_pause_assist">暂停辅助</string>
+    <string name="action_cancel_start">取消启动</string>
+    <string name="action_stop_capture_and_assist">结束收音与辅助</string>
+    <string name="action_offline_preview_answer">离线预览回答 · 不调用 API</string>
+    <string name="action_offline_preview_short">离线预览 · 不调用 API</string>
+    <string name="action_offline_preview_overlay">离线预览悬浮窗 · 不调用 API</string>
+
+    <!-- Start assist dialog & lifecycle notices -->
+    <string name="dialog_cannot_start_assist_title">暂时无法开始辅助</string>
+    <string name="action_back_to_prepare">返回准备</string>
+    <string name="notice_invalid_meeting_link">请输入有效的 HTTPS 会议链接。其他链接类型不会打开。</string>
+    <string name="chooser_meeting_app">选择会议应用或浏览器</string>
+    <string name="notice_no_app_for_link">没有可打开此 HTTPS 链接的应用。请由你安装会议应用或浏览器后重试。</string>
+    <string name="notice_projection_denied">未授予系统播放音频采集权限</string>
+    <string name="notice_cannot_start_foreground_capture">无法启动前台采集，请保持应用可见后重试</string>
+    <string name="notice_record_audio_required">Android 的播放音频采集需要录音权限</string>
+    <string name="notice_pairing_notification_denied">未授予通知权限。请在通知设置中允许后再开始配对。</string>
+    <string name="toast_cannot_open_github_release">无法打开 GitHub 发布页</string>
+    <string name="update_blocker_return_to_dialog">请返回 App 更新页面后再次点击安装。</string>
+    <string name="update_blocker_active_session">正在采集、转写或生成回答。请先保存工作并结束本场会话，再安装更新。</string>
+    <string name="notice_cannot_start_capture_foreground">无法启动采集，请保持应用在前台。</string>
+    <string name="notice_grant_shizuku_first">请先点击「授予 Shizuku 权限」，再连接会议音频。</string>
+    <string name="notice_cannot_start_phone_audio">无法启动手机会议音频。请保持助手在前台后重试。</string>
+    <string name="blocker_embedded_adb_android_11">内置无线 ADB 需要 Android 11 或更高版本。请选择 Shizuku 备用。</string>
+    <string name="blocker_embedded_adb_not_paired">请先完成内置无线 ADB 配对。</string>
+    <string name="blocker_embedded_adb_invalid_port">请输入系统无线调试主页面的有效连接端口。</string>
+    <string name="notice_open_wireless_settings_manually">请手动打开系统设置 → 开发者选项 → 无线调试。</string>
+    <string name="notice_open_notification_settings_manually">请打开系统应用通知设置，允许面试助手的无线调试配对通知。</string>
+    <string name="notice_shizuku_granted">Shizuku shell 权限已授予。点击「开始辅助」重试。</string>
+    <string name="notice_shizuku_denied">Shizuku shell 权限未授予。请在 Shizuku 授权提示中允许后重试。</string>
+    <string name="notice_shizuku_already_granted">Shizuku shell 权限已授予。可以连接会议音频。</string>
+    <string name="notice_shizuku_request_failed">无法请求 Shizuku 权限。请确认 Shizuku 正在运行，然后重试。</string>
+    <string name="notice_open_shizuku_guide">请在浏览器打开 https://shizuku.rikka.app/guide/setup/</string>
+    <string name="blocker_stop_other_audio_source">请先停止正在使用的音频来源。</string>
+    <string name="blocker_embedded_adb_busy">请等待或取消当前无线 ADB 操作。</string>
+    <string name="status_connecting_phone_capture">正在手机上连接会议收音服务…</string>
+    <string name="error_phone_capture_timeout">手机会议音频启动超时。请检查所选后端，然后重试。</string>
+    <string name="error_phone_capture_start_failed">无法启动手机会议音频服务，请保持助手在前台后重试。</string>
+    <string name="error_transcription_start_failed">无法启动转写服务，请保持应用可见后重试</string>
+    <string name="notice_embedded_adb_cancelled">已取消无线 ADB 启动。</string>
+    <string name="notice_overlay_permission_prompt">请授予悬浮窗权限，返回后再点击开启</string>
+    <string name="notice_overlay_permission_open_failed">无法打开权限设置，请在系统设置中授予悬浮窗权限</string>
+    <string name="notice_overlay_enable_failed">无法开启悬浮窗，请重试</string>
+    <string name="notice_overlay_disable_failed">无法关闭悬浮窗，请重试</string>
+
+    <!-- Prepare tab: materials, resume, JD, project library -->
+    <string name="section_materials_title">本场资料</string>
+    <string name="section_materials_subtitle">回答会结合你的经历和岗位要求。资料保存在本机。</string>
+    <string name="action_import_resume">导入简历</string>
+    <string name="status_importing_resume">正在提取简历正文…</string>
+    <string name="hint_resume_formats">支持 PDF、DOCX、TXT 和 Markdown。</string>
+    <string name="resume_selected_badge">本场使用</string>
+    <string name="action_select_resume">用于本场</string>
+    <string name="status_summarizing_resume">整理中…</string>
+    <string name="action_generate_ai_summary">生成 AI 摘要</string>
+    <string name="action_regenerate_summary">重新整理</string>
+    <string name="action_view_summary">查看摘要</string>
+    <string name="dialog_resume_summary_title">AI 简历摘要</string>
+    <string name="hint_legacy_resume_summary">这是已保存的旧版摘要。点击“重新整理”可提取没有链接的项目经历。</string>
+    <string name="dialog_remove_item_title">移除 %1$s？</string>
+    <string name="label_job_description">岗位 JD</string>
+    <string name="action_recognize_from_screenshots">从截图识别</string>
+    <string name="action_load_sample_materials">填入模拟资料</string>
+
+    <string name="section_projects_title">项目资料</string>
+    <string name="section_projects_subtitle">回答项目问题时，助手会从这里查找相关资料。</string>
+    <string name="action_import_project">导入项目资料</string>
+    <string name="action_generate_project_summary">生成项目摘要</string>
+    <string name="dialog_project_summary_title">项目 AI 摘要</string>
+
+    <string name="section_answer_language_title">回答语言</string>
+    <string name="section_answer_language_subtitle">同一场面试可随时切换，后续转写和回答使用所选语言。</string>
+    <string name="answer_language_mandarin">普通话</string>
+    <string name="answer_language_english">English</string>
+
+    <!-- Meeting capture & meeting links -->
+    <string name="section_meeting_capture_title">会议收音</string>
+    <string name="backend_embedded_adb">内置无线 ADB</string>
+    <string name="backend_shizuku">Shizuku 备用</string>
+    <string name="shizuku_description">在手机安装并启动 Shizuku 后，可由助手在手机启动音频采集。Android 11+ 可通过无线调试启动；手机重启后需重新启动 Shizuku。</string>
+    <string name="action_open_shizuku">打开 Shizuku</string>
+    <string name="action_open_shizuku_guide">查看官方安装与无线调试步骤</string>
+    <string name="action_grant_shizuku_shell">授予 Shizuku shell 权限</string>
+    <string name="action_grant_shizuku_short">授予 Shizuku 权限</string>
+    <string name="action_capture_meeting_only">仅采集会议音频</string>
+    <string name="status_pcm_metrics">PCM 帧：%1$d · 峰值：%2$d%%</string>
+    <string name="action_stop_capture">停止收音</string>
+    <string name="hint_meeting_capture_limits">采集手机上会议应用播放的系统声音。需获得系统允许，且应用本身允许播放采集；麦克风通话、静音 PCM 和配对状态都不代表已收到对端声音。</string>
+
+    <string name="section_meeting_link_title">会议链接</string>
+    <string name="section_meeting_link_subtitle">粘贴 HTTPS 链接后由你确认打开。链接不会自动访问、加入会议或发送给转写/问答服务。</string>
+    <string name="label_https_meeting_link">HTTPS 会议链接</string>
+    <string name="meeting_link_hint_empty">支持识别常见会议域名；链接中的内容只作为数据。</string>
+    <string name="meeting_link_hint_invalid">链接无效。仅接受 HTTPS 主机地址，不接受其他 scheme。</string>
+    <string name="meeting_link_hint_unknown">未识别平台（%1$s）；可作为通用 HTTPS 链接打开。</string>
+    <string name="meeting_link_hint_installed">识别为%1$s；检测到常用客户端。是否能打开由系统链接路由决定。</string>
+    <string name="meeting_link_hint_not_installed">识别为%1$s；未检测到常用客户端，可安装后再试，或选择浏览器。</string>
+    <string name="action_open_in_platform">在%1$s中打开</string>
+
+    <string name="section_media_capture_title">普通媒体收音</string>
+    <string name="section_media_capture_subtitle">用于 Android 允许播放采集的其他媒体。</string>
+    <string name="action_switch_to_meeting_capture">切换到会议收音</string>
+    <string name="action_use_current_media_capture">使用当前普通媒体收音</string>
+    <string name="action_capture_media_audio">采集普通媒体音频</string>
+    <string name="hint_media_capture_no_asr">普通媒体收音不会自动启动转写。</string>
+
+    <!-- Live tab -->
+    <string name="section_generating_answer_title">正在生成回答</string>
+    <string name="section_suggested_answer_title">建议回答</string>
+    <string name="label_status_prefix">状态：%1$s</string>
+    <string name="label_current_question_prefix">本题：%1$s</string>
+    <string name="placeholder_waiting_question">等待问题</string>
+    <string name="placeholder_answer_empty">回答会显示在这里。你也可以手动输入问题，或使用离线预览。</string>
+    <string name="label_remote_sources">题库来源</string>
+    <string name="status_queued_questions">还有 %1$d 个问题等待回答</string>
+    <string name="action_stop_current_answer">停止当前回答</string>
+    <string name="action_retry_question">重试本题</string>
+
+    <string name="section_live_assist_title">实时辅助</string>
+    <string name="live_status_waiting_audio">辅助已开启，等待播放声音</string>
+    <string name="live_status_answer_error_waiting">转写仍在继续，新问题等待当前回答处理</string>
+    <string name="live_status_listening">聆听问题并自动生成回答</string>
+    <string name="live_status_starting_asr">正在启动转写…</string>
+    <string name="hint_start_assist_billing">开始辅助会启用在线转写和 AI 自动回答，按服务计费。</string>
+
+    <string name="section_overlay_title">悬浮窗显示</string>
+    <string name="section_overlay_subtitle">在其他应用（如腾讯会议）上方显示回答，支持拖动、收起和暂停。</string>
+    <string name="action_disable_overlay">关闭悬浮窗</string>
+    <string name="action_enable_overlay">开启悬浮窗</string>
+    <string name="hint_overlay_permission">首次使用需授予悬浮窗权限。点击后按系统提示操作。</string>
+    <string name="status_overlay_active">悬浮窗已开启，可切换到其他应用查看。</string>
+    <string name="action_collapse_transcript_input">收起转写与手动输入</string>
+    <string name="action_expand_transcript_input">展开转写与手动输入</string>
+
+    <string name="section_heard_questions_title">听到的问题</string>
+    <string name="label_raw_transcript">原始转写</string>
+    <string name="placeholder_waiting_transcript">等待转写定稿…</string>
+    <string name="label_corrected_transcript">校正后 · 用于分类与回答</string>
+    <string name="label_manual_question">手动补充问题</string>
+    <string name="action_submit_question">提交本题</string>
+    <string name="action_answer_latest_transcript">按最新转写回答</string>
+
+    <!-- History tab -->
+    <string name="section_history_title">本场问答</string>
+    <string name="section_history_subtitle">保留最近的问答，帮助衔接追问。</string>
+    <string name="placeholder_no_history">还没有问答记录。</string>
+    <string name="action_clear_history">清空本场问答</string>
+    <string name="dialog_clear_history_title">清空本场问答？</string>
+    <string name="dialog_clear_history_text">清空转写和回答历史，保留简历、岗位 JD 与服务设置。</string>
+    <string name="action_confirm_clear_history">清空问答</string>
+
+    <!-- JD OCR / Vision dialogs -->
+    <string name="jd_ocr_selection_title">从截图识别岗位 JD</string>
+    <string name="jd_ocr_selection_notice">本机 OCR 会在设备上处理图片；AI 识图会直接发送截图，只有点击下方按钮后才发送给所选服务商。ML Kit 可能联系 Google 获取更新并发送性能使用指标。</string>
+    <string name="action_reselect_screenshots">重新选择截图</string>
+    <string name="jd_ocr_image_item">第 %1$d 张 · %2$s</string>
+    <string name="action_move_up">上移</string>
+    <string name="action_move_down">下移</string>
+    <string name="jd_ocr_current_model">当前文字模型：%1$s</string>
+    <string name="jd_ocr_model_unselected">尚未选择</string>
+    <string name="jd_ocr_vision_key_missing">当前服务商尚未配置 Key。可在服务设置配置视觉模型；应用不会自动切换服务或发送截图。</string>
+    <string name="jd_ocr_vision_not_enabled">当前所选模型尚未确认支持图片输入。可在服务设置为支持图片的所选模型开启视觉能力；应用不会自动切换服务或发送截图。</string>
+    <string name="jd_ocr_vision_protocol_unsupported">当前服务协议不支持图片输入。可选择并配置支持图片的模型和协议；应用不会自动切换服务或发送截图。</string>
+    <string name="action_open_settings_vision">服务设置 / 配置模型图片能力</string>
+    <string name="jd_ocr_long_screenshot_hint">长截图会分段识别。你可以先编辑预览，再决定是否填入岗位 JD。</string>
+    <string name="jd_ocr_upload_cost_warning">只有点击“AI 识图并整理（发送截图）”才会上传所选截图，可能产生费用；仅选择截图不会联网。</string>
+    <string name="action_ai_vision_organize">AI 识图并整理（发送截图）</string>
+    <string name="action_use_local_ocr_instead">改用本机 OCR</string>
+    <string name="action_local_ocr_recognize">本机 OCR 识别</string>
+    <string name="action_ai_vision_need_config">AI 识图（先配置服务）</string>
+    <string name="action_ai_vision_need_image_flag">AI 识图（先确认图片能力）</string>
+    <string name="action_ai_vision_unsupported">AI 识图（协议不支持）</string>
+    <string name="action_ai_vision_short">AI 识图</string>
+
+    <string name="jd_ocr_processing_title">正在本机识别</string>
+    <string name="jd_ocr_reading_images">正在读取图片…</string>
+    <string name="jd_ocr_loading_first_slice">正在加载模型并识别第一段…</string>
+    <string name="jd_ocr_progress_slice">正在识别第 %1$d / %2$d 段</string>
+    <string name="jd_ocr_processing_hint">当前步骤仅在本机运行 OCR，不会上传图片或文字。取消会停止后续识别，不会修改现有 JD。</string>
+    <string name="action_cancel_ocr">取消识别</string>
+
+    <string name="jd_vision_processing_title">AI 正在识图并整理</string>
+    <string name="jd_vision_provider_label">所选服务：%1$s</string>
+    <string name="jd_vision_compressing">正在读取并压缩截图…</string>
+    <string name="jd_vision_preparing_slice">正在准备第 %1$d / %2$d 个图片分片…</string>
+    <string name="jd_vision_sending">截图已准备，正在发送给 AI 服务…</string>
+    <string name="jd_vision_receiving">正在接收整理结果…</string>
+    <string name="jd_vision_processing_hint">截图正在发送给所选服务，可能产生费用。取消不会修改现有 JD 或简历。</string>
+
+    <string name="jd_preview_title">检查识别结果</string>
+    <string name="jd_preview_vision_meta">AI 识图结果 · 来自 %1$d 张图片 · 内容仅作为岗位要求</string>
+    <string name="jd_preview_ocr_meta">本地 OCR · 来自 %1$d 张图片 · 内容仅作为岗位要求</string>
+    <string name="jd_preview_truncated_notice">结果不完整，已保留返回的正文。请核对并编辑后，再决定是否填入 JD。</string>
+    <string name="label_raw_ocr_draft">原始 OCR 草稿（可编辑）</string>
+    <string name="jd_preview_ai_cost_warning">将识别文字发送给已配置 AI，可能产生 API 费用</string>
+    <string name="jd_preview_organizer_provider">整理服务：%1$s</string>
+    <string name="status_not_configured">尚未配置</string>
+    <string name="jd_preview_ai_organizing">正在整理；原始 OCR 草稿仍保留。</string>
+    <string name="action_cancel_ai_organize">取消 AI 整理</string>
+    <string name="action_ai_organize">AI 整理</string>
+    <string name="action_open_service_settings">打开服务设置</string>
+    <string name="label_ai_vision_result">AI 识图整理结果（可编辑）</string>
+    <string name="label_ai_organized_result">AI 整理结果（可编辑）</string>
+    <string name="label_ai_result_preview">独立 AI 结果预览</string>
+    <string name="jd_preview_generated_by">由 %1$s 生成 · 请核对是否与截图原文一致</string>
+    <string name="label_incomplete_ai_result">不完整 AI 结果</string>
+    <string name="label_ai_result">AI 结果</string>
+    <string name="action_fill_ocr_draft">填入 OCR 草稿</string>
+    <string name="action_append_ocr_draft">追加 OCR 草稿</string>
+    <string name="action_replace_with_ocr_draft">用 OCR 草稿替换 JD</string>
+    <string name="action_fill_ai_result">填入 %1$s</string>
+    <string name="action_append_ai_result">追加 %1$s</string>
+    <string name="action_replace_with_ai_result">用 %1$s 替换 JD</string>
+
+    <!-- Embedded ADB panel & notifications -->
+    <string name="adb_channel_name">无线调试配对</string>
+    <string name="adb_notifications_disabled">配对通知被关闭。请允许应用通知及「无线调试配对」类别后重试。</string>
+    <string name="adb_action_enter_code">输入配对码</string>
+    <string name="adb_remote_input_label">六位码，或：端口 六位码</string>
+    <string name="adb_notif_title">内置无线 ADB 配对</string>
+    <string name="adb_notif_text">保持系统配对弹窗打开，从通知输入六位码</string>
+    <string name="adb_notif_public_text">解锁后查看通知</string>
+    <string name="adb_waiting_for_code">等待配对码：在开发者选项 → 无线调试打开配对弹窗，再下拉通知栏输入。MIUI 上请先展开「不重要通知」。若仍找不到，请检查「无线调试配对」类别的通知权限；仍不可用可切换 Shizuku。</string>
+    <string name="adb_pairing_expired">配对通知已过期，请重新开始。</string>
+    <string name="adb_pairing_expired_new_code">配对通知已过期，请重新开始并使用系统新显示的配对码。</string>
+    <string name="adb_invalid_code">配对码必须为六位数字，请重新开始。</string>
+    <string name="adb_missing_pairing_port">找不到本机配对端口。保持系统配对弹窗打开，或使用高级选项手动填写配对端口。</string>
+    <string name="adb_pairing_in_progress">正在配对…</string>
+    <string name="adb_pairing_failed">配对失败：重新打开系统配对弹窗，使用当前六位码后重试。</string>
+    <string name="adb_paired_connecting">配对成功，正在自动连接本机无线调试…</string>
+    <string name="adb_connecting">正在连接本机无线调试…</string>
+    <string name="adb_connect_failed">连接失败：确认无线调试已开启且仍连接 Wi-Fi，使用主页面连接端口。</string>
+    <string name="adb_forgetting_identity">正在删除本地身份…</string>
+    <string name="adb_forget_failed">无法删除本地身份，请重试。</string>
+    <string name="adb_identity_forgotten">已忘记本地身份。也可在系统无线调试删除配对记录。</string>
+    <string name="adb_disconnected">已断开无线 ADB。</string>
+    <string name="adb_wireless_disabled">系统无线调试已关闭。请在开发者选项重新开启，再尝试连接。原有配对身份已保留。</string>
+    <string name="adb_identity_rejected">系统未接受此身份。请重新配对。</string>
+    <string name="adb_identity_auth_failed">系统未接受此身份。请确认连接端口或重新配对。</string>
+    <string name="adb_native_init_failed">无线 ADB 原生组件初始化失败。请使用 Shizuku 备用。</string>
+    <string name="adb_connection_lost">无线 ADB 连接已断开。</string>
+    <string name="adb_operation_timeout">无线 ADB 操作超时，请重试。</string>
+
+    <string name="adb_panel_android_11_required">需要 Android 11 或更高版本。请选择 Shizuku 备用。</string>
+    <string name="adb_status_connected">本机 TLS 已连接</string>
+    <string name="adb_status_paired_not_connected">有本地配对身份，尚未连接</string>
+    <string name="adb_status_not_paired">尚未配对</string>
+    <string name="adb_pairing_countdown">配对通知剩余 %1$d 分 %2$d 秒</string>
+    <string name="adb_pairing_guide">先开启系统无线调试。开始配对后，在系统里打开「使用配对码配对设备」，保持弹窗打开，从助手通知输入六位码。</string>
+    <string name="action_open_dev_options">打开系统开发者选项</string>
+    <string name="adb_notif_hint_expand">找不到通知时，请展开已折叠的通知或检查配对类别。</string>
+    <string name="adb_notif_hint_required">配对需要应用通知及「无线调试配对」类别。</string>
+    <string name="action_open_pairing_notif_settings">打开配对通知设置</string>
+    <string name="action_pair_again">重新配对</string>
+    <string name="action_start_pairing">开始配对</string>
+    <string name="action_hide_advanced">收起高级选项</string>
+    <string name="action_show_advanced">高级选项</string>
+    <string name="label_manual_pair_port">配对弹窗端口（备用）</string>
+    <string name="label_manual_connect_port">无线调试主页面端口（备用）</string>
+    <string name="action_connect_retry">连接 / 重试</string>
+    <string name="action_disconnect">断开</string>
+    <string name="action_forget_identity">忘记本地身份</string>
+
+    <!-- First-run setup & offline model controls -->
+    <string name="setup_dialog_title">首次设置</string>
+    <string name="setup_step_capture">会议收音准备</string>
+    <string name="setup_step_offline_asr">离线转写准备</string>
+    <string name="setup_step_complete">检查完成</string>
+    <string name="setup_status_busy">操作中</string>
+    <string name="setup_status_ready">已就绪</string>
+    <string name="setup_status_attention">需要处理</string>
+    <string name="setup_status_incomplete">未完成</string>
+    <string name="setup_ready_hint">可以返回准备页。开始辅助前，请按需选择回答服务并填写本场资料。</string>
+    <string name="action_setup_later">稍后设置</string>
+    <string name="action_use_shizuku_fallback">使用 Shizuku 备用</string>
+    <string name="action_back_to_wireless_pairing">返回无线调试配对</string>
+    <string name="action_stop_capture_check">停止采集检查</string>
+    <string name="action_check_meeting_capture_only">仅检查会议收音</string>
+    <string name="setup_capture_privacy_note">配对和连接只使用系统授权。收音检查只采集 PCM 音频，不启动转写或 AI 回答。</string>
+
+    <string name="model_metered_title">允许按流量下载？</string>
+    <string name="model_metered_text">模型需要下载 %1$s。运营商可能收取流量费。</string>
+    <string name="model_license_title">FunASR 模型开源协议</string>
+    <string name="model_bytes_progress">%1$d / %2$d 字节</string>
+    <string name="action_cancel_model_install">取消模型安装</string>
+    <string name="action_enable_offline_asr">启用本地离线转写</string>
+    <string name="model_engine_intro">转写引擎已随应用安装。SenseVoiceSmall int8（2024-07-17）用于本机转写，无需账号或 API Key。文本回答使用另行选择的服务。</string>
+    <string name="action_install_bundled_model">从安装包校验并安装模型</string>
+    <string name="model_download_space_info">下载 %1$s，需要 %2$s 可用空间。当前可用 %3$s。失败或取消后需重新下载。</string>
+    <string name="model_network_offline">没有可用网络。可连接网络后重试，或手动导入。</string>
+    <string name="action_one_tap_download_model">一键下载并启用离线转写</string>
+    <string name="model_source_license_note">模型来源：Tongyi Lab / Alibaba Group · sherpa-onnx 官方转换包。许可：FunASR 模型开源协议。</string>
+    <string name="action_view_model_license">查看模型许可</string>
+    <string name="action_replace_model_manual">手动更换模型文件</string>
+    <string name="action_import_model_manual">手动导入模型文件</string>
+    <string name="model_manual_files_hint">同时选择官方包内的 model.int8.onnx、tokens.txt 和 LICENSE。</string>
+
+    <!-- Provider settings dialog -->
+    <string name="settings_title">服务设置</string>
+    <string name="action_app_updates">App 更新</string>
+    <string name="settings_privacy_note">回答、简历摘要和项目摘要会将所需资料发送给当前文本服务商。打开模型列表和编辑设置不会请求服务商。</string>
+    <string name="settings_group_text_ai">文本 AI</string>
+    <string name="settings_label_model">模型</string>
+    <string name="settings_pick_model">选择模型</string>
+    <string name="settings_tap_to_pick_model">点击选择模型</string>
+    <string name="status_configured">已配置</string>
+    <string name="status_key_required">需要配置密钥</string>
+    <string name="action_edit_current_provider">配置 / 编辑当前服务商</string>
+    <string name="action_configure_current_model">配置当前模型的密钥和参数</string>
+
+    <string name="settings_group_asr">语音转写</string>
+    <string name="settings_asr_separate_hint">转写服务与文本回答分别配置</string>
+    <string name="asr_option_doubao">豆包语音</string>
+    <string name="asr_option_local">本地离线</string>
+    <string name="settings_local_asr_privacy">模型只在本机运行。使用本地模式时，音频仅在本机转写。</string>
+    <string name="asr_lang_auto">自动</string>
+    <string name="asr_lang_zh">中文</string>
+    <string name="asr_lang_en">英语</string>
+    <string name="asr_lang_ja">日语</string>
+    <string name="asr_lang_ko">韩语</string>
+    <string name="asr_lang_yue">粤语</string>
+    <string name="error_resave_local_asr">模型已安装。请重新保存本地转写设置。</string>
+    <string name="action_edit_asr_credentials_configured">编辑转写凭证 · 已配置</string>
+    <string name="action_configure_asr_credentials">配置转写凭证</string>
+
+    <string name="settings_group_saved_providers">已保存的服务商</string>
+    <string name="settings_custom_provider_empty">可添加自己的 OpenAI 兼容服务商。</string>
+    <string name="action_add_custom_provider">添加自定义 OpenAI 兼容服务商</string>
+    <string name="default_custom_provider_name">自定义服务商</string>
+
+    <string name="settings_group_remote_library">远程面试题库</string>
+    <string name="label_remote_library_url">题库地址</string>
+    <string name="placeholder_http_or_https">http:// 或 https://</string>
+    <string name="warning_remote_http_unencrypted">HTTP 不加密传输当前问题；在可信网络中使用 HTTP，或优先选择 HTTPS。</string>
+    <string name="hint_remote_question_only">仅发送当前问题，不发送简历或项目资料</string>
+    <string name="status_url_valid">地址有效</string>
+    <string name="status_url_invalid_hint">请填写有效的 HTTP 或 HTTPS 题库地址</string>
+    <string name="action_check_remote_connection">检查题库连接</string>
+    <string name="error_invalid_remote_url">请填写有效的 HTTP 或 HTTPS 题库地址。</string>
+    <string name="error_save_settings_failed">保存失败：请检查地址、模型 ID 和正在运行的生成任务。</string>
+
+    <string name="picker_refreshing_directory">正在刷新模型目录…</string>
+    <string name="picker_directory_updated">目录已更新。保存服务设置后可离线搜索。</string>
+    <string name="picker_directory_failed">%1$s 保留原列表与所选模型。</string>
+    <string name="picker_search_label">搜索服务商或模型</string>
+    <string name="picker_refresh_note">刷新只读取目录，不调用推理。目录可见性不保证聊天权限。</string>
+    <string name="picker_refresh_cancelled">已取消刷新，保留原列表与所选模型。</string>
+    <string name="action_cancel_refresh">取消刷新</string>
+    <string name="picker_no_matches">没有匹配的模型。可添加自定义 OpenAI 兼容服务商。</string>
+    <string name="action_settings_manual_id">设置 / 手动 ID</string>
+    <string name="action_refresh_directory">刷新目录</string>
+    <string name="picker_manual_id_hint">此服务使用手动模型 ID 或接入点 ID。</string>
+    <string name="picker_source_directory">目录缓存</string>
+    <string name="picker_source_preset">内置选项</string>
+    <string name="picker_source_manual">手动 / 已保存</string>
+    <string name="action_add_custom_provider_short">添加自定义服务商</string>
+
+    <string name="editor_configure_provider_title">配置 %1$s</string>
+    <string name="editor_key_storage_hint">密钥保存在本机加密存储。当前模型：%1$s</string>
+    <string name="editor_anthropic_hint">Claude 使用 Anthropic Messages API。</string>
+    <string name="editor_gemini_hint">Gemini 使用 Google 原生 generateContent 图片协议。</string>
+    <string name="editor_supports_images">所选模型支持图片输入</string>
+    <string name="editor_supports_images_hint">仅在确认模型和服务协议支持视觉时开启</string>
+    <string name="action_hide_advanced_settings">收起高级设置</string>
+    <string name="action_show_advanced_settings">高级设置 · Base URL 与模型 ID</string>
+    <string name="label_provider_name">服务商名称</string>
+    <string name="error_origin_changed_reenter_key">服务域名或端口已更改，请重新输入该服务的文本 API Key。</string>
+    <string name="label_current_model_id">当前模型 ID</string>
+    <string name="label_manual_model_ids">手动模型 ID · 每行一个</string>
+    <string name="error_unknown_protocol">服务协议未知</string>
+    <string name="error_invalid_https_base_url">请填写服务商控制台显示的有效 HTTPS Base URL。</string>
+    <string name="error_incomplete_provider_fields">请填写名称、API Key、模型 ID 和有效的 HTTPS Base URL。</string>
+    <string name="error_invalid_model_id">模型 ID 过长或含不可用字符。</string>
+    <string name="action_save_provider">保存此服务商</string>
+    <string name="editor_configure_deepseek_title">配置 DeepSeek</string>
+    <string name="label_model_id">模型 ID</string>
+    <string name="editor_deepseek_vision_supported">deepseek-flash（及官方仍接受的旧别名）支持 Chat Completions 图片输入；仅确认后用于识图</string>
+    <string name="editor_deepseek_vision_unsupported">此 DeepSeek 模型未列为支持图片输入，不能启用视觉请求</string>
+    <string name="error_deepseek_key_model_required">请填写 API Key 和模型 ID。</string>
+    <string name="editor_configure_doubao_asr_title">配置豆包语音</string>
+    <string name="editor_configure_deepseek_asr_title">配置 DeepSeek 转写</string>
+    <string name="action_save_asr_credentials">保存转写凭证</string>
+
+    <!-- App update dialog -->
+    <string name="update_dialog_title">App 更新</string>
+    <string name="update_current_version">当前版本 %1$s</string>
+    <string name="update_include_prereleases">包含测试版</string>
+    <string name="update_channel_all">正式版和预发布</string>
+    <string name="update_channel_stable">仅正式版</string>
+    <string name="action_check_updates">检查更新</string>
+    <string name="update_phase_checking">正在检查 GitHub Releases…</string>
+    <string name="update_downloaded_progress">已下载 %1$s / %2$s</string>
+    <string name="action_cancel_download">取消下载</string>
+    <string name="update_phase_verifying">正在校验 APK…</string>
+    <string name="update_phase_installer">等待 Android 系统安装确认</string>
+    <string name="update_channel_beta_label">测试版</string>
+    <string name="update_channel_stable_label">正式版</string>
+    <string name="update_missing_version_code">发布缺少可确认的版本代码，能否升级以校验后的 APK 为准。</string>
+    <string name="update_no_verifiable_apk">此发布没有可校验的 APK 附件，可打开 GitHub 发布页查看。</string>
+    <string name="update_package_full">离线完整包（含模型）</string>
+    <string name="update_package_standard">标准包</string>
+    <string name="action_download_package">下载%1$s · %2$s</string>
+    <string name="update_standard_enough_hint">已安装离线模型时可选标准包。</string>
+    <string name="update_apk_verified">APK 已校验 · 版本代码 %1$d。安装由 Android 系统确认。</string>
+    <string name="action_install_update">安装更新</string>
+    <string name="action_open_github_release">查看 GitHub 发布页</string>
+    <string name="action_skip_version">跳过此版本</string>
+    <string name="update_confirm_metered_title">通过计费网络下载？</string>
+    <string name="update_confirm_download_title">下载更新？</string>
+    <string name="update_package_full_short">离线完整包</string>
+    <string name="update_confirm_metered_suffix">。此下载可能产生流量费用。</string>
+
+    <!-- Overlay window & service -->
+    <string name="overlay_channel_name">悬浮窗</string>
+    <string name="overlay_notif_title">Interview Assistant 悬浮窗已开启</string>
+    <string name="overlay_notif_text">回答建议正在显示</string>
+    <string name="overlay_error_show_failed">无法显示悬浮窗，请检查悬浮窗权限后重试</string>
+    <string name="overlay_error_hide_failed">无法关闭悬浮窗，请重试</string>
+    <string name="overlay_action_expand">展开</string>
+    <string name="overlay_header_title">建议回答</string>
+    <string name="overlay_action_pause">暂停</string>
+    <string name="overlay_action_adjust">调整</string>
+    <string name="overlay_action_collapse">收起</string>
+    <string name="overlay_label_width">宽度</string>
+    <string name="overlay_label_transparency">背景透明度</string>
+    <string name="overlay_action_reset">恢复默认</string>
+    <string name="overlay_waiting_question">等待问题…</string>
+    <string name="overlay_label_answer">回答</string>
+    <string name="overlay_waiting_answer">等待回答…</string>
+    <string name="overlay_generating_answer">正在生成回答…</string>
+    <string name="overlay_question_prefix">问题：%1$s</string>
+    <string name="overlay_auto_height_on">自动增高：开</string>
+    <string name="overlay_auto_height_off">自动增高：关</string>
+    <string name="overlay_label_min_height">最小高度</string>
+    <string name="overlay_label_height">高度</string>
+</resources>

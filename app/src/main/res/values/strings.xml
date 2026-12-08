@@ -1,0 +1,470 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Interview Assistant</string>
+
+    <!-- Common actions -->
+    <string name="action_done">Done</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_preview">Preview</string>
+    <string name="action_keep">Keep</string>
+    <string name="action_later">Later</string>
+    <string name="action_confirm_download">Confirm download</string>
+
+    <!-- UI language -->
+    <string name="ui_language_title">Display language</string>
+    <string name="ui_language_subtitle">Switch the app interface between English and Simplified Chinese.</string>
+    <string name="ui_language_system">System</string>
+    <string name="ui_language_zh_cn">简体中文</string>
+    <string name="ui_language_en">English</string>
+
+    <!-- Main navigation & header -->
+    <string name="nav_settings">Settings</string>
+    <string name="nav_settings_update">Settings · Update</string>
+    <string name="tab_prepare">Prepare</string>
+    <string name="tab_live">Live</string>
+    <string name="tab_history">History</string>
+    <string name="action_setup_guide">Setup guide</string>
+    <string name="action_start_assist">Start assist</string>
+    <string name="action_starting_assist">Starting assist…</string>
+    <string name="action_view_live_assist">View live assist</string>
+    <string name="action_pause_assist">Pause assist</string>
+    <string name="action_cancel_start">Cancel start</string>
+    <string name="action_stop_capture_and_assist">Stop capture &amp; assist</string>
+    <string name="action_offline_preview_answer">Offline preview answer · No API call</string>
+    <string name="action_offline_preview_short">Offline preview · No API call</string>
+    <string name="action_offline_preview_overlay">Offline preview overlay · No API call</string>
+
+    <!-- Start assist dialog & lifecycle notices -->
+    <string name="dialog_cannot_start_assist_title">Cannot start assist yet</string>
+    <string name="action_back_to_prepare">Back to Prepare</string>
+    <string name="notice_invalid_meeting_link">Please enter a valid HTTPS meeting link. Other link schemes will not be opened.</string>
+    <string name="chooser_meeting_app">Choose meeting app or browser</string>
+    <string name="notice_no_app_for_link">No app can open this HTTPS link. Please install a meeting app or browser and try again.</string>
+    <string name="notice_projection_denied">System playback audio capture permission was not granted</string>
+    <string name="notice_cannot_start_foreground_capture">Unable to start foreground capture. Keep the app visible and try again</string>
+    <string name="notice_record_audio_required">Android playback audio capture requires microphone permission</string>
+    <string name="notice_pairing_notification_denied">Notification permission not granted. Allow notifications in system settings before pairing.</string>
+    <string name="toast_cannot_open_github_release">Unable to open GitHub release page</string>
+    <string name="update_blocker_return_to_dialog">Please return to the App Update screen and tap Install again.</string>
+    <string name="update_blocker_active_session">Capture, transcription, or answer generation is active. Save your work and end the session before installing the update.</string>
+    <string name="notice_cannot_start_capture_foreground">Unable to start capture. Keep the app in the foreground.</string>
+    <string name="notice_grant_shizuku_first">Tap \"Grant Shizuku permission\" before connecting meeting audio.</string>
+    <string name="notice_cannot_start_phone_audio">Unable to start phone meeting audio. Keep the assistant in the foreground and try again.</string>
+    <string name="blocker_embedded_adb_android_11">Built-in Wireless ADB requires Android 11 or higher. Choose Shizuku fallback instead.</string>
+    <string name="blocker_embedded_adb_not_paired">Please complete built-in Wireless ADB pairing first.</string>
+    <string name="blocker_embedded_adb_invalid_port">Enter a valid connection port from the Wireless debugging main screen.</string>
+    <string name="notice_open_wireless_settings_manually">Please open System Settings → Developer options → Wireless debugging manually.</string>
+    <string name="notice_open_notification_settings_manually">Please open system app notification settings and allow Wireless debugging pairing notifications.</string>
+    <string name="notice_shizuku_granted">Shizuku shell permission granted. Tap \"Start assist\" to retry.</string>
+    <string name="notice_shizuku_denied">Shizuku shell permission was not granted. Allow it in the Shizuku prompt and try again.</string>
+    <string name="notice_shizuku_already_granted">Shizuku shell permission is already granted. You can connect meeting audio.</string>
+    <string name="notice_shizuku_request_failed">Unable to request Shizuku permission. Make sure Shizuku is running and try again.</string>
+    <string name="notice_open_shizuku_guide">Please open https://shizuku.rikka.app/guide/setup/ in your browser</string>
+    <string name="blocker_stop_other_audio_source">Please stop the currently active audio source first.</string>
+    <string name="blocker_embedded_adb_busy">Please wait for or cancel the current Wireless ADB operation.</string>
+    <string name="status_connecting_phone_capture">Connecting meeting audio capture on phone…</string>
+    <string name="error_phone_capture_timeout">Phone meeting audio startup timed out. Check the selected backend and try again.</string>
+    <string name="error_phone_capture_start_failed">Unable to start phone meeting audio service. Keep the assistant in the foreground and try again.</string>
+    <string name="error_transcription_start_failed">Unable to start transcription service. Keep the app visible and try again</string>
+    <string name="notice_embedded_adb_cancelled">Wireless ADB startup cancelled.</string>
+    <string name="notice_overlay_permission_prompt">Please grant overlay permission, then return and tap Enable</string>
+    <string name="notice_overlay_permission_open_failed">Unable to open permission settings. Grant overlay permission in system settings</string>
+    <string name="notice_overlay_enable_failed">Unable to enable overlay, please try again</string>
+    <string name="notice_overlay_disable_failed">Unable to disable overlay, please try again</string>
+
+    <!-- Prepare tab: materials, resume, JD, project library -->
+    <string name="section_materials_title">Interview materials</string>
+    <string name="section_materials_subtitle">Answers use your background and job requirements. Materials stay on this device.</string>
+    <string name="action_import_resume">Import resume</string>
+    <string name="status_importing_resume">Extracting resume text…</string>
+    <string name="hint_resume_formats">Supports PDF, DOCX, TXT, and Markdown.</string>
+    <string name="resume_selected_badge">In use</string>
+    <string name="action_select_resume">Use for session</string>
+    <string name="status_summarizing_resume">Summarizing…</string>
+    <string name="action_generate_ai_summary">Generate AI summary</string>
+    <string name="action_regenerate_summary">Regenerate</string>
+    <string name="action_view_summary">View summary</string>
+    <string name="dialog_resume_summary_title">AI resume summary</string>
+    <string name="hint_legacy_resume_summary">This is a saved legacy summary. Tap \"Regenerate\" to extract project experience without links.</string>
+    <string name="dialog_remove_item_title">Remove %1$s?</string>
+    <string name="label_job_description">Job description (JD)</string>
+    <string name="action_recognize_from_screenshots">Recognize from screenshots</string>
+    <string name="action_load_sample_materials">Load sample materials</string>
+
+    <string name="section_projects_title">Project materials</string>
+    <string name="section_projects_subtitle">Relevant passages are retrieved locally when answering project questions.</string>
+    <string name="action_import_project">Import project material</string>
+    <string name="action_generate_project_summary">Generate project summary</string>
+    <string name="dialog_project_summary_title">Project AI summary</string>
+
+    <string name="section_answer_language_title">Answer language</string>
+    <string name="section_answer_language_subtitle">You can switch anytime during the interview; subsequent transcription and answers use the selected language.</string>
+    <string name="answer_language_mandarin">普通话</string>
+    <string name="answer_language_english">English</string>
+
+    <!-- Meeting capture & meeting links -->
+    <string name="section_meeting_capture_title">Meeting audio capture</string>
+    <string name="backend_embedded_adb">Built-in Wireless ADB</string>
+    <string name="backend_shizuku">Shizuku fallback</string>
+    <string name="shizuku_description">After installing and starting Shizuku on your phone, the assistant can start audio capture locally. Android 11+ can start Shizuku via wireless debugging; restart Shizuku after rebooting.</string>
+    <string name="action_open_shizuku">Open Shizuku</string>
+    <string name="action_open_shizuku_guide">View official setup &amp; wireless debugging guide</string>
+    <string name="action_grant_shizuku_shell">Grant Shizuku shell permission</string>
+    <string name="action_grant_shizuku_short">Grant Shizuku permission</string>
+    <string name="action_capture_meeting_only">Capture meeting audio only</string>
+    <string name="status_pcm_metrics">PCM frames: %1$d · Peak: %2$d%%</string>
+    <string name="action_stop_capture">Stop capture</string>
+    <string name="hint_meeting_capture_limits">Captures system audio played by meeting apps on this phone. Requires system permission and app playback-capture allowance; mic calls, silent PCM, or pairing status do not prove remote speech arrived.</string>
+
+    <string name="section_meeting_link_title">Meeting link</string>
+    <string name="section_meeting_link_subtitle">Paste an HTTPS link and confirm to open it. Links are never auto-opened, auto-joined, or sent to transcription/AI services.</string>
+    <string name="label_https_meeting_link">HTTPS meeting link</string>
+    <string name="meeting_link_hint_empty">Recognizes common meeting domains; link text is treated strictly as data.</string>
+    <string name="meeting_link_hint_invalid">Invalid link. Only HTTPS host URLs are accepted.</string>
+    <string name="meeting_link_hint_unknown">Unrecognized platform (%1$s); can still open as a generic HTTPS link.</string>
+    <string name="meeting_link_hint_installed">Detected %1$s; client app found. Opening depends on Android link routing.</string>
+    <string name="meeting_link_hint_not_installed">Detected %1$s; client app not found. Install it or open in a browser.</string>
+    <string name="action_open_in_platform">Open in %1$s</string>
+
+    <string name="section_media_capture_title">Standard media capture</string>
+    <string name="section_media_capture_subtitle">For other media apps that allow Android playback capture.</string>
+    <string name="action_switch_to_meeting_capture">Switch to meeting audio capture</string>
+    <string name="action_use_current_media_capture">Use active media capture</string>
+    <string name="action_capture_media_audio">Capture standard media audio</string>
+    <string name="hint_media_capture_no_asr">Standard media capture does not start transcription automatically.</string>
+
+    <!-- Live tab -->
+    <string name="section_generating_answer_title">Generating answer</string>
+    <string name="section_suggested_answer_title">Suggested answer</string>
+    <string name="label_status_prefix">Status: %1$s</string>
+    <string name="label_current_question_prefix">Question: %1$s</string>
+    <string name="placeholder_waiting_question">Waiting for question</string>
+    <string name="placeholder_answer_empty">Answers will appear here. You can also enter a question manually or use offline preview.</string>
+    <string name="label_remote_sources">Question bank sources</string>
+    <string name="status_queued_questions">%1$d more question(s) queued</string>
+    <string name="action_stop_current_answer">Stop current answer</string>
+    <string name="action_retry_question">Retry question</string>
+
+    <string name="section_live_assist_title">Live assist</string>
+    <string name="live_status_waiting_audio">Assist enabled, waiting for playback audio</string>
+    <string name="live_status_answer_error_waiting">Transcription continues; new questions wait for current answer</string>
+    <string name="live_status_listening">Listening for questions and generating answers</string>
+    <string name="live_status_starting_asr">Starting transcription…</string>
+    <string name="hint_start_assist_billing">Starting assist enables online transcription and AI answers; provider charges may apply.</string>
+
+    <string name="section_overlay_title">Floating overlay</string>
+    <string name="section_overlay_subtitle">Displays answers over other apps (e.g. meeting apps) with drag, collapse, and pause controls.</string>
+    <string name="action_disable_overlay">Hide overlay</string>
+    <string name="action_enable_overlay">Show overlay</string>
+    <string name="hint_overlay_permission">First-time use requires overlay permission. Follow the system prompt after tapping.</string>
+    <string name="status_overlay_active">Overlay is active. You can switch to another app to view it.</string>
+    <string name="action_collapse_transcript_input">Hide transcript &amp; manual input</string>
+    <string name="action_expand_transcript_input">Show transcript &amp; manual input</string>
+
+    <string name="section_heard_questions_title">Heard questions</string>
+    <string name="label_raw_transcript">Raw transcript</string>
+    <string name="placeholder_waiting_transcript">Waiting for finalized transcript…</string>
+    <string name="label_corrected_transcript">Normalized · Used for classification &amp; answers</string>
+    <string name="label_manual_question">Manual question input</string>
+    <string name="action_submit_question">Submit question</string>
+    <string name="action_answer_latest_transcript">Answer latest transcript</string>
+
+    <!-- History tab -->
+    <string name="section_history_title">Session Q&amp;A</string>
+    <string name="section_history_subtitle">Keeps recent turns to help with follow-up questions.</string>
+    <string name="placeholder_no_history">No Q&amp;A history yet.</string>
+    <string name="action_clear_history">Clear session Q&amp;A</string>
+    <string name="dialog_clear_history_title">Clear session Q&amp;A?</string>
+    <string name="dialog_clear_history_text">Clears transcript and answer history while keeping resumes, JD, and service settings.</string>
+    <string name="action_confirm_clear_history">Clear Q&amp;A</string>
+
+    <!-- JD OCR / Vision dialogs -->
+    <string name="jd_ocr_selection_title">Recognize JD from screenshots</string>
+    <string name="jd_ocr_selection_notice">Local OCR processes images on-device; AI vision sends screenshots to the selected provider only after you tap the button below. ML Kit may contact Google for updates and telemetry.</string>
+    <string name="action_reselect_screenshots">Reselect screenshots</string>
+    <string name="jd_ocr_image_item">#%1$d · %2$s</string>
+    <string name="action_move_up">Up</string>
+    <string name="action_move_down">Down</string>
+    <string name="jd_ocr_current_model">Current text model: %1$s</string>
+    <string name="jd_ocr_model_unselected">Not selected</string>
+    <string name="jd_ocr_vision_key_missing">No API key configured for the current provider. Configure a vision model in Settings; the app will not switch providers or upload screenshots automatically.</string>
+    <string name="jd_ocr_vision_not_enabled">Image input is not enabled for the selected model. Enable it in Settings if the model supports vision; the app will not upload screenshots automatically.</string>
+    <string name="jd_ocr_vision_protocol_unsupported">The current provider protocol does not support image input. Choose a vision-capable model and protocol in Settings.</string>
+    <string name="action_open_settings_vision">Settings / Configure model vision</string>
+    <string name="jd_ocr_long_screenshot_hint">Long screenshots are sliced automatically. You can review and edit before filling the JD.</string>
+    <string name="jd_ocr_upload_cost_warning">Screenshots are uploaded only when you tap \"AI vision &amp; organize (uploads screenshots)\", which may incur fees. Selecting images does not use the network.</string>
+    <string name="action_ai_vision_organize">AI vision &amp; organize (uploads screenshots)</string>
+    <string name="action_use_local_ocr_instead">Use local OCR instead</string>
+    <string name="action_local_ocr_recognize">Run local OCR</string>
+    <string name="action_ai_vision_need_config">AI vision (configure provider first)</string>
+    <string name="action_ai_vision_need_image_flag">AI vision (enable image support first)</string>
+    <string name="action_ai_vision_unsupported">AI vision (protocol unsupported)</string>
+    <string name="action_ai_vision_short">AI vision</string>
+
+    <string name="jd_ocr_processing_title">Running local OCR</string>
+    <string name="jd_ocr_reading_images">Reading images…</string>
+    <string name="jd_ocr_loading_first_slice">Loading model and recognizing first slice…</string>
+    <string name="jd_ocr_progress_slice">Recognizing slice %1$d / %2$d</string>
+    <string name="jd_ocr_processing_hint">This step runs OCR locally without uploading images or text. Cancelling stops recognition without modifying your JD.</string>
+    <string name="action_cancel_ocr">Cancel OCR</string>
+
+    <string name="jd_vision_processing_title">AI recognizing &amp; organizing</string>
+    <string name="jd_vision_provider_label">Selected provider: %1$s</string>
+    <string name="jd_vision_compressing">Reading and compressing screenshots…</string>
+    <string name="jd_vision_preparing_slice">Preparing image slice %1$d / %2$d…</string>
+    <string name="jd_vision_sending">Screenshots ready, sending to AI provider…</string>
+    <string name="jd_vision_receiving">Receiving organized result…</string>
+    <string name="jd_vision_processing_hint">Screenshots are being sent to the selected provider and may incur fees. Cancelling does not modify your JD or resume.</string>
+
+    <string name="jd_preview_title">Review recognition result</string>
+    <string name="jd_preview_vision_meta">AI vision · From %1$d image(s) · Job requirements only</string>
+    <string name="jd_preview_ocr_meta">Local OCR · From %1$d image(s) · Job requirements only</string>
+    <string name="jd_preview_truncated_notice">Output was truncated; returned text has been preserved. Review and edit before filling the JD.</string>
+    <string name="label_raw_ocr_draft">Raw OCR draft (editable)</string>
+    <string name="jd_preview_ai_cost_warning">Sending recognized text to the configured AI provider may incur API charges.</string>
+    <string name="jd_preview_organizer_provider">Organizer: %1$s</string>
+    <string name="status_not_configured">Not configured</string>
+    <string name="jd_preview_ai_organizing">Organizing; raw OCR draft is preserved.</string>
+    <string name="action_cancel_ai_organize">Cancel AI organize</string>
+    <string name="action_ai_organize">AI organize</string>
+    <string name="action_open_service_settings">Open settings</string>
+    <string name="label_ai_vision_result">AI vision result (editable)</string>
+    <string name="label_ai_organized_result">AI organized result (editable)</string>
+    <string name="label_ai_result_preview">Separate AI result preview</string>
+    <string name="jd_preview_generated_by">Generated by %1$s · Verify accuracy against the screenshots</string>
+    <string name="label_incomplete_ai_result">incomplete AI result</string>
+    <string name="label_ai_result">AI result</string>
+    <string name="action_fill_ocr_draft">Fill OCR draft</string>
+    <string name="action_append_ocr_draft">Append OCR draft</string>
+    <string name="action_replace_with_ocr_draft">Replace JD with OCR draft</string>
+    <string name="action_fill_ai_result">Fill %1$s</string>
+    <string name="action_append_ai_result">Append %1$s</string>
+    <string name="action_replace_with_ai_result">Replace JD with %1$s</string>
+
+    <!-- Embedded ADB panel & notifications -->
+    <string name="adb_channel_name">Wireless debugging pairing</string>
+    <string name="adb_notifications_disabled">Pairing notification is disabled. Allow app notifications and the \"Wireless debugging pairing\" channel, then retry.</string>
+    <string name="adb_action_enter_code">Enter pairing code</string>
+    <string name="adb_remote_input_label">6-digit code, or: port code</string>
+    <string name="adb_notif_title">Built-in Wireless ADB pairing</string>
+    <string name="adb_notif_text">Keep the system pairing dialog open and enter the 6-digit code from the notification</string>
+    <string name="adb_notif_public_text">Unlock to view notification</string>
+    <string name="adb_waiting_for_code">Waiting for pairing code: open Developer options → Wireless debugging → Pair device with pairing code, then pull down the notification shade to enter it. On MIUI, expand \"Unimportant notifications\" first, or switch to Shizuku if unavailable.</string>
+    <string name="adb_pairing_expired">Pairing notification expired. Please start again.</string>
+    <string name="adb_pairing_expired_new_code">Pairing notification expired. Start again and use the new pairing code shown by the system.</string>
+    <string name="adb_invalid_code">Pairing code must be 6 digits. Please start again.</string>
+    <string name="adb_missing_pairing_port">Could not find local pairing port. Keep the system pairing dialog open, or enter the pairing port manually under Advanced options.</string>
+    <string name="adb_pairing_in_progress">Pairing…</string>
+    <string name="adb_pairing_failed">Pairing failed: reopen the system pairing dialog and retry with the current 6-digit code.</string>
+    <string name="adb_paired_connecting">Paired successfully, connecting to local wireless debugging…</string>
+    <string name="adb_connecting">Connecting to local wireless debugging…</string>
+    <string name="adb_connect_failed">Connection failed: confirm Wireless debugging is enabled on Wi-Fi and verify the main screen port.</string>
+    <string name="adb_forgetting_identity">Removing local identity…</string>
+    <string name="adb_forget_failed">Unable to remove local identity. Please retry.</string>
+    <string name="adb_identity_forgotten">Local identity forgotten. You can also remove the paired device in system Wireless debugging.</string>
+    <string name="adb_disconnected">Wireless ADB disconnected.</string>
+    <string name="adb_wireless_disabled">System Wireless debugging is turned off. Re-enable it in Developer options and reconnect. Your paired identity is preserved.</string>
+    <string name="adb_identity_rejected">System rejected this identity. Please pair again.</string>
+    <string name="adb_identity_auth_failed">System rejected this identity. Verify the connection port or pair again.</string>
+    <string name="adb_native_init_failed">Wireless ADB native component failed to initialize. Use Shizuku fallback instead.</string>
+    <string name="adb_connection_lost">Wireless ADB connection lost.</string>
+    <string name="adb_operation_timeout">Wireless ADB operation timed out. Please retry.</string>
+
+    <string name="adb_panel_android_11_required">Requires Android 11 or higher. Choose Shizuku fallback instead.</string>
+    <string name="adb_status_connected">Local TLS connected</string>
+    <string name="adb_status_paired_not_connected">Paired identity saved, not connected</string>
+    <string name="adb_status_not_paired">Not paired yet</string>
+    <string name="adb_pairing_countdown">Pairing notification expires in %1$d min %2$d s</string>
+    <string name="adb_pairing_guide">Enable system Wireless debugging first. After starting pairing, open \"Pair device with pairing code\", keep the dialog open, and enter the 6-digit code from the notification.</string>
+    <string name="action_open_dev_options">Open system Developer options</string>
+    <string name="adb_notif_hint_expand">If you cannot find the notification, expand collapsed notifications or check the pairing channel.</string>
+    <string name="adb_notif_hint_required">Pairing requires app notifications and the \"Wireless debugging pairing\" channel.</string>
+    <string name="action_open_pairing_notif_settings">Open pairing notification settings</string>
+    <string name="action_pair_again">Pair again</string>
+    <string name="action_start_pairing">Start pairing</string>
+    <string name="action_hide_advanced">Hide advanced options</string>
+    <string name="action_show_advanced">Advanced options</string>
+    <string name="label_manual_pair_port">Pairing dialog port (fallback)</string>
+    <string name="label_manual_connect_port">Wireless debugging main port (fallback)</string>
+    <string name="action_connect_retry">Connect / Retry</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_forget_identity">Forget local identity</string>
+
+    <!-- First-run setup & offline model controls -->
+    <string name="setup_dialog_title">First-time setup</string>
+    <string name="setup_step_capture">Meeting audio capture</string>
+    <string name="setup_step_offline_asr">Offline transcription</string>
+    <string name="setup_step_complete">Setup check</string>
+    <string name="setup_status_busy">In progress</string>
+    <string name="setup_status_ready">Ready</string>
+    <string name="setup_status_attention">Action needed</string>
+    <string name="setup_status_incomplete">Not completed</string>
+    <string name="setup_ready_hint">You can return to Prepare. Before starting assist, choose an answer provider and fill in your session materials as needed.</string>
+    <string name="action_setup_later">Set up later</string>
+    <string name="action_use_shizuku_fallback">Use Shizuku fallback</string>
+    <string name="action_back_to_wireless_pairing">Back to wireless debugging pairing</string>
+    <string name="action_stop_capture_check">Stop capture check</string>
+    <string name="action_check_meeting_capture_only">Check meeting capture only</string>
+    <string name="setup_capture_privacy_note">Pairing and connection use system permissions only. Capture check collects PCM audio without starting transcription or AI answers.</string>
+
+    <string name="model_metered_title">Allow metered download?</string>
+    <string name="model_metered_text">The model requires downloading %1$s. Carrier data charges may apply.</string>
+    <string name="model_license_title">FunASR Model License</string>
+    <string name="model_bytes_progress">%1$d / %2$d bytes</string>
+    <string name="action_cancel_model_install">Cancel model install</string>
+    <string name="action_enable_offline_asr">Enable local offline transcription</string>
+    <string name="model_engine_intro">The transcription engine is bundled with the app. SenseVoiceSmall int8 (2024-07-17) runs on-device with no account or API key. Text answers use your selected provider.</string>
+    <string name="action_install_bundled_model">Verify &amp; install bundled model</string>
+    <string name="model_download_space_info">Download %1$s (requires %2$s free space; %3$s available). Failed or cancelled downloads restart from the beginning.</string>
+    <string name="model_network_offline">No network available. Connect and retry, or import manually.</string>
+    <string name="action_one_tap_download_model">Download &amp; enable offline transcription</string>
+    <string name="model_source_license_note">Source: Tongyi Lab / Alibaba Group · official sherpa-onnx package. License: FunASR Model License.</string>
+    <string name="action_view_model_license">View model license</string>
+    <string name="action_replace_model_manual">Replace model files manually</string>
+    <string name="action_import_model_manual">Import model files manually</string>
+    <string name="model_manual_files_hint">Select model.int8.onnx, tokens.txt, and LICENSE from the official package together.</string>
+
+    <!-- Provider settings dialog -->
+    <string name="settings_title">Settings</string>
+    <string name="action_app_updates">App updates</string>
+    <string name="settings_privacy_note">Answers, resume summaries, and project summaries send required materials to your selected text provider. Browsing models or editing settings does not contact providers.</string>
+    <string name="settings_group_text_ai">Text AI</string>
+    <string name="settings_label_model">Model</string>
+    <string name="settings_pick_model">Select model</string>
+    <string name="settings_tap_to_pick_model">Tap to select a model</string>
+    <string name="status_configured">Configured</string>
+    <string name="status_key_required">API key required</string>
+    <string name="action_edit_current_provider">Configure / Edit current provider</string>
+    <string name="action_configure_current_model">Configure API key &amp; parameters</string>
+
+    <string name="settings_group_asr">Speech transcription</string>
+    <string name="settings_asr_separate_hint">Transcription and text answering are configured separately</string>
+    <string name="asr_option_doubao">Doubao ASR</string>
+    <string name="asr_option_local">Local offline</string>
+    <string name="settings_local_asr_privacy">The model runs on-device only. Audio stays local in offline mode.</string>
+    <string name="asr_lang_auto">Auto</string>
+    <string name="asr_lang_zh">Chinese</string>
+    <string name="asr_lang_en">English</string>
+    <string name="asr_lang_ja">Japanese</string>
+    <string name="asr_lang_ko">Korean</string>
+    <string name="asr_lang_yue">Cantonese</string>
+    <string name="error_resave_local_asr">Model installed. Please save local transcription settings again.</string>
+    <string name="action_edit_asr_credentials_configured">Edit ASR credentials · Configured</string>
+    <string name="action_configure_asr_credentials">Configure ASR credentials</string>
+
+    <string name="settings_group_saved_providers">Saved providers</string>
+    <string name="settings_custom_provider_empty">You can add your own OpenAI-compatible provider.</string>
+    <string name="action_add_custom_provider">Add custom OpenAI-compatible provider</string>
+    <string name="default_custom_provider_name">Custom provider</string>
+
+    <string name="settings_group_remote_library">Remote question library</string>
+    <string name="label_remote_library_url">Library URL</string>
+    <string name="placeholder_http_or_https">http:// or https://</string>
+    <string name="warning_remote_http_unencrypted">HTTP sends the current question unencrypted; use HTTP only on a trusted network or prefer HTTPS.</string>
+    <string name="hint_remote_question_only">Sends only the current question, never your resume or project materials</string>
+    <string name="status_url_valid">Valid URL</string>
+    <string name="status_url_invalid_hint">Enter a valid HTTP or HTTPS question library URL</string>
+    <string name="action_check_remote_connection">Check library connection</string>
+    <string name="error_invalid_remote_url">Please enter a valid HTTP or HTTPS question library URL.</string>
+    <string name="error_save_settings_failed">Save failed: check URL, model ID, and any running generation tasks.</string>
+
+    <string name="picker_refreshing_directory">Refreshing model directory…</string>
+    <string name="picker_directory_updated">Directory updated. Save settings to search offline.</string>
+    <string name="picker_directory_failed">%1$s Kept existing list and selected model.</string>
+    <string name="picker_search_label">Search provider or model</string>
+    <string name="picker_refresh_note">Refresh reads the model list only and does not invoke inference. Listing a model does not guarantee chat access.</string>
+    <string name="picker_refresh_cancelled">Refresh cancelled; kept existing list and selected model.</string>
+    <string name="action_cancel_refresh">Cancel refresh</string>
+    <string name="picker_no_matches">No matching models. You can add a custom OpenAI-compatible provider.</string>
+    <string name="action_settings_manual_id">Settings / Manual ID</string>
+    <string name="action_refresh_directory">Refresh directory</string>
+    <string name="picker_manual_id_hint">This provider uses manual model IDs or endpoint IDs.</string>
+    <string name="picker_source_directory">Directory cache</string>
+    <string name="picker_source_preset">Built-in</string>
+    <string name="picker_source_manual">Manual / Saved</string>
+    <string name="action_add_custom_provider_short">Add custom provider</string>
+
+    <string name="editor_configure_provider_title">Configure %1$s</string>
+    <string name="editor_key_storage_hint">Keys are stored encrypted on this device. Current model: %1$s</string>
+    <string name="editor_anthropic_hint">Claude uses the Anthropic Messages API.</string>
+    <string name="editor_gemini_hint">Gemini uses the native Google generateContent vision protocol.</string>
+    <string name="editor_supports_images">Selected model supports image input</string>
+    <string name="editor_supports_images_hint">Enable only when you know the model and protocol support vision</string>
+    <string name="action_hide_advanced_settings">Hide advanced settings</string>
+    <string name="action_show_advanced_settings">Advanced · Base URL &amp; model IDs</string>
+    <string name="label_provider_name">Provider name</string>
+    <string name="error_origin_changed_reenter_key">Host or port changed. Please re-enter the text API key for this provider.</string>
+    <string name="label_current_model_id">Current model ID</string>
+    <string name="label_manual_model_ids">Manual model IDs · one per line</string>
+    <string name="error_unknown_protocol">Unknown provider protocol</string>
+    <string name="error_invalid_https_base_url">Enter a valid HTTPS Base URL from your provider console.</string>
+    <string name="error_incomplete_provider_fields">Fill in provider name, API key, model ID, and a valid HTTPS Base URL.</string>
+    <string name="error_invalid_model_id">Model ID is too long or contains unsupported characters.</string>
+    <string name="action_save_provider">Save provider</string>
+    <string name="editor_configure_deepseek_title">Configure DeepSeek</string>
+    <string name="label_model_id">Model ID</string>
+    <string name="editor_deepseek_vision_supported">deepseek-flash (and accepted legacy alias) supports Chat Completions image input; enable only after confirming</string>
+    <string name="editor_deepseek_vision_unsupported">This DeepSeek model is not listed as supporting image input</string>
+    <string name="error_deepseek_key_model_required">Please enter both API key and model ID.</string>
+    <string name="editor_configure_doubao_asr_title">Configure Doubao ASR</string>
+    <string name="editor_configure_deepseek_asr_title">Configure DeepSeek ASR</string>
+    <string name="action_save_asr_credentials">Save ASR credentials</string>
+
+    <!-- App update dialog -->
+    <string name="update_dialog_title">App updates</string>
+    <string name="update_current_version">Current version %1$s</string>
+    <string name="update_include_prereleases">Include test releases</string>
+    <string name="update_channel_all">Stable and prereleases</string>
+    <string name="update_channel_stable">Stable releases only</string>
+    <string name="action_check_updates">Check for updates</string>
+    <string name="update_phase_checking">Checking GitHub Releases…</string>
+    <string name="update_downloaded_progress">Downloaded %1$s / %2$s</string>
+    <string name="action_cancel_download">Cancel download</string>
+    <string name="update_phase_verifying">Verifying APK…</string>
+    <string name="update_phase_installer">Waiting for Android installer confirmation</string>
+    <string name="update_channel_beta_label">Test</string>
+    <string name="update_channel_stable_label">Stable</string>
+    <string name="update_missing_version_code">Release is missing verifiable version code; eligibility is confirmed after APK verification.</string>
+    <string name="update_no_verifiable_apk">This release has no verifiable APK assets. Open the GitHub release page to inspect.</string>
+    <string name="update_package_full">Offline full APK (with model)</string>
+    <string name="update_package_standard">Standard APK</string>
+    <string name="action_download_package">Download %1$s · %2$s</string>
+    <string name="update_standard_enough_hint">Choose the standard APK if the offline model is already installed.</string>
+    <string name="update_apk_verified">APK verified · Version code %1$d. Installation is confirmed by Android.</string>
+    <string name="action_install_update">Install update</string>
+    <string name="action_open_github_release">View GitHub release page</string>
+    <string name="action_skip_version">Skip this version</string>
+    <string name="update_confirm_metered_title">Download over metered network?</string>
+    <string name="update_confirm_download_title">Download update?</string>
+    <string name="update_package_full_short">Offline full APK</string>
+    <string name="update_confirm_metered_suffix">. This download may incur data charges.</string>
+
+    <!-- Overlay window & service -->
+    <string name="overlay_channel_name">Floating overlay</string>
+    <string name="overlay_notif_title">Interview Assistant overlay active</string>
+    <string name="overlay_notif_text">Suggested answers are being displayed</string>
+    <string name="overlay_error_show_failed">Unable to display overlay. Check overlay permission and try again</string>
+    <string name="overlay_error_hide_failed">Unable to close overlay, please try again</string>
+    <string name="overlay_action_expand">Expand</string>
+    <string name="overlay_header_title">Suggested answer</string>
+    <string name="overlay_action_pause">Pause</string>
+    <string name="overlay_action_adjust">Adjust</string>
+    <string name="overlay_action_collapse">Hide</string>
+    <string name="overlay_label_width">Width</string>
+    <string name="overlay_label_transparency">Opacity</string>
+    <string name="overlay_action_reset">Reset defaults</string>
+    <string name="overlay_waiting_question">Waiting for question…</string>
+    <string name="overlay_label_answer">Answer</string>
+    <string name="overlay_waiting_answer">Waiting for answer…</string>
+    <string name="overlay_generating_answer">Generating answer…</string>
+    <string name="overlay_question_prefix">Q: %1$s</string>
+    <string name="overlay_auto_height_on">Auto height: On</string>
+    <string name="overlay_auto_height_off">Auto height: Off</string>
+    <string name="overlay_label_min_height">Min height</string>
+    <string name="overlay_label_height">Height</string>
+</resources>
