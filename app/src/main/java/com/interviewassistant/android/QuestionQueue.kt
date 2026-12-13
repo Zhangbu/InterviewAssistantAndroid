@@ -25,6 +25,18 @@ internal data class QueuedQuestion(
     val enqueuedAtMs: Long,
     val automatic: Boolean,
     val isFollowUp: Boolean = false,
+    val dedupKey: String? = null,
+)
+
+/**
+ * Memory-only local recovery record for a question-like utterance skipped by opt-in SELF voiceprint filter.
+ * Never logged, never persisted to disk, and never uploaded unless the user explicitly confirms.
+ */
+internal data class SkippedSelfCandidate(
+    val finalIndex: Long,
+    val rawText: String,
+    val correctedText: String,
+    val reason: QuestionReason,
 )
 
 private data class PendingUtteranceFragment(
@@ -37,23 +49,29 @@ private data class PendingUtteranceFragment(
 
 /** Tracks finalized transcript IDs and conservatively submits only interview prompts. */
 internal class QuestionQueue(private val nowMs: () -> Long = System::currentTimeMillis) {
+    private val lock = Any()
     private var consumed = 0L
     private val pending = ArrayDeque<QueuedQuestion>()
     private val background = ArrayDeque<String>()
+    private val skippedSelf = ArrayDeque<SkippedSelfCandidate>()
     private var lastBackgroundFinalIndex = -1L
     private var pendingFragment: PendingUtteranceFragment? = null
-    /** Cores of recently auto-queued/dispatched questions, used only to suppress repeated paid requests. */
+    /** Exact dedup keys (including follow-up topic scope) of recently auto-queued/dispatched questions. */
     private val recent = ArrayDeque<Pair<String, Long>>()
-    private var lastDispatchedCore: String? = null
+    private var lastDispatchedDedupKey: String? = null
     private var activeTopicGeneration = 0L
-    val size get() = pending.size
-    fun hasPendingFragment(): Boolean = pendingFragment != null
-    fun baseline(count: Long) {
+    val size get() = synchronized(lock) { pending.size }
+    fun hasPendingFragment(): Boolean = synchronized(lock) { pendingFragment != null }
+    fun latestSkippedSelfCandidate(): SkippedSelfCandidate? = synchronized(lock) { skippedSelf.lastOrNull() }
+    fun skippedSelfCandidates(): List<SkippedSelfCandidate> = synchronized(lock) { skippedSelf.toList() }
+
+    fun baseline(count: Long) = synchronized(lock) {
         consumed = count
-        clear()
+        clearLocked()
         recent.clear()
-        lastDispatchedCore = null
+        lastDispatchedDedupKey = null
     }
+
     fun collect(finals: List<String>, count: Long) = collectNew(
         finals,
         count,
@@ -85,11 +103,11 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
     fun flushExpiredFragments(
         hasConversationContext: Boolean = false,
         topicContextKey: String = "",
-    ): SpeechClassification? {
+    ): SpeechClassification? = synchronized(lock) {
         val fragment = pendingFragment ?: return null
         val now = nowMs()
         if (now - fragment.bufferedAtMs < FRAGMENT_TIMEOUT_MS) return null
-        return commitBufferedFragment(fragment, hasConversationContext, topicContextKey)
+        commitBufferedFragment(fragment, hasConversationContext, topicContextKey)
     }
 
     private fun commitBufferedFragment(
@@ -125,7 +143,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         speakers: List<SpeakerIdentity>,
         skipSelfSpeaker: Boolean,
         correct: (String) -> String,
-    ): List<SpeechClassification> {
+    ): List<SpeechClassification> = synchronized(lock) {
         val added = (count - consumed).coerceIn(0, finals.size.toLong()).toInt()
         consumed = count
         val results = ArrayList<SpeechClassification>(added + 1)
@@ -139,13 +157,28 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
 
         for (index in finals.size - added until finals.size) {
             val finalIndex = count - (finals.size - index) + 1
+            val rawText = finals[index].trim()
             val text = correct(finals[index]).trim()
             val speaker = speakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
             val effectiveContext = hasConversationContext || background.isNotEmpty() || pending.isNotEmpty() || activeTopicGeneration > 0L
 
-            // ASR-07: Skip confirmed self speech when enabled; UNCERTAIN and OTHER always proceed (未知不丢题).
+            // ASR-07: Respect opt-in SELF skip (never auto-submit), while retaining question-like candidates
+            // strictly in memory for one-tap local manual recovery so misclassification never silently drops a question.
             if (skipSelfSpeaker && speaker == SpeakerIdentity.SELF) {
-                results += SpeechClassification(finalIndex, SpeechDecision.SELF_SPEAKER_SKIPPED, QuestionReason.NONE, text.length)
+                val candidateReason = if (isFiller(text)) QuestionReason.NONE else classifyQuestion(text, effectiveContext)
+                if (candidateReason != QuestionReason.NONE && text.isNotBlank()) {
+                    skippedSelf.removeAll { it.finalIndex == finalIndex }
+                    skippedSelf.addLast(
+                        SkippedSelfCandidate(
+                            finalIndex = finalIndex,
+                            rawText = rawText.take(400),
+                            correctedText = text.take(400),
+                            reason = candidateReason,
+                        ),
+                    )
+                    while (skippedSelf.size > MAX_SKIPPED_SELF_RECOVERY) skippedSelf.removeFirst()
+                }
+                results += SpeechClassification(finalIndex, SpeechDecision.SELF_SPEAKER_SKIPPED, candidateReason, text.length)
                 continue
             }
 
@@ -214,7 +247,26 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
             val reported = joined?.second ?: reason
             results += SpeechClassification(finalIndex, decision, reported, text.length)
         }
-        return results
+        results
+    }
+
+    /** Manually recovers a skipped SELF-tagged question after explicit user confirmation. */
+    fun confirmSkippedSelfCandidate(finalIndex: Long): SkippedSelfCandidate? = synchronized(lock) {
+        val candidate = skippedSelf.firstOrNull { it.finalIndex == finalIndex } ?: return null
+        skippedSelf.remove(candidate)
+        enqueueLocked(
+            text = candidate.correctedText,
+            finalIndex = candidate.finalIndex,
+            automatic = false,
+            isFollowUp = FollowUpContextResolver.isShortFollowUp(candidate.correctedText, hasConversationContext = true),
+            dedupKey = null,
+        )
+        candidate
+    }
+
+    /** Dismisses a locally held skipped SELF candidate without submitting anything. */
+    fun dismissSkippedSelfCandidate(finalIndex: Long) = synchronized(lock) {
+        skippedSelf.removeAll { it.finalIndex == finalIndex }
     }
 
     /** A question tail finalized separately ("有什么区别") is joined to the immediately preceding fragment. */
@@ -245,55 +297,87 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
             activeTopicGeneration++
         }
         val rawCore = questionCore(text)
-        val dedupKey = if (isFollowUp && rawCore.length >= MIN_DUPLICATE_CORE) {
+        val dedupKey = if (rawCore.length < MIN_DUPLICATE_CORE) {
+            null
+        } else if (isFollowUp) {
             val scope = topicContextKey.ifBlank { "topic:$activeTopicGeneration" }
             "$scope|$rawCore"
         } else {
             rawCore
         }
-        val isDuplicate = recent.any { (_, _) -> false } || recent.any { (prevKey, _) ->
-            if (isFollowUp && prevKey.contains('|')) {
-                val prevScope = prevKey.substringBefore('|')
-                val curScope = dedupKey.substringBefore('|')
-                prevScope == curScope && isSameQuestion(rawCore, prevKey.substringAfter('|'))
-            } else if (!isFollowUp && !prevKey.contains('|')) {
-                isSameQuestion(rawCore, prevKey)
-            } else {
-                false
-            }
+        val isDuplicate = dedupKey != null && recent.any { (prevKey, _) ->
+            isMatchingDedupKey(dedupKey, prevKey)
         }
         if (isDuplicate) return SpeechDecision.DUPLICATE_RECENT
-        if (rawCore.length >= MIN_DUPLICATE_CORE) recent.addLast(dedupKey to now)
-        enqueue(text, finalIndex, automatic = true, isFollowUp = isFollowUp)
+        if (dedupKey != null) recent.addLast(dedupKey to now)
+        enqueueLocked(text, finalIndex, automatic = true, isFollowUp = isFollowUp, dedupKey = dedupKey)
         return decision
     }
 
-    /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
-    fun enqueue(text: String) = enqueue(text, null, automatic = false, isFollowUp = false)
+    private fun isMatchingDedupKey(candidateKey: String, existingKey: String): Boolean {
+        val candidateScoped = candidateKey.contains('|')
+        val existingScoped = existingKey.contains('|')
+        if (candidateScoped != existingScoped) return false
+        return if (candidateScoped) {
+            candidateKey.substringBefore('|') == existingKey.substringBefore('|') &&
+                isSameQuestion(candidateKey.substringAfter('|'), existingKey.substringAfter('|'))
+        } else {
+            isSameQuestion(candidateKey, existingKey)
+        }
+    }
 
-    private fun enqueue(text: String, finalIndex: Long?, automatic: Boolean, isFollowUp: Boolean) {
+    /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
+    fun enqueue(text: String) = synchronized(lock) {
+        enqueueLocked(text, null, automatic = false, isFollowUp = false, dedupKey = null)
+    }
+
+    private fun enqueueLocked(
+        text: String,
+        finalIndex: Long?,
+        automatic: Boolean,
+        isFollowUp: Boolean,
+        dedupKey: String?,
+    ) {
         val contextual = if (background.isEmpty()) text else
             "<spoken_background>\n${background.joinToString("\n")}\n</spoken_background>\nQuestion: $text"
         background.clear()
-        pending.addLast(QueuedQuestion(contextual, finalIndex, nowMs(), automatic, isFollowUp))
+        pending.addLast(QueuedQuestion(contextual, finalIndex, nowMs(), automatic, isFollowUp, dedupKey))
     }
 
     fun next(): String? = nextQueued()?.prompt
 
-    internal fun nextQueued(): QueuedQuestion? = pending.removeFirstOrNull()?.also { item ->
-        lastDispatchedCore = if (item.automatic) questionCore(item.prompt.substringAfterLast("\nQuestion: ")) else null
+    internal fun nextQueued(): QueuedQuestion? = synchronized(lock) {
+        pending.removeFirstOrNull()?.also { item ->
+            lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
+        }
+    }
+
+    /**
+     * Removes ONLY the exact deduplication key (including follow-up topic scope) of a specific
+     * failed or stopped dispatch so concurrent or other-topic entries are never deleted.
+     */
+    fun forgetDispatched(dedupKey: String?) = synchronized(lock) {
+        if (dedupKey == null) return
+        val index = recent.indexOfLast { it.first == dedupKey }
+        if (index >= 0) {
+            recent.removeAt(index)
+        }
+        if (lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
     }
 
     /** A failed or user-stopped answer must not suppress the interviewer repeating the same question. */
-    fun forgetLastDispatched() {
-        val core = lastDispatchedCore ?: return
-        recent.removeAll { it.first == core || it.first.substringAfter('|', "") == core }
-        lastDispatchedCore = null
+    fun forgetLastDispatched() = synchronized(lock) {
+        forgetDispatched(lastDispatchedDedupKey)
     }
 
-    fun clear() {
+    fun clear() = synchronized(lock) { clearLocked() }
+
+    private fun clearLocked() {
         pending.clear()
         background.clear()
+        skippedSelf.clear()
         pendingFragment = null
         lastBackgroundFinalIndex = -1L
     }
@@ -304,6 +388,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         const val FRAGMENT_TIMEOUT_MS = 3_200L
         const val FRAGMENT_MERGE_WINDOW_MS = 6_000L
         const val MAX_FRAGMENT_PARTS = 3
+        const val MAX_SKIPPED_SELF_RECOVERY = 3
     }
 }
 
@@ -348,6 +433,10 @@ internal class TranscriptQuestionDispatcher(
     private var answerFailedAtMs: Long? = null
     private var lastBaselineCount = Long.MIN_VALUE
     private var lastHeld: Pair<AutoQuestionBlock, Int>? = null
+    @Volatile
+    private var lastDispatchedDedupKey: String? = null
+
+    fun currentDispatchedDedupKey(): String? = lastDispatchedDedupKey
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
     fun recentEvents(): List<AutoQuestionEvent> = events.toList()
@@ -426,10 +515,13 @@ internal class TranscriptQuestionDispatcher(
         submitAnswer: (String) -> Unit,
     ) = dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
 
-    /** Called when the current answer failed, so its question may be asked again and retry latency can be measured. */
-    fun onAnswerFailed() {
+    /** Called when the current answer failed, so its exact question key may be asked again without affecting other keys. */
+    fun onAnswerFailed(dedupKey: String? = lastDispatchedDedupKey) {
         answerFailedAtMs = nowMs()
-        questions.forgetLastDispatched()
+        questions.forgetDispatched(dedupKey)
+        if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
         lastHeld = null
         emit(AutoQuestionEvent(AutoQuestionEventKind.ANSWER_FAILED, queueSize = questions.size,
             blockedBy = AutoQuestionBlock.ANSWER_ERROR))
@@ -444,10 +536,13 @@ internal class TranscriptQuestionDispatcher(
         emit(AutoQuestionEvent(AutoQuestionEventKind.RETRY_DISPATCHED, queueSize = questions.size, sinceErrorMs = sinceError))
     }
 
-    fun onAnswerStopped() {
+    fun onAnswerStopped(dedupKey: String? = lastDispatchedDedupKey) {
         answerFailedAtMs = null
         lastHeld = null
-        questions.forgetLastDispatched()
+        questions.forgetDispatched(dedupKey)
+        if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
     }
 
     private fun dispatch(
@@ -468,6 +563,7 @@ internal class TranscriptQuestionDispatcher(
         }
         lastHeld = null
         val item = questions.nextQueued() ?: return
+        lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
         val now = nowMs()
         val failedAt = answerFailedAtMs
         emit(AutoQuestionEvent(

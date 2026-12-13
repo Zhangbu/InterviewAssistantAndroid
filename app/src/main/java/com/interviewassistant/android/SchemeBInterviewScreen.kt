@@ -961,6 +961,53 @@ private fun SchemeBLiveTabContent(
                             tone = SchemeBStatusTone.IRIS,
                         )
                     }
+                    val skippedSelf = session.skippedSelfCandidate
+                    if (!session.showingOfflinePreview && skippedSelf != null) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.semanticWarningBg,
+                            border = BorderStroke(1.dp, palette.semanticWarningBorder),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.voiceprint_skipped_self_title),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.semanticWarning,
+                                )
+                                Text(
+                                    text = skippedSelf.correctedText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkPrimary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.voiceprint_skipped_self_privacy_hint),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkSecondary,
+                                )
+                                SchemeBResponsiveTwoButtons(
+                                    first = { mod ->
+                                        SchemeBSecondaryButton(
+                                            text = stringResource(R.string.voiceprint_skipped_self_confirm),
+                                            irisTint = true,
+                                            onClick = interview::confirmSkippedSelfQuestion,
+                                            modifier = mod,
+                                        )
+                                    },
+                                    second = { mod ->
+                                        SchemeBSecondaryButton(
+                                            text = stringResource(R.string.voiceprint_skipped_self_dismiss),
+                                            onClick = interview::dismissSkippedSelfQuestion,
+                                            modifier = mod,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                     val hasRawDiff = !session.showingOfflinePreview &&
                         session.activeQuestionRaw.isNotBlank() &&
                         session.activeQuestionRaw != cleanActiveQuestion

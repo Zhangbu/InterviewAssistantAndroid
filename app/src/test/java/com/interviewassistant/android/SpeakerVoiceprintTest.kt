@@ -11,6 +11,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
@@ -104,9 +107,10 @@ class SpeakerVoiceprintTest {
 
     @Test
     fun storePersistsOnlyNumericJsonWithoutRawAudioAndClearsCompletely() {
+        assertEquals(false, VoiceprintUiState().skipSelfSpeech)
         val dir = tempFolder.newFolder("voiceprint")
         val store = VoiceprintStore(dir)
-        var skipSelf = true
+        var skipSelf = false
         val controller = VoiceprintController(
             store = store,
             readSkipSelfPref = { skipSelf },
@@ -118,6 +122,9 @@ class SpeakerVoiceprintTest {
         val enrollAudio = synthesizeSpeakerPcm(2.4, 125.0, doubleArrayOf(500.0, 1400.0, 2500.0))
         assertTrue(controller.enrollFromSamples(enrollAudio).isSuccess)
         assertTrue(controller.isEnrolled())
+        // Default is OFF (label-only) until user explicitly opts in
+        assertFalse(controller.shouldSkipSelfSpeech())
+        controller.setSkipSelfSpeech(true)
         assertTrue(controller.shouldSkipSelfSpeech())
 
         // Verify ONLY profile_v1.json exists (zero WAV/PCM files persisted)
@@ -168,5 +175,71 @@ class SpeakerVoiceprintTest {
         assertEquals(SpeakerIdentity.UNCERTAIN, mergeSpeakerIdentity(SpeakerIdentity.SELF, SpeakerIdentity.OTHER))
         assertEquals(SpeakerIdentity.SELF, mergeSpeakerIdentity(SpeakerIdentity.SELF, SpeakerIdentity.SELF))
         assertEquals(SpeakerIdentity.OTHER, mergeSpeakerIdentity(SpeakerIdentity.UNCERTAIN, SpeakerIdentity.OTHER))
+
+        // Local manual recovery path: misclassified SELF question is never auto-sent, yet recoverable on one tap
+        val skippedCandidate = queue.latestSkippedSelfCandidate()
+        assertNotNull(skippedCandidate)
+        assertEquals("Redis 缓存穿透怎么解决？", skippedCandidate!!.correctedText)
+        assertEquals(2L, skippedCandidate.finalIndex)
+
+        // Confirming explicitly enqueues it as a manual submission
+        val recovered = queue.confirmSkippedSelfCandidate(skippedCandidate.finalIndex)
+        assertNotNull(recovered)
+        assertNull(queue.latestSkippedSelfCandidate())
+        assertEquals("Redis 缓存穿透怎么解决？", queue.next())
+
+        // Dismissing removes candidate without sending anything
+        queue.collectCorrected(
+            finals = listOf("如何排查内存泄漏？"),
+            count = 5,
+            contextHints = "JVM",
+            speakers = listOf(SpeakerIdentity.SELF),
+            skipSelfSpeaker = true,
+        )
+        val dismissed = queue.latestSkippedSelfCandidate()
+        assertNotNull(dismissed)
+        assertEquals(0, queue.size)
+        queue.dismissSkippedSelfCandidate(dismissed!!.finalIndex)
+        assertNull(queue.latestSkippedSelfCandidate())
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun clearVoiceprintDuringInFlightEnrollmentPreventsStaleMemoryAndDiskWriteBack() {
+        val dir = tempFolder.newFolder("voiceprint-race")
+        val store = VoiceprintStore(dir)
+        var skipSelf = false
+        val controller = VoiceprintController(
+            store = store,
+            readSkipSelfPref = { skipSelf },
+            writeSkipSelfPref = { skipSelf = it },
+            nowProvider = { 1_700_000_000_000L },
+        )
+        val enrollAudio = synthesizeSpeakerPcm(2.4, 122.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+        val reachedBeforeCommit = CountDownLatch(1)
+        val allowCommit = CountDownLatch(1)
+        val enrollResult = AtomicReference<Result<VoiceprintProfile>>()
+
+        val worker = Thread {
+            enrollResult.set(
+                controller.enrollFromSamples(enrollAudio) {
+                    reachedBeforeCommit.countDown()
+                    assertTrue(allowCommit.await(5, TimeUnit.SECONDS))
+                },
+            )
+        }
+        worker.start()
+        assertTrue(reachedBeforeCommit.await(5, TimeUnit.SECONDS))
+
+        // Clear runs while enrollment already extracted features and is about to commit
+        controller.clearVoiceprint()
+        allowCommit.countDown()
+        worker.join(5_000)
+
+        assertTrue(enrollResult.get().isFailure)
+        assertFalse(controller.isEnrolled())
+        assertFalse(controller.state.value.enrolled)
+        assertNull(store.load())
+        assertFalse(File(dir, VoiceprintStore.PROFILE_FILE).exists())
     }
 }

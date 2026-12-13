@@ -128,8 +128,12 @@
     <string name="voiceprint_action_reenroll">重新注册声纹</string>
     <string name="voiceprint_action_cancel_enroll">取消注册</string>
     <string name="voiceprint_action_clear">清除本机声纹</string>
-    <string name="voiceprint_skip_self_label">过滤本人发言（不自动触发回答）</string>
-    <string name="voiceprint_skip_self_hint">仅跳过确认为本人的语音；面试官和不确定说话人始终正常判题，不会漏题。</string>
+    <string name="voiceprint_skip_self_label">自动跳过本人发言（默认关闭）</string>
+    <string name="voiceprint_skip_self_hint">默认关闭（仅标注说话人，不跳过提问）。开启后不会自动发送疑似本人发言；若疑似为面试题，将在本机内存中提供一键手动确认恢复路径。</string>
+    <string name="voiceprint_skipped_self_title">已按本机声纹跳过疑似本人发言（未自动发送）</string>
+    <string name="voiceprint_skipped_self_privacy_hint">仅暂存于本机内存，未点击确认前不会发送到任何服务。</string>
+    <string name="voiceprint_skipped_self_confirm">按面试官问题回答</string>
+    <string name="voiceprint_skipped_self_dismiss">忽略</string>
     <string name="voiceprint_speaker_self">本人</string>
     <string name="voiceprint_speaker_other">面试官</string>
     <string name="voiceprint_speaker_uncertain">不确定</string>

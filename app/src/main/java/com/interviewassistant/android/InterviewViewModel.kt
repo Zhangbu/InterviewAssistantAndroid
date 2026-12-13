@@ -36,6 +36,7 @@ internal data class InterviewState(
     val activeQuestionIsFollowUp: Boolean = false,
     val activeQuestionTranslation: String = "",
     val bilingualTranslationEnabled: Boolean = true,
+    val skippedSelfCandidate: SkippedSelfCandidate? = null,
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -125,6 +126,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     val updated = mutable.value
                     mutable.value = updated.copy(
                         queuedQuestions = questions.size,
+                        skippedSelfCandidate = questions.latestSkippedSelfCandidate(),
                         pipelineStage = resolveAutoAssistPipelineStage(
                             currentStage = updated.pipelineStage,
                             transcriptStage = transcript.stage,
@@ -630,8 +632,35 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
-        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
+        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0, skippedSelfCandidate = null,
             notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
+    }
+
+    /** Manually confirms a locally held SELF-skipped question so misclassification never drops questions. */
+    fun confirmSkippedSelfQuestion() {
+        val candidate = mutable.value.skippedSelfCandidate ?: return
+        if (!configured()) return
+        val confirmed = questions.confirmSkippedSelfCandidate(candidate.finalIndex) ?: return
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidate = questions.latestSkippedSelfCandidate(),
+            queuedQuestions = questions.size,
+            pipelineStage = if (mutable.value.generating) mutable.value.pipelineStage else AssistPipelineStage.ANSWER_PENDING,
+            notice = "",
+        )
+        if (!mutable.value.generating && mutable.value.answerError.isNotBlank()) {
+            // If previous answer failed, start the user-confirmed question directly.
+            val item = questions.nextQueued()
+            startAnswer(item?.prompt ?: confirmed.correctedText, preservePartial = false, dispatchedDedupKey = null)
+        } else {
+            drain()
+        }
+    }
+
+    /** Dismisses the locally held SELF-skipped candidate without sending anything to any provider. */
+    fun dismissSkippedSelfQuestion() {
+        val candidate = mutable.value.skippedSelfCandidate ?: return
+        questions.dismissSkippedSelfCandidate(candidate.finalIndex)
+        mutable.value = mutable.value.copy(skippedSelfCandidate = questions.latestSkippedSelfCandidate())
     }
 
     internal fun assistSetupNotices(): List<String> = buildList {
@@ -721,11 +750,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         startAnswer(current.activeQuestion, preservePartial = true)
     }
 
-    private fun startAnswer(question: String, preservePartial: Boolean = false) {
+    private var activeAnswerDedupKey: String? = null
+
+    private fun startAnswer(
+        question: String,
+        preservePartial: Boolean = false,
+        dispatchedDedupKey: String? = transcriptQuestionDispatcher.currentDispatchedDedupKey(),
+    ) {
         val current = mutable.value
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
+        activeAnswerDedupKey = dispatchedDedupKey
         var output = ""
         retrievalJob?.cancel()
         healthCheckJob?.cancel()
@@ -805,13 +841,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 question = if (completed.question == question) "" else completed.question)
                             drain()
                         } else {
-                            transcriptQuestionDispatcher.onAnswerFailed()
+                            transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
                             mutable.value = completed.withAnswerFailure(error)
                         }
                     }
                 } })
             }.getOrElse {
-            transcriptQuestionDispatcher.onAnswerFailed()
+            transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
             mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
             null
             }
@@ -820,12 +856,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun cancel() {
         answerRequests.invalidate()
+        activeAnswerDedupKey = null
         retrievalJob?.cancel()
         retrievalJob = null
         request?.cancel()
         request = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
+            skippedSelfCandidate = null,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
     }
@@ -833,7 +871,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     /** Stops the current answer request while keeping the live capture/assistant session running. */
     fun stopAnswerGeneration() {
         answerRequests.invalidate()
-        transcriptQuestionDispatcher.onAnswerStopped()
+        val stoppedKey = activeAnswerDedupKey
+        activeAnswerDedupKey = null
+        transcriptQuestionDispatcher.onAnswerStopped(stoppedKey)
         retrievalJob?.cancel()
         retrievalJob = null
         healthCheckJob?.cancel()
@@ -881,6 +921,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
             activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
             activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
+            skippedSelfCandidate = null,
             showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }

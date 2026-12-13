@@ -20,6 +20,9 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.Properties
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
@@ -47,6 +50,9 @@ class AsrV2EmulatorTest {
             R.string.asr_followup_context_badge,
             R.string.voiceprint_card_title,
             R.string.voiceprint_privacy_banner,
+            R.string.voiceprint_skipped_self_title,
+            R.string.voiceprint_skipped_self_confirm,
+            R.string.voiceprint_skipped_self_dismiss,
             R.string.asr_bilingual_card_title,
             R.string.asr_bilingual_translation_inline,
             R.string.asr_model_mgr_title,
@@ -145,7 +151,7 @@ class AsrV2EmulatorTest {
         val dir = File(context.noBackupFilesDir, "test-voiceprint-${System.nanoTime()}").apply { mkdirs() }
         try {
             val store = VoiceprintStore(dir)
-            var skipSelf = true
+            var skipSelf = false
             val controller = VoiceprintController(store, { skipSelf }, { skipSelf = it })
 
             val selfAudio = synthesizeVoice(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
@@ -153,12 +159,16 @@ class AsrV2EmulatorTest {
             val otherProbe = synthesizeVoice(1.1, 240.0, doubleArrayOf(820.0, 2250.0, 3400.0))
 
             assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
+            // Default skipSelfSpeech is OFF until explicitly enabled
+            assertFalse(controller.shouldSkipSelfSpeech())
+            controller.setSkipSelfSpeech(true)
+            assertTrue(controller.shouldSkipSelfSpeech())
             assertEquals(listOf(VoiceprintStore.PROFILE_FILE), dir.listFiles()?.map { it.name })
             assertEquals(SpeakerIdentity.SELF, controller.classifySegment(shortsToBytes(selfProbe)).identity)
             assertEquals(SpeakerIdentity.OTHER, controller.classifySegment(shortsToBytes(otherProbe)).identity)
             assertEquals(SpeakerIdentity.UNCERTAIN, controller.classifySegment(ByteArray(16_000)).identity)
 
-            // Queue skips SELF but NEVER drops UNCERTAIN or OTHER
+            // Queue respects skipSelfSpeech (not auto-sent), never drops UNCERTAIN, and provides local manual recovery for SELF
             val queue = QuestionQueue()
             val decisions = queue.collectCorrected(
                 finals = listOf("为什么选择 Redis？", "MySQL 索引怎么优化？"),
@@ -172,9 +182,34 @@ class AsrV2EmulatorTest {
             assertEquals("MySQL 索引怎么优化？", queue.next())
             assertNull(queue.next())
 
+            val skipped = queue.latestSkippedSelfCandidate()
+            assertNotNull(skipped)
+            assertEquals("为什么选择 Redis？", skipped!!.correctedText)
+            assertNotNull(queue.confirmSkippedSelfCandidate(skipped.finalIndex))
+            assertEquals("为什么选择 Redis？", queue.next())
+
+            // Verify clear-vs-enroll race cannot write stale profile back to memory or disk
+            val entered = CountDownLatch(1)
+            val proceed = CountDownLatch(1)
+            val resultRef = AtomicReference<Result<VoiceprintProfile>>()
+            val worker = Thread {
+                resultRef.set(
+                    controller.enrollFromSamples(selfAudio) {
+                        entered.countDown()
+                        assertTrue(proceed.await(5, TimeUnit.SECONDS))
+                    },
+                )
+            }
+            worker.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
             controller.clearVoiceprint()
+            proceed.countDown()
+            worker.join(5_000)
+
+            assertTrue(resultRef.get().isFailure)
             assertFalse(controller.isEnrolled())
             assertNull(store.load())
+            assertFalse(File(dir, VoiceprintStore.PROFILE_FILE).exists())
         } finally {
             dir.deleteRecursively()
         }

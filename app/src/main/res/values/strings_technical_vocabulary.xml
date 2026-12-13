@@ -128,8 +128,12 @@
     <string name="voiceprint_action_reenroll">Re-enroll voiceprint</string>
     <string name="voiceprint_action_cancel_enroll">Cancel enrollment</string>
     <string name="voiceprint_action_clear">Clear voiceprint</string>
-    <string name="voiceprint_skip_self_label">Ignore my own speech for auto-answers</string>
-    <string name="voiceprint_skip_self_hint">Only confirmed self-speech is skipped; interviewer and uncertain speech always continue normally.</string>
+    <string name="voiceprint_skip_self_label">Ignore my own speech for auto-answers (off by default)</string>
+    <string name="voiceprint_skip_self_hint">Off by default (tags speakers only). When enabled, confirmed self-speech is never auto-sent, and any question-like text stays locally recoverable for one-tap manual confirmation.</string>
+    <string name="voiceprint_skipped_self_title">Skipped speech matched as self (not auto-sent)</string>
+    <string name="voiceprint_skipped_self_privacy_hint">Held locally in memory only; nothing is sent unless you confirm.</string>
+    <string name="voiceprint_skipped_self_confirm">Answer this question</string>
+    <string name="voiceprint_skipped_self_dismiss">Dismiss</string>
     <string name="voiceprint_speaker_self">Self</string>
     <string name="voiceprint_speaker_other">Interviewer</string>
     <string name="voiceprint_speaker_uncertain">Uncertain</string>

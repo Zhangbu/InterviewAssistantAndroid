@@ -178,4 +178,94 @@ class AsrSegmentationAndFollowUpTest {
         assertTrue(systemPrompt.contains("<followup_context>"))
         assertTrue(systemPrompt.contains("Kafka 怎么保证消息不丢失"))
     }
+
+    @Test
+    fun failedFollowUpForgetsOnlyExactScopedKeyWithoutDeletingOtherTopicsOrConcurrentDispatches() {
+        var now = 80_000L
+        val queue = QuestionQueue { now }
+        val dispatcher = TranscriptQuestionDispatcher(queue, nowMs = { now })
+
+        // Topic 1 follow-up "具体怎么实现" dispatched & succeeds
+        var generating = false
+        val dispatched = mutableListOf<Pair<String, String?>>()
+        val submit: (String) -> Unit = { q ->
+            dispatched += q to dispatcher.currentDispatchedDedupKey()
+            generating = true
+        }
+
+        dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("具体怎么实现"), finalizedCount = 1),
+            autoAssist = true,
+            contextHints = "Redis",
+            isGenerating = { generating },
+            hasConversationContext = true,
+            topicContextKey = "turn:1",
+            submitAnswer = submit,
+        )
+        assertEquals(1, dispatched.size)
+        val turn1Key = dispatched[0].second
+        assertEquals("turn:1|具体怎么实现", turn1Key)
+        generating = false
+
+        // Topic 2 follow-up "具体怎么实现" dispatched with its own scoped key, then fails!
+        now += 3_000L
+        dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("具体怎么实现", "具体怎么实现"), finalizedCount = 2),
+            autoAssist = true,
+            contextHints = "Kafka",
+            isGenerating = { generating },
+            hasConversationContext = true,
+            topicContextKey = "turn:2",
+            submitAnswer = submit,
+        )
+        assertEquals(2, dispatched.size)
+        val turn2Key = dispatched[1].second
+        assertEquals("turn:2|具体怎么实现", turn2Key)
+
+        // Simulate Topic 2 failing -> ONLY turn:2|具体怎么实现 is forgotten
+        dispatcher.onAnswerFailed(turn2Key)
+        generating = false
+
+        // Topic 1's "具体怎么实现" MUST STILL be deduplicated (not erased by Topic 2's failure!)
+        now += 1_000L
+        val repeatTurn1 = dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("具体怎么实现", "具体怎么实现", "具体怎么实现"), finalizedCount = 3),
+            autoAssist = true,
+            contextHints = "Redis",
+            isGenerating = { generating },
+            hasConversationContext = true,
+            topicContextKey = "turn:1",
+            submitAnswer = submit,
+        )
+        assertEquals(SpeechDecision.DUPLICATE_RECENT, repeatTurn1.single().decision)
+
+        // Topic 2's "具体怎么实现" CAN now be retried cleanly!
+        now += 1_000L
+        val retryTurn2 = dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("具体怎么实现", "具体怎么实现", "具体怎么实现", "具体怎么实现"), finalizedCount = 4),
+            autoAssist = true,
+            contextHints = "Kafka",
+            isGenerating = { generating },
+            hasConversationContext = true,
+            topicContextKey = "turn:2",
+            submitAnswer = submit,
+        )
+        assertEquals(SpeechDecision.QUESTION, retryTurn2.single().decision)
+        assertEquals(3, dispatched.size)
+
+        // Concurrent/late failure callback for turn1Key must NOT delete turn2Key!
+        dispatcher.onAnswerFailed(turn1Key)
+        generating = false
+        now += 1_000L
+        val duplicateTurn2 = dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("具体怎么实现"), finalizedCount = 5),
+            autoAssist = true,
+            contextHints = "Kafka",
+            isGenerating = { generating },
+            hasConversationContext = true,
+            topicContextKey = "turn:2",
+            submitAnswer = submit,
+        )
+        assertEquals(SpeechDecision.DUPLICATE_RECENT, duplicateTurn2.single().decision)
+    }
 }

@@ -18,12 +18,11 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Arrays
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 internal data class VoiceprintUiState(
     val enrolled: Boolean = false,
-    val skipSelfSpeech: Boolean = true,
+    val skipSelfSpeech: Boolean = false,
     val enrolledAtEpochMs: Long = 0L,
     val enrolledVoicedMillis: Int = 0,
     val enrolling: Boolean = false,
@@ -133,9 +132,13 @@ internal class VoiceprintController(
     private val writeSkipSelfPref: (Boolean) -> Unit,
     private val nowProvider: () -> Long = System::currentTimeMillis,
 ) {
+    private val stateLock = Any()
+    private var mutationGeneration = 0L
+    private var activeEnrollmentGeneration: Long? = null
+
     @Volatile
     private var activeProfile: VoiceprintProfile? = store.load()
-    private val enrollingFlag = AtomicBoolean(false)
+
     @Volatile
     private var activeRecorder: AudioRecord? = null
 
@@ -149,13 +152,17 @@ internal class VoiceprintController(
     )
     val state: StateFlow<VoiceprintUiState> = _state.asStateFlow()
 
-    fun isEnrolled(): Boolean = activeProfile != null
+    fun isEnrolled(): Boolean = synchronized(stateLock) { activeProfile != null }
 
-    fun shouldSkipSelfSpeech(): Boolean = activeProfile != null && _state.value.skipSelfSpeech
+    fun shouldSkipSelfSpeech(): Boolean = synchronized(stateLock) {
+        activeProfile != null && _state.value.skipSelfSpeech
+    }
 
     fun setSkipSelfSpeech(enabled: Boolean) {
-        writeSkipSelfPref(enabled)
-        _state.value = _state.value.copy(skipSelfSpeech = enabled)
+        synchronized(stateLock) {
+            writeSkipSelfPref(enabled)
+            _state.value = _state.value.copy(skipSelfSpeech = enabled)
+        }
     }
 
     fun classifySegment(pcmBytes: ByteArray): SpeakerVerificationResult =
@@ -164,61 +171,96 @@ internal class VoiceprintController(
     fun classifySamples(samples: ShortArray): SpeakerVerificationResult =
         SpeakerVoiceprintEngine.verifySamples(samples, activeProfile)
 
-    fun enrollFromSamples(samples: ShortArray): Result<VoiceprintProfile> {
+    fun enrollFromSamples(
+        samples: ShortArray,
+        beforeCommit: (() -> Unit)? = null,
+    ): Result<VoiceprintProfile> {
+        val token = synchronized(stateLock) { ++mutationGeneration }
+        return enrollWithGeneration(samples, token, fromMicrophoneSession = false, beforeCommit = beforeCommit)
+    }
+
+    private fun enrollWithGeneration(
+        samples: ShortArray,
+        expectedGeneration: Long,
+        fromMicrophoneSession: Boolean,
+        beforeCommit: (() -> Unit)? = null,
+    ): Result<VoiceprintProfile> {
         val result = SpeakerVoiceprintEngine.enrollFromPcm(samples, nowProvider())
-        result.onSuccess { profile ->
-            val saved = store.save(profile)
-            if (saved.isFailure) {
-                val err = saved.exceptionOrNull()?.message ?: "本机声纹保存失败"
-                _state.value = _state.value.copy(enrolling = false, errorMessage = err, statusMessage = null)
-                return Result.failure(saved.exceptionOrNull() ?: IllegalStateException(err))
+        beforeCommit?.invoke()
+        synchronized(stateLock) {
+            val isStale = mutationGeneration != expectedGeneration ||
+                (fromMicrophoneSession && activeEnrollmentGeneration != expectedGeneration)
+            if (isStale) {
+                return Result.failure(IllegalStateException("声纹注册已被取消或清除"))
             }
-            activeProfile = profile
-            _state.value = _state.value.copy(
-                enrolled = true,
-                enrolledAtEpochMs = profile.enrolledAtEpochMs,
-                enrolledVoicedMillis = profile.voicedMillis,
-                enrolling = false,
-                enrollmentProgress = 1f,
-                audioLevel = 0f,
-                statusMessage = "声纹已在本机注册完成（仅存数值特征，不保存录音）",
-                errorMessage = null,
-            )
-        }.onFailure { error ->
-            _state.value = _state.value.copy(
-                enrolling = false,
-                enrollmentProgress = 0f,
-                audioLevel = 0f,
-                errorMessage = error.message ?: "声纹注册失败，请重试",
-                statusMessage = null,
-            )
+            if (fromMicrophoneSession) {
+                activeEnrollmentGeneration = null
+            }
+            result.onSuccess { profile ->
+                val saved = store.save(profile)
+                if (saved.isFailure) {
+                    val err = saved.exceptionOrNull()?.message ?: "本机声纹保存失败"
+                    _state.value = _state.value.copy(enrolling = false, errorMessage = err, statusMessage = null)
+                    return Result.failure(saved.exceptionOrNull() ?: IllegalStateException(err))
+                }
+                activeProfile = profile
+                _state.value = _state.value.copy(
+                    enrolled = true,
+                    enrolledAtEpochMs = profile.enrolledAtEpochMs,
+                    enrolledVoicedMillis = profile.voicedMillis,
+                    enrolling = false,
+                    enrollmentProgress = 1f,
+                    audioLevel = 0f,
+                    statusMessage = "声纹已在本机注册完成（仅存数值特征，不保存录音）",
+                    errorMessage = null,
+                )
+            }.onFailure { error ->
+                _state.value = _state.value.copy(
+                    enrolling = false,
+                    enrollmentProgress = 0f,
+                    audioLevel = 0f,
+                    errorMessage = error.message ?: "声纹注册失败，请重试",
+                    statusMessage = null,
+                )
+            }
+            return result
         }
-        return result
     }
 
     fun clearVoiceprint() {
-        cancelEnrollment()
-        store.clear()
-        activeProfile = null
-        _state.value = _state.value.copy(
-            enrolled = false,
-            enrolledAtEpochMs = 0L,
-            enrolledVoicedMillis = 0,
-            enrolling = false,
-            enrollmentProgress = 0f,
-            audioLevel = 0f,
-            statusMessage = "已清除本机声纹特征",
-            errorMessage = null,
-        )
+        val recorderToStop = synchronized(stateLock) {
+            mutationGeneration++
+            activeEnrollmentGeneration = null
+            val recorder = activeRecorder
+            store.clear()
+            activeProfile = null
+            _state.value = _state.value.copy(
+                enrolled = false,
+                enrolledAtEpochMs = 0L,
+                enrolledVoicedMillis = 0,
+                enrolling = false,
+                enrollmentProgress = 0f,
+                audioLevel = 0f,
+                statusMessage = "已清除本机声纹特征",
+                errorMessage = null,
+            )
+            recorder
+        }
+        runCatching { recorderToStop?.stop() }
     }
 
     fun clearNotice() {
-        _state.value = _state.value.copy(statusMessage = null, errorMessage = null)
+        synchronized(stateLock) {
+            _state.value = _state.value.copy(statusMessage = null, errorMessage = null)
+        }
     }
 
     fun cancelEnrollment() {
-        if (enrollingFlag.getAndSet(false)) {
-            runCatching { activeRecorder?.stop() }
+        val recorderToStop = synchronized(stateLock) {
+            if (activeEnrollmentGeneration == null) return
+            mutationGeneration++
+            activeEnrollmentGeneration = null
+            val recorder = activeRecorder
             _state.value = _state.value.copy(
                 enrolling = false,
                 enrollmentProgress = 0f,
@@ -226,35 +268,49 @@ internal class VoiceprintController(
                 statusMessage = "已取消声纹注册",
                 errorMessage = null,
             )
+            recorder
         }
+        runCatching { recorderToStop?.stop() }
+    }
+
+    private fun isGenerationActive(expectedGeneration: Long): Boolean = synchronized(stateLock) {
+        mutationGeneration == expectedGeneration && activeEnrollmentGeneration == expectedGeneration
     }
 
     @SuppressLint("MissingPermission")
     fun startMicrophoneEnrollment(context: Context, meetingCaptureActive: () -> Boolean) {
         if (meetingCaptureActive()) {
-            _state.value = _state.value.copy(
-                errorMessage = "请先停止正在进行的会议收音，再注册本人声纹",
-                statusMessage = null,
-            )
+            synchronized(stateLock) {
+                _state.value = _state.value.copy(
+                    errorMessage = "请先停止正在进行的会议收音，再注册本人声纹",
+                    statusMessage = null,
+                )
+            }
             return
         }
         val app = context.applicationContext
         if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            _state.value = _state.value.copy(
-                errorMessage = "请先授予麦克风权限后再注册本人声纹",
-                statusMessage = null,
-            )
+            synchronized(stateLock) {
+                _state.value = _state.value.copy(
+                    errorMessage = "请先授予麦克风权限后再注册本人声纹",
+                    statusMessage = null,
+                )
+            }
             return
         }
-        if (!enrollingFlag.compareAndSet(false, true)) return
-
-        _state.value = _state.value.copy(
-            enrolling = true,
-            enrollmentProgress = 0f,
-            audioLevel = 0f,
-            statusMessage = "请用平时面试语速清晰朗读屏幕上的句子…",
-            errorMessage = null,
-        )
+        val enrollmentGen = synchronized(stateLock) {
+            if (activeEnrollmentGeneration != null) return
+            val next = ++mutationGeneration
+            activeEnrollmentGeneration = next
+            _state.value = _state.value.copy(
+                enrolling = true,
+                enrollmentProgress = 0f,
+                audioLevel = 0f,
+                statusMessage = "请用平时面试语速清晰朗读屏幕上的句子…",
+                errorMessage = null,
+            )
+            next
+        }
 
         Thread({
             val maxSamples = SpeakerVoiceprintEngine.SAMPLE_RATE * MAX_ENROLL_SECONDS
@@ -280,12 +336,15 @@ internal class VoiceprintController(
                     .setBufferSizeInBytes(maxOf(minBuf * 2, CHUNK_SAMPLES * 4))
                     .build()
                 check(recorder.state == AudioRecord.STATE_INITIALIZED) { "无法初始化麦克风录音" }
-                activeRecorder = recorder
+                synchronized(stateLock) {
+                    if (mutationGeneration != enrollmentGen || activeEnrollmentGeneration != enrollmentGen) return@Thread
+                    activeRecorder = recorder
+                }
                 recorder.startRecording()
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "无法开始麦克风录音" }
 
                 val chunk = ShortArray(CHUNK_SAMPLES)
-                while (enrollingFlag.get() && filled < maxSamples) {
+                while (isGenerationActive(enrollmentGen) && filled < maxSamples) {
                     val toRead = minOf(chunk.size, maxSamples - filled)
                     val read = recorder.read(chunk, 0, toRead, AudioRecord.READ_BLOCKING)
                     if (read <= 0) break
@@ -297,38 +356,49 @@ internal class VoiceprintController(
                         filled.toFloat() / maxSamples,
                         voicedMs.toFloat() / TARGET_VOICED_MS,
                     ).coerceIn(0f, 1f)
-                    _state.value = _state.value.copy(
-                        enrollmentProgress = progress,
-                        audioLevel = peak,
-                    )
+                    synchronized(stateLock) {
+                        if (mutationGeneration == enrollmentGen && activeEnrollmentGeneration == enrollmentGen) {
+                            _state.value = _state.value.copy(
+                                enrollmentProgress = progress,
+                                audioLevel = peak,
+                            )
+                        }
+                    }
                     if (voicedMs >= TARGET_VOICED_MS && filled >= SpeakerVoiceprintEngine.SAMPLE_RATE * 3) {
                         break
                     }
                 }
                 Arrays.fill(chunk, 0.toShort())
 
-                if (enrollingFlag.getAndSet(false)) {
+                if (isGenerationActive(enrollmentGen)) {
                     val effective = captured.copyOf(filled)
                     try {
-                        enrollFromSamples(effective)
+                        enrollWithGeneration(effective, enrollmentGen, fromMicrophoneSession = true)
                     } finally {
                         Arrays.fill(effective, 0.toShort())
                     }
                 }
             } catch (error: Exception) {
-                if (enrollingFlag.getAndSet(false)) {
-                    _state.value = _state.value.copy(
-                        enrolling = false,
-                        enrollmentProgress = 0f,
-                        audioLevel = 0f,
-                        errorMessage = error.message ?: "声纹录制失败，请重试",
-                        statusMessage = null,
-                    )
+                synchronized(stateLock) {
+                    if (mutationGeneration == enrollmentGen && activeEnrollmentGeneration == enrollmentGen) {
+                        activeEnrollmentGeneration = null
+                        _state.value = _state.value.copy(
+                            enrolling = false,
+                            enrollmentProgress = 0f,
+                            audioLevel = 0f,
+                            errorMessage = error.message ?: "声纹录制失败，请重试",
+                            statusMessage = null,
+                        )
+                    }
                 }
             } finally {
                 // Privacy guarantee: immediately wipe all transient PCM samples from memory.
                 Arrays.fill(captured, 0.toShort())
-                activeRecorder = null
+                synchronized(stateLock) {
+                    if (activeRecorder === recorder) {
+                        activeRecorder = null
+                    }
+                }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
             }
@@ -345,7 +415,7 @@ internal class VoiceprintController(
             val prefs = app.getSharedPreferences("voiceprint_prefs", Context.MODE_PRIVATE)
             return VoiceprintController(
                 store = VoiceprintStore(app),
-                readSkipSelfPref = { prefs.getBoolean("skip_self_speech", true) },
+                readSkipSelfPref = { prefs.getBoolean("skip_self_speech", false) },
                 writeSkipSelfPref = { enabled -> prefs.edit().putBoolean("skip_self_speech", enabled).apply() },
             )
         }
