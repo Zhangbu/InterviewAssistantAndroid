@@ -9,7 +9,7 @@
 ## ⚡ Get a first result in three steps
 
 1. **Install**: [Download the latest APK](https://github.com/tokayye/InterviewAssistantAndroid/releases/latest), install it on an Android 10+ phone, and open the app.
-2. **Open the demo**: Scroll down on **准备** (Preparation) and tap **离线预览回答 · 不调用 API** (Preview an answer offline · No API call).
+2. **Open the demo**: On **Prepare**, tap **Offline preview answer · No API call** in the **Live Interview Assist** card.
 3. **See the result**: The app switches to **实时** (Live) and displays a sample answer with one conclusion and three talking points.
 
 This route needs no API key, resume, or meeting pairing. It shows a fixed sample, not an AI-generated response, and makes no AI service call.
@@ -40,6 +40,16 @@ This route needs no API key, resume, or meeting pairing. It shows a fixed sample
 
 No more scrambling to note down questions mid-interview: the phone captures meeting playback audio → transcribes each question in real time → generates an editable suggested answer grounded in your resume and the job description, shown in a floating overlay you can read and tweak at any moment. Documents and the overlay are managed locally on the phone; speech recognition and AI answers use service credentials you configure yourself.
 
+## 📱 App layout
+
+Android v0.0.6 uses **Scheme B**. On **Prepare**, choose **Live Interview Assist** for a meeting or **Mock Interview** to practice one question at a time and review your answers.
+
+Under **Preparation & connection**, open **Session materials** to add a resume and job description, **Meeting capture & connection diagnostics** to test audio, or **Model config** to choose text, vision, and transcription models.
+
+[![Scheme B design overview of six screens](docs/design/ui-b/scheme-b-board.png)](docs/design/ui-b/FINAL-DESIGN-INDEX.md)
+
+The design above uses sample data. [Scheme C](docs/design/ui-c/DESIGN-SUMMARY-C.md) remains a design proposal.
+
 ## 🚀 Highlights
 
 - 🎧 **Capture meeting audio on the phone:** Android 11+ can pair through built-in Wireless ADB and start capture on the phone, without a PC ADB bridge or Shizuku. Shizuku is an explicit fallback. Core app features remain available on Android 10.
@@ -63,13 +73,13 @@ An upgrade also requires a higher `versionCode` than the installed build. Changi
 ## ⚙️ Configure a real interview session
 
 1. Install and open the app on your Android phone. For built-in capture on Android 11+, enable **Wireless debugging** in Developer options and allow app notifications. Follow the [usage tutorial](docs/USAGE.en.md#1-set-up-phone-audio-capture) to pair with Android.
-2. On the **Prepare** page, import a resume, enter the job description for this interview, and optionally import project documents. Previewing files, entering materials, local project retrieval, and offline preview do not require API credentials.
-3. In **Service settings**, use the model picker to search Doubao Ark, DeepSeek, Qwen, OpenAI, Claude, Gemini, or your own OpenAI-compatible providers. Interview answers, resume summaries, and project summaries use the selected text provider. Transcription has a separate provider choice and credentials. Android Keystore protects credentials stored on the device.
-4. Choose **普通话** (Mandarin) or **English**. Use **Capture meeting audio only** to check capture first. Tap **Start assistance** when you want live transcription and answers. Online requests may incur provider charges.
-5. Review questions and answers on **Live**. Expand the manual input area to edit or submit a question. To view answers above other apps, grant overlay permission and enable the overlay. Tap **End capture and assistance** when finished.
+2. Open **Prepare → Session materials**, import a resume, enter the job description for this interview, and optionally import project documents. Previewing files, entering materials, local project retrieval, and offline preview do not require API credentials.
+3. In **Model config**, use the model picker to search Doubao Ark, DeepSeek, Qwen, OpenAI, Claude, Gemini, or your own OpenAI-compatible providers. Interview answers, resume summaries, and project summaries use the selected text provider. Transcription has a separate provider choice and credentials. Android Keystore protects credentials stored on the device.
+4. Choose Mandarin or English under **Answer language & HTTPS meeting link**. In **Meeting capture & connection diagnostics**, tap **Capture meeting audio only** to check capture first. Return to **Prepare** and tap **Start assist** when you want live transcription and answers. Online requests may incur provider charges.
+5. Review questions and answers on **Live**. Expand the manual input area to edit or submit a question. To view answers above other apps, grant overlay permission and enable the overlay. Tap **Stop capture & assist** when finished.
 6. The foreground capture service keeps an active assistance session running when you switch apps or rotate the screen. If an answer is interrupted, **Live** keeps the text already received and shows the reason. Transcription continues and queues new questions. Tap **重试本题** (Retry this question) or submit another question manually.
 
-> ⚠️ DeepSeek transcription uses the `/v1/tools/asr` endpoint and the separately saved DeepSeek key. Access to a chat model does not necessarily include access to that speech endpoint. Confirm your account supports it, or configure Doubao transcription. Refresh the model directory explicitly in service settings. If a compatible service does not expose a model-list endpoint, enter the model ID manually. The selected text provider receives the resume, job description, question, project material, and conversation context needed for each operation; review its data handling policy before use.
+> ⚠️ DeepSeek transcription uses the `/v1/tools/asr` endpoint and the separately saved DeepSeek key. Access to a chat model does not necessarily include access to that speech endpoint. Confirm your account supports it, or configure Doubao transcription. Refresh the model directory explicitly in **Model config**. If a compatible service does not expose a model-list endpoint, enter the model ID manually. The selected text provider receives the resume, job description, question, project material, and conversation context needed for each operation; review its data handling policy before use.
 
 The full [English usage tutorial](docs/USAGE.en.md) covers first-time pairing, manual port fallback, the Shizuku fallback, and troubleshooting.
 
