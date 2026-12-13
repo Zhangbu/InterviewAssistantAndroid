@@ -761,6 +761,35 @@ internal fun SchemeBModelConfigScreen(
                             }
                         }
 
+                        // Bilingual English Question Translation card (ASR-08)
+                        SchemeBCard(
+                            title = stringResource(R.string.asr_bilingual_card_title),
+                            subtitle = stringResource(R.string.asr_bilingual_card_subtitle),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.asr_bilingual_toggle_label),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.inkPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.asr_bilingual_toggle_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                                Switch(
+                                    checked = session.bilingualTranslationEnabled,
+                                    onCheckedChange = interview::setBilingualTranslationEnabled,
+                                )
+                            }
+                        }
+
                         // Local Voiceprint Recognition card (ASR-07)
                         VoiceprintSettingsCard(
                             controller = interview.voiceprint(),

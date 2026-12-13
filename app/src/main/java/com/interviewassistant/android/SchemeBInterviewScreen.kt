@@ -736,6 +736,13 @@ internal fun InterviewScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
+                                    if (turn.questionTranslation.isNotBlank()) {
+                                        Text(
+                                            text = stringResource(R.string.asr_bilingual_translation_inline, turn.questionTranslation),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.accentIris,
+                                        )
+                                    }
                                     if (turn.rawQuestion.isNotBlank() && turn.rawQuestion != turn.question.substringAfterLast("\nQuestion: ").trim()) {
                                         Text(
                                             text = stringResource(R.string.asr_raw_transcript_inline, turn.rawQuestion),
@@ -933,6 +940,21 @@ private fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
+                    if (!session.showingOfflinePreview && session.activeQuestionTranslation.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.accentIrisSoft,
+                            border = BorderStroke(1.dp, palette.accentIrisBorder),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.asr_bilingual_translation_inline, session.activeQuestionTranslation),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.accentIris,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
                     if (!session.showingOfflinePreview && session.activeQuestionIsFollowUp) {
                         SchemeBStatusPill(
                             label = stringResource(R.string.asr_followup_context_badge),

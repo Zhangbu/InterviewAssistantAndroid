@@ -34,6 +34,8 @@ internal data class InterviewState(
     val activeQuestionRaw: String = "",
     val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
     val activeQuestionIsFollowUp: Boolean = false,
+    val activeQuestionTranslation: String = "",
+    val bilingualTranslationEnabled: Boolean = true,
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -68,6 +70,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         selectedResumeId = contextPrefs.getString("selected_resume", null)
             ?: savedResumes.firstOrNull()?.id,
         jd = contextPrefs.getString("jd", "") ?: "",
+        bilingualTranslationEnabled = contextPrefs.getBoolean("bilingual_translation_enabled", true),
         remoteQuestionEnabled = contextPrefs.getBoolean("remote_question_enabled", false),
         remoteQuestionBaseUrl = RemoteQuestionLibrary.savedBaseUrl(
             contextPrefs.getString("remote_question_base_url", null), RemoteQuestionLibrary.configuredBaseUrl),
@@ -175,6 +178,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun setLanguage(value: String) {
         mutable.value = mutable.value.copy(language = value)
         contextPrefs.edit().putString("language", value).apply()
+    }
+
+    fun setBilingualTranslationEnabled(enabled: Boolean) {
+        mutable.value = mutable.value.copy(bilingualTranslationEnabled = enabled)
+        contextPrefs.edit().putBoolean("bilingual_translation_enabled", enabled).apply()
     }
     private fun readResumes(): List<ResumeDocument> {
         val saved = contextPrefs.getString("resume_library", null)
@@ -730,11 +738,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
         val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
         val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
+        val requestChineseTranslation = current.bilingualTranslationEnabled && BilingualTranslation.isEnglishQuestion(displayQuestion)
         mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
             answerError = "", activeQuestion = question,
             activeQuestionRaw = matchedRaw.first,
             activeQuestionCorrections = matchedRaw.second,
             activeQuestionIsFollowUp = isFollowUp,
+            activeQuestionTranslation = if (preservePartial) current.activeQuestionTranslation else "",
             showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
@@ -761,25 +771,36 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 }) return@launch
             request = runCatching {
             InterviewNetwork.requestAnswer(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
-                current.history, projectContext, remoteContext, followUpNote), question,
+                current.history, projectContext, remoteContext, followUpNote, requestChineseTranslation), question,
                 onToken = { token -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         output += token
-                        if (!preservePartial || output.isNotBlank()) {
-                            mutable.value = mutable.value.copy(answer = output, activeQuestion = question)
+                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
+                        if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
+                            mutable.value = mutable.value.copy(
+                                answer = if (parsed.waitingForHeaderLine && preservePartial) mutable.value.answer else parsed.answerBody,
+                                activeQuestion = question,
+                                activeQuestionTranslation = parsed.questionTranslation.ifBlank { mutable.value.activeQuestionTranslation },
+                            )
                         }
                     }
                 } }, onDone = { error -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         request = null
                         val completed = mutable.value
+                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
                         if (error == null) {
+                            val finalAnswer = parsed.answerBody.ifBlank { output }
+                            val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
                             mutable.value = completed.copy(generating = false, notice = "",
+                                answer = finalAnswer,
+                                activeQuestionTranslation = finalTranslation,
                                 pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
                                 history = (completed.history + InterviewTurn(
                                     question = question,
-                                    answer = output,
+                                    answer = finalAnswer,
                                     rawQuestion = completed.activeQuestionRaw,
+                                    questionTranslation = finalTranslation,
                                 )).takeLast(30),
                                 question = if (completed.question == question) "" else completed.question)
                             drain()
@@ -859,7 +880,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         TranscriptStore.clear()
         mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
             activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
-            activeQuestionIsFollowUp = false,
+            activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
             showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }

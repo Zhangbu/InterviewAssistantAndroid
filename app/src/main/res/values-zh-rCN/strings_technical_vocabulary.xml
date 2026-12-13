@@ -133,4 +133,11 @@
     <string name="voiceprint_speaker_self">本人</string>
     <string name="voiceprint_speaker_other">面试官</string>
     <string name="voiceprint_speaker_uncertain">不确定</string>
+
+    <!-- ASR-08 双语翻译 -->
+    <string name="asr_bilingual_card_title">英文问题同步中文释义</string>
+    <string name="asr_bilingual_card_subtitle">英文问题通过既有回答请求首行同步输出中文释义，保留原英文问题，不产生额外请求费用。</string>
+    <string name="asr_bilingual_toggle_label">英文问题自动显示中文释义</string>
+    <string name="asr_bilingual_toggle_hint">仅复用于同一次回答请求，不增加额外 API 调用。</string>
+    <string name="asr_bilingual_translation_inline">中文释义：%1$s</string>
 </resources>

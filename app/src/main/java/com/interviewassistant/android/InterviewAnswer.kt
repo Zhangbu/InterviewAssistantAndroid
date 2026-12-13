@@ -63,13 +63,16 @@ internal fun interviewPrompt(
     projectContext: String = "",
     remoteQuestionContext: String = "",
     followUpNote: String = "",
+    includeChineseTranslation: Boolean = false,
 ): String {
     val outputLanguage = if (language == "zh-CN") "Use Simplified Chinese" else "Use English"
     val previousTurns = history.takeLast(4)
         .joinToString("\n\n") { "Question: ${it.question.take(600)}\nAnswer: ${it.answer.take(900)}" }
     val followUpSection = if (followUpNote.isBlank()) "" else "\n        <followup_context>\n        $followUpNote\n        </followup_context>"
+    val translationRule = if (!includeChineseTranslation) "" else
+        "\n        Because the interviewer's question is in English, output a single first line in the exact format:\n        ${BilingualTranslation.HEADER_TAG} <concise Simplified Chinese meaning of the interviewer's question>\n        Then leave one blank line and output the interview answer following all rules above."
     return """
-        You are the candidate in a job interview. $outputLanguage for the entire answer.
+        You are the candidate in a job interview. $outputLanguage for the entire answer.$translationRule
         Start with one sentence that answers the question directly. Then give exactly three short bullet points, starting each on a new line with "- ". Each point should be one natural sentence the candidate can say aloud.
         Use first person where natural. Avoid greetings, headings, and filler.
         For an explicit coding exercise, use the sections Approach, Steps, Code, and Complexity, with runnable code in a fenced block.

@@ -133,4 +133,11 @@
     <string name="voiceprint_speaker_self">Self</string>
     <string name="voiceprint_speaker_other">Interviewer</string>
     <string name="voiceprint_speaker_uncertain">Uncertain</string>
+
+    <!-- ASR-08 Bilingual Translation -->
+    <string name="asr_bilingual_card_title">English Question Chinese Meaning</string>
+    <string name="asr_bilingual_card_subtitle">Shows a synced Chinese meaning for English questions in the same answer request with no extra API call.</string>
+    <string name="asr_bilingual_toggle_label">Show Chinese meaning for English questions</string>
+    <string name="asr_bilingual_toggle_hint">Original English question is always preserved; zero extra request cost.</string>
+    <string name="asr_bilingual_translation_inline">Chinese meaning: %1$s</string>
 </resources>
