@@ -933,6 +933,12 @@ private fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
+                    if (!session.showingOfflinePreview && session.activeQuestionIsFollowUp) {
+                        SchemeBStatusPill(
+                            label = stringResource(R.string.asr_followup_context_badge),
+                            tone = SchemeBStatusTone.IRIS,
+                        )
+                    }
                     val hasRawDiff = !session.showingOfflinePreview &&
                         session.activeQuestionRaw.isNotBlank() &&
                         session.activeQuestionRaw != cleanActiveQuestion

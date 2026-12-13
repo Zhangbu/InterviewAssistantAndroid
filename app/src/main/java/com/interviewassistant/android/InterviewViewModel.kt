@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -32,6 +33,7 @@ internal data class InterviewState(
     val activeQuestion: String = "",
     val activeQuestionRaw: String = "",
     val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
+    val activeQuestionIsFollowUp: Boolean = false,
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -76,6 +78,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var request: Call? = null
     private var retrievalJob: kotlinx.coroutines.Job? = null
     private var healthCheckJob: kotlinx.coroutines.Job? = null
+    private var fragmentFlushJob: kotlinx.coroutines.Job? = null
     private val answerRequests = AnswerRequestGate()
     private var resumeRequest: Call? = null
     private var resumeRequestId = 0L
@@ -110,8 +113,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         canSubmit = { mutable.value.answerError.isBlank() },
                         vocabularyEntries = technicalVocabulary().state.value.entries,
                         recentConversationContext = recentConversationContext(),
+                        hasConversationContext = mutable.value.history.isNotEmpty(),
+                        topicContextKey = "turn:${mutable.value.history.size}",
                         submitAnswer = ::startAnswer,
                     )
+                    scheduleFragmentFlushIfNeeded()
                     val updated = mutable.value
                     mutable.value = updated.copy(
                         queuedQuestions = questions.size,
@@ -569,9 +575,47 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun scheduleFragmentFlushIfNeeded() {
+        fragmentFlushJob?.cancel()
+        if (!mutable.value.autoAssist || !questions.hasPendingFragment()) {
+            fragmentFlushJob = null
+            return
+        }
+        fragmentFlushJob = viewModelScope.launch {
+            delay(QuestionQueue.FRAGMENT_TIMEOUT_MS + 120L)
+            if (!mutable.value.autoAssist) return@launch
+            val flushed = transcriptQuestionDispatcher.flushExpiredFragments(
+                isGenerating = { mutable.value.generating },
+                canSubmit = { mutable.value.answerError.isBlank() },
+                hasConversationContext = mutable.value.history.isNotEmpty(),
+                topicContextKey = "turn:${mutable.value.history.size}",
+                submitAnswer = ::startAnswer,
+            )
+            if (flushed != null) {
+                val updated = mutable.value
+                mutable.value = updated.copy(
+                    queuedQuestions = questions.size,
+                    pipelineStage = resolveAutoAssistPipelineStage(
+                        currentStage = updated.pipelineStage,
+                        transcriptStage = TranscriptStore.state.value.stage,
+                        newFinalizedSpeech = true,
+                        generating = updated.generating,
+                        hasAnswerError = updated.answerError.isNotBlank(),
+                        queuedQuestions = questions.size,
+                        lastDecision = flushed.decision,
+                        hasActiveQuestion = updated.activeQuestion.isNotBlank(),
+                    ),
+                )
+                drain()
+            }
+        }
+    }
+
     fun setAutoAssist(enabled: Boolean) {
         if (enabled == mutable.value.autoAssist) return
         if (enabled && !configured()) return
+        fragmentFlushJob?.cancel()
+        fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
         mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
@@ -678,10 +722,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         request = null
         val displayQuestion = question.substringAfterLast("\nQuestion: ").trim()
         val matchedRaw = resolveRawQuestionAndCorrections(displayQuestion)
+        val lastTurn = current.history.lastOrNull()
+        val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
+        val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
+        val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
         mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
             answerError = "", activeQuestion = question,
             activeQuestionRaw = matchedRaw.first,
             activeQuestionCorrections = matchedRaw.second,
+            activeQuestionIsFollowUp = isFollowUp,
             showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
@@ -689,10 +738,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT)
         // Reload project documents to ensure fresh retrieval
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
-        val projectContext = ProjectRetrieval.retrieve(activeProjects, question, current.history, topK = 3, maxChars = 6_000)
+        val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
         retrievalJob = viewModelScope.launch {
             val retrieved = if (current.remoteQuestionEnabled) {
-                RemoteQuestionLibrary.retrieveWithin(question, baseUrl = current.remoteQuestionBaseUrl)
+                RemoteQuestionLibrary.retrieveWithin(retrievalQuery, baseUrl = current.remoteQuestionBaseUrl)
             } else null
             currentCoroutineContext().ensureActive()
             val remoteContext = retrieved?.context.orEmpty().take(6_000)
@@ -708,7 +757,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 }) return@launch
             request = runCatching {
             InterviewNetwork.requestAnswer(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
-                current.history, projectContext, remoteContext), question,
+                current.history, projectContext, remoteContext, followUpNote), question,
                 onToken = { token -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         output += token
@@ -801,9 +850,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun resetInterview() {
         cancel()
+        fragmentFlushJob?.cancel()
+        fragmentFlushJob = null
         TranscriptStore.clear()
         mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
             activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
+            activeQuestionIsFollowUp = false,
             showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }

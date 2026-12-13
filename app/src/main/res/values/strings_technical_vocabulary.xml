@@ -115,4 +115,5 @@
     <string name="asr_hide_raw_transcript">Hide raw transcript</string>
     <string name="asr_raw_transcript_inline">Raw transcript: %1$s</string>
     <string name="asr_correction_spans_label">Applied fixes: %1$s</string>
+    <string name="asr_followup_context_badge">Follow-up · Linked to previous question</string>
 </resources>
