@@ -2,6 +2,7 @@
 <resources>
     <string name="tech_vocab_nav_title">本地技术词库</string>
     <string name="tech_vocab_nav_summary">管理术语与确认转写纠错</string>
+    <string name="tech_vocab_nav_summary_pending">已从资料提取 %1$d 个动态热词候选 · 点击确认</string>
     <!-- 顶部与概览 -->
     <string name="tech_vocab_page_title">技术词库</string>
     <string name="tech_vocab_back">返回</string>
@@ -31,6 +32,7 @@
     <string name="tech_vocab_action_confirm_import">确认导入</string>
     <string name="tech_vocab_action_pick_file">选择 JSON 文件</string>
     <string name="tech_vocab_action_clear_pending">清空待确认</string>
+    <string name="tech_vocab_action_confirm_all">全部确认</string>
     <string name="tech_vocab_action_run_extract">本地提取候选</string>
     <string name="tech_vocab_action_test_preview">测试保守纠错</string>
     <string name="tech_vocab_action_hide_test_preview">收起纠错测试</string>
@@ -107,4 +109,10 @@
 
     <!-- 来源范围说明 -->
     <string name="tech_vocab_provenance_title">内置词库来源范围与边界说明</string>
+
+    <!-- ASR-01/02/03 原始转写查看与上下文纠错提示 -->
+    <string name="asr_view_raw_transcript">已上下文纠错 · 查看原始转写</string>
+    <string name="asr_hide_raw_transcript">收起原始转写</string>
+    <string name="asr_raw_transcript_inline">原始转写：%1$s</string>
+    <string name="asr_correction_spans_label">已修正：%1$s</string>
 </resources>

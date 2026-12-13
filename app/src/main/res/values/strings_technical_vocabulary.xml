@@ -2,6 +2,7 @@
 <resources>
     <string name="tech_vocab_nav_title">Local technical vocabulary</string>
     <string name="tech_vocab_nav_summary">Manage terms and confirmed transcript corrections</string>
+    <string name="tech_vocab_nav_summary_pending">Pending dynamic hotwords: %1$d · Tap to review</string>
     <!-- Top bar & summary -->
     <string name="tech_vocab_page_title">Technical Vocabulary</string>
     <string name="tech_vocab_back">Back</string>
@@ -31,6 +32,7 @@
     <string name="tech_vocab_action_confirm_import">Confirm import</string>
     <string name="tech_vocab_action_pick_file">Choose JSON file</string>
     <string name="tech_vocab_action_clear_pending">Clear pending</string>
+    <string name="tech_vocab_action_confirm_all">Confirm all</string>
     <string name="tech_vocab_action_run_extract">Extract locally</string>
     <string name="tech_vocab_action_test_preview">Test conservative match</string>
     <string name="tech_vocab_action_hide_test_preview">Hide matcher test</string>
@@ -107,4 +109,10 @@
 
     <!-- Provenance footer -->
     <string name="tech_vocab_provenance_title">Seed scope &amp; boundaries</string>
+
+    <!-- ASR-01/02/03 Live raw transcript inspection & correction diffs -->
+    <string name="asr_view_raw_transcript">Context corrected · View raw transcript</string>
+    <string name="asr_hide_raw_transcript">Hide raw transcript</string>
+    <string name="asr_raw_transcript_inline">Raw transcript: %1$s</string>
+    <string name="asr_correction_spans_label">Applied fixes: %1$s</string>
 </resources>

@@ -15,7 +15,12 @@ import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-internal data class InterviewTurn(val question: String, val answer: String)
+internal data class InterviewTurn(
+    val question: String,
+    val answer: String,
+    val rawQuestion: String = "",
+    val questionTranslation: String = "",
+)
 
 internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) {
     INTERVIEW(1_200, 0),

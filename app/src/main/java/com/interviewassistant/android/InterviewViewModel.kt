@@ -30,6 +30,8 @@ internal data class InterviewState(
     val answer: String = "",
     val answerError: String = "",
     val activeQuestion: String = "",
+    val activeQuestionRaw: String = "",
+    val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -88,6 +90,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var jdAiCall: Call? = null
 
     init {
+        syncDynamicHotwords()
         viewModelScope.launch {
             TranscriptStore.state.collect { transcript ->
                 if (mutable.value.autoAssist) {
@@ -105,7 +108,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         contextHints = normalizationHints(),
                         isGenerating = { mutable.value.generating },
                         canSubmit = { mutable.value.answerError.isBlank() },
-                        vocabularyEntries = technicalVocabulary().activeEntries(),
+                        vocabularyEntries = technicalVocabulary().state.value.entries,
+                        recentConversationContext = recentConversationContext(),
                         submitAnswer = ::startAnswer,
                     )
                     val updated = mutable.value
@@ -187,6 +191,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         contextPrefs.edit().putString("resume_library", entries.toString())
             .putString("selected_resume", selected).remove("resume").apply()
         mutable.value = mutable.value.copy(resumes = resumes, selectedResumeId = selected)
+        syncDynamicHotwords()
     }
 
     fun importResume(uri: Uri) {
@@ -270,19 +275,57 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun normalizationHints(): String {
         val current = mutable.value
-        return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text })
+        val activeVocabTerms = technicalVocabulary().state.value.let { vocab ->
+            vocab.entries.filter { it.id in vocab.matchedMaterialTermIds && it.isActive }.joinToString(" ") { it.term }
+        }
+        return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text }, activeVocabTerms)
+            .filter(String::isNotBlank)
             .joinToString(" ")
     }
+
+    private fun recentConversationContext(): String = mutable.value.history.takeLast(4)
+        .joinToString("\n") { "${it.question.take(240)} ${it.answer.take(240)}" }
 
     private fun technicalVocabulary(): TechnicalVocabularyController =
         getApplication<InterviewApplication>().technicalVocabularyController
 
-    internal fun correctedFinalized(transcript: TranscriptState): List<String> =
-        transcript.finalized.map { normalizeTechnicalTerms(it, normalizationHints(), technicalVocabulary().activeEntries()) }
+    internal fun syncDynamicHotwords(projectDocuments: List<ProjectDocument> = loadProjectDocuments()) {
+        val current = mutable.value
+        val combined = listOf(
+            current.resume,
+            current.jd,
+            projectDocuments.joinToString("\n") { it.text },
+        ).filter(String::isNotBlank).joinToString("\n")
+        runCatching { technicalVocabulary().syncDynamicCandidatesFromMaterials(combined) }
+    }
+
+    internal fun correctionResultFor(rawText: String): AsrCorrectionResult = AsrContextCorrector.correct(
+        rawText = rawText,
+        contextHints = normalizationHints(),
+        recentConversationContext = recentConversationContext(),
+        vocabularyEntries = technicalVocabulary().state.value.entries,
+    )
+
+    internal fun correctedFinalized(transcript: TranscriptState): List<String> {
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        return transcript.finalized.map { normalizeTechnicalTerms(it, hints, entries, recent) }
+    }
+
+    internal fun recentCorrectionSpans(transcript: TranscriptState): List<AsrCorrectionSpan> {
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        return transcript.finalized.takeLast(3).flatMap {
+            AsrContextCorrector.correct(it, hints, recent, entries).spans
+        }.distinctBy { "${it.original}->${it.replacement}" }
+    }
 
     fun setJd(value: String) {
         mutable.value = mutable.value.copy(jd = value)
         contextPrefs.edit().putString("jd", value).apply()
+        syncDynamicHotwords()
     }
 
     fun prepareJdOcr(uris: List<Uri>) {
@@ -591,7 +634,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 transcript.finalized,
                 transcript.finalizedCount,
                 normalizationHints(),
-                technicalVocabulary().activeEntries(),
+                technicalVocabulary().state.value.entries,
+                recentConversationContext(),
             )
         }
         if (questions.size == 0 && !mutable.value.generating) {
@@ -632,8 +676,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         healthCheckJob = null
         request?.cancel()
         request = null
+        val displayQuestion = question.substringAfterLast("\nQuestion: ").trim()
+        val matchedRaw = resolveRawQuestionAndCorrections(displayQuestion)
         mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
-            answerError = "", activeQuestion = question, showingOfflinePreview = false,
+            answerError = "", activeQuestion = question,
+            activeQuestionRaw = matchedRaw.first,
+            activeQuestionCorrections = matchedRaw.second,
+            showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
@@ -674,7 +723,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         if (error == null) {
                             mutable.value = completed.copy(generating = false, notice = "",
                                 pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
-                                history = (completed.history + InterviewTurn(question, output)).takeLast(30),
+                                history = (completed.history + InterviewTurn(
+                                    question = question,
+                                    answer = output,
+                                    rawQuestion = completed.activeQuestionRaw,
+                                )).takeLast(30),
                                 question = if (completed.question == question) "" else completed.question)
                             drain()
                         } else {
@@ -724,10 +777,34 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    private fun resolveRawQuestionAndCorrections(correctedDisplayQuestion: String): Pair<String, List<AsrCorrectionSpan>> {
+        val recentFinals = TranscriptStore.state.value.finalized.takeLast(6).asReversed()
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        for (raw in recentFinals) {
+            val result = AsrContextCorrector.correct(raw, hints, recent, entries)
+            if (result.correctedText.trim() == correctedDisplayQuestion) {
+                return raw.trim() to result.spans
+            }
+        }
+        // Check joined two-fragment tail if merged across adjacent finals
+        if (recentFinals.size >= 2) {
+            val joinedRaw = recentFinals[1].trimEnd('。', '.', '，', ',') + recentFinals[0].trim()
+            val joinedResult = AsrContextCorrector.correct(joinedRaw, hints, recent, entries)
+            if (joinedResult.correctedText.trim() == correctedDisplayQuestion) {
+                return joinedRaw.trim() to joinedResult.spans
+            }
+        }
+        return "" to emptyList()
+    }
+
     fun resetInterview() {
         cancel()
         TranscriptStore.clear()
-        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "", showingOfflinePreview = false, history = emptyList(),
+        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
+            activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
+            showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }
 

@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -630,9 +631,14 @@ internal fun InterviewScreen(
                             showDividerBelow = true,
                         )
                         if (vocabularyController != null) {
+                            val vocabState by vocabularyController.state.collectAsState()
                             SchemeBNavigationRow(
                                 title = stringResource(R.string.tech_vocab_nav_title),
-                                subtitle = stringResource(R.string.tech_vocab_nav_summary),
+                                subtitle = if (vocabState.pendingCandidateCount > 0) {
+                                    stringResource(R.string.tech_vocab_nav_summary_pending, vocabState.pendingCandidateCount)
+                                } else {
+                                    stringResource(R.string.tech_vocab_nav_summary)
+                                },
                                 onClick = { prepareSubPage = "vocabulary" },
                                 showDividerBelow = true,
                             )
@@ -730,6 +736,13 @@ internal fun InterviewScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
+                                    if (turn.rawQuestion.isNotBlank() && turn.rawQuestion != turn.question.substringAfterLast("\nQuestion: ").trim()) {
+                                        Text(
+                                            text = stringResource(R.string.asr_raw_transcript_inline, turn.rawQuestion),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkMuted,
+                                        )
+                                    }
                                     SchemeBFormattedAnswer(text = turn.answer)
                                 }
                             }
@@ -905,10 +918,12 @@ private fun SchemeBLiveTabContent(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    var showRawQuestion by rememberSaveable(session.activeQuestion) { mutableStateOf(false) }
+                    val cleanActiveQuestion = session.activeQuestion.substringAfterLast("\nQuestion: ").trim()
                     val displayedQuestion = if (session.showingOfflinePreview) {
                         stringResource(R.string.offline_preview_question)
                     } else {
-                        session.activeQuestion.ifBlank {
+                        cleanActiveQuestion.ifBlank {
                             transcript.finalized.lastOrNull() ?: stringResource(R.string.placeholder_waiting_question)
                         }
                     }
@@ -918,6 +933,60 @@ private fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
+                    val hasRawDiff = !session.showingOfflinePreview &&
+                        session.activeQuestionRaw.isNotBlank() &&
+                        session.activeQuestionRaw != cleanActiveQuestion
+                    if (hasRawDiff) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showRawQuestion = !showRawQuestion },
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.accentIrisSoft,
+                                border = BorderStroke(1.dp, palette.accentIrisBorder),
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (showRawQuestion) R.string.asr_hide_raw_transcript
+                                        else R.string.asr_view_raw_transcript,
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.accentIris,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                            if (showRawQuestion) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = palette.surfaceSubtle,
+                                    border = BorderStroke(1.dp, palette.borderHairline),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.asr_raw_transcript_inline, session.activeQuestionRaw),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                        if (session.activeQuestionCorrections.isNotEmpty()) {
+                                            val diffText = session.activeQuestionCorrections.joinToString(" · ") {
+                                                "${it.original} → ${it.replacement}"
+                                            }
+                                            Text(
+                                                text = stringResource(R.string.asr_correction_spans_label, diffText),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.accentIris,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     Text(
                         text = stringResource(R.string.label_status_prefix, runtimeMessage(session.answerStatus)),
@@ -1092,6 +1161,17 @@ private fun SchemeBLiveTabContent(
                                         color = palette.accentIris,
                                     )
                                     Text(corrected, style = MaterialTheme.typography.bodyMedium, color = palette.inkPrimary)
+                                    val spans = interview.recentCorrectionSpans(transcript)
+                                    if (spans.isNotEmpty()) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.asr_correction_spans_label,
+                                                spans.joinToString(" · ") { "${it.original} → ${it.replacement}" },
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.accentIris,
+                                        )
+                                    }
                                 }
                                 if (transcript.partial.isNotBlank()) {
                                     Text(

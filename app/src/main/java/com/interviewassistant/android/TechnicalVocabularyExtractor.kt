@@ -23,9 +23,15 @@ internal object TechnicalVocabularyExtractor {
     private val emailRegex = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
     private val longDigitsRegex = Regex("\\b\\d{5,}\\b")
 
-    // Multi-word technical phrases like "Spring AI", "Apache Flink", "React Native", "Jetpack DataStore"
+    // Multi-word technical phrases like "Spring AI", "Apache Flink", "React Native", "Jetpack DataStore", "Kotlin Coroutines"
     private val multiWordTechRegex = Regex(
-        "(?<![A-Za-z0-9_])(?:Apache|Spring|Jetpack|Android|React|Google|AWS|Azure|Redis|TensorRT|OpenTelemetry|Vector|Graph)\\s+[A-Z][A-Za-z0-9+#-]{1,24}(?:\\.[A-Za-z0-9]+)*(?![A-Za-z0-9_])",
+        "(?<![A-Za-z0-9_])(?:Apache|Spring|Jetpack|Android|React|Google|AWS|Azure|Redis|MySQL|Kotlin|TensorRT|OpenTelemetry|Vector|Graph)\\s+[A-Z][A-Za-z0-9+#-]{1,24}(?:\\.[A-Za-z0-9]+)*(?![A-Za-z0-9_])",
+    )
+
+    // Mixed Chinese-English / specialized technical identifiers like "B+树", "LSM-Tree", "MVCC", "InnoDB"
+    private val mixedCjkTechRegex = Regex(
+        "(?<![A-Za-z0-9_])(?:B\\+树|B树|LSM[- ]?Tree|InnoDB|Binlog|Redo\\s*Log|Undo\\s*Log)(?![A-Za-z0-9_])",
+        RegexOption.IGNORE_CASE,
     )
 
     // Dotted / hyphenated / slashed / symbol tech identifiers like "Vue.js", "C++", "C#", "ASP.NET", "HTTP/3", "gRPC-Web", "llama.cpp"
@@ -134,6 +140,9 @@ internal object TechnicalVocabularyExtractor {
         multiWordTechRegex.findAll(scrubbed).forEach { match ->
             consider(match.value, "compound_phrase")
         }
+        mixedCjkTechRegex.findAll(scrubbed).forEach { match ->
+            consider(match.value, "mixed_technical_term")
+        }
         structuredTechRegex.findAll(scrubbed).forEach { match ->
             consider(match.value, "structured_identifier")
         }
@@ -165,7 +174,8 @@ internal object TechnicalVocabularyExtractor {
 
             lower.contains("db") || lower.contains("sql") || lower.contains("clickhouse") ||
                 lower.contains("redis") || lower.contains("tidb") || lower.contains("duck") ||
-                lower.contains("lsm") ->
+                lower.contains("lsm") || lower.contains("b+树") || lower.contains("binlog") ||
+                lower.contains("innodb") || lower.contains("redo") || lower.contains("undo") ->
                 TechnicalVocabularyCategory.DATABASE
 
             lower.contains("k8s") || lower.contains("k3s") || lower.contains("aws") ||

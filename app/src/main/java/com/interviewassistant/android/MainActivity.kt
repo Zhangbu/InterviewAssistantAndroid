@@ -249,6 +249,9 @@ class MainActivity : ComponentActivity() {
                         delay(2_000)
                         updates.check(manual = false)
                     }
+                    LaunchedEffect(projectState.documents) {
+                        interview.syncDynamicHotwords(projectState.documents)
+                    }
                     val meetingApps = remember { discoverInstalledMeetingApps() }
 
                      LaunchedEffect(capture.running, capture.frames, capture.source, capture.message) {

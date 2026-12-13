@@ -37,8 +37,9 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         count: Long,
         contextHints: String,
         vocabularyEntries: List<TechnicalVocabularyEntry> = emptyList(),
+        recentConversationContext: String = "",
     ) = collectNew(finals, count) {
-        normalizeTechnicalTerms(it, contextHints, vocabularyEntries)
+        normalizeTechnicalTerms(it, contextHints, vocabularyEntries, recentConversationContext)
     }
 
     private inline fun collectNew(finals: List<String>, count: Long, correct: (String) -> String): List<SpeechClassification> {
@@ -180,6 +181,7 @@ internal class TranscriptQuestionDispatcher(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
         vocabularyEntries: List<TechnicalVocabularyEntry> = emptyList(),
+        recentConversationContext: String = "",
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
@@ -192,7 +194,13 @@ internal class TranscriptQuestionDispatcher(
             return emptyList()
         }
         lastBaselineCount = Long.MIN_VALUE
-        val results = questions.collectCorrected(transcript.finalized, transcript.finalizedCount, contextHints, vocabularyEntries)
+        val results = questions.collectCorrected(
+            transcript.finalized,
+            transcript.finalizedCount,
+            contextHints,
+            vocabularyEntries,
+            recentConversationContext,
+        )
         results.forEach {
             emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, it.finalIndex, it.decision, it.reason, it.charCount,
                 queueSize = questions.size))

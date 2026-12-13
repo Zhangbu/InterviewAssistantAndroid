@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +79,12 @@ internal fun TechnicalVocabularyScreen(
     var showImportDialog by rememberSaveable { mutableStateOf(false) }
     var showTesterCard by rememberSaveable { mutableStateOf(false) }
     var localBannerMessage by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(sessionMaterialText) {
+        if (sessionMaterialText.isNotBlank()) {
+            controller.syncDynamicCandidatesFromMaterials(sessionMaterialText)
+        }
+    }
 
     val filteredEntries = remember(state.entries, searchQuery, selectedCategoryKey) {
         val needle = searchQuery.trim()
@@ -406,11 +413,19 @@ internal fun TechnicalVocabularyScreen(
                         title = stringResource(R.string.tech_vocab_pending_title),
                         subtitle = stringResource(R.string.tech_vocab_pending_subtitle),
                         trailing = {
-                            TextButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                onClick = { controller.clearPendingCandidates() },
-                            ) {
-                                Text(stringResource(R.string.tech_vocab_action_clear_pending))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { controller.confirmAllPendingCandidates() },
+                                ) {
+                                    Text(stringResource(R.string.tech_vocab_action_confirm_all))
+                                }
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { controller.clearPendingCandidates() },
+                                ) {
+                                    Text(stringResource(R.string.tech_vocab_action_clear_pending))
+                                }
                             }
                         },
                     ) {

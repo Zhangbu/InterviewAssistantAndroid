@@ -40,6 +40,8 @@ internal class TechnicalVocabularyController(
     private var currentOverlay: TechnicalVocabularyLocalOverlay
     private val _state: MutableStateFlow<TechnicalVocabularyUiState>
     val state: StateFlow<TechnicalVocabularyUiState> get() = _state.asStateFlow()
+    private val dismissedCandidateKeys = HashSet<String>()
+    private var lastSyncedMaterialHash: Int? = null
 
     init {
         val loaded = store.loadOverlay()
@@ -281,13 +283,66 @@ internal class TechnicalVocabularyController(
         return addResult
     }
 
+    /**
+     * Automatically extracts dynamic hotword candidates from session materials (Resume / JD / Projects)
+     * whenever the combined material changes (ASR-02). Respects previously dismissed candidates and
+     * keeps every candidate PENDING_CONFIRMATION until explicitly confirmed by the user.
+     */
+    fun syncDynamicCandidatesFromMaterials(materialText: String): TechnicalVocabularyExtractionReport? {
+        val trimmed = materialText.trim()
+        val hash = trimmed.hashCode()
+        if (lastSyncedMaterialHash == hash) return null
+        lastSyncedMaterialHash = hash
+        if (trimmed.isEmpty()) {
+            _state.value = _state.value.copy(matchedMaterialTermIds = emptySet())
+            return null
+        }
+        val report = TechnicalVocabularyExtractor.extractCandidates(
+            materialText = trimmed,
+            existingEntries = _state.value.entries,
+        )
+        val filteredNew = report.candidates.filterNot { candidate ->
+            TechnicalVocabularyValidator.canonicalKey(candidate.term) in dismissedCandidateKeys
+        }
+        val mergedPending = (_state.value.pendingCandidates + filteredNew)
+            .distinctBy { TechnicalVocabularyValidator.canonicalKey(it.term) }
+            .filterNot { candidate ->
+                val key = TechnicalVocabularyValidator.canonicalKey(candidate.term)
+                _state.value.entries.any { TechnicalVocabularyValidator.canonicalKey(it.term) == key }
+            }
+            .take(TechnicalVocabularyLimits.MAX_PENDING_CANDIDATES)
+        _state.value = _state.value.copy(
+            pendingCandidates = mergedPending,
+            matchedMaterialTermIds = report.matchedExistingTerms.map { it.id }.toSet(),
+        )
+        return report
+    }
+
+    fun confirmAllPendingCandidates(): Int {
+        val pending = _state.value.pendingCandidates.toList()
+        if (pending.isEmpty()) return 0
+        var confirmedCount = 0
+        for (candidate in pending) {
+            if (confirmCandidate(candidate.id).isSuccess) {
+                confirmedCount++
+            }
+        }
+        return confirmedCount
+    }
+
     fun dismissCandidate(candidateId: String) {
+        _state.value.pendingCandidates.firstOrNull { it.id == candidateId }?.let { candidate ->
+            dismissedCandidateKeys.add(TechnicalVocabularyValidator.canonicalKey(candidate.term))
+        }
         _state.value = _state.value.copy(
             pendingCandidates = _state.value.pendingCandidates.filterNot { it.id == candidateId },
         )
     }
 
     fun clearPendingCandidates() {
+        _state.value.pendingCandidates.forEach { candidate ->
+            dismissedCandidateKeys.add(TechnicalVocabularyValidator.canonicalKey(candidate.term))
+        }
         _state.value = _state.value.copy(pendingCandidates = emptyList())
     }
 
