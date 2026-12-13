@@ -40,15 +40,13 @@ This route needs no API key, resume, or meeting pairing. It shows a fixed sample
 
 No more scrambling to note down questions mid-interview: the phone captures meeting playback audio → transcribes each question in real time → generates an editable suggested answer grounded in your resume and the job description, shown in a floating overlay you can read and tweak at any moment. Documents and the overlay are managed locally on the phone; speech recognition and AI answers use service credentials you configure yourself.
 
-## 📱 App layout
+## 📱 Screen guide
 
-Android v0.0.6 uses **Scheme B**. On **Prepare**, choose **Live Interview Assist** for a meeting or **Mock Interview** to practice one question at a time and review your answers.
+- **Prepare** shows capture and transcription status. Start live assistance, open the offline demo, or choose **Mock Interview** to practice one question at a time and review your answers.
+- **Live** shows transcribed questions and suggested answers. You can edit and resubmit a question or turn on the floating overlay.
+- **History** lists questions and answers from the current session, newest first.
 
-Under **Preparation & connection**, open **Session materials** to add a resume and job description, **Meeting capture & connection diagnostics** to test audio, or **Model config** to choose text, vision, and transcription models.
-
-[![Scheme B design overview of six screens](docs/design/ui-b/scheme-b-board.png)](docs/design/ui-b/FINAL-DESIGN-INDEX.md)
-
-The design above uses sample data. [Scheme C](docs/design/ui-c/DESIGN-SUMMARY-C.md) remains a design proposal.
+On **Prepare**, look under **Preparation & connection**. Open **Session materials** to add your resume, job description, and project files. Use **Meeting capture & connection diagnostics** to test audio and **Model config** to choose text, vision, and transcription models.
 
 ## 🚀 Highlights
 

@@ -40,23 +40,13 @@
 
 面试时不用再手忙脚乱记问题：手机采集会议播放音频 → 实时转写成问题 → 结合你的简历与岗位 JD 生成可编辑的建议回答，悬浮窗里随时看、随时改。资料与悬浮窗都在手机本机管理；语音识别和 AI 回答使用你自行配置的服务凭证。
 
-## 📱 新版界面
+## 📱 页面导览
 
-Android v0.0.6 已采用 **B 方案**。打开「准备」页，可以直接开始「实时面试辅助」，也可以选择「模拟面试」逐题练习、查看复盘。
+- **准备**：查看收音和转写状态，开始实时辅助，或打开离线示例。想先练习，可以进入「模拟面试」逐题作答并复盘。
+- **实时**：查看转写的问题和建议回答，也可以手动修改问题、重新提交或开启悬浮窗。
+- **历史**：按时间从近到远回看本场面试的问答记录。
 
-「会前准备与连接」把常用设置集中在一起。打开「本场资料」导入简历和岗位 JD，在「会议收音与连接诊断」检查音频，再到「模型配置」分别设置文字、视觉和转写模型。
-
-[![B 方案六个核心页面的设计示意图](docs/design/ui-b/scheme-b-board.png)](docs/design/ui-b/FINAL-DESIGN-INDEX.md)
-
-上图为设计稿，模型和资料均为示例。点击图片可查看各页设计。
-
-<details>
-<summary>设计资料与备选方案</summary>
-
-- **B 方案（当前界面）**：[设计索引](docs/design/ui-b/FINAL-DESIGN-INDEX.md) · [需求规范](docs/design/ui-b/UI-REQUIREMENTS-FINAL.md) · [验收矩阵](docs/design/ui-b/UI-ACCEPTANCE-MATRIX.md) · [设计变量](docs/design/ui-b/DESIGN-TOKENS.md) · [快照清单](docs/design/ui-b/SNAPSHOT-MANIFEST.json)
-- **C 方案（仅设计稿）**：[总览](docs/design/ui-c/scheme-c-board.png) · [与 B 方案的对比](docs/design/ui-c/DESIGN-SUMMARY-C.md) · [离线预览](docs/design/ui-c/index.html)（下载整个 ui-c 目录后打开）。
-
-</details>
+在「准备」页的「会前准备与连接」中，打开「本场资料」导入简历、岗位 JD 和项目资料，进入「会议收音与连接诊断」测试收音，或在「模型配置」中选择文字、视觉和转写模型。
 
 ## 🚀 功能亮点
 
