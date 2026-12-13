@@ -79,7 +79,7 @@ class OverlayService : Service() {
 
     private fun updateContent(state: InterviewState, status: String = state.answerStatus) {
         latestState = state
-        val key = contentKey(state.activeQuestion, state.answer, state.generating, status, state.showingOfflinePreview)
+        val key = contentKey(state.activeQuestion, state.activeQuestionTranslation, state.answer, state.generating, status, state.showingOfflinePreview)
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
             publishOverlayState()
@@ -88,7 +88,14 @@ class OverlayService : Service() {
         renderedState = state
         renderedContentKey = key
         hasPendingAnswer = false
-        overlayWindow?.updateContent(state.activeQuestion, state.answer, state.generating, status, state.showingOfflinePreview)
+        overlayWindow?.updateContent(
+            state.activeQuestion,
+            state.answer,
+            state.generating,
+            status,
+            state.showingOfflinePreview,
+            state.activeQuestionTranslation,
+        )
         publishOverlayState()
     }
 
@@ -99,7 +106,7 @@ class OverlayService : Service() {
         runCatching {
             window.refreshLocale(
                 AppLocale.wrap(applicationContext), state.activeQuestion, state.answer, state.generating,
-                state.answerStatus, state.showingOfflinePreview,
+                state.answerStatus, state.showingOfflinePreview, state.activeQuestionTranslation,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -141,8 +148,14 @@ class OverlayService : Service() {
         interviewSession.stopAnswerGeneration()
     }
 
-    private fun contentKey(question: String, answer: String, generating: Boolean, status: String, offlinePreview: Boolean) =
-        listOf(question, answer, generating, status, offlinePreview).joinToString("\u0000")
+    private fun contentKey(
+        question: String,
+        questionTranslation: String,
+        answer: String,
+        generating: Boolean,
+        status: String,
+        offlinePreview: Boolean,
+    ) = listOf(question, questionTranslation, answer, generating, status, offlinePreview).joinToString("\u0000")
 
     private fun publishOverlayState() {
         overlayWindow?.setAnswerUpdatesPaused(answerUpdatesPaused, hasPendingAnswer)

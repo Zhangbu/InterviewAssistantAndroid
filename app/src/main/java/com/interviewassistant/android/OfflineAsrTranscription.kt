@@ -30,12 +30,39 @@ internal class OfflineAsrTranscription(
     private val openDecoder: () -> OfflineSpeechDecoder,
     private val trace: (String) -> Unit,
     private val transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+    private val classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
 ) {
     constructor(modelDirectory: File, language: String,
-                transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher) : this(
+                transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+                classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN }) : this(
         { SenseVoiceDecoder(modelDirectory, language) },
         { if (BuildConfig.DEBUG) Log.d("InterviewOfflineAsr", it) },
         transcriptPublisher,
+        classifySpeaker,
+    )
+
+    constructor(
+        resolvedModel: ResolvedOfflineAsrModel,
+        language: String,
+        fallbackToInt8: (() -> ResolvedOfflineAsrModel?)? = null,
+        transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+        classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
+    ) : this(
+        openDecoder = {
+            try {
+                SenseVoiceDecoder(resolvedModel.modelFile, resolvedModel.tokensFile, language)
+            } catch (error: Exception) {
+                if (resolvedModel.variant == LocalAsrModelVariant.SENSEVOICE_FP32 && fallbackToInt8 != null) {
+                    val fallback = fallbackToInt8() ?: throw error
+                    SenseVoiceDecoder(fallback.modelFile, fallback.tokensFile, language)
+                } else {
+                    throw error
+                }
+            }
+        },
+        trace = { if (BuildConfig.DEBUG) Log.d("InterviewOfflineAsr", it) },
+        transcriptPublisher = transcriptPublisher,
+        classifySpeaker = classifySpeaker,
     )
 
     private data class Pending(val segment: SpeechSegment, val enqueuedAt: Long)
@@ -75,6 +102,7 @@ internal class OfflineAsrTranscription(
                     transcriptPublisher.update(generation) { it.copy(status = "本地离线转写中，音频不会上传") }
                 }
                 var utterance = ""
+                var utteranceSpeaker = SpeakerIdentity.UNCERTAIN
                 while (true) {
                     val work = synchronized(lock) {
                         while (pending.isEmpty() && !stopped && !inputFull) lock.wait()
@@ -84,14 +112,21 @@ internal class OfflineAsrTranscription(
                     val segment = work.segment
                     val startedAt = System.nanoTime()
                     val text = if (segment.pcm.isEmpty()) "" else decoder.decode(segment.pcm)
+                    val segmentSpeaker = if (segment.pcm.isEmpty()) SpeakerIdentity.UNCERTAIN else runCatching {
+                        classifySpeaker(segment.pcm)
+                    }.getOrDefault(SpeakerIdentity.UNCERTAIN)
                     val decodeMs = elapsedMs(startedAt)
                     synchronized(lock) {
                         if (stopped) return
                         utterance = mergeOfflineAsrText(utterance, text)
+                        utteranceSpeaker = mergeSpeakerIdentity(utteranceSpeaker, segmentSpeaker)
                         trace("pcm_ms=${segment.pcm.size / 32} queue_ms=${NANOSECONDS.toMillis(startedAt - work.enqueuedAt)} " +
-                            "decode_ms=$decodeMs continuation=${segment.continuation} has_text=${utterance.isNotBlank()}")
-                        publish(segment.continuation, utterance)
-                        if (!segment.continuation) utterance = ""
+                            "decode_ms=$decodeMs continuation=${segment.continuation} has_text=${utterance.isNotBlank()} speaker=${utteranceSpeaker.key}")
+                        publish(segment.continuation, utterance, utteranceSpeaker)
+                        if (!segment.continuation) {
+                            utterance = ""
+                            utteranceSpeaker = SpeakerIdentity.UNCERTAIN
+                        }
                     }
                 }
             }
@@ -103,14 +138,28 @@ internal class OfflineAsrTranscription(
         }
     }
 
-    private fun publish(continuation: Boolean, utterance: String) {
+    private fun publish(continuation: Boolean, utterance: String, speaker: SpeakerIdentity) {
         transcriptPublisher.update(generation) { current ->
             when {
-                continuation -> current.copy(partial = utterance, status = "本地识别中，等待后续语音",
+                continuation -> current.copy(partial = utterance, lastSpeaker = speaker,
+                    status = "本地识别中，等待后续语音",
                     stage = AssistPipelineStage.SPEECH_SEGMENT_READY)
-                utterance.isNotBlank() -> current.copy(finalized = (current.finalized + utterance).takeLast(100),
-                    finalizedCount = current.finalizedCount + 1, partial = "", status = "本地离线转写中",
-                    stage = AssistPipelineStage.TRANSCRIPT_FINALIZED)
+                utterance.isNotBlank() -> {
+                    val alignedSpeakers = if (current.finalizedSpeakers.size == current.finalized.size) {
+                        current.finalizedSpeakers
+                    } else {
+                        List(current.finalized.size) { SpeakerIdentity.UNCERTAIN }
+                    }
+                    current.copy(
+                        finalized = (current.finalized + utterance).takeLast(100),
+                        finalizedSpeakers = (alignedSpeakers + speaker).takeLast(100),
+                        lastSpeaker = speaker,
+                        finalizedCount = current.finalizedCount + 1,
+                        partial = "",
+                        status = "本地离线转写中",
+                        stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                    )
+                }
                 else -> current.copy(partial = "", status = "本段未识别到语音；本地离线转写中",
                     stage = AssistPipelineStage.ASR_NO_TEXT)
             }
@@ -139,15 +188,21 @@ internal class OfflineAsrTranscription(
     }
 }
 
-private class SenseVoiceDecoder(modelDirectory: File, language: String) : OfflineSpeechDecoder {
+internal class SenseVoiceDecoder(modelFile: File, tokensFile: File, language: String) : OfflineSpeechDecoder {
+    constructor(modelDirectory: File, language: String) : this(
+        File(modelDirectory, LocalAsrModelVariant.SENSEVOICE_INT8.fileName),
+        File(modelDirectory, "tokens.txt"),
+        language,
+    )
+
     private val recognizer = OfflineRecognizer(null, OfflineRecognizerConfig().apply {
         modelConfig = OfflineModelConfig().apply {
             senseVoice = OfflineSenseVoiceModelConfig().apply {
-                model = File(modelDirectory, "model.int8.onnx").absolutePath
+                model = modelFile.absolutePath
                 this.language = language
                 useInverseTextNormalization = true
             }
-            tokens = File(modelDirectory, "tokens.txt").absolutePath
+            tokens = tokensFile.absolutePath
             numThreads = 2
             provider = "cpu"
             debug = false

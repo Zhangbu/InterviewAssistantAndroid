@@ -48,13 +48,14 @@ internal object TechnicalVocabularyMatcher {
 
     private val technicalCueRegex = Regex(
         "(?i)(?<![A-Za-z0-9_])(" +
-            "数据库|数据表|表结构|索引|慢查询|查询|事务|隔离级别|锁机制|主从|分库分表|持久层|缓存|穿透|击穿|雪崩|淘汰策略|" +
+            "数据库|数据表|表结构|分区|分表|分库|建表|表空间|存储过程|触发器|视图|执行计划|联合索引|聚集索引|回表|死锁|读写分离|主备|" +
+            "索引|慢查询|查询|事务|隔离级别|锁机制|主从|分库分表|持久层|缓存|穿透|击穿|雪崩|淘汰策略|" +
             "微服务|分布式|高并发|并发|多线程|线程池|协程|异步|回调|消息队列|注册中心|配置中心|网关|熔断|限流|负载均衡|" +
             "容器|集群|镜像|调度|编排|部署|节点|接口|协议|握手|序列化|反序列化|鉴权|令牌|源码|注解|依赖注入|编译器|" +
             "内存安全|所有权|垃圾回收|虚拟机|架构|框架|组件|后端|前端|移动端|客户端|服务端|排查|报错|性能|优化|延迟|吞吐|" +
             "向量|大模型|微调|推理|分词|召回|重排|智能体|语音识别|转写|热词|词库|" +
-            "database|query|index|transaction|cache|concurrency|coroutine|goroutine|microservice|cluster|container|" +
-            "framework|compiler|memory|orm|dao|crud|api|sdk|jvm|k8s|sql|http|https|grpc|json|protobuf|backend|frontend|android|kotlin" +
+            "database|partition|sharding|replica|table|schema|query|index|transaction|cache|concurrency|coroutine|goroutine|microservice|cluster|container|" +
+            "framework|compiler|memory|orm|dao|crud|api|sdk|jvm|k8s|sql|http|https|grpc|json|protobuf|backend|frontend|android|kotlin|oracle|postgresql|postgres" +
             ")(?![A-Za-z0-9_])",
     )
 
@@ -133,6 +134,10 @@ internal object TechnicalVocabularyMatcher {
                             reserveOnly = true,
                         ),
                     )
+                    continue
+                }
+
+                if (isInsideCodeOrIdentifier(text, start, end)) {
                     continue
                 }
 
@@ -246,7 +251,7 @@ internal object TechnicalVocabularyMatcher {
                 return TechnicalVocabularyMatchBasis.CANONICAL_CASE_NORMALIZATION to emptyList()
             }
             // Ambiguous canonical term (e.g. Go, Rust, Room, Spring, SQL, REST, Flow):
-            // Block ordinary English prose and require same-sentence technical context + (CJK sentence or explicit hint).
+            // Block ordinary English prose; require same-sentence technical context + (CJK sentence or explicit hint).
             if (hasOrdinaryEnglishProseNeighbors(sentence, localStart, localEnd)) {
                 return null
             }
@@ -334,6 +339,29 @@ internal object TechnicalVocabularyMatcher {
             }
         }
         return evidence.toList()
+    }
+
+    internal fun isInsideCodeOrIdentifier(
+        sentence: String,
+        localStart: Int,
+        localEnd: Int,
+    ): Boolean {
+        // Inside inline backtick code span (`...`)
+        var backticksBefore = 0
+        for (i in 0 until localStart) {
+            if (sentence[i] == '`') backticksBefore++
+        }
+        if (backticksBefore % 2 == 1) return true
+
+        val prev = if (localStart > 0) sentence[localStart - 1] else null
+        val next = if (localEnd < sentence.length) sentence[localEnd] else null
+
+        // Adjacent to code/path/member-access/identifier separators: obj.term, term.foo, /term, term/bar, term(), foo-term, term_bar, @term
+        if (prev != null && prev in charArrayOf('.', '/', '\\', '_', '-', '$', '@', ':', '#')) return true
+        if (next != null && next in charArrayOf('/', '\\', '_', '-', '(', '$', '@', ':')) return true
+        // Trailing '.' only blocks member access / file extension (e.g. "PGCl.init" or "oracle.sql"), NOT sentence-final period.
+        if (next == '.' && localEnd + 1 < sentence.length && sentence[localEnd + 1].isAsciiWordChar()) return true
+        return false
     }
 
     private fun hasOrdinaryEnglishProseNeighbors(

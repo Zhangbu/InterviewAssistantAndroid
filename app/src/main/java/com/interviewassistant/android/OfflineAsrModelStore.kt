@@ -31,16 +31,23 @@ internal data class OfflineModelState(
     val copiedBytes: Long = 0,
     val totalBytes: Long = 0,
     val message: String = if (installed) "SenseVoice 离线模型已就绪" else "尚未安装离线模型",
+    val activeVariant: LocalAsrModelVariant = LocalAsrModelVariant.SENSEVOICE_INT8,
+    val fp32Installed: Boolean = false,
+    val fp32Bytes: Long = 0L,
+    val fp32Source: String = "",
 )
 
 internal enum class ModelNetwork { OFFLINE, METERED, UNMETERED }
 
 internal class OfflineAsrModelStore private constructor(private val context: Context) {
     private val root = File(context.noBackupFilesDir, "offline-asr")
+    private val prefs = context.getSharedPreferences("offline_asr_models", Context.MODE_PRIVATE)
     private val manifest = Properties().apply { context.assets.open("sensevoice.properties").use(::load) }
     private fun spec(name: String) = ModelFile(name, manifest.getProperty("$name.bytes").toLong(),
         manifest.getProperty("$name.sha256"))
     private val files = listOf("model.int8.onnx", "tokens.txt", "LICENSE").map(::spec)
+    private val fp32Spec = spec("model.onnx")
+    private val fp32Source = manifest.getProperty("model.onnx.source", "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.onnx")
     private val archive = spec("archive")
     private val installer = PinnedModelInstaller(root, files, ::availableBytes) { name, file ->
         // Older imports accepted a license reference rather than pinning its exact bytes.
@@ -48,15 +55,57 @@ internal class OfflineAsrModelStore private constructor(private val context: Con
             file.readText().contains("github.com/modelscope/FunASR", ignoreCase = true)
         }.getOrDefault(false)
     }
+    private val variantManager = OfflineAsrVariantManager(
+        root = root,
+        baseModelDir = { File(root, "current") },
+        isBaseInstalled = installer::isInstalled,
+        fp32Spec = fp32Spec,
+        availableBytes = ::availableBytes,
+        readSelectedId = { prefs.getString(PREF_ACTIVE_VARIANT, LocalAsrModelVariant.SENSEVOICE_INT8.id) ?: LocalAsrModelVariant.SENSEVOICE_INT8.id },
+        writeSelectedId = { id -> prefs.edit().putString(PREF_ACTIVE_VARIANT, id).apply() },
+        verifyRuntimeLoad = { modelFile, tokensFile ->
+            SenseVoiceDecoder(modelFile, tokensFile, "auto").use { }
+        },
+    )
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient.Builder().followSslRedirects(false).retryOnConnectionFailure(false)
         .readTimeout(30, TimeUnit.SECONDS).callTimeout(20, TimeUnit.MINUTES).build()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var operation: Operation? = null
 
-    init { installer.recover() }
+    init {
+        installer.recover()
+        variantManager.recover()
+    }
 
-    private val mutableState = MutableStateFlow(OfflineModelState(installer.isInstalled()))
+    private fun buildState(
+        importing: Boolean = false,
+        copiedBytes: Long = 0,
+        totalBytes: Long = 0,
+        message: String? = null,
+    ): OfflineModelState {
+        val installed = installer.isInstalled()
+        val fp32Installed = variantManager.isFp32Installed()
+        val activeVariant = if (fp32Installed) variantManager.selectedVariant() else LocalAsrModelVariant.SENSEVOICE_INT8
+        val defaultMessage = when {
+            !installed -> "尚未安装离线模型"
+            activeVariant == LocalAsrModelVariant.SENSEVOICE_FP32 -> "SenseVoice FP32 高精度离线模型已就绪"
+            else -> "SenseVoice 离线模型已就绪"
+        }
+        return OfflineModelState(
+            installed = installed,
+            importing = importing,
+            copiedBytes = copiedBytes,
+            totalBytes = totalBytes,
+            message = message ?: defaultMessage,
+            activeVariant = activeVariant,
+            fp32Installed = fp32Installed,
+            fp32Bytes = fp32Spec.bytes,
+            fp32Source = fp32Source,
+        )
+    }
+
+    private val mutableState = MutableStateFlow(buildState())
     val state = mutableState.asStateFlow()
     val bundled = context.assets.list(BUNDLE)?.contains("model.int8.onnx") == true
     val downloadBytes get() = archive.bytes
@@ -144,6 +193,54 @@ internal class OfflineAsrModelStore private constructor(private val context: Con
             task::checkpoint, task::progress, task::publish)
     }
 
+    fun importFp32(uri: Uri) = start("正在校验并导入 FP32 model.onnx", fp32Spec.bytes) { task ->
+        val resolver = context.contentResolver
+        val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        check(displayName == null || displayName.endsWith(".onnx", ignoreCase = true)) {
+            "请选择 SenseVoice 同架构 FP32 权重文件 model.onnx"
+        }
+        variantManager.importFp32(
+            openStream = { checkNotNull(resolver.openInputStream(uri)) { "无法读取所选的 FP32 模型文件" } },
+            checkpoint = task::checkpoint,
+            progress = task::progress,
+            publish = task::publish,
+        )
+    }
+
+    @Synchronized fun selectModelVariant(variant: LocalAsrModelVariant): Result<LocalAsrModelVariant> {
+        if (operation != null) return Result.failure(IllegalStateException("正在安装或导入模型，请稍候切换"))
+        val result = variantManager.selectVariant(variant)
+        if (result.isSuccess) {
+            mutableState.value = buildState()
+        } else {
+            mutableState.value = buildState(message = result.exceptionOrNull()?.message ?: "模型切换失败")
+        }
+        return result
+    }
+
+    @Synchronized fun removeFp32Model() {
+        if (operation != null) return
+        variantManager.removeFp32()
+        mutableState.value = buildState(message = "已移除 FP32 模型并恢复默认 INT8 模型")
+    }
+
+    fun resolveActiveModel(): ResolvedOfflineAsrModel {
+        val resolved = variantManager.resolveActiveModel()
+        if (resolved.recoveredFromFallback) {
+            mutableState.value = buildState(message = resolved.recoveryMessage)
+        }
+        return resolved
+    }
+
+    fun fallbackToInt8AfterFailure(): ResolvedOfflineAsrModel? {
+        val fallback = variantManager.fallbackToInt8OnRuntimeError()
+        if (fallback != null) {
+            mutableState.value = buildState(message = fallback.recoveryMessage)
+        }
+        return fallback
+    }
+
     @Synchronized private fun start(
         label: String, total: Long, skipInstalled: Boolean = false, enabled: () -> Unit = {},
         work: (Operation) -> Unit,
@@ -158,12 +255,11 @@ internal class OfflineAsrModelStore private constructor(private val context: Con
             withContext(Dispatchers.Main) {
                 synchronized(this@OfflineAsrModelStore) {
                     operation = null
-                    val installed = installer.isInstalled()
                     mutableState.value = when {
-                        error == null -> OfflineModelState(installed)
-                        task.cancelled || error is CancellationException -> OfflineModelState(installed, message = "已取消模型安装，可重新开始")
-                        error is IOException -> OfflineModelState(installed, message = "模型读取或下载中断，请检查网络、文件权限和可用空间后重试")
-                        else -> OfflineModelState(installed, message = error.message ?: "模型安装失败，请重试或手动导入")
+                        error == null -> buildState()
+                        task.cancelled || error is CancellationException -> buildState(message = "已取消模型安装，可重新开始")
+                        error is IOException -> buildState(message = "模型读取或下载中断，请检查网络、文件权限和可用空间后重试")
+                        else -> buildState(message = error.message ?: "模型安装失败，请重试或手动导入")
                     }
                 }
                 if (error == null) enabled()
@@ -202,7 +298,7 @@ internal class OfflineAsrModelStore private constructor(private val context: Con
 
         fun phase(label: String, total: Long) {
             reported = 0
-            mutableState.value = OfflineModelState(mutableState.value.installed, true, totalBytes = total, message = label)
+            mutableState.value = buildState(importing = true, totalBytes = total, message = label)
         }
 
         fun progress(bytes: Long) {
@@ -214,6 +310,7 @@ internal class OfflineAsrModelStore private constructor(private val context: Con
 
     companion object {
         private const val BUNDLE = "offline-sensevoice"
+        private const val PREF_ACTIVE_VARIANT = "active_variant"
         @Volatile private var instance: OfflineAsrModelStore? = null
 
         fun get(context: Context): OfflineAsrModelStore = instance ?: synchronized(this) {

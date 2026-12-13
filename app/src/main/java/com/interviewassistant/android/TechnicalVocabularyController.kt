@@ -40,6 +40,8 @@ internal class TechnicalVocabularyController(
     private var currentOverlay: TechnicalVocabularyLocalOverlay
     private val _state: MutableStateFlow<TechnicalVocabularyUiState>
     val state: StateFlow<TechnicalVocabularyUiState> get() = _state.asStateFlow()
+    private val dismissedCandidateKeys = HashSet<String>()
+    private var lastSyncedMaterialHash: Int? = null
 
     init {
         val loaded = store.loadOverlay()
@@ -281,13 +283,122 @@ internal class TechnicalVocabularyController(
         return addResult
     }
 
+    /**
+     * Automatically extracts dynamic hotword candidates from session materials (Resume / JD / Projects)
+     * whenever the combined material changes (ASR-02). Respects previously dismissed candidates and
+     * keeps every candidate PENDING_CONFIRMATION until explicitly confirmed by the user.
+     */
+    fun syncDynamicCandidatesFromMaterials(materialText: String): TechnicalVocabularyExtractionReport? {
+        val trimmed = materialText.trim()
+        val hash = trimmed.hashCode()
+        if (lastSyncedMaterialHash == hash) return null
+        lastSyncedMaterialHash = hash
+        if (trimmed.isEmpty()) {
+            _state.value = _state.value.copy(matchedMaterialTermIds = emptySet())
+            return null
+        }
+        val report = TechnicalVocabularyExtractor.extractCandidates(
+            materialText = trimmed,
+            existingEntries = _state.value.entries,
+        )
+        val filteredNew = report.candidates.filterNot { candidate ->
+            TechnicalVocabularyValidator.canonicalKey(candidate.term) in dismissedCandidateKeys
+        }
+        val mergedPending = (_state.value.pendingCandidates + filteredNew)
+            .distinctBy { TechnicalVocabularyValidator.canonicalKey(it.term) }
+            .filterNot { candidate ->
+                val key = TechnicalVocabularyValidator.canonicalKey(candidate.term)
+                _state.value.entries.any { TechnicalVocabularyValidator.canonicalKey(it.term) == key }
+            }
+            .take(TechnicalVocabularyLimits.MAX_PENDING_CANDIDATES)
+        _state.value = _state.value.copy(
+            pendingCandidates = mergedPending,
+            matchedMaterialTermIds = report.matchedExistingTerms.map { it.id }.toSet(),
+        )
+        return report
+    }
+
+    fun confirmAllPendingCandidates(): Int {
+        val pending = _state.value.pendingCandidates.toList()
+        if (pending.isEmpty()) return 0
+        var confirmedCount = 0
+        for (candidate in pending) {
+            if (confirmCandidate(candidate.id).isSuccess) {
+                confirmedCount++
+            }
+        }
+        return confirmedCount
+    }
+
     fun dismissCandidate(candidateId: String) {
+        _state.value.pendingCandidates.firstOrNull { it.id == candidateId }?.let { candidate ->
+            dismissedCandidateKeys.add(TechnicalVocabularyValidator.canonicalKey(candidate.term))
+        }
         _state.value = _state.value.copy(
             pendingCandidates = _state.value.pendingCandidates.filterNot { it.id == candidateId },
         )
     }
 
+    /**
+     * Persists a single user-confirmed personal read-aloud calibration mapping (ASR-10) into the
+     * existing local technical vocabulary as a context-gated phonetic alias.
+     * - If the canonical term already exists (built-in or user), appends the confirmed alias and keeps it editable/removable.
+     * - Otherwise adds a new editable/deletable user term carrying the confirmed alias.
+     */
+    fun confirmCalibrationAlias(
+        canonicalTerm: String,
+        observedAlias: String,
+        category: TechnicalVocabularyCategory,
+        ambiguous: Boolean = TechnicalVocabularyValidator.isLikelyAmbiguousTerm(canonicalTerm),
+    ): Result<TechnicalVocabularyEntry> {
+        val validatedTerm = TechnicalVocabularyValidator.validateTerm(canonicalTerm)
+            .getOrElse { return failAndNotify(it) }
+        val validatedAlias = TechnicalVocabularyValidator.validateAlias(observedAlias, validatedTerm)
+            .getOrElse { return failAndNotify(it) }
+
+        val newAlias = TechnicalVocabularyAlias(
+            text = validatedAlias,
+            matchKind = AliasMatchKind.PHONETIC_OR_FUZZY,
+            confirmedByUser = true,
+            requiresTechnicalContext = true,
+        )
+        val termKey = TechnicalVocabularyValidator.canonicalKey(validatedTerm)
+        val existing = _state.value.entries.firstOrNull {
+            TechnicalVocabularyValidator.canonicalKey(it.term) == termKey
+        }
+        if (existing != null) {
+            val mergedAliases = TechnicalVocabularyValidator.sanitizeAliases(
+                existing.aliases + newAlias,
+                existing.term,
+            )
+            if (existing.isDisabled) {
+                setEntryEnabled(existing.id, enabled = true).onFailure { return Result.failure(it) }
+            }
+            val note = existing.note.ifBlank { "Confirmed via local read-aloud calibration" }
+            return updateEntry(
+                entryId = existing.id,
+                newTerm = null,
+                newCategory = null,
+                newAmbiguous = null,
+                newAliases = mergedAliases,
+                newNote = note,
+            ).map {
+                _state.value.entries.first { it.id == existing.id }
+            }
+        }
+        return addUserTerm(
+            rawTerm = validatedTerm,
+            category = category,
+            ambiguous = ambiguous,
+            aliases = listOf(newAlias),
+            note = "Confirmed via local read-aloud calibration",
+        )
+    }
+
     fun clearPendingCandidates() {
+        _state.value.pendingCandidates.forEach { candidate ->
+            dismissedCandidateKeys.add(TechnicalVocabularyValidator.canonicalKey(candidate.term))
+        }
         _state.value = _state.value.copy(pendingCandidates = emptyList())
     }
 

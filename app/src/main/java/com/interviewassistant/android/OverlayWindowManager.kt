@@ -224,7 +224,7 @@ class OverlayWindowManager(
                 text = context.getString(R.string.overlay_waiting_question)
                 textSize = 14f
                 setTextColor(primaryText)
-                maxLines = 3
+                maxLines = 4
                 setPadding(dp(12), dp(9), dp(12), dp(9))
                 background = roundedBackground(cardColor, borderColor)
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
@@ -458,10 +458,23 @@ class OverlayWindowManager(
         }
     }
 
-    fun updateContent(question: String, answer: String, generating: Boolean, status: String, offlinePreview: Boolean = false) {
-        val questionLabel = if (offlinePreview) context.getString(R.string.offline_preview_question) else question
-        val displayQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
+    fun updateContent(
+        question: String,
+        answer: String,
+        generating: Boolean,
+        status: String,
+        offlinePreview: Boolean = false,
+        questionTranslation: String = "",
+    ) {
+        val cleanQuestion = question.substringAfterLast("\nQuestion: ").trim()
+        val questionLabel = if (offlinePreview) context.getString(R.string.offline_preview_question) else cleanQuestion
+        val baseQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
             else context.getString(R.string.overlay_waiting_question)
+        val displayQuestion = if (!offlinePreview && questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
+            "$baseQuestion\n${context.getString(R.string.asr_bilingual_translation_inline, questionTranslation)}"
+        } else {
+            baseQuestion
+        }
         val questionChanged = questionText?.text != displayQuestion
         val oldAnswer = answerText?.text?.toString().orEmpty()
         val displayAnswer = answer.ifBlank {
@@ -495,7 +508,15 @@ class OverlayWindowManager(
         refreshLatestButton()
     }
 
-    fun refreshLocale(newContext: Context, question: String, answer: String, generating: Boolean, status: String, offlinePreview: Boolean) {
+    fun refreshLocale(
+        newContext: Context,
+        question: String,
+        answer: String,
+        generating: Boolean,
+        status: String,
+        offlinePreview: Boolean,
+        questionTranslation: String = "",
+    ) {
         if (!isVisible) {
             context = newContext
             localeTags = newContext.resources.configuration.locales.toLanguageTags()
@@ -516,7 +537,7 @@ class OverlayWindowManager(
             }
         }
         updateCollapseState(wasCollapsed)
-        updateContent(question, answer, generating, status, offlinePreview)
+        updateContent(question, answer, generating, status, offlinePreview, questionTranslation)
     }
 
     private fun scheduleAnswerHeightUpdate() {

@@ -1,13 +1,15 @@
 package com.interviewassistant.android
 
 /** Privacy-safe classification outcome for one finalized transcript segment (no text is retained). */
-internal enum class SpeechDecision { FILLER, QUESTION, JOINED_FRAGMENT_QUESTION, DUPLICATE_RECENT, BACKGROUND }
+internal enum class SpeechDecision {
+    FILLER, QUESTION, JOINED_FRAGMENT_QUESTION, BUFFERED_FRAGMENT, DUPLICATE_RECENT, BACKGROUND, SELF_SPEAKER_SKIPPED,
+}
 
 /** Which rule recognised the prompt. [NONE] means the segment was kept only as spoken background. */
 internal enum class QuestionReason {
     NONE, QUESTION_MARK, DISCUSSION_PROMPT, DEFINITION, COMPARISON, RELATION_OR_DIFFERENCE,
-    ENGLISH_INTERROGATIVE, ENGLISH_AUXILIARY, ENGLISH_IMPERATIVE, ENGLISH_FOLLOWUP,
-    MANDARIN_PROMPT, MANDARIN_INTERROGATIVE, MANDARIN_REQUEST,
+    ENGLISH_INTERROGATIVE, ENGLISH_AUXILIARY, ENGLISH_IMPERATIVE, ENGLISH_FOLLOWUP, ENGLISH_SEMANTIC_QUESTION,
+    MANDARIN_PROMPT, MANDARIN_INTERROGATIVE, MANDARIN_REQUEST, MANDARIN_SEMANTIC_QUESTION, MANDARIN_FOLLOWUP,
 }
 
 internal data class SpeechClassification(
@@ -17,106 +19,393 @@ internal data class SpeechClassification(
     val charCount: Int,
 )
 
-internal data class QueuedQuestion(val prompt: String, val finalIndex: Long?, val enqueuedAtMs: Long, val automatic: Boolean)
+internal data class QueuedQuestion(
+    val prompt: String,
+    val finalIndex: Long?,
+    val enqueuedAtMs: Long,
+    val automatic: Boolean,
+    val isFollowUp: Boolean = false,
+    val dedupKey: String? = null,
+)
+
+/**
+ * Memory-only local recovery record for a question-like utterance skipped by opt-in SELF voiceprint filter.
+ * Never logged, never persisted to disk, and never uploaded unless the user explicitly confirms.
+ */
+internal data class SkippedSelfCandidate(
+    val finalIndex: Long,
+    val rawText: String,
+    val correctedText: String,
+    val reason: QuestionReason,
+)
+
+private data class PendingUtteranceFragment(
+    val text: String,
+    val firstFinalIndex: Long,
+    val lastFinalIndex: Long,
+    val bufferedAtMs: Long,
+    val partsCount: Int = 1,
+)
 
 /** Tracks finalized transcript IDs and conservatively submits only interview prompts. */
-internal class QuestionQueue(private val nowMs: () -> Long = System::currentTimeMillis) {
+internal class QuestionQueue(
+    maxSkippedSelfCandidates: Int = MAX_SKIPPED_SELF_RECOVERY,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
+    private val lock = Any()
+    private val skippedSelfCapacity = maxSkippedSelfCandidates.coerceIn(1, MAX_SKIPPED_SELF_RECOVERY)
     private var consumed = 0L
     private val pending = ArrayDeque<QueuedQuestion>()
     private val background = ArrayDeque<String>()
+    private val skippedSelf = ArrayDeque<SkippedSelfCandidate>()
+    private var skippedSelfOverflowCount = 0
     private var lastBackgroundFinalIndex = -1L
-    /** Cores of recently auto-queued/dispatched questions, used only to suppress repeated paid requests. */
+    private var pendingFragment: PendingUtteranceFragment? = null
+    /** Exact dedup keys (including follow-up topic scope) of recently auto-queued/dispatched questions. */
     private val recent = ArrayDeque<Pair<String, Long>>()
-    private var lastDispatchedCore: String? = null
-    val size get() = pending.size
-    fun baseline(count: Long) { consumed = count; clear(); recent.clear(); lastDispatchedCore = null }
-    fun collect(finals: List<String>, count: Long) = collectNew(finals, count) { it }
+    private var lastDispatchedDedupKey: String? = null
+    private var activeTopicGeneration = 0L
+    val size get() = synchronized(lock) { pending.size }
+    fun hasPendingFragment(): Boolean = synchronized(lock) { pendingFragment != null }
+    fun latestSkippedSelfCandidate(): SkippedSelfCandidate? = synchronized(lock) { skippedSelf.lastOrNull() }
+    fun skippedSelfCandidates(): List<SkippedSelfCandidate> = synchronized(lock) { skippedSelf.toList() }
+    fun skippedSelfOverflowCount(): Int = synchronized(lock) { skippedSelfOverflowCount }
+
+    fun baseline(count: Long) = synchronized(lock) {
+        consumed = count
+        clearLocked()
+        recent.clear()
+        lastDispatchedDedupKey = null
+    }
+
+    fun collect(finals: List<String>, count: Long) = collectNew(
+        finals,
+        count,
+        hasConversationContext = false,
+        topicContextKey = "",
+        speakers = emptyList(),
+        skipSelfSpeaker = false,
+    ) { it }
 
     fun collectCorrected(
         finals: List<String>,
         count: Long,
         contextHints: String,
         vocabularyEntries: List<TechnicalVocabularyEntry> = emptyList(),
-    ) = collectNew(finals, count) {
-        normalizeTechnicalTerms(it, contextHints, vocabularyEntries)
+        recentConversationContext: String = "",
+        hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
+        topicContextKey: String = "",
+        speakers: List<SpeakerIdentity> = emptyList(),
+        skipSelfSpeaker: Boolean = false,
+    ) = collectNew(finals, count, hasConversationContext, topicContextKey, speakers, skipSelfSpeaker) {
+        normalizeTechnicalTerms(it, contextHints, vocabularyEntries, recentConversationContext)
     }
 
-    private inline fun collectNew(finals: List<String>, count: Long, correct: (String) -> String): List<SpeechClassification> {
+    /**
+     * Flushes a buffered incomplete fragment when the silence timeout expires (ASR-04).
+     * If the buffered text itself is a recognizable question, it is enqueued so no question is lost;
+     * otherwise it degrades cleanly into spoken background without false-triggering an answer.
+     */
+    fun flushExpiredFragments(
+        hasConversationContext: Boolean = false,
+        topicContextKey: String = "",
+    ): SpeechClassification? = synchronized(lock) {
+        val fragment = pendingFragment ?: return null
+        val now = nowMs()
+        if (now - fragment.bufferedAtMs < FRAGMENT_TIMEOUT_MS) return null
+        commitBufferedFragment(fragment, hasConversationContext, topicContextKey)
+    }
+
+    private fun commitBufferedFragment(
+        fragment: PendingUtteranceFragment,
+        hasConversationContext: Boolean,
+        topicContextKey: String,
+    ): SpeechClassification {
+        pendingFragment = null
+        val text = fragment.text.trim()
+        val effectiveContext = hasConversationContext || background.isNotEmpty() || pending.isNotEmpty() || activeTopicGeneration > 0L
+        val reason = if (isFiller(text)) QuestionReason.NONE else classifyQuestion(text, effectiveContext)
+        val decision = if (reason != QuestionReason.NONE && !isTruncatedQuestionStem(text)) {
+            enqueueAutomatic(text, fragment.lastFinalIndex, SpeechDecision.QUESTION, reason, topicContextKey)
+        } else {
+            addBackground(text, fragment.lastFinalIndex)
+            SpeechDecision.BACKGROUND
+        }
+        return SpeechClassification(fragment.lastFinalIndex, decision, if (decision == SpeechDecision.BACKGROUND) QuestionReason.NONE else reason, text.length)
+    }
+
+    private fun addBackground(text: String, finalIndex: Long) {
+        if (text.isBlank()) return
+        background.addLast(text.takeLast(400))
+        while (background.size > 3) background.removeFirst()
+        lastBackgroundFinalIndex = finalIndex
+    }
+
+    private inline fun collectNew(
+        finals: List<String>,
+        count: Long,
+        hasConversationContext: Boolean,
+        topicContextKey: String,
+        speakers: List<SpeakerIdentity>,
+        skipSelfSpeaker: Boolean,
+        correct: (String) -> String,
+    ): List<SpeechClassification> = synchronized(lock) {
         val added = (count - consumed).coerceIn(0, finals.size.toLong()).toInt()
         consumed = count
-        val results = ArrayList<SpeechClassification>(added)
+        val results = ArrayList<SpeechClassification>(added + 1)
+
+        // Flush any stale buffered fragment if the merge window has already elapsed.
+        pendingFragment?.let { existing ->
+            if (nowMs() - existing.bufferedAtMs > FRAGMENT_MERGE_WINDOW_MS) {
+                results += commitBufferedFragment(existing, hasConversationContext, topicContextKey)
+            }
+        }
+
         for (index in finals.size - added until finals.size) {
             val finalIndex = count - (finals.size - index) + 1
+            val rawText = finals[index].trim()
             val text = correct(finals[index]).trim()
-            val reason = if (isFiller(text)) QuestionReason.NONE else classifyQuestion(text)
-            val joined = if (reason == QuestionReason.NONE && !isFiller(text)) joinRelationFragment(text, finalIndex) else null
+            val speaker = speakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            val effectiveContext = hasConversationContext || background.isNotEmpty() || pending.isNotEmpty() || activeTopicGeneration > 0L
+
+            // ASR-07: Respect opt-in SELF skip (never auto-submit), while retaining all unconfirmed
+            // question-like candidates in bounded session memory without silently evicting older items.
+            if (skipSelfSpeaker && speaker == SpeakerIdentity.SELF) {
+                val candidateReason = if (isFiller(text)) QuestionReason.NONE else classifyQuestion(text, effectiveContext)
+                if (candidateReason != QuestionReason.NONE && text.isNotBlank()) {
+                    val candidate = SkippedSelfCandidate(
+                        finalIndex = finalIndex,
+                        rawText = rawText.take(400),
+                        correctedText = text.take(400),
+                        reason = candidateReason,
+                    )
+                    val existingIdx = skippedSelf.indexOfFirst { it.finalIndex == finalIndex }
+                    when {
+                        existingIdx >= 0 -> skippedSelf[existingIdx] = candidate
+                        skippedSelf.size < skippedSelfCapacity -> skippedSelf.addLast(candidate)
+                        else -> skippedSelfOverflowCount++ // Never silently drop an earlier unconfirmed item.
+                    }
+                }
+                results += SpeechClassification(finalIndex, SpeechDecision.SELF_SPEAKER_SKIPPED, candidateReason, text.length)
+                continue
+            }
+
+            // Step 1: Filler skips cleanly without discarding a fresh buffered lead-in fragment.
+            if (isFiller(text)) {
+                results += SpeechClassification(finalIndex, SpeechDecision.FILLER, QuestionReason.NONE, text.length)
+                continue
+            }
+
+            // Step 2: If an incomplete lead-in fragment is buffered within the merge window, try merging (ASR-04).
+            val buffered = pendingFragment
+            if (buffered != null) {
+                val now = nowMs()
+                if (now - buffered.bufferedAtMs <= FRAGMENT_MERGE_WINDOW_MS && buffered.partsCount < MAX_FRAGMENT_PARTS) {
+                    val merged = smartJoinFragments(buffered.text, text)
+                    val mergedReason = classifyQuestion(merged, effectiveContext)
+                    if (mergedReason != QuestionReason.NONE && !isTruncatedQuestionStem(merged)) {
+                        pendingFragment = null
+                        val decision = enqueueAutomatic(
+                            merged,
+                            finalIndex,
+                            SpeechDecision.JOINED_FRAGMENT_QUESTION,
+                            mergedReason,
+                            topicContextKey,
+                        )
+                        results += SpeechClassification(finalIndex, decision, mergedReason, merged.length)
+                        continue
+                    }
+                    if (isIncompleteQuestionLeadIn(merged) || isTruncatedQuestionStem(merged)) {
+                        pendingFragment = buffered.copy(
+                            text = merged,
+                            lastFinalIndex = finalIndex,
+                            bufferedAtMs = now,
+                            partsCount = buffered.partsCount + 1,
+                        )
+                        results += SpeechClassification(finalIndex, SpeechDecision.BUFFERED_FRAGMENT, QuestionReason.NONE, merged.length)
+                        continue
+                    }
+                }
+                // Buffered fragment did not form a question with the new segment; retire it to background first.
+                commitBufferedFragment(buffered, effectiveContext, topicContextKey)
+            }
+
+            // Step 3: Classify current segment or buffer if it is clearly an incomplete lead-in.
+            val truncatedStem = isTruncatedQuestionStem(text)
+            val reason = if (truncatedStem) QuestionReason.NONE else classifyQuestion(text, effectiveContext)
+            val joined = if (reason == QuestionReason.NONE && !truncatedStem) joinRelationFragment(text, finalIndex, effectiveContext) else null
             val decision = when {
-                isFiller(text) -> SpeechDecision.FILLER
-                reason != QuestionReason.NONE -> enqueueAutomatic(text, finalIndex, SpeechDecision.QUESTION)
-                joined != null -> enqueueAutomatic(joined.first, finalIndex, SpeechDecision.JOINED_FRAGMENT_QUESTION)
+                truncatedStem || (reason == QuestionReason.NONE && joined == null && isIncompleteQuestionLeadIn(text)) -> {
+                    pendingFragment = PendingUtteranceFragment(
+                        text = text,
+                        firstFinalIndex = finalIndex,
+                        lastFinalIndex = finalIndex,
+                        bufferedAtMs = nowMs(),
+                        partsCount = 1,
+                    )
+                    SpeechDecision.BUFFERED_FRAGMENT
+                }
+                reason != QuestionReason.NONE -> enqueueAutomatic(text, finalIndex, SpeechDecision.QUESTION, reason, topicContextKey)
+                joined != null -> enqueueAutomatic(joined.first, finalIndex, SpeechDecision.JOINED_FRAGMENT_QUESTION, joined.second, topicContextKey)
                 else -> {
-                    background.addLast(text.takeLast(400))
-                    while (background.size > 3) background.removeFirst()
-                    lastBackgroundFinalIndex = finalIndex
+                    addBackground(text, finalIndex)
                     SpeechDecision.BACKGROUND
                 }
             }
             val reported = joined?.second ?: reason
             results += SpeechClassification(finalIndex, decision, reported, text.length)
         }
-        return results
+        results
+    }
+
+    /** Manually recovers a skipped SELF-tagged question after explicit user confirmation. */
+    fun confirmSkippedSelfCandidate(finalIndex: Long): SkippedSelfCandidate? = synchronized(lock) {
+        val candidate = skippedSelf.firstOrNull { it.finalIndex == finalIndex } ?: return null
+        skippedSelf.remove(candidate)
+        if (skippedSelf.isEmpty()) skippedSelfOverflowCount = 0
+        enqueueLocked(
+            text = candidate.correctedText,
+            finalIndex = candidate.finalIndex,
+            automatic = false,
+            isFollowUp = FollowUpContextResolver.isShortFollowUp(candidate.correctedText, hasConversationContext = true),
+            dedupKey = null,
+        )
+        candidate
+    }
+
+    /** Dismisses a locally held skipped SELF candidate without submitting anything. */
+    fun dismissSkippedSelfCandidate(finalIndex: Long) = synchronized(lock) {
+        skippedSelf.removeAll { it.finalIndex == finalIndex }
+        if (skippedSelf.isEmpty()) skippedSelfOverflowCount = 0
+    }
+
+    /** Clears all locally held skipped SELF candidates without submitting anything. */
+    fun dismissAllSkippedSelfCandidates() = synchronized(lock) {
+        skippedSelf.clear()
+        skippedSelfOverflowCount = 0
     }
 
     /** A question tail finalized separately ("有什么区别") is joined to the immediately preceding fragment. */
-    private fun joinRelationFragment(text: String, finalIndex: Long): Pair<String, QuestionReason>? {
+    private fun joinRelationFragment(text: String, finalIndex: Long, hasConversationContext: Boolean): Pair<String, QuestionReason>? {
         if (background.isEmpty() || lastBackgroundFinalIndex != finalIndex - 1 || !isRelationTailFragment(text)) return null
-        val combined = background.last().trimEnd('。', '.', '，', ',') + text
-        val combinedReason = classifyQuestion(combined)
+        val combined = smartJoinFragments(background.last(), text)
+        val combinedReason = classifyQuestion(combined, hasConversationContext)
         if (combinedReason == QuestionReason.NONE) return null
         background.removeLast()
         return combined to combinedReason
     }
 
-    private fun enqueueAutomatic(text: String, finalIndex: Long, decision: SpeechDecision): SpeechDecision {
+    private fun enqueueAutomatic(
+        text: String,
+        finalIndex: Long,
+        decision: SpeechDecision,
+        reason: QuestionReason,
+        topicContextKey: String,
+    ): SpeechDecision {
         val now = nowMs()
         while (recent.isNotEmpty() && (now - recent.first().second > DUPLICATE_WINDOW_MS || recent.size > DUPLICATE_HISTORY)) {
             recent.removeFirst()
         }
-        val core = questionCore(text)
-        if (recent.any { isSameQuestion(core, it.first) }) return SpeechDecision.DUPLICATE_RECENT
-        if (core.length >= MIN_DUPLICATE_CORE) recent.addLast(core to now)
-        enqueue(text, finalIndex, automatic = true)
+        val isFollowUp = reason == QuestionReason.MANDARIN_FOLLOWUP ||
+            reason == QuestionReason.ENGLISH_FOLLOWUP ||
+            FollowUpContextResolver.isShortFollowUp(text, hasConversationContext = true)
+        if (!isFollowUp) {
+            activeTopicGeneration++
+        }
+        val rawCore = questionCore(text)
+        val dedupKey = if (rawCore.length < MIN_DUPLICATE_CORE) {
+            null
+        } else if (isFollowUp) {
+            val scope = topicContextKey.ifBlank { "topic:$activeTopicGeneration" }
+            "$scope|$rawCore"
+        } else {
+            rawCore
+        }
+        val isDuplicate = dedupKey != null && recent.any { (prevKey, _) ->
+            isMatchingDedupKey(dedupKey, prevKey)
+        }
+        if (isDuplicate) return SpeechDecision.DUPLICATE_RECENT
+        if (dedupKey != null) recent.addLast(dedupKey to now)
+        enqueueLocked(text, finalIndex, automatic = true, isFollowUp = isFollowUp, dedupKey = dedupKey)
         return decision
     }
 
-    /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
-    fun enqueue(text: String) = enqueue(text, null, automatic = false)
+    private fun isMatchingDedupKey(candidateKey: String, existingKey: String): Boolean {
+        val candidateScoped = candidateKey.contains('|')
+        val existingScoped = existingKey.contains('|')
+        if (candidateScoped != existingScoped) return false
+        return if (candidateScoped) {
+            candidateKey.substringBefore('|') == existingKey.substringBefore('|') &&
+                isSameQuestion(candidateKey.substringAfter('|'), existingKey.substringAfter('|'))
+        } else {
+            isSameQuestion(candidateKey, existingKey)
+        }
+    }
 
-    private fun enqueue(text: String, finalIndex: Long?, automatic: Boolean) {
+    /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
+    fun enqueue(text: String) = synchronized(lock) {
+        enqueueLocked(text, null, automatic = false, isFollowUp = false, dedupKey = null)
+    }
+
+    private fun enqueueLocked(
+        text: String,
+        finalIndex: Long?,
+        automatic: Boolean,
+        isFollowUp: Boolean,
+        dedupKey: String?,
+    ) {
         val contextual = if (background.isEmpty()) text else
             "<spoken_background>\n${background.joinToString("\n")}\n</spoken_background>\nQuestion: $text"
         background.clear()
-        pending.addLast(QueuedQuestion(contextual, finalIndex, nowMs(), automatic))
+        pending.addLast(QueuedQuestion(contextual, finalIndex, nowMs(), automatic, isFollowUp, dedupKey))
     }
 
     fun next(): String? = nextQueued()?.prompt
 
-    internal fun nextQueued(): QueuedQuestion? = pending.removeFirstOrNull()?.also { item ->
-        lastDispatchedCore = if (item.automatic) questionCore(item.prompt.substringAfterLast("\nQuestion: ")) else null
+    internal fun nextQueued(): QueuedQuestion? = synchronized(lock) {
+        pending.removeFirstOrNull()?.also { item ->
+            lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
+        }
+    }
+
+    /**
+     * Removes ONLY the exact deduplication key (including follow-up topic scope) of a specific
+     * failed or stopped dispatch so concurrent or other-topic entries are never deleted.
+     */
+    fun forgetDispatched(dedupKey: String?) = synchronized(lock) {
+        if (dedupKey == null) return
+        val index = recent.indexOfLast { it.first == dedupKey }
+        if (index >= 0) {
+            recent.removeAt(index)
+        }
+        if (lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
     }
 
     /** A failed or user-stopped answer must not suppress the interviewer repeating the same question. */
-    fun forgetLastDispatched() {
-        val core = lastDispatchedCore ?: return
-        recent.removeAll { it.first == core }
-        lastDispatchedCore = null
+    fun forgetLastDispatched() = synchronized(lock) {
+        forgetDispatched(lastDispatchedDedupKey)
     }
 
-    fun clear() { pending.clear(); background.clear(); lastBackgroundFinalIndex = -1L }
+    fun clear() = synchronized(lock) { clearLocked() }
 
-    private companion object {
+    private fun clearLocked() {
+        pending.clear()
+        background.clear()
+        skippedSelf.clear()
+        skippedSelfOverflowCount = 0
+        pendingFragment = null
+        lastBackgroundFinalIndex = -1L
+    }
+
+    internal companion object {
         const val DUPLICATE_WINDOW_MS = 120_000L
         const val DUPLICATE_HISTORY = 4
+        const val FRAGMENT_TIMEOUT_MS = 3_200L
+        const val FRAGMENT_MERGE_WINDOW_MS = 6_000L
+        const val MAX_FRAGMENT_PARTS = 3
+        const val MAX_SKIPPED_SELF_RECOVERY = 32
     }
 }
 
@@ -161,6 +450,10 @@ internal class TranscriptQuestionDispatcher(
     private var answerFailedAtMs: Long? = null
     private var lastBaselineCount = Long.MIN_VALUE
     private var lastHeld: Pair<AutoQuestionBlock, Int>? = null
+    @Volatile
+    private var lastDispatchedDedupKey: String? = null
+
+    fun currentDispatchedDedupKey(): String? = lastDispatchedDedupKey
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
     fun recentEvents(): List<AutoQuestionEvent> = events.toList()
@@ -180,6 +473,10 @@ internal class TranscriptQuestionDispatcher(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
         vocabularyEntries: List<TechnicalVocabularyEntry> = emptyList(),
+        recentConversationContext: String = "",
+        hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
+        topicContextKey: String = "",
+        skipSelfSpeaker: Boolean = false,
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
@@ -192,7 +489,17 @@ internal class TranscriptQuestionDispatcher(
             return emptyList()
         }
         lastBaselineCount = Long.MIN_VALUE
-        val results = questions.collectCorrected(transcript.finalized, transcript.finalizedCount, contextHints, vocabularyEntries)
+        val results = questions.collectCorrected(
+            transcript.finalized,
+            transcript.finalizedCount,
+            contextHints,
+            vocabularyEntries,
+            recentConversationContext,
+            hasConversationContext,
+            topicContextKey,
+            transcript.finalizedSpeakers,
+            skipSelfSpeaker,
+        )
         results.forEach {
             emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, it.finalIndex, it.decision, it.reason, it.charCount,
                 queueSize = questions.size))
@@ -204,16 +511,34 @@ internal class TranscriptQuestionDispatcher(
         return results
     }
 
+    fun flushExpiredFragments(
+        isGenerating: () -> Boolean,
+        canSubmit: () -> Boolean = { true },
+        hasConversationContext: Boolean = false,
+        topicContextKey: String = "",
+        submitAnswer: (String) -> Unit,
+    ): SpeechClassification? {
+        val flushed = questions.flushExpiredFragments(hasConversationContext, topicContextKey) ?: return null
+        emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, flushed.finalIndex, flushed.decision, flushed.reason,
+            flushed.charCount, queueSize = questions.size))
+        val freshQuestion = flushed.decision == SpeechDecision.QUESTION || flushed.decision == SpeechDecision.JOINED_FRAGMENT_QUESTION
+        dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = freshQuestion)
+        return flushed
+    }
+
     fun drain(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
         submitAnswer: (String) -> Unit,
     ) = dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
 
-    /** Called when the current answer failed, so its question may be asked again and retry latency can be measured. */
-    fun onAnswerFailed() {
+    /** Called when the current answer failed, so its exact question key may be asked again without affecting other keys. */
+    fun onAnswerFailed(dedupKey: String? = lastDispatchedDedupKey) {
         answerFailedAtMs = nowMs()
-        questions.forgetLastDispatched()
+        questions.forgetDispatched(dedupKey)
+        if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
         lastHeld = null
         emit(AutoQuestionEvent(AutoQuestionEventKind.ANSWER_FAILED, queueSize = questions.size,
             blockedBy = AutoQuestionBlock.ANSWER_ERROR))
@@ -228,10 +553,13 @@ internal class TranscriptQuestionDispatcher(
         emit(AutoQuestionEvent(AutoQuestionEventKind.RETRY_DISPATCHED, queueSize = questions.size, sinceErrorMs = sinceError))
     }
 
-    fun onAnswerStopped() {
+    fun onAnswerStopped(dedupKey: String? = lastDispatchedDedupKey) {
         answerFailedAtMs = null
         lastHeld = null
-        questions.forgetLastDispatched()
+        questions.forgetDispatched(dedupKey)
+        if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
+            lastDispatchedDedupKey = null
+        }
     }
 
     private fun dispatch(
@@ -252,6 +580,7 @@ internal class TranscriptQuestionDispatcher(
         }
         lastHeld = null
         val item = questions.nextQueued() ?: return
+        lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
         val now = nowMs()
         val failedAt = answerFailedAtMs
         emit(AutoQuestionEvent(
@@ -295,6 +624,8 @@ internal fun resolveAutoAssistPipelineStage(
     hasAnswerError -> AssistPipelineStage.ANSWER_ERROR
     newFinalizedSpeech -> when {
         queuedQuestions > 0 -> AssistPipelineStage.ANSWER_PENDING
+        lastDecision == SpeechDecision.BUFFERED_FRAGMENT -> AssistPipelineStage.SPEECH_SEGMENT_READY
+        lastDecision == SpeechDecision.SELF_SPEAKER_SKIPPED -> AssistPipelineStage.WAITING_FOR_SPEECH
         lastDecision == SpeechDecision.DUPLICATE_RECENT && hasActiveQuestion -> currentStage
         else -> AssistPipelineStage.NOT_QUESTION
     }
@@ -310,16 +641,102 @@ private val reportedSpeech = Regex(
         "问过|问了|问我|被问|[他她它]们?(?:说|问|讲|提)|有人(?:说|问)|别人|面试官(?:说|问)|文档.*写|书上说|不是|没|毫无|并无|无关",
 )
 private fun isFiller(text: String): Boolean = normalizedSpeech(text).let { it.isBlank() || it in setOf(
-    "嗯", "啊", "哦", "好", "好的", "对", "是", "谢谢", "谢谢你", "ok", "okay", "yes", "yeah", "uh", "um", "thanks", "thank you",
+    "嗯", "啊", "哦", "好", "好的", "对", "是", "明白", "收到", "了解", "谢谢", "谢谢你",
+    "ok", "okay", "yes", "yeah", "uh", "um", "sure", "right", "got it", "thanks", "thank you",
 ) }
 
-/** Deliberately lightweight: ambiguous statements wait for a prompt or manual correction. */
-internal fun isUsefulQuestion(text: String): Boolean = !isFiller(text) && classifyQuestion(text) != QuestionReason.NONE
+private val candidateFirstPersonNarration = Regex(
+    "^(?:我(?:当时|之前|后来|之前负责|负责|做过|用过|主要|在项目里|在公司|平时主要|大学|先自我介绍)|我们(?:团队|当时|后来|系统|主要|采用了|使用了|通过))",
+)
 
-internal fun classifyQuestion(text: String): QuestionReason {
+private val mandarinSemanticInterrogative = Regex(
+    "(?:怎么(?:办|处理|解决|排查|定位|优化|设计|实现|保证|防止|避免|区分|选择|理解|看待|做|扩容|降级|限流|测试|回滚|监控)|" +
+        "如何(?:处理|解决|排查|定位|优化|设计|实现|保证|防止|避免|区分|选择|理解|看待|做|扩容|降级|限流|测试|回滚|监控)|" +
+        "有哪些|有哪几种|哪几种|有什么(?:区别|问题|缺点|优点|坑|风险|方案|方式|机制|影响|作用|好处|坏处)|" +
+        "(?:原理|底层|底层实现|核心参数|机制|流程|区别|作用|区别在)(?:是什么|有哪些|在哪)|" +
+        "为什么(?:会|要|不|选|用|设计|这样))",
+)
+
+private val mandarinTopicImperative = Regex(
+    "(?<!刚才)(?<!之前)(?<!已经)(?<!我先)(?:讲一下|说一下|聊一下|谈一下|介绍一下|解释一下|分析一下|总结一下|举例说明|画一下|写一下)",
+)
+
+private val mandarinHypotheticalPrompt = Regex(
+    "(?:如果|假如|假设|要是|万一).{2,45}(?:怎么办|怎么处理|怎么解决|怎么保证|怎么应对|会发生什么|会怎么样|你会怎么做|如何处理|如何解决|呢)$",
+)
+
+private val englishSemanticQuestion = Regex(
+    "(?:^(?:in|when|if|suppose|given|for)\\b.{2,65}\\b(?:how|what|why|which|would you|do you|can you|could you)\\b|" +
+        "\\b(?:tell me about|walk me through|talk me through|what's the difference|what is the difference|how does .{1,40} work|any idea how)\\b)",
+)
+
+private val incompleteLeadInPrefix = Regex(
+    "^(?:如果|假如|假设|要是|万一|关于|对于|针对|比如|比如说|那如果|那关于|还有就是|在你(?:刚才提到|简历里?|这个项目|上个项目))",
+)
+
+private val incompleteLeadInSuffix = Regex(
+    "(?:的话|的时候|场景下|情况下|里面|当中|中|里|以及|还有|或者|但是|然后|因为|所以|关于|对于|针对)$",
+)
+
+private val truncatedQuestionStemRegex = Regex(
+    "^(?:(?:那|那么|再|请|我想|我再|先)?(?:问一下|请问一下|请教一下|问一个问题|想问一下|想了解一下|问你一下)|" +
+        "(?:如果|假如|假设|要是).{0,24}(?:怎么|如何|为什么|什么|是否|能否|能不能)|" +
+        "(?:what|how|why)\\s+(?:if|about|when))$",
+    RegexOption.IGNORE_CASE,
+)
+
+private val englishIncompleteLeadIn = Regex(
+    "^(?:if you|when you|suppose|given that|regarding|in your project|so in your|what if)\\b.*",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun isTruncatedQuestionStem(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.endsWith('?') || trimmed.endsWith('？')) return false
+    val norm = normalizedSpeech(trimmed)
+    return norm.length <= 28 && truncatedQuestionStemRegex.matches(norm)
+}
+
+internal fun isIncompleteQuestionLeadIn(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty() || trimmed.length > 52) return false
+    if (trimmed.endsWith('?') || trimmed.endsWith('？') || trimmed.endsWith('!') || trimmed.endsWith('！')) return false
+    if (candidateFirstPersonNarration.containsMatchIn(trimmed)) return false
+    if (trimmed.endsWith('，') || trimmed.endsWith(',') || trimmed.endsWith('、') || trimmed.endsWith('：') || trimmed.endsWith(':')) {
+        return true
+    }
+    val norm = normalizedSpeech(trimmed)
+    if (incompleteLeadInPrefix.containsMatchIn(norm) || incompleteLeadInSuffix.containsMatchIn(norm)) return true
+    if (englishIncompleteLeadIn.matches(norm) && !englishSemanticQuestion.containsMatchIn(norm)) return true
+    return false
+}
+
+internal fun smartJoinFragments(first: String, second: String): String {
+    val left = first.trimEnd('。', '.')
+    val right = second.trim()
+    if (left.isEmpty()) return right
+    if (right.isEmpty()) return left
+    val leftEndsAscii = left.last().let { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == ',' }
+    val rightStartsAscii = right.first().let { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+    val separator = if (leftEndsAscii && rightStartsAscii) " " else ""
+    return left + separator + right
+}
+
+/** Deliberately lightweight: ambiguous statements wait for a prompt or manual correction. */
+internal fun isUsefulQuestion(text: String, hasConversationContext: Boolean = false): Boolean =
+    !isFiller(text) && classifyQuestion(text, hasConversationContext) != QuestionReason.NONE
+
+internal fun classifyQuestion(text: String, hasConversationContext: Boolean = false): QuestionReason {
     if (isFiller(text)) return QuestionReason.NONE
     val value = normalizedSpeech(text)
     if (text.trimEnd().endsWith('?') || text.trimEnd().endsWith('？')) return QuestionReason.QUESTION_MARK
+    if (FollowUpContextResolver.isShortFollowUp(text, hasConversationContext)) {
+        val isEnglish = value.any { it in 'a'..'z' } && value.none { it in '\u4E00'..'\u9FFF' }
+        return if (isEnglish) QuestionReason.ENGLISH_FOLLOWUP else QuestionReason.MANDARIN_FOLLOWUP
+    }
+    if (!hasConversationContext && FollowUpContextResolver.isContextRequiredFollowUp(text)) {
+        return QuestionReason.NONE
+    }
     if (chineseDiscussionPrompt.containsMatchIn(value)) return QuestionReason.DISCUSSION_PROMPT
     if (chineseDefinitionQuestion.matches(value) && !reportedSpeech.containsMatchIn(value)) return QuestionReason.DEFINITION
     if (containsChineseComparisonQuestion(value)) return QuestionReason.COMPARISON
@@ -328,10 +745,19 @@ internal fun classifyQuestion(text: String): QuestionReason {
     if (Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_AUXILIARY
     if (Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_IMPERATIVE
     if (Regex("^(?:go on|continue|any alternatives|any trade.?offs|for example|an example|more details)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_FOLLOWUP
+    if (englishSemanticQuestion.containsMatchIn(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:我们想了解一下|想了解一下|请结合|结合一个实际案例|如果让你|假设让你|你能不能|能不能请你|能否请你)").containsMatchIn(value)) return QuestionReason.MANDARIN_PROMPT
     if (Regex("^(?:那|那么|所以|再|你|您|请|能否|能不能|可以|可否|有没有|是否|为什么|为何|怎么|如何|什么|哪|谁|多少|几)").containsMatchIn(value) &&
         Regex("为什么|为何|怎么|如何|什么|哪[个些里种]|谁|多少|是否|能否|能不能|可否|有没有|[吗呢么]$|请.*(?:说|讲|谈|介绍|解释|比较|设计|实现|写|分析|举例|继续|展开)|^(?:说说|讲讲|谈谈|介绍|解释|比较|设计|实现|写出|分析|举例|继续|展开)").containsMatchIn(value)) return QuestionReason.MANDARIN_INTERROGATIVE
     if (Regex("^(?:说说|讲讲|谈谈|介绍|解释|比较|设计|实现|写出|分析|举例|继续|展开)|[吗呢]$").containsMatchIn(value)) return QuestionReason.MANDARIN_REQUEST
+    if (!reportedSpeech.containsMatchIn(value) && !candidateFirstPersonNarration.containsMatchIn(value)) {
+        if (mandarinHypotheticalPrompt.containsMatchIn(value) ||
+            mandarinSemanticInterrogative.containsMatchIn(value) ||
+            mandarinTopicImperative.containsMatchIn(value)
+        ) {
+            return QuestionReason.MANDARIN_SEMANTIC_QUESTION
+        }
+    }
     return QuestionReason.NONE
 }
 

@@ -1,6 +1,11 @@
 package com.interviewassistant.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -653,6 +658,7 @@ internal fun SchemeBModelConfigScreen(
                                     },
                                     allowReplace = true,
                                 )
+                                LocalAsrModelManagerSection(store = modelStore)
                             }
                         }
 
@@ -755,6 +761,41 @@ internal fun SchemeBModelConfigScreen(
                                 )
                             }
                         }
+
+                        // Bilingual English Question Translation card (ASR-08)
+                        SchemeBCard(
+                            title = stringResource(R.string.asr_bilingual_card_title),
+                            subtitle = stringResource(R.string.asr_bilingual_card_subtitle),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = stringResource(R.string.asr_bilingual_toggle_label),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.inkPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.asr_bilingual_toggle_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                                Switch(
+                                    checked = session.bilingualTranslationEnabled,
+                                    onCheckedChange = interview::setBilingualTranslationEnabled,
+                                )
+                            }
+                        }
+
+                        // Local Voiceprint Recognition card (ASR-07)
+                        VoiceprintSettingsCard(
+                            controller = interview.voiceprint(),
+                            meetingCaptureActive = { PlaybackCaptureService.state.value.running },
+                        )
 
                         Text(
                             text = stringResource(R.string.ui_b_model_asr_switch_note),

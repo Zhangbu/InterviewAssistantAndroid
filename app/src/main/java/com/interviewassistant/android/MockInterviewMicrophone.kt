@@ -48,11 +48,12 @@ internal class MockInterviewTranscriptStore(private val onUpdate: (TranscriptSta
 /** Captures microphone PCM only and forwards it to the existing on-device SenseVoice pipeline. */
 internal class MockInterviewMicrophone(
     context: Context,
-    private val modelDirectory: File,
+    private val resolvedModel: ResolvedOfflineAsrModel,
     private val language: String,
     private val meetingCaptureActive: () -> Boolean,
     private val onTranscript: (TranscriptState) -> Unit,
     private val onAudioLevel: (Float, Int) -> Unit = { _, _ -> },
+    private val fallbackToInt8: (() -> ResolvedOfflineAsrModel?)? = null,
 ) {
     val transcripts = MockInterviewTranscriptStore(onTranscript)
     private val appContext = context.applicationContext
@@ -67,7 +68,7 @@ internal class MockInterviewMicrophone(
             "请允许麦克风权限后重试"
         }
         check(!meetingCaptureActive()) { "请先停止正式面试收音，再使用模拟面试麦克风" }
-        check(modelDirectory.isDirectory) { "请先安装并验证本地离线语音模型" }
+        check(resolvedModel.modelFile.isFile && resolvedModel.tokensFile.isFile) { "请先安装并验证本地离线语音模型" }
 
         val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         check(minimum > 0) { "当前设备不支持 16 kHz 麦克风录音" }
@@ -81,8 +82,14 @@ internal class MockInterviewMicrophone(
             audioRecord.release()
             "无法初始化麦克风录音"
         }
-        val asr = runCatching { OfflineAsrTranscription(modelDirectory, language, transcripts) }
-            .getOrElse { audioRecord.release(); throw it }
+        val asr = runCatching {
+            OfflineAsrTranscription(
+                resolvedModel = resolvedModel,
+                language = language,
+                fallbackToInt8 = fallbackToInt8,
+                transcriptPublisher = transcripts,
+            )
+        }.getOrElse { audioRecord.release(); throw it }
         try {
             audioRecord.startRecording()
             check(audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "无法开始麦克风录音" }

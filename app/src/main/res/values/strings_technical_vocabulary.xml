@@ -2,6 +2,7 @@
 <resources>
     <string name="tech_vocab_nav_title">Local technical vocabulary</string>
     <string name="tech_vocab_nav_summary">Manage terms and confirmed transcript corrections</string>
+    <string name="tech_vocab_nav_summary_pending">Pending dynamic hotwords: %1$d · Tap to review</string>
     <!-- Top bar & summary -->
     <string name="tech_vocab_page_title">Technical Vocabulary</string>
     <string name="tech_vocab_back">Back</string>
@@ -31,6 +32,7 @@
     <string name="tech_vocab_action_confirm_import">Confirm import</string>
     <string name="tech_vocab_action_pick_file">Choose JSON file</string>
     <string name="tech_vocab_action_clear_pending">Clear pending</string>
+    <string name="tech_vocab_action_confirm_all">Confirm all</string>
     <string name="tech_vocab_action_run_extract">Extract locally</string>
     <string name="tech_vocab_action_test_preview">Test conservative match</string>
     <string name="tech_vocab_action_hide_test_preview">Hide matcher test</string>
@@ -107,4 +109,111 @@
 
     <!-- Provenance footer -->
     <string name="tech_vocab_provenance_title">Seed scope &amp; boundaries</string>
+
+    <!-- ASR-01/02/03 Live raw transcript inspection & correction diffs -->
+    <string name="asr_view_raw_transcript">Context corrected · View raw transcript</string>
+    <string name="asr_hide_raw_transcript">Hide raw transcript</string>
+    <string name="asr_raw_transcript_inline">Raw transcript: %1$s</string>
+    <string name="asr_correction_spans_label">Applied fixes: %1$s</string>
+    <string name="asr_followup_context_badge">Follow-up · Linked to previous question</string>
+
+    <!-- ASR-07 Local Voiceprint Recognition -->
+    <string name="voiceprint_card_title">Local Voiceprint Recognition (Optional)</string>
+    <string name="voiceprint_card_subtitle">Distinguish your own voice from the interviewer in mixed audio. Unknown speech never drops questions.</string>
+    <string name="voiceprint_privacy_banner">On-device numeric acoustic features only. Raw audio and voiceprint are never uploaded or saved as recordings. For safety, stored voiceprints stay disabled after app restart until you explicitly confirm or re-enroll.</string>
+    <string name="voiceprint_status_enrolled">Voiceprint active (%1$.1fs voiced)</string>
+    <string name="voiceprint_status_awaiting_confirmation">Stored voiceprint disabled (%1$.1fs) · Confirm to use</string>
+    <string name="voiceprint_status_not_enrolled">Not enrolled</string>
+    <string name="voiceprint_status_pending_delete">Pending deletion · Disabled</string>
+    <string name="voiceprint_enroll_prompt">Read aloud clearly for ~4 seconds: \"Hello, I am verifying my local voiceprint for mixed-audio interview recognition.\"</string>
+    <string name="voiceprint_restart_confirm_hint">A local voiceprint file exists from a previous session and is disabled by default after restart (never auto-activated). Confirm to enable for this session, re-enroll, or clear it.</string>
+    <string name="voiceprint_action_enroll">Authorize mic &amp; enroll my voice</string>
+    <string name="voiceprint_action_confirm_stored">Confirm &amp; enable for this session</string>
+    <string name="voiceprint_action_reenroll">Re-enroll voiceprint</string>
+    <string name="voiceprint_action_cancel_enroll">Cancel enrollment</string>
+    <string name="voiceprint_action_clear">Clear voiceprint</string>
+    <string name="voiceprint_action_retry_clear">Retry delete voiceprint</string>
+    <string name="voiceprint_notice_enrolling">Speak clearly at your normal interview pace…</string>
+    <string name="voiceprint_notice_enrolled">Voiceprint enrolled on-device (numeric features only; no recording saved).</string>
+    <string name="voiceprint_notice_session_confirmed">Stored local voiceprint enabled for this session only.</string>
+    <string name="voiceprint_notice_cleared">Local voiceprint profile cleared.</string>
+    <string name="voiceprint_notice_cancelled">Voiceprint enrollment cancelled.</string>
+    <string name="voiceprint_notice_clear_failed">Failed to delete the old voiceprint file. It has been disabled immediately and will not activate on restart. Tap Retry delete.</string>
+    <string name="voiceprint_notice_clear_and_state_failed">Failed to delete the local voiceprint file or persist the deletion marker. It has been disabled immediately and stays disabled on restart unless explicitly confirmed. Tap Retry delete.</string>
+    <string name="voiceprint_notice_capture_active">Stop active meeting capture before enrolling your voiceprint.</string>
+    <string name="voiceprint_notice_permission_denied">Grant microphone permission before enrolling your voiceprint.</string>
+    <string name="voiceprint_notice_insufficient_speech">Not enough clear voiced speech captured. Please read aloud in a quiet room and try again.</string>
+    <string name="voiceprint_notice_save_failed">Failed to save local voiceprint profile. Please try again.</string>
+    <string name="voiceprint_notice_record_failed">Microphone enrollment failed. Check microphone availability and try again.</string>
+    <string name="voiceprint_skip_self_label">Ignore my own speech for auto-answers (off by default)</string>
+    <string name="voiceprint_skip_self_hint">Off by default (tags speakers only). When enabled, confirmed self-speech is never auto-sent, and all unconfirmed question-like items stay locally recoverable in memory.</string>
+    <string name="voiceprint_skipped_self_title">Skipped speech matched as self (not auto-sent)</string>
+    <string name="voiceprint_skipped_self_list_title">Skipped speech matched as self (%1$d pending, not auto-sent)</string>
+    <string name="voiceprint_skipped_self_privacy_hint">Held locally in memory only, cleared when the session ends, and never sent unless confirmed.</string>
+    <string name="voiceprint_skipped_self_overflow_warning">Pending list is full (%1$d/%2$d; %3$d additional item(s) not queued). Existing items were kept—review, recover, or dismiss items to free space.</string>
+    <string name="voiceprint_skipped_self_confirm">Answer this question</string>
+    <string name="voiceprint_skipped_self_dismiss">Dismiss</string>
+    <string name="voiceprint_skipped_self_dismiss_all">Dismiss all</string>
+    <string name="voiceprint_skipped_self_expand_list">View all %1$d items</string>
+    <string name="voiceprint_skipped_self_collapse_list">Collapse list (%1$d items)</string>
+    <string name="voiceprint_speaker_self">Self</string>
+    <string name="voiceprint_speaker_other">Interviewer</string>
+    <string name="voiceprint_speaker_uncertain">Uncertain</string>
+
+    <!-- ASR-08 Bilingual Translation -->
+    <string name="asr_bilingual_card_title">English Question Chinese Meaning</string>
+    <string name="asr_bilingual_card_subtitle">Shows a synced Chinese meaning for English questions in the same answer request with no extra API call.</string>
+    <string name="asr_bilingual_toggle_label">Show Chinese meaning for English questions</string>
+    <string name="asr_bilingual_toggle_hint">Original English question is always preserved; zero extra request cost.</string>
+    <string name="asr_bilingual_translation_inline">Chinese meaning: %1$s</string>
+
+    <!-- ASR-09 Local ASR Model Management -->
+    <string name="asr_model_mgr_title">Local ASR Model Management</string>
+    <string name="asr_model_mgr_subtitle">Switch between two verified local SenseVoice weights. Changes apply on next transcription start; corrupted weights automatically fall back to INT8.</string>
+    <string name="asr_model_variant_int8_title">SenseVoice Small · INT8 (Default)</string>
+    <string name="asr_model_variant_int8_ready">Ready · Fast and compact (~228 MiB)</string>
+    <string name="asr_model_variant_int8_missing">Install base SenseVoice INT8 first to provide verified tokens.txt</string>
+    <string name="asr_model_variant_fp32_title">SenseVoice Small · FP32 (High Precision)</string>
+    <string name="asr_model_variant_fp32_ready">Verified &amp; ready · Reuses local tokens.txt</string>
+    <string name="asr_model_variant_fp32_missing">Not imported · Import official model.onnx via system file picker</string>
+    <string name="asr_model_variant_fp32_verification_note">Upstream: %1$s (~%2$d MiB). Locally verified by exact byte size, SHA-256, and runtime load check. Manual SAF import only; no untrusted auto-download.</string>
+    <string name="asr_model_action_import_fp32">Import FP32 model.onnx (SAF)</string>
+    <string name="asr_model_action_replace_fp32">Re-import FP32</string>
+    <string name="asr_model_action_remove_fp32">Remove FP32</string>
+
+    <!-- ASR-10 Lightweight Personal Read-Aloud Calibration -->
+    <string name="asr_calibration_entry_button">Personal read-aloud calibration (local ASR)</string>
+    <string name="asr_calibration_title">Personal Read-Aloud Calibration</string>
+    <string name="asr_calibration_privacy_title">Local-only · Not model training</string>
+    <string name="asr_calibration_privacy_body">Reuses your local offline SenseVoice model only (no network or paid API). Transient mic audio is wiped immediately in memory and never saved. This is NOT acoustic model training or fine-tuning—it only extracts confirmed context-gated aliases into your editable/deletable local vocabulary and cannot guarantee accuracy for other speakers. Calibration never triggers answers or shares voiceprint data.</string>
+    <string name="asr_calibration_prompt_card_title">Single-take read-aloud prompt</string>
+    <string name="asr_calibration_prompt_card_subtitle">Choose a short technical prompt and read it once at your normal pace. Only reliable differences anchored by Chinese context are extracted.</string>
+    <string name="asr_calibration_preset_db">Database &amp; SQL</string>
+    <string name="asr_calibration_preset_backend">Backend &amp; Cloud</string>
+    <string name="asr_calibration_preset_ai_mobile">AI &amp; Mobile</string>
+    <string name="asr_calibration_action_start">Authorize mic &amp; start reading</string>
+    <string name="asr_calibration_action_finish">Finish &amp; analyze locally</string>
+    <string name="asr_calibration_action_cancel">Cancel</string>
+    <string name="asr_calibration_action_retry">Retry reading</string>
+    <string name="asr_calibration_action_reread">Read again</string>
+    <string name="asr_calibration_recording_status">Listening locally… %1$ds / 15s (tap Finish when done)</string>
+    <string name="asr_calibration_analyzing_status">Recognizing locally with offline SenseVoice (no network)…</string>
+    <string name="asr_calibration_review_title">Calibration comparison &amp; candidate mappings</string>
+    <string name="asr_calibration_review_summary">Matched %1$d/%2$d targets · %3$d candidate mapping(s)</string>
+    <string name="asr_calibration_reference_label">Reference prompt: %1$s</string>
+    <string name="asr_calibration_recognized_label">Local ASR result: %1$s</string>
+    <string name="asr_calibration_confirmed_count">Added %1$d mapping(s) to local vocabulary</string>
+    <string name="asr_calibration_candidates_hint">Nothing is saved automatically. Confirm mappings one by one to save them as context-gated aliases (editable/deletable anytime in Technical Vocabulary).</string>
+    <string name="asr_calibration_no_candidates">No reliable misrecognition differences found. Target terms either matched cleanly or stayed low-confidence without risky guesses.</string>
+    <string name="asr_calibration_anchor_snippet">Context alignment: %1$s</string>
+    <string name="asr_calibration_action_confirm_item">Confirm &amp; add</string>
+    <string name="asr_calibration_action_ignore_item">Ignore</string>
+    <string name="asr_calibration_status_confirmed">Added</string>
+    <string name="asr_calibration_status_ignored">Ignored</string>
+    <string name="asr_calibration_error_no_model">Local SenseVoice model is not installed or verified yet. Install it in Settings first (calibration never calls online/paid ASR).</string>
+    <string name="asr_calibration_error_no_permission">Microphone permission is required for local read-aloud calibration.</string>
+    <string name="asr_calibration_error_capture_conflict">Stop active meeting capture or voiceprint enrollment before running calibration.</string>
+    <string name="asr_calibration_error_empty_audio">No usable speech was detected. Please read aloud clearly and retry.</string>
+    <string name="asr_calibration_error_record_failed">Microphone recording failed. Check microphone availability and retry.</string>
+    <string name="asr_calibration_error_decode_failed">Local offline SenseVoice decoding failed. Check the local model and retry.</string>
 </resources>

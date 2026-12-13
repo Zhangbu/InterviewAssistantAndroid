@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -30,6 +31,13 @@ internal data class InterviewState(
     val answer: String = "",
     val answerError: String = "",
     val activeQuestion: String = "",
+    val activeQuestionRaw: String = "",
+    val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
+    val activeQuestionIsFollowUp: Boolean = false,
+    val activeQuestionTranslation: String = "",
+    val bilingualTranslationEnabled: Boolean = true,
+    val skippedSelfCandidates: List<SkippedSelfCandidate> = emptyList(),
+    val skippedSelfOverflowCount: Int = 0,
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -64,6 +72,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         selectedResumeId = contextPrefs.getString("selected_resume", null)
             ?: savedResumes.firstOrNull()?.id,
         jd = contextPrefs.getString("jd", "") ?: "",
+        bilingualTranslationEnabled = contextPrefs.getBoolean("bilingual_translation_enabled", true),
         remoteQuestionEnabled = contextPrefs.getBoolean("remote_question_enabled", false),
         remoteQuestionBaseUrl = RemoteQuestionLibrary.savedBaseUrl(
             contextPrefs.getString("remote_question_base_url", null), RemoteQuestionLibrary.configuredBaseUrl),
@@ -74,6 +83,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var request: Call? = null
     private var retrievalJob: kotlinx.coroutines.Job? = null
     private var healthCheckJob: kotlinx.coroutines.Job? = null
+    private var fragmentFlushJob: kotlinx.coroutines.Job? = null
     private val answerRequests = AnswerRequestGate()
     private var resumeRequest: Call? = null
     private var resumeRequestId = 0L
@@ -88,6 +98,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var jdAiCall: Call? = null
 
     init {
+        syncDynamicHotwords()
         viewModelScope.launch {
             TranscriptStore.state.collect { transcript ->
                 if (mutable.value.autoAssist) {
@@ -105,12 +116,19 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         contextHints = normalizationHints(),
                         isGenerating = { mutable.value.generating },
                         canSubmit = { mutable.value.answerError.isBlank() },
-                        vocabularyEntries = technicalVocabulary().activeEntries(),
+                        vocabularyEntries = technicalVocabulary().state.value.entries,
+                        recentConversationContext = recentConversationContext(),
+                        hasConversationContext = mutable.value.history.isNotEmpty(),
+                        topicContextKey = "turn:${mutable.value.history.size}",
+                        skipSelfSpeaker = voiceprint().shouldSkipSelfSpeech(),
                         submitAnswer = ::startAnswer,
                     )
+                    scheduleFragmentFlushIfNeeded()
                     val updated = mutable.value
                     mutable.value = updated.copy(
                         queuedQuestions = questions.size,
+                        skippedSelfCandidates = questions.skippedSelfCandidates(),
+                        skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
                         pipelineStage = resolveAutoAssistPipelineStage(
                             currentStage = updated.pipelineStage,
                             transcriptStage = transcript.stage,
@@ -165,6 +183,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = mutable.value.copy(language = value)
         contextPrefs.edit().putString("language", value).apply()
     }
+
+    fun setBilingualTranslationEnabled(enabled: Boolean) {
+        mutable.value = mutable.value.copy(bilingualTranslationEnabled = enabled)
+        contextPrefs.edit().putBoolean("bilingual_translation_enabled", enabled).apply()
+    }
     private fun readResumes(): List<ResumeDocument> {
         val saved = contextPrefs.getString("resume_library", null)
         if (saved == null) {
@@ -187,6 +210,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         contextPrefs.edit().putString("resume_library", entries.toString())
             .putString("selected_resume", selected).remove("resume").apply()
         mutable.value = mutable.value.copy(resumes = resumes, selectedResumeId = selected)
+        syncDynamicHotwords()
     }
 
     fun importResume(uri: Uri) {
@@ -270,19 +294,62 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun normalizationHints(): String {
         val current = mutable.value
-        return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text })
+        val activeVocabTerms = technicalVocabulary().state.value.let { vocab ->
+            vocab.entries
+                .filter { it.isActive && (it.id in vocab.matchedMaterialTermIds || !it.isBuiltIn) }
+                .joinToString(" ") { it.term }
+        }
+        return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text }, activeVocabTerms)
+            .filter(String::isNotBlank)
             .joinToString(" ")
     }
+
+    private fun recentConversationContext(): String = mutable.value.history.takeLast(4)
+        .joinToString("\n") { "${it.question.take(240)} ${it.answer.take(240)}" }
 
     private fun technicalVocabulary(): TechnicalVocabularyController =
         getApplication<InterviewApplication>().technicalVocabularyController
 
-    internal fun correctedFinalized(transcript: TranscriptState): List<String> =
-        transcript.finalized.map { normalizeTechnicalTerms(it, normalizationHints(), technicalVocabulary().activeEntries()) }
+    internal fun voiceprint(): VoiceprintController =
+        getApplication<InterviewApplication>().voiceprintController
+
+    internal fun syncDynamicHotwords(projectDocuments: List<ProjectDocument> = loadProjectDocuments()) {
+        val current = mutable.value
+        val combined = listOf(
+            current.resume,
+            current.jd,
+            projectDocuments.joinToString("\n") { it.text },
+        ).filter(String::isNotBlank).joinToString("\n")
+        runCatching { technicalVocabulary().syncDynamicCandidatesFromMaterials(combined) }
+    }
+
+    internal fun correctionResultFor(rawText: String): AsrCorrectionResult = AsrContextCorrector.correct(
+        rawText = rawText,
+        contextHints = normalizationHints(),
+        recentConversationContext = recentConversationContext(),
+        vocabularyEntries = technicalVocabulary().state.value.entries,
+    )
+
+    internal fun correctedFinalized(transcript: TranscriptState): List<String> {
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        return transcript.finalized.map { normalizeTechnicalTerms(it, hints, entries, recent) }
+    }
+
+    internal fun recentCorrectionSpans(transcript: TranscriptState): List<AsrCorrectionSpan> {
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        return transcript.finalized.takeLast(3).flatMap {
+            AsrContextCorrector.correct(it, hints, recent, entries).spans
+        }.distinctBy { "${it.original}->${it.replacement}" }
+    }
 
     fun setJd(value: String) {
         mutable.value = mutable.value.copy(jd = value)
         contextPrefs.edit().putString("jd", value).apply()
+        syncDynamicHotwords()
     }
 
     fun prepareJdOcr(uris: List<Uri>) {
@@ -526,13 +593,91 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun scheduleFragmentFlushIfNeeded() {
+        fragmentFlushJob?.cancel()
+        if (!mutable.value.autoAssist || !questions.hasPendingFragment()) {
+            fragmentFlushJob = null
+            return
+        }
+        fragmentFlushJob = viewModelScope.launch {
+            delay(QuestionQueue.FRAGMENT_TIMEOUT_MS + 120L)
+            if (!mutable.value.autoAssist) return@launch
+            val flushed = transcriptQuestionDispatcher.flushExpiredFragments(
+                isGenerating = { mutable.value.generating },
+                canSubmit = { mutable.value.answerError.isBlank() },
+                hasConversationContext = mutable.value.history.isNotEmpty(),
+                topicContextKey = "turn:${mutable.value.history.size}",
+                submitAnswer = ::startAnswer,
+            )
+            if (flushed != null) {
+                val updated = mutable.value
+                mutable.value = updated.copy(
+                    queuedQuestions = questions.size,
+                    pipelineStage = resolveAutoAssistPipelineStage(
+                        currentStage = updated.pipelineStage,
+                        transcriptStage = TranscriptStore.state.value.stage,
+                        newFinalizedSpeech = true,
+                        generating = updated.generating,
+                        hasAnswerError = updated.answerError.isNotBlank(),
+                        queuedQuestions = questions.size,
+                        lastDecision = flushed.decision,
+                        hasActiveQuestion = updated.activeQuestion.isNotBlank(),
+                    ),
+                )
+                drain()
+            }
+        }
+    }
+
     fun setAutoAssist(enabled: Boolean) {
         if (enabled == mutable.value.autoAssist) return
         if (enabled && !configured()) return
+        fragmentFlushJob?.cancel()
+        fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
         mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
+    }
+
+    /** Manually confirms a specific locally held SELF-skipped question so misclassification never drops questions. */
+    fun confirmSkippedSelfQuestion(finalIndex: Long) {
+        if (!configured()) return
+        val confirmed = questions.confirmSkippedSelfCandidate(finalIndex) ?: return
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidates = questions.skippedSelfCandidates(),
+            skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
+            queuedQuestions = questions.size,
+            pipelineStage = if (mutable.value.generating) mutable.value.pipelineStage else AssistPipelineStage.ANSWER_PENDING,
+            notice = "",
+        )
+        if (!mutable.value.generating && mutable.value.answerError.isNotBlank()) {
+            // If previous answer failed, start the user-confirmed question directly.
+            val item = questions.nextQueued()
+            mutable.value = mutable.value.copy(queuedQuestions = questions.size)
+            startAnswer(item?.prompt ?: confirmed.correctedText, preservePartial = false, dispatchedDedupKey = null)
+        } else {
+            drain()
+        }
+    }
+
+    /** Dismisses one locally held SELF-skipped candidate without sending anything to any provider. */
+    fun dismissSkippedSelfQuestion(finalIndex: Long) {
+        questions.dismissSkippedSelfCandidate(finalIndex)
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidates = questions.skippedSelfCandidates(),
+            skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
+        )
+    }
+
+    /** Dismisses all locally held SELF-skipped candidates without sending anything to any provider. */
+    fun dismissAllSkippedSelfQuestions() {
+        questions.dismissAllSkippedSelfCandidates()
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidates = emptyList(),
+            skippedSelfOverflowCount = 0,
+        )
     }
 
     internal fun assistSetupNotices(): List<String> = buildList {
@@ -591,7 +736,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 transcript.finalized,
                 transcript.finalizedCount,
                 normalizationHints(),
-                technicalVocabulary().activeEntries(),
+                technicalVocabulary().state.value.entries,
+                recentConversationContext(),
             )
         }
         if (questions.size == 0 && !mutable.value.generating) {
@@ -621,29 +767,48 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         startAnswer(current.activeQuestion, preservePartial = true)
     }
 
-    private fun startAnswer(question: String, preservePartial: Boolean = false) {
+    private var activeAnswerDedupKey: String? = null
+
+    private fun startAnswer(
+        question: String,
+        preservePartial: Boolean = false,
+        dispatchedDedupKey: String? = transcriptQuestionDispatcher.currentDispatchedDedupKey(),
+    ) {
         val current = mutable.value
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
+        activeAnswerDedupKey = dispatchedDedupKey
         var output = ""
         retrievalJob?.cancel()
         healthCheckJob?.cancel()
         healthCheckJob = null
         request?.cancel()
         request = null
+        val displayQuestion = question.substringAfterLast("\nQuestion: ").trim()
+        val matchedRaw = resolveRawQuestionAndCorrections(displayQuestion)
+        val lastTurn = current.history.lastOrNull()
+        val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
+        val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
+        val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
+        val requestChineseTranslation = current.bilingualTranslationEnabled && BilingualTranslation.isEnglishQuestion(displayQuestion)
         mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
-            answerError = "", activeQuestion = question, showingOfflinePreview = false,
+            answerError = "", activeQuestion = question,
+            activeQuestionRaw = matchedRaw.first,
+            activeQuestionCorrections = matchedRaw.second,
+            activeQuestionIsFollowUp = isFollowUp,
+            activeQuestionTranslation = if (preservePartial) current.activeQuestionTranslation else "",
+            showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
             pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT)
         // Reload project documents to ensure fresh retrieval
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
-        val projectContext = ProjectRetrieval.retrieve(activeProjects, question, current.history, topK = 3, maxChars = 6_000)
+        val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
         retrievalJob = viewModelScope.launch {
             val retrieved = if (current.remoteQuestionEnabled) {
-                RemoteQuestionLibrary.retrieveWithin(question, baseUrl = current.remoteQuestionBaseUrl)
+                RemoteQuestionLibrary.retrieveWithin(retrievalQuery, baseUrl = current.remoteQuestionBaseUrl)
             } else null
             currentCoroutineContext().ensureActive()
             val remoteContext = retrieved?.context.orEmpty().take(6_000)
@@ -659,32 +824,47 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 }) return@launch
             request = runCatching {
             InterviewNetwork.requestAnswer(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
-                current.history, projectContext, remoteContext), question,
+                current.history, projectContext, remoteContext, followUpNote, requestChineseTranslation), question,
                 onToken = { token -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         output += token
-                        if (!preservePartial || output.isNotBlank()) {
-                            mutable.value = mutable.value.copy(answer = output, activeQuestion = question)
+                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
+                        if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
+                            mutable.value = mutable.value.copy(
+                                answer = if (parsed.waitingForHeaderLine && preservePartial) mutable.value.answer else parsed.answerBody,
+                                activeQuestion = question,
+                                activeQuestionTranslation = parsed.questionTranslation.ifBlank { mutable.value.activeQuestionTranslation },
+                            )
                         }
                     }
                 } }, onDone = { error -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         request = null
                         val completed = mutable.value
+                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
                         if (error == null) {
+                            val finalAnswer = parsed.answerBody.ifBlank { output }
+                            val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
                             mutable.value = completed.copy(generating = false, notice = "",
+                                answer = finalAnswer,
+                                activeQuestionTranslation = finalTranslation,
                                 pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
-                                history = (completed.history + InterviewTurn(question, output)).takeLast(30),
+                                history = (completed.history + InterviewTurn(
+                                    question = question,
+                                    answer = finalAnswer,
+                                    rawQuestion = completed.activeQuestionRaw,
+                                    questionTranslation = finalTranslation,
+                                )).takeLast(30),
                                 question = if (completed.question == question) "" else completed.question)
                             drain()
                         } else {
-                            transcriptQuestionDispatcher.onAnswerFailed()
+                            transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
                             mutable.value = completed.withAnswerFailure(error)
                         }
                     }
                 } })
             }.getOrElse {
-            transcriptQuestionDispatcher.onAnswerFailed()
+            transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
             mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
             null
             }
@@ -693,12 +873,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun cancel() {
         answerRequests.invalidate()
+        activeAnswerDedupKey = null
         retrievalJob?.cancel()
         retrievalJob = null
         request?.cancel()
         request = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
     }
@@ -706,7 +888,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     /** Stops the current answer request while keeping the live capture/assistant session running. */
     fun stopAnswerGeneration() {
         answerRequests.invalidate()
-        transcriptQuestionDispatcher.onAnswerStopped()
+        val stoppedKey = activeAnswerDedupKey
+        activeAnswerDedupKey = null
+        transcriptQuestionDispatcher.onAnswerStopped(stoppedKey)
         retrievalJob?.cancel()
         retrievalJob = null
         healthCheckJob?.cancel()
@@ -724,10 +908,43 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    private fun resolveRawQuestionAndCorrections(correctedDisplayQuestion: String): Pair<String, List<AsrCorrectionSpan>> {
+        val recentFinals = TranscriptStore.state.value.finalized.takeLast(6).asReversed()
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        for (raw in recentFinals) {
+            val result = AsrContextCorrector.correct(raw, hints, recent, entries)
+            if (result.correctedText.trim() == correctedDisplayQuestion) {
+                return raw.trim() to result.spans
+            }
+        }
+        // Check joined two-fragment tail if merged across adjacent finals (matching QuestionQueue.smartJoinFragments)
+        if (recentFinals.size >= 2) {
+            val candidateJoins = listOf(
+                smartJoinFragments(recentFinals[1], recentFinals[0]),
+                recentFinals[1].trimEnd('。', '.', '，', ',') + recentFinals[0].trim(),
+            ).distinct()
+            for (joinedRaw in candidateJoins) {
+                val joinedResult = AsrContextCorrector.correct(joinedRaw, hints, recent, entries)
+                if (joinedResult.correctedText.trim() == correctedDisplayQuestion) {
+                    return joinedRaw.trim() to joinedResult.spans
+                }
+            }
+        }
+        return "" to emptyList()
+    }
+
     fun resetInterview() {
         cancel()
+        fragmentFlushJob?.cancel()
+        fragmentFlushJob = null
         TranscriptStore.clear()
-        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "", showingOfflinePreview = false, history = emptyList(),
+        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
+            activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
+            activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
+            showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }
 

@@ -2,6 +2,7 @@
 <resources>
     <string name="tech_vocab_nav_title">本地技术词库</string>
     <string name="tech_vocab_nav_summary">管理术语与确认转写纠错</string>
+    <string name="tech_vocab_nav_summary_pending">已从资料提取 %1$d 个动态热词候选 · 点击确认</string>
     <!-- 顶部与概览 -->
     <string name="tech_vocab_page_title">技术词库</string>
     <string name="tech_vocab_back">返回</string>
@@ -31,6 +32,7 @@
     <string name="tech_vocab_action_confirm_import">确认导入</string>
     <string name="tech_vocab_action_pick_file">选择 JSON 文件</string>
     <string name="tech_vocab_action_clear_pending">清空待确认</string>
+    <string name="tech_vocab_action_confirm_all">全部确认</string>
     <string name="tech_vocab_action_run_extract">本地提取候选</string>
     <string name="tech_vocab_action_test_preview">测试保守纠错</string>
     <string name="tech_vocab_action_hide_test_preview">收起纠错测试</string>
@@ -107,4 +109,111 @@
 
     <!-- 来源范围说明 -->
     <string name="tech_vocab_provenance_title">内置词库来源范围与边界说明</string>
+
+    <!-- ASR-01/02/03 原始转写查看与上下文纠错提示 -->
+    <string name="asr_view_raw_transcript">已上下文纠错 · 查看原始转写</string>
+    <string name="asr_hide_raw_transcript">收起原始转写</string>
+    <string name="asr_raw_transcript_inline">原始转写：%1$s</string>
+    <string name="asr_correction_spans_label">已修正：%1$s</string>
+    <string name="asr_followup_context_badge">连续追问 · 已承接上一题上下文</string>
+
+    <!-- ASR-07 本机声纹识别 -->
+    <string name="voiceprint_card_title">本机声纹识别（可选）</string>
+    <string name="voiceprint_card_subtitle">混合音频场景下区分本人与面试官说话；不确定说话人绝不丢题。</string>
+    <string name="voiceprint_privacy_banner">仅在本机提取并保存数值声学特征，禁止上传音频或声纹，不持久保存任何原始录音。出于隐私安全，重启应用后已存旧声纹默认停用，需手动确认或重新录入后才生效。</string>
+    <string name="voiceprint_status_enrolled">已启用本人声纹（有效语音 %1$.1f 秒）</string>
+    <string name="voiceprint_status_awaiting_confirmation">本机已有声纹（已停用，%1$.1f 秒）· 需确认启用</string>
+    <string name="voiceprint_status_not_enrolled">未注册声纹</string>
+    <string name="voiceprint_status_pending_delete">待删除 · 已停用</string>
+    <string name="voiceprint_enroll_prompt">请用平时面试语速清晰朗读约 4 秒：“你好，我正在本机注册本人声纹，用于在混合音频中区分面试官和我自己的声音。”</string>
+    <string name="voiceprint_restart_confirm_hint">检测到本机保留有上次声纹档；重启后默认停用且绝不静默恢复。请明确确认本次会话启用、重新录入，或直接清除。</string>
+    <string name="voiceprint_action_enroll">本机授权并注册本人声纹</string>
+    <string name="voiceprint_action_confirm_stored">确认本次会话启用已存声纹</string>
+    <string name="voiceprint_action_reenroll">重新注册声纹</string>
+    <string name="voiceprint_action_cancel_enroll">取消注册</string>
+    <string name="voiceprint_action_clear">清除本机声纹</string>
+    <string name="voiceprint_action_retry_clear">重试删除声纹文件</string>
+    <string name="voiceprint_notice_enrolling">请用平时面试语速清晰朗读屏幕上的句子…</string>
+    <string name="voiceprint_notice_enrolled">声纹已在本机注册完成（仅存数值特征，不保存录音）。</string>
+    <string name="voiceprint_notice_session_confirmed">已确认启用本机已存声纹（仅本次会话生效）。</string>
+    <string name="voiceprint_notice_cleared">已清除本机声纹特征。</string>
+    <string name="voiceprint_notice_cancelled">已取消声纹注册。</string>
+    <string name="voiceprint_notice_clear_failed">未能删除旧声纹文件；已立即停用且重启后不会自动启用旧档，请点击重试删除。</string>
+    <string name="voiceprint_notice_clear_and_state_failed">删除本机声纹文件或持久化删除标记失败；已立即停用且重启默认禁用旧档（绝不静默恢复），请点击重试删除。</string>
+    <string name="voiceprint_notice_capture_active">请先停止正在进行的会议收音，再注册本人声纹。</string>
+    <string name="voiceprint_notice_permission_denied">请先授予麦克风权限后再注册本人声纹。</string>
+    <string name="voiceprint_notice_insufficient_speech">有效人声不足，请在安静环境下清晰朗读后重试。</string>
+    <string name="voiceprint_notice_save_failed">本机声纹保存失败，请重试。</string>
+    <string name="voiceprint_notice_record_failed">声纹录制失败，请检查系统麦克风状态后重试。</string>
+    <string name="voiceprint_skip_self_label">自动跳过本人发言（默认关闭）</string>
+    <string name="voiceprint_skip_self_hint">默认关闭（仅标注说话人，不跳过提问）。开启后不会自动发送疑似本人发言；本场未确认的疑似面试题均保留在本机内存列表中，可逐条恢复或忽略。</string>
+    <string name="voiceprint_skipped_self_title">已按本机声纹跳过疑似本人发言（未自动发送）</string>
+    <string name="voiceprint_skipped_self_list_title">已按本机声纹跳过疑似本人发言（%1$d 条待确认，未自动发送）</string>
+    <string name="voiceprint_skipped_self_privacy_hint">仅暂存于本机内存，会话结束自动清除，未点击确认前绝不会发送。</string>
+    <string name="voiceprint_skipped_self_overflow_warning">待确认列表已满（%1$d/%2$d，另有 %3$d 条未入队）。已保留既有待确认项未淘汰，请先逐条恢复或忽略以腾出空间。</string>
+    <string name="voiceprint_skipped_self_confirm">按面试官问题回答</string>
+    <string name="voiceprint_skipped_self_dismiss">忽略</string>
+    <string name="voiceprint_skipped_self_dismiss_all">全部忽略</string>
+    <string name="voiceprint_skipped_self_expand_list">查看全部 %1$d 条</string>
+    <string name="voiceprint_skipped_self_collapse_list">收起列表（共 %1$d 条）</string>
+    <string name="voiceprint_speaker_self">本人</string>
+    <string name="voiceprint_speaker_other">面试官</string>
+    <string name="voiceprint_speaker_uncertain">不确定</string>
+
+    <!-- ASR-08 双语翻译 -->
+    <string name="asr_bilingual_card_title">英文问题同步中文释义</string>
+    <string name="asr_bilingual_card_subtitle">英文问题通过既有回答请求首行同步输出中文释义，保留原英文问题，不产生额外请求费用。</string>
+    <string name="asr_bilingual_toggle_label">英文问题自动显示中文释义</string>
+    <string name="asr_bilingual_toggle_hint">仅复用于同一次回答请求，不增加额外 API 调用。</string>
+    <string name="asr_bilingual_translation_inline">中文释义：%1$s</string>
+
+    <!-- ASR-09 本地语音模型管理 -->
+    <string name="asr_model_mgr_title">本地语音模型管理</string>
+    <string name="asr_model_mgr_subtitle">支持在两套已校验的本地 SenseVoice 权重间切换，下次启动转写生效；权重异常时自动回退至默认 INT8。</string>
+    <string name="asr_model_variant_int8_title">SenseVoice Small · INT8（默认）</string>
+    <string name="asr_model_variant_int8_ready">已就绪 · 轻量快速（约 228 MiB）</string>
+    <string name="asr_model_variant_int8_missing">请先安装默认 INT8 模型以提供已校验的 tokens.txt 词表</string>
+    <string name="asr_model_variant_fp32_title">SenseVoice Small · FP32（高精度）</string>
+    <string name="asr_model_variant_fp32_ready">已校验就绪 · 复用本机 tokens.txt</string>
+    <string name="asr_model_variant_fp32_missing">尚未导入 · 请通过系统文件选择器（SAF）导入官方 model.onnx</string>
+    <string name="asr_model_variant_fp32_verification_note">上游来源：%1$s（约 %2$d MiB）。仅支持 SAF 手动导入，本机精确校验字节数、SHA-256 及加载自检，禁止不可信自动下载。</string>
+    <string name="asr_model_action_import_fp32">通过 SAF 导入 FP32 model.onnx</string>
+    <string name="asr_model_action_replace_fp32">重新导入 FP32</string>
+    <string name="asr_model_action_remove_fp32">移除 FP32 模型</string>
+
+    <!-- ASR-10 轻量个人朗读校准 -->
+    <string name="asr_calibration_entry_button">个人朗读校准（本机离线 ASR）</string>
+    <string name="asr_calibration_title">个人朗读校准</string>
+    <string name="asr_calibration_privacy_title">纯本机离线 · 非模型训练</string>
+    <string name="asr_calibration_privacy_body">仅复用本机离线 SenseVoice 模型识别，不联网、不调用收费 API，也不保存任何录音（内存 PCM 立即清零）。本功能不是声学模型训练或微调，仅将你逐条确认的语境限定映射写入可编辑、可删除的本机技术词库，不能保证对其他说话者生效。校准不会触发问答，也不与本机声纹混用。</string>
+    <string name="asr_calibration_prompt_card_title">一次朗读校准语句</string>
+    <string name="asr_calibration_prompt_card_subtitle">选择下方简短中英技术语句并按平时语速朗读一次，系统按中文锚点对齐识别结果，仅提取可靠差异。</string>
+    <string name="asr_calibration_preset_db">数据库与 SQL</string>
+    <string name="asr_calibration_preset_backend">后端与云原生</string>
+    <string name="asr_calibration_preset_ai_mobile">AI 与移动端</string>
+    <string name="asr_calibration_action_start">授权麦克风并开始朗读</string>
+    <string name="asr_calibration_action_finish">完成朗读并本机分析</string>
+    <string name="asr_calibration_action_cancel">取消</string>
+    <string name="asr_calibration_action_retry">重新朗读</string>
+    <string name="asr_calibration_action_reread">再读一次</string>
+    <string name="asr_calibration_recording_status">本机聆听中… %1$d 秒 / 15 秒（读完点击完成）</string>
+    <string name="asr_calibration_analyzing_status">正在调用本机离线 SenseVoice 分析（无联网）…</string>
+    <string name="asr_calibration_review_title">识别对照与候选映射</string>
+    <string name="asr_calibration_review_summary">准确命中 %1$d/%2$d 个目标词 · 提取 %3$d 条候选映射</string>
+    <string name="asr_calibration_reference_label">参考原文：%1$s</string>
+    <string name="asr_calibration_recognized_label">本机识别：%1$s</string>
+    <string name="asr_calibration_confirmed_count">已确认写入 %1$d 条到本机词库</string>
+    <string name="asr_calibration_candidates_hint">所有候选默认不生效；逐条确认后以“需同句技术语境”别名写入已有本机词库，随时可编辑或删除。</string>
+    <string name="asr_calibration_no_candidates">未发现需要校准的可靠误识别差异（目标词已准确命中，或因低置信度未强行猜测）。</string>
+    <string name="asr_calibration_anchor_snippet">对齐片段：%1$s</string>
+    <string name="asr_calibration_action_confirm_item">确认写入词库</string>
+    <string name="asr_calibration_action_ignore_item">忽略</string>
+    <string name="asr_calibration_status_confirmed">已写入</string>
+    <string name="asr_calibration_status_ignored">已忽略</string>
+    <string name="asr_calibration_error_no_model">尚未安装或校验本地 SenseVoice 离线模型，请先在服务设置中完成安装（校准绝不调用联网/收费识别）。</string>
+    <string name="asr_calibration_error_no_permission">请先授予麦克风权限后再使用个人朗读校准。</string>
+    <string name="asr_calibration_error_capture_conflict">请先停止正在进行的会议收音或声纹注册，再进行朗读校准。</string>
+    <string name="asr_calibration_error_empty_audio">未检测到有效人声，请清晰朗读参考语句后重试。</string>
+    <string name="asr_calibration_error_record_failed">麦克风录音失败，请检查系统麦克风状态后重试。</string>
+    <string name="asr_calibration_error_decode_failed">本机离线 SenseVoice 识别失败，请检查本地模型后重试。</string>
 </resources>

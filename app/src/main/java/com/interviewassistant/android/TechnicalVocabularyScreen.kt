@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -62,7 +64,29 @@ internal fun TechnicalVocabularyScreen(
     onBack: () -> Unit,
     onExportJsonToExternal: ((String) -> Unit)? = null,
     onRequestExternalImportJson: (((String) -> Unit) -> Unit)? = null,
+    calibrationControllerOverride: AsrCalibrationController? = null,
 ) {
+    val context = LocalContext.current
+    val calibrationController = calibrationControllerOverride ?: remember(context, controller) {
+        AsrCalibrationController.create(
+            context = context,
+            vocabularyController = controller,
+            isCaptureConflictActive = {
+                PlaybackCaptureService.state.value.running ||
+                    (context.applicationContext as? InterviewApplication)?.voiceprintController?.state?.value?.enrolling == true
+            },
+        )
+    }
+    var showCalibrationScreen by rememberSaveable { mutableStateOf(false) }
+
+    if (showCalibrationScreen) {
+        AsrCalibrationScreen(
+            controller = calibrationController,
+            onBack = { showCalibrationScreen = false },
+        )
+        return
+    }
+
     BackHandler(onBack = onBack)
     val state by controller.state.collectAsState()
     val palette = schemeBColors()
@@ -78,6 +102,12 @@ internal fun TechnicalVocabularyScreen(
     var showImportDialog by rememberSaveable { mutableStateOf(false) }
     var showTesterCard by rememberSaveable { mutableStateOf(false) }
     var localBannerMessage by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(sessionMaterialText) {
+        if (sessionMaterialText.isNotBlank()) {
+            controller.syncDynamicCandidatesFromMaterials(sessionMaterialText)
+        }
+    }
 
     val filteredEntries = remember(state.entries, searchQuery, selectedCategoryKey) {
         val needle = searchQuery.trim()
@@ -346,6 +376,13 @@ internal fun TechnicalVocabularyScreen(
                     )
 
                     SchemeBSecondaryButton(
+                        text = stringResource(R.string.asr_calibration_entry_button),
+                        onClick = { showCalibrationScreen = true },
+                        irisTint = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    SchemeBSecondaryButton(
                         text = stringResource(
                             if (showTesterCard) R.string.tech_vocab_action_hide_test_preview
                             else R.string.tech_vocab_action_test_preview,
@@ -406,11 +443,19 @@ internal fun TechnicalVocabularyScreen(
                         title = stringResource(R.string.tech_vocab_pending_title),
                         subtitle = stringResource(R.string.tech_vocab_pending_subtitle),
                         trailing = {
-                            TextButton(
-                                modifier = Modifier.heightIn(min = 48.dp),
-                                onClick = { controller.clearPendingCandidates() },
-                            ) {
-                                Text(stringResource(R.string.tech_vocab_action_clear_pending))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { controller.confirmAllPendingCandidates() },
+                                ) {
+                                    Text(stringResource(R.string.tech_vocab_action_confirm_all))
+                                }
+                                TextButton(
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { controller.clearPendingCandidates() },
+                                ) {
+                                    Text(stringResource(R.string.tech_vocab_action_clear_pending))
+                                }
                             }
                         },
                     ) {

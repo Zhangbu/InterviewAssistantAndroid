@@ -17,6 +17,10 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
     internal val technicalVocabularyController by lazy {
         TechnicalVocabularyController.create(this)
     }
+
+    internal val voiceprintController by lazy {
+        VoiceprintController.create(this)
+    }
 }
 
 internal val Context.interviewSession: InterviewViewModel
