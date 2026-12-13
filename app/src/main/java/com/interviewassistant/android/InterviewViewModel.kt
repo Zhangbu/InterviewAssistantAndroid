@@ -115,6 +115,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         recentConversationContext = recentConversationContext(),
                         hasConversationContext = mutable.value.history.isNotEmpty(),
                         topicContextKey = "turn:${mutable.value.history.size}",
+                        skipSelfSpeaker = voiceprint().shouldSkipSelfSpeech(),
                         submitAnswer = ::startAnswer,
                     )
                     scheduleFragmentFlushIfNeeded()
@@ -294,6 +295,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun technicalVocabulary(): TechnicalVocabularyController =
         getApplication<InterviewApplication>().technicalVocabularyController
+
+    internal fun voiceprint(): VoiceprintController =
+        getApplication<InterviewApplication>().voiceprintController
 
     internal fun syncDynamicHotwords(projectDocuments: List<ProjectDocument> = loadProjectDocuments()) {
         val current = mutable.value

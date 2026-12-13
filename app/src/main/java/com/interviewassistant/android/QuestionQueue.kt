@@ -54,7 +54,14 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         recent.clear()
         lastDispatchedCore = null
     }
-    fun collect(finals: List<String>, count: Long) = collectNew(finals, count, hasConversationContext = false, topicContextKey = "") { it }
+    fun collect(finals: List<String>, count: Long) = collectNew(
+        finals,
+        count,
+        hasConversationContext = false,
+        topicContextKey = "",
+        speakers = emptyList(),
+        skipSelfSpeaker = false,
+    ) { it }
 
     fun collectCorrected(
         finals: List<String>,
@@ -64,7 +71,9 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         recentConversationContext: String = "",
         hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
         topicContextKey: String = "",
-    ) = collectNew(finals, count, hasConversationContext, topicContextKey) {
+        speakers: List<SpeakerIdentity> = emptyList(),
+        skipSelfSpeaker: Boolean = false,
+    ) = collectNew(finals, count, hasConversationContext, topicContextKey, speakers, skipSelfSpeaker) {
         normalizeTechnicalTerms(it, contextHints, vocabularyEntries, recentConversationContext)
     }
 
@@ -113,6 +122,8 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         count: Long,
         hasConversationContext: Boolean,
         topicContextKey: String,
+        speakers: List<SpeakerIdentity>,
+        skipSelfSpeaker: Boolean,
         correct: (String) -> String,
     ): List<SpeechClassification> {
         val added = (count - consumed).coerceIn(0, finals.size.toLong()).toInt()
@@ -129,7 +140,14 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         for (index in finals.size - added until finals.size) {
             val finalIndex = count - (finals.size - index) + 1
             val text = correct(finals[index]).trim()
+            val speaker = speakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
             val effectiveContext = hasConversationContext || background.isNotEmpty() || pending.isNotEmpty() || activeTopicGeneration > 0L
+
+            // ASR-07: Skip confirmed self speech when enabled; UNCERTAIN and OTHER always proceed (未知不丢题).
+            if (skipSelfSpeaker && speaker == SpeakerIdentity.SELF) {
+                results += SpeechClassification(finalIndex, SpeechDecision.SELF_SPEAKER_SKIPPED, QuestionReason.NONE, text.length)
+                continue
+            }
 
             // Step 1: Filler skips cleanly without discarding a fresh buffered lead-in fragment.
             if (isFiller(text)) {
@@ -352,6 +370,7 @@ internal class TranscriptQuestionDispatcher(
         recentConversationContext: String = "",
         hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
         topicContextKey: String = "",
+        skipSelfSpeaker: Boolean = false,
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
@@ -372,6 +391,8 @@ internal class TranscriptQuestionDispatcher(
             recentConversationContext,
             hasConversationContext,
             topicContextKey,
+            transcript.finalizedSpeakers,
+            skipSelfSpeaker,
         )
         results.forEach {
             emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, it.finalIndex, it.decision, it.reason, it.charCount,
@@ -491,6 +512,7 @@ internal fun resolveAutoAssistPipelineStage(
     newFinalizedSpeech -> when {
         queuedQuestions > 0 -> AssistPipelineStage.ANSWER_PENDING
         lastDecision == SpeechDecision.BUFFERED_FRAGMENT -> AssistPipelineStage.SPEECH_SEGMENT_READY
+        lastDecision == SpeechDecision.SELF_SPEAKER_SKIPPED -> AssistPipelineStage.WAITING_FOR_SPEECH
         lastDecision == SpeechDecision.DUPLICATE_RECENT && hasActiveQuestion -> currentStage
         else -> AssistPipelineStage.NOT_QUESTION
     }

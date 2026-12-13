@@ -30,12 +30,15 @@ internal class OfflineAsrTranscription(
     private val openDecoder: () -> OfflineSpeechDecoder,
     private val trace: (String) -> Unit,
     private val transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+    private val classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
 ) {
     constructor(modelDirectory: File, language: String,
-                transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher) : this(
+                transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+                classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN }) : this(
         { SenseVoiceDecoder(modelDirectory, language) },
         { if (BuildConfig.DEBUG) Log.d("InterviewOfflineAsr", it) },
         transcriptPublisher,
+        classifySpeaker,
     )
 
     private data class Pending(val segment: SpeechSegment, val enqueuedAt: Long)
@@ -75,6 +78,7 @@ internal class OfflineAsrTranscription(
                     transcriptPublisher.update(generation) { it.copy(status = "本地离线转写中，音频不会上传") }
                 }
                 var utterance = ""
+                var utteranceSpeaker = SpeakerIdentity.UNCERTAIN
                 while (true) {
                     val work = synchronized(lock) {
                         while (pending.isEmpty() && !stopped && !inputFull) lock.wait()
@@ -84,14 +88,21 @@ internal class OfflineAsrTranscription(
                     val segment = work.segment
                     val startedAt = System.nanoTime()
                     val text = if (segment.pcm.isEmpty()) "" else decoder.decode(segment.pcm)
+                    val segmentSpeaker = if (segment.pcm.isEmpty()) SpeakerIdentity.UNCERTAIN else runCatching {
+                        classifySpeaker(segment.pcm)
+                    }.getOrDefault(SpeakerIdentity.UNCERTAIN)
                     val decodeMs = elapsedMs(startedAt)
                     synchronized(lock) {
                         if (stopped) return
                         utterance = mergeOfflineAsrText(utterance, text)
+                        utteranceSpeaker = mergeSpeakerIdentity(utteranceSpeaker, segmentSpeaker)
                         trace("pcm_ms=${segment.pcm.size / 32} queue_ms=${NANOSECONDS.toMillis(startedAt - work.enqueuedAt)} " +
-                            "decode_ms=$decodeMs continuation=${segment.continuation} has_text=${utterance.isNotBlank()}")
-                        publish(segment.continuation, utterance)
-                        if (!segment.continuation) utterance = ""
+                            "decode_ms=$decodeMs continuation=${segment.continuation} has_text=${utterance.isNotBlank()} speaker=${utteranceSpeaker.key}")
+                        publish(segment.continuation, utterance, utteranceSpeaker)
+                        if (!segment.continuation) {
+                            utterance = ""
+                            utteranceSpeaker = SpeakerIdentity.UNCERTAIN
+                        }
                     }
                 }
             }
@@ -103,14 +114,28 @@ internal class OfflineAsrTranscription(
         }
     }
 
-    private fun publish(continuation: Boolean, utterance: String) {
+    private fun publish(continuation: Boolean, utterance: String, speaker: SpeakerIdentity) {
         transcriptPublisher.update(generation) { current ->
             when {
-                continuation -> current.copy(partial = utterance, status = "本地识别中，等待后续语音",
+                continuation -> current.copy(partial = utterance, lastSpeaker = speaker,
+                    status = "本地识别中，等待后续语音",
                     stage = AssistPipelineStage.SPEECH_SEGMENT_READY)
-                utterance.isNotBlank() -> current.copy(finalized = (current.finalized + utterance).takeLast(100),
-                    finalizedCount = current.finalizedCount + 1, partial = "", status = "本地离线转写中",
-                    stage = AssistPipelineStage.TRANSCRIPT_FINALIZED)
+                utterance.isNotBlank() -> {
+                    val alignedSpeakers = if (current.finalizedSpeakers.size == current.finalized.size) {
+                        current.finalizedSpeakers
+                    } else {
+                        List(current.finalized.size) { SpeakerIdentity.UNCERTAIN }
+                    }
+                    current.copy(
+                        finalized = (current.finalized + utterance).takeLast(100),
+                        finalizedSpeakers = (alignedSpeakers + speaker).takeLast(100),
+                        lastSpeaker = speaker,
+                        finalizedCount = current.finalizedCount + 1,
+                        partial = "",
+                        status = "本地离线转写中",
+                        stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                    )
+                }
                 else -> current.copy(partial = "", status = "本段未识别到语音；本地离线转写中",
                     stage = AssistPipelineStage.ASR_NO_TEXT)
             }

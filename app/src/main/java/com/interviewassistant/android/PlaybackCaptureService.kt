@@ -564,22 +564,29 @@ class PlaybackCaptureService : Service() {
         releaseAsr()
         transcriptionStarts++
         activeSpeechProviderId = selectedSpeechProvider(secrets)
+        val voiceprint = (applicationContext as InterviewApplication).voiceprintController
         when (activeSpeechProviderId) {
             DOUBAO_ASR_ID -> {
-                val session = DoubaoSession(secrets, language, complete)
+                val session = DoubaoSession(secrets, language, complete) { samples ->
+                    voiceprint.classifySamples(samples).identity
+                }
                 transcription = session
                 activeTranscription = session
                 session.connect()
             }
             DEEPSEEK_ASR_ID -> {
-                deepSeekTranscription = DeepSeekTranscription(secrets)
+                deepSeekTranscription = DeepSeekTranscription(secrets) { pcm ->
+                    voiceprint.classifySegment(pcm).identity
+                }
                 complete(null)
             }
             LOCAL_ASR_ID -> {
                 val modelStore = OfflineAsrModelStore.get(this)
                 val modelDirectory = runCatching { modelStore.modelDirectory() }
                     .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
-                offlineAsrTranscription = OfflineAsrTranscription(modelDirectory, secrets.offlineAsrLanguage)
+                offlineAsrTranscription = OfflineAsrTranscription(modelDirectory, secrets.offlineAsrLanguage) { pcm ->
+                    voiceprint.classifySegment(pcm).identity
+                }
                 complete(null)
             }
             else -> return reject("不支持的语音转写服务")

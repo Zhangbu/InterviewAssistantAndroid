@@ -22,6 +22,8 @@ internal data class TranscriptState(
     val status: String = "尚未开始转写",
     val active: Boolean = false,
     val finalized: List<String> = emptyList(),
+    val finalizedSpeakers: List<SpeakerIdentity> = emptyList(),
+    val lastSpeaker: SpeakerIdentity = SpeakerIdentity.UNCERTAIN,
     val partial: String = "",
     val finalizedCount: Long = 0,
     val stage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
@@ -68,7 +70,12 @@ internal object TranscriptStore {
 
     @Synchronized fun clear() {
         val current = transcript.value
-        transcript.value = current.copy(finalized = emptyList(), partial = "")
+        transcript.value = current.copy(
+            finalized = emptyList(),
+            finalizedSpeakers = emptyList(),
+            lastSpeaker = SpeakerIdentity.UNCERTAIN,
+            partial = "",
+        )
     }
 }
 
@@ -76,6 +83,7 @@ internal class DoubaoSession(
     private val credentials: Credentials,
     private val language: String,
     private var onStartup: ((String?) -> Unit)?,
+    private val classifySpeaker: (ShortArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
 ) : WebSocketListener() {
     private val generation = TranscriptStore.begin()
     private val handler = Handler(Looper.getMainLooper())
@@ -90,6 +98,9 @@ internal class DoubaoSession(
     private var sequence = 0
     private var finalizedIndex = 0
     private var acceptedFinal = ""
+    private val rollingPcm = ShortArray(40_000) // transient 2.5s local ring buffer for ASR-07; wiped on stop
+    private var rollingPos = 0
+    private var rollingFilled = 0
 
     @Synchronized fun connect() {
         if (stopped) return
@@ -137,10 +148,29 @@ internal class DoubaoSession(
             fail("转写连接积压，请重试")
             return
         }
+        for (i in 0 until count) {
+            rollingPcm[rollingPos] = samples[i]
+            rollingPos = (rollingPos + 1) % rollingPcm.size
+            if (rollingFilled < rollingPcm.size) rollingFilled++
+        }
         val pcm = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (index in 0 until count) pcm.putShort(samples[index])
         if (!current.send(requestFrame(0x21, 0x01, ++sequence, pcm.array()))) {
             fail("转写连接已中断，请重试")
+        }
+    }
+
+    private fun classifyRecentRollingAudio(): SpeakerIdentity {
+        if (rollingFilled < 6_400) return SpeakerIdentity.UNCERTAIN
+        val snapshot = ShortArray(rollingFilled)
+        val start = if (rollingFilled == rollingPcm.size) rollingPos else 0
+        for (i in 0 until rollingFilled) {
+            snapshot[i] = rollingPcm[(start + i) % rollingPcm.size]
+        }
+        return try {
+            classifySpeaker(snapshot)
+        } finally {
+            java.util.Arrays.fill(snapshot, 0.toShort())
         }
     }
 
@@ -218,6 +248,7 @@ internal class DoubaoSession(
             confirmed += partial
             partial = ""
         }
+        val speaker = if (confirmed.isNotEmpty()) classifyRecentRollingAudio() else SpeakerIdentity.UNCERTAIN
         TranscriptStore.update(generation) {
             val stage = when {
                 confirmed.isNotEmpty() -> AssistPipelineStage.TRANSCRIPT_FINALIZED
@@ -225,7 +256,17 @@ internal class DoubaoSession(
                 final -> AssistPipelineStage.ASR_NO_TEXT
                 else -> it.stage
             }
-            it.copy(finalized = (it.finalized + confirmed).takeLast(60), partial = partial,
+            val updatedSpeakers = if (confirmed.isNotEmpty()) {
+                val alignedBase = if (it.finalizedSpeakers.size == it.finalized.size) it.finalizedSpeakers
+                else List(it.finalized.size) { SpeakerIdentity.UNCERTAIN }
+                (alignedBase + List(confirmed.size) { speaker }).takeLast(60)
+            } else {
+                it.finalizedSpeakers
+            }
+            it.copy(finalized = (it.finalized + confirmed).takeLast(60),
+                finalizedSpeakers = updatedSpeakers,
+                lastSpeaker = if (confirmed.isNotEmpty()) speaker else it.lastSpeaker,
+                partial = partial,
                 finalizedCount = it.finalizedCount + confirmed.size,
                 status = if (stage == AssistPipelineStage.ASR_NO_TEXT) "本段没有识别出文字" else it.status,
                 stage = stage)
@@ -250,6 +291,9 @@ internal class DoubaoSession(
         finishStartup("转写启动已取消，请重试")
         stopped = true
         ready = false
+        java.util.Arrays.fill(rollingPcm, 0.toShort())
+        rollingPos = 0
+        rollingFilled = 0
         socket?.cancel()
         socket = null
     }

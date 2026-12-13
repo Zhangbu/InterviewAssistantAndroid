@@ -116,4 +116,21 @@
     <string name="asr_raw_transcript_inline">Raw transcript: %1$s</string>
     <string name="asr_correction_spans_label">Applied fixes: %1$s</string>
     <string name="asr_followup_context_badge">Follow-up · Linked to previous question</string>
+
+    <!-- ASR-07 Local Voiceprint Recognition -->
+    <string name="voiceprint_card_title">Local Voiceprint Recognition (Optional)</string>
+    <string name="voiceprint_card_subtitle">Distinguish your own voice from the interviewer in mixed audio. Unknown speech never drops questions.</string>
+    <string name="voiceprint_privacy_banner">On-device numeric acoustic features only. Raw audio and voiceprint are never uploaded or saved as recordings.</string>
+    <string name="voiceprint_status_enrolled">Voiceprint enrolled (%1$.1fs voiced)</string>
+    <string name="voiceprint_status_not_enrolled">Not enrolled</string>
+    <string name="voiceprint_enroll_prompt">Read aloud clearly for ~4 seconds: \"Hello, I am verifying my local voiceprint for mixed-audio interview recognition.\"</string>
+    <string name="voiceprint_action_enroll">Authorize mic &amp; enroll my voice</string>
+    <string name="voiceprint_action_reenroll">Re-enroll voiceprint</string>
+    <string name="voiceprint_action_cancel_enroll">Cancel enrollment</string>
+    <string name="voiceprint_action_clear">Clear voiceprint</string>
+    <string name="voiceprint_skip_self_label">Ignore my own speech for auto-answers</string>
+    <string name="voiceprint_skip_self_hint">Only confirmed self-speech is skipped; interviewer and uncertain speech always continue normally.</string>
+    <string name="voiceprint_speaker_self">Self</string>
+    <string name="voiceprint_speaker_other">Interviewer</string>
+    <string name="voiceprint_speaker_uncertain">Uncertain</string>
 </resources>

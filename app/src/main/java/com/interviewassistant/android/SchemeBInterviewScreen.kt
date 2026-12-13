@@ -1148,7 +1148,28 @@ private fun SchemeBLiveTabContent(
                                     style = MaterialTheme.typography.labelLarge,
                                     color = palette.inkPrimary,
                                 )
-                                val latest = transcript.finalized.takeLast(3).joinToString("\n")
+                                val recentFinals = transcript.finalized.takeLast(3)
+                                val recentSpeakers = if (transcript.finalizedSpeakers.size == transcript.finalized.size) {
+                                    transcript.finalizedSpeakers.takeLast(3)
+                                } else {
+                                    List(recentFinals.size) { SpeakerIdentity.UNCERTAIN }
+                                }
+                                val voiceprintEnrolled = interview.voiceprint().isEnrolled()
+                                val selfTag = stringResource(R.string.voiceprint_speaker_self)
+                                val otherTag = stringResource(R.string.voiceprint_speaker_other)
+                                val uncertainTag = stringResource(R.string.voiceprint_speaker_uncertain)
+                                val latest = if (voiceprintEnrolled) {
+                                    recentFinals.zip(recentSpeakers).joinToString("\n") { (line, speaker) ->
+                                        val tag = when (speaker) {
+                                            SpeakerIdentity.SELF -> "[$selfTag]"
+                                            SpeakerIdentity.OTHER -> "[$otherTag]"
+                                            SpeakerIdentity.UNCERTAIN -> "[$uncertainTag]"
+                                        }
+                                        "$tag $line"
+                                    }
+                                } else {
+                                    recentFinals.joinToString("\n")
+                                }
                                 val corrected = interview.correctedFinalized(transcript).takeLast(3).joinToString("\n")
                                 Text(
                                     text = stringResource(R.string.label_raw_transcript),

@@ -1,6 +1,11 @@
 package com.interviewassistant.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -755,6 +760,12 @@ internal fun SchemeBModelConfigScreen(
                                 )
                             }
                         }
+
+                        // Local Voiceprint Recognition card (ASR-07)
+                        VoiceprintSettingsCard(
+                            controller = interview.voiceprint(),
+                            meetingCaptureActive = { PlaybackCaptureService.state.value.running },
+                        )
 
                         Text(
                             text = stringResource(R.string.ui_b_model_asr_switch_note),

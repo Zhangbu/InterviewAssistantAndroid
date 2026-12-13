@@ -116,4 +116,21 @@
     <string name="asr_raw_transcript_inline">原始转写：%1$s</string>
     <string name="asr_correction_spans_label">已修正：%1$s</string>
     <string name="asr_followup_context_badge">连续追问 · 已承接上一题上下文</string>
+
+    <!-- ASR-07 本机声纹识别 -->
+    <string name="voiceprint_card_title">本机声纹识别（可选）</string>
+    <string name="voiceprint_card_subtitle">混合音频场景下区分本人与面试官说话；不确定说话人绝不丢题。</string>
+    <string name="voiceprint_privacy_banner">仅在本机提取并保存数值声学特征，禁止上传音频或声纹，不持久保存任何原始录音。</string>
+    <string name="voiceprint_status_enrolled">已注册本人声纹（有效语音 %1$.1f 秒）</string>
+    <string name="voiceprint_status_not_enrolled">未注册声纹</string>
+    <string name="voiceprint_enroll_prompt">请用平时面试语速清晰朗读约 4 秒：“你好，我正在本机注册本人声纹，用于在混合音频中区分面试官和我自己的声音。”</string>
+    <string name="voiceprint_action_enroll">本机授权并注册本人声纹</string>
+    <string name="voiceprint_action_reenroll">重新注册声纹</string>
+    <string name="voiceprint_action_cancel_enroll">取消注册</string>
+    <string name="voiceprint_action_clear">清除本机声纹</string>
+    <string name="voiceprint_skip_self_label">过滤本人发言（不自动触发回答）</string>
+    <string name="voiceprint_skip_self_hint">仅跳过确认为本人的语音；面试官和不确定说话人始终正常判题，不会漏题。</string>
+    <string name="voiceprint_speaker_self">本人</string>
+    <string name="voiceprint_speaker_other">面试官</string>
+    <string name="voiceprint_speaker_uncertain">不确定</string>
 </resources>

@@ -16,10 +16,12 @@ import java.nio.ByteOrder
 internal class DeepSeekTranscription(
     private val credentials: Credentials,
     private val client: okhttp3.OkHttpClient = InterviewNetwork.client,
+    private val classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
 ) {
     private val generation = TranscriptStore.begin()
     private val pending = ArrayDeque<SpeechSegment>()
     private var recognized = ""
+    private var recognizedSpeaker = SpeakerIdentity.UNCERTAIN
     private var failedUtterance = false
     private var stopped = false
     private var call: Call? = null
@@ -102,26 +104,41 @@ internal class DeepSeekTranscription(
         if (error != null) { failedUtterance = true; recognized = "" }
         if (!failedUtterance && !text.isNullOrBlank()) {
             recognized = listOf(recognized, text).filter { it.isNotBlank() }.joinToString(" ")
+            val segmentSpeaker = if (segment.pcm.isEmpty()) SpeakerIdentity.UNCERTAIN else runCatching {
+                classifySpeaker(segment.pcm)
+            }.getOrDefault(SpeakerIdentity.UNCERTAIN)
+            recognizedSpeaker = mergeSpeakerIdentity(recognizedSpeaker, segmentSpeaker)
         }
         TranscriptStore.update(generation) {
             when {
                 failedUtterance -> it.copy(partial = "", status = error ?: "本题转写不完整，等待下一题",
                     stage = AssistPipelineStage.ASR_ERROR)
-                segment.continuation -> it.copy(partial = recognized, status = if (recognized.isBlank())
+                segment.continuation -> it.copy(partial = recognized, lastSpeaker = recognizedSpeaker,
+                    status = if (recognized.isBlank())
                     "本段未识别到语音，本题尚未确认" else "长问题继续收听中，停顿后确认",
                     stage = when {
                         error != null -> AssistPipelineStage.ASR_ERROR
                         recognized.isBlank() -> AssistPipelineStage.ASR_NO_TEXT
                         else -> AssistPipelineStage.SPEECH_SEGMENT_READY
                     })
-                recognized.isNotBlank() -> it.copy(status = "DeepSeek 连续收听中",
-                    finalized = (it.finalized + recognized).takeLast(100), finalizedCount = it.finalizedCount + 1,
-                    partial = "", stage = AssistPipelineStage.TRANSCRIPT_FINALIZED)
+                recognized.isNotBlank() -> {
+                    val alignedSpeakers = if (it.finalizedSpeakers.size == it.finalized.size) {
+                        it.finalizedSpeakers
+                    } else {
+                        List(it.finalized.size) { SpeakerIdentity.UNCERTAIN }
+                    }
+                    it.copy(status = "DeepSeek 连续收听中",
+                        finalized = (it.finalized + recognized).takeLast(100),
+                        finalizedSpeakers = (alignedSpeakers + recognizedSpeaker).takeLast(100),
+                        lastSpeaker = recognizedSpeaker,
+                        finalizedCount = it.finalizedCount + 1,
+                        partial = "", stage = AssistPipelineStage.TRANSCRIPT_FINALIZED)
+                }
                 else -> it.copy(partial = "", status = "本段未识别到语音，本题未保存；继续收听中",
                     stage = if (error != null) AssistPipelineStage.ASR_ERROR else AssistPipelineStage.ASR_NO_TEXT)
             }
         }
-        if (!segment.continuation) { recognized = ""; failedUtterance = false }
+        if (!segment.continuation) { recognized = ""; recognizedSpeaker = SpeakerIdentity.UNCERTAIN; failedUtterance = false }
     }
 
     @Synchronized fun stop() {
