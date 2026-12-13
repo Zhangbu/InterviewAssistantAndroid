@@ -36,12 +36,8 @@ internal fun VoiceprintSettingsCard(
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            controller.startMicrophoneEnrollment(context, meetingCaptureActive)
-        } else {
-            controller.startMicrophoneEnrollment(context, meetingCaptureActive)
-        }
+    ) {
+        controller.startMicrophoneEnrollment(context, meetingCaptureActive)
     }
 
     fun requestEnroll() {
@@ -70,14 +66,45 @@ internal fun VoiceprintSettingsCard(
             )
         }
 
-        SchemeBStatusPill(
-            label = if (state.enrolled) {
-                stringResource(R.string.voiceprint_status_enrolled, state.enrolledVoicedMillis / 1000f)
-            } else {
-                stringResource(R.string.voiceprint_status_not_enrolled)
-            },
-            tone = if (state.enrolled) SchemeBStatusTone.SUCCESS else SchemeBStatusTone.MUTED_DASHED,
-        )
+        when {
+            state.pendingDelete || state.clearFailed -> SchemeBStatusPill(
+                label = stringResource(R.string.voiceprint_status_pending_delete),
+                tone = SchemeBStatusTone.DANGER,
+            )
+            state.enrolled -> SchemeBStatusPill(
+                label = stringResource(R.string.voiceprint_status_enrolled, state.enrolledVoicedMillis / 1000f),
+                tone = SchemeBStatusTone.SUCCESS,
+            )
+            else -> SchemeBStatusPill(
+                label = stringResource(R.string.voiceprint_status_not_enrolled),
+                tone = SchemeBStatusTone.MUTED_DASHED,
+            )
+        }
+
+        if (state.pendingDelete || state.clearFailed) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.semanticDangerBg,
+                border = BorderStroke(1.dp, palette.semanticDangerBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.voiceprint_notice_clear_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDangerInk,
+                    )
+                    SchemeBDangerButton(
+                        text = stringResource(R.string.voiceprint_action_retry_clear),
+                        onClick = { controller.clearVoiceprint() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
 
         if (state.enrolling) {
             Text(
@@ -139,7 +166,7 @@ internal fun VoiceprintSettingsCard(
                     second = { mod ->
                         SchemeBDangerButton(
                             text = stringResource(R.string.voiceprint_action_clear),
-                            onClick = controller::clearVoiceprint,
+                            onClick = { controller.clearVoiceprint() },
                             modifier = mod,
                         )
                     },
@@ -159,18 +186,24 @@ internal fun VoiceprintSettingsCard(
             }
         }
 
-        state.errorMessage?.takeIf(String::isNotBlank)?.let { msg ->
-            Text(
-                text = msg,
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.semanticDangerInk,
-            )
+        val localizedNotice = when (state.noticeKind) {
+            VoiceprintNoticeKind.NONE -> null
+            VoiceprintNoticeKind.ENROLLING_PROMPT -> stringResource(R.string.voiceprint_notice_enrolling) to false
+            VoiceprintNoticeKind.ENROLLED_SUCCESS -> stringResource(R.string.voiceprint_notice_enrolled) to false
+            VoiceprintNoticeKind.CLEARED_SUCCESS -> stringResource(R.string.voiceprint_notice_cleared) to false
+            VoiceprintNoticeKind.CANCELLED -> stringResource(R.string.voiceprint_notice_cancelled) to false
+            VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE -> null // Shown in dedicated retry card above
+            VoiceprintNoticeKind.ENROLL_BLOCKED_CAPTURE_ACTIVE -> stringResource(R.string.voiceprint_notice_capture_active) to true
+            VoiceprintNoticeKind.ENROLL_PERMISSION_DENIED -> stringResource(R.string.voiceprint_notice_permission_denied) to true
+            VoiceprintNoticeKind.ENROLL_INSUFFICIENT_SPEECH -> stringResource(R.string.voiceprint_notice_insufficient_speech) to true
+            VoiceprintNoticeKind.ENROLL_SAVE_FAILED -> stringResource(R.string.voiceprint_notice_save_failed) to true
+            VoiceprintNoticeKind.ENROLL_RECORD_FAILED -> stringResource(R.string.voiceprint_notice_record_failed) to true
         }
-        state.statusMessage?.takeIf(String::isNotBlank)?.let { msg ->
+        localizedNotice?.let { (text, isError) ->
             Text(
-                text = msg,
+                text = text,
                 style = MaterialTheme.typography.bodySmall,
-                color = palette.semanticSuccess,
+                color = if (isError) palette.semanticDangerInk else palette.semanticSuccess,
             )
         }
     }

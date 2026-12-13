@@ -961,52 +961,14 @@ private fun SchemeBLiveTabContent(
                             tone = SchemeBStatusTone.IRIS,
                         )
                     }
-                    val skippedSelf = session.skippedSelfCandidate
-                    if (!session.showingOfflinePreview && skippedSelf != null) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = palette.semanticWarningBg,
-                            border = BorderStroke(1.dp, palette.semanticWarningBorder),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.voiceprint_skipped_self_title),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = palette.semanticWarning,
-                                )
-                                Text(
-                                    text = skippedSelf.correctedText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.inkPrimary,
-                                )
-                                Text(
-                                    text = stringResource(R.string.voiceprint_skipped_self_privacy_hint),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkSecondary,
-                                )
-                                SchemeBResponsiveTwoButtons(
-                                    first = { mod ->
-                                        SchemeBSecondaryButton(
-                                            text = stringResource(R.string.voiceprint_skipped_self_confirm),
-                                            irisTint = true,
-                                            onClick = interview::confirmSkippedSelfQuestion,
-                                            modifier = mod,
-                                        )
-                                    },
-                                    second = { mod ->
-                                        SchemeBSecondaryButton(
-                                            text = stringResource(R.string.voiceprint_skipped_self_dismiss),
-                                            onClick = interview::dismissSkippedSelfQuestion,
-                                            modifier = mod,
-                                        )
-                                    },
-                                )
-                            }
-                        }
+                    if (!session.showingOfflinePreview && session.skippedSelfCandidates.isNotEmpty()) {
+                        SkippedSelfRecoveryCard(
+                            candidates = session.skippedSelfCandidates,
+                            overflowCount = session.skippedSelfOverflowCount,
+                            onConfirmItem = interview::confirmSkippedSelfQuestion,
+                            onDismissItem = interview::dismissSkippedSelfQuestion,
+                            onDismissAll = interview::dismissAllSkippedSelfQuestions,
+                        )
                     }
                     val hasRawDiff = !session.showingOfflinePreview &&
                         session.activeQuestionRaw.isNotBlank() &&
@@ -1445,6 +1407,129 @@ private fun SchemeBLiveTabContent(
                     onClick = toggleOverlay,
                     modifier = Modifier.weight(1f),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SkippedSelfRecoveryCard(
+    candidates: List<SkippedSelfCandidate>,
+    overflowCount: Int,
+    onConfirmItem: (Long) -> Unit,
+    onDismissItem: (Long) -> Unit,
+    onDismissAll: () -> Unit,
+) {
+    val palette = schemeBColors()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val ordered = candidates.asReversed()
+    val visibleItems = if (expanded || ordered.size <= 2) ordered else ordered.take(2)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.semanticWarningBg,
+        border = BorderStroke(1.dp, palette.semanticWarningBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.voiceprint_skipped_self_list_title, candidates.size),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.semanticWarning,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onDismissAll,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.voiceprint_skipped_self_dismiss_all),
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(R.string.voiceprint_skipped_self_privacy_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.inkSecondary,
+            )
+
+            if (overflowCount > 0) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = palette.semanticDangerBg,
+                    border = BorderStroke(1.dp, palette.semanticDangerBorder),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.voiceprint_skipped_self_overflow_warning,
+                            candidates.size,
+                            QuestionQueue.MAX_SKIPPED_SELF_RECOVERY,
+                            overflowCount,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.semanticDangerInk,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+            }
+
+            visibleItems.forEachIndexed { idx, item ->
+                if (idx > 0) {
+                    HorizontalDivider(color = palette.borderHairline)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = item.correctedText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkPrimary,
+                    )
+                    SchemeBResponsiveTwoButtons(
+                        first = { mod ->
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.voiceprint_skipped_self_confirm),
+                                irisTint = true,
+                                onClick = { onConfirmItem(item.finalIndex) },
+                                modifier = mod,
+                            )
+                        },
+                        second = { mod ->
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.voiceprint_skipped_self_dismiss),
+                                onClick = { onDismissItem(item.finalIndex) },
+                                modifier = mod,
+                            )
+                        },
+                    )
+                }
+            }
+
+            if (ordered.size > 2) {
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (expanded) R.string.voiceprint_skipped_self_collapse_list
+                            else R.string.voiceprint_skipped_self_expand_list,
+                            ordered.size,
+                        ),
+                        color = palette.accentIris,
+                    )
+                }
             }
         }
     }

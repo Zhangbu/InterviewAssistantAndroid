@@ -20,14 +20,31 @@ import java.nio.file.StandardCopyOption
 import java.util.Arrays
 import kotlin.math.abs
 
+internal enum class VoiceprintNoticeKind {
+    NONE,
+    ENROLLING_PROMPT,
+    ENROLLED_SUCCESS,
+    CLEARED_SUCCESS,
+    CANCELLED,
+    CLEAR_FAILED_RETRYABLE,
+    ENROLL_BLOCKED_CAPTURE_ACTIVE,
+    ENROLL_PERMISSION_DENIED,
+    ENROLL_INSUFFICIENT_SPEECH,
+    ENROLL_SAVE_FAILED,
+    ENROLL_RECORD_FAILED,
+}
+
 internal data class VoiceprintUiState(
     val enrolled: Boolean = false,
     val skipSelfSpeech: Boolean = false,
+    val pendingDelete: Boolean = false,
+    val clearFailed: Boolean = false,
     val enrolledAtEpochMs: Long = 0L,
     val enrolledVoicedMillis: Int = 0,
     val enrolling: Boolean = false,
     val enrollmentProgress: Float = 0f,
     val audioLevel: Float = 0f,
+    val noticeKind: VoiceprintNoticeKind = VoiceprintNoticeKind.NONE,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
 )
@@ -38,15 +55,18 @@ internal data class VoiceprintUiState(
  * Privacy boundaries:
  * - Stored strictly under `context.noBackupFilesDir/voiceprint/` so it is never backed up to cloud.
  * - Stores ONLY compact numeric acoustic statistics (JSON), never raw PCM or WAV recordings.
- * - Supports instant one-tap deletion.
+ * - Supports verified one-tap deletion and explicit failure reporting.
  */
 internal class VoiceprintStore(
     private val storageDir: File,
+    private val deleteFile: (File) -> Boolean = { it.delete() },
 ) {
     constructor(context: Context) : this(File(context.noBackupFilesDir, STORAGE_DIR))
 
     private val profileFile: File get() = File(storageDir, PROFILE_FILE)
     private val tempFile: File get() = File(storageDir, "$PROFILE_FILE.tmp")
+
+    fun hasProfileFile(): Boolean = profileFile.exists()
 
     fun load(): VoiceprintProfile? {
         if (!profileFile.isFile) return null
@@ -75,7 +95,7 @@ internal class VoiceprintStore(
 
     fun save(profile: VoiceprintProfile): Result<Unit> = runCatching {
         if (!storageDir.exists() && !storageDir.mkdirs()) {
-            error("无法创建本机声纹目录")
+            error("Unable to create local voiceprint directory")
         }
         val payload = JSONObject().apply {
             put("version", profile.version)
@@ -108,12 +128,17 @@ internal class VoiceprintStore(
         }
         Unit
     }.onFailure {
-        runCatching { if (tempFile.exists()) tempFile.delete() }
+        runCatching { if (tempFile.exists()) deleteFile(tempFile) }
     }
 
+    /**
+     * Returns true ONLY when both profile and temporary files no longer exist on disk.
+     * Never silently swallows deletion failures.
+     */
     fun clear(): Boolean {
-        runCatching { if (tempFile.exists()) tempFile.delete() }
-        return !profileFile.exists() || profileFile.delete()
+        val tempCleared = !tempFile.exists() || (runCatching { deleteFile(tempFile) }.getOrDefault(false) && !tempFile.exists())
+        val profileCleared = !profileFile.exists() || (runCatching { deleteFile(profileFile) }.getOrDefault(false) && !profileFile.exists())
+        return tempCleared && profileCleared
     }
 
     companion object {
@@ -123,13 +148,16 @@ internal class VoiceprintStore(
 }
 
 /**
- * Manages optional local voiceprint enrollment, deletion, preference toggle, and real-time classification.
+ * Manages optional local voiceprint enrollment, deletion with pending-delete tombstone safety,
+ * preference toggle (skipSelfSpeech defaults to false), and real-time classification.
  * Never persists raw recordings and always wipes transient enrollment PCM arrays in `finally`.
  */
 internal class VoiceprintController(
     private val store: VoiceprintStore,
     private val readSkipSelfPref: () -> Boolean,
     private val writeSkipSelfPref: (Boolean) -> Unit,
+    private val readPendingDeletePref: () -> Boolean = { false },
+    private val writePendingDeletePref: (Boolean) -> Unit = {},
     private val nowProvider: () -> Long = System::currentTimeMillis,
 ) {
     private val stateLock = Any()
@@ -137,25 +165,64 @@ internal class VoiceprintController(
     private var activeEnrollmentGeneration: Long? = null
 
     @Volatile
-    private var activeProfile: VoiceprintProfile? = store.load()
+    private var activeProfile: VoiceprintProfile? = null
 
     @Volatile
     private var activeRecorder: AudioRecord? = null
 
-    private val _state = MutableStateFlow(
-        VoiceprintUiState(
-            enrolled = activeProfile != null,
-            skipSelfSpeech = readSkipSelfPref(),
-            enrolledAtEpochMs = activeProfile?.enrolledAtEpochMs ?: 0L,
-            enrolledVoicedMillis = activeProfile?.voicedMillis ?: 0,
-        ),
-    )
-    val state: StateFlow<VoiceprintUiState> = _state.asStateFlow()
+    private val _state: MutableStateFlow<VoiceprintUiState>
+    val state: StateFlow<VoiceprintUiState> get() = _state.asStateFlow()
+
+    init {
+        val pendingDeleteOnStart = readPendingDeletePref()
+        val initialPendingDelete: Boolean
+        val initialClearFailed: Boolean
+        val initialNotice: VoiceprintNoticeKind
+        val initialError: String?
+        if (pendingDeleteOnStart) {
+            // Never load a stale profile that the user previously asked to delete.
+            activeProfile = null
+            val cleaned = store.clear()
+            if (cleaned) {
+                writePendingDeletePref(false)
+                initialPendingDelete = false
+                initialClearFailed = false
+                initialNotice = VoiceprintNoticeKind.NONE
+                initialError = null
+            } else {
+                initialPendingDelete = true
+                initialClearFailed = true
+                initialNotice = VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE
+                initialError = CLEAR_FAILED_MESSAGE
+            }
+        } else {
+            activeProfile = store.load()
+            initialPendingDelete = false
+            initialClearFailed = false
+            initialNotice = VoiceprintNoticeKind.NONE
+            initialError = null
+        }
+
+        _state = MutableStateFlow(
+            VoiceprintUiState(
+                enrolled = activeProfile != null,
+                skipSelfSpeech = readSkipSelfPref(),
+                pendingDelete = initialPendingDelete,
+                clearFailed = initialClearFailed,
+                enrolledAtEpochMs = activeProfile?.enrolledAtEpochMs ?: 0L,
+                enrolledVoicedMillis = activeProfile?.voicedMillis ?: 0,
+                noticeKind = initialNotice,
+                errorMessage = initialError,
+            ),
+        )
+    }
 
     fun isEnrolled(): Boolean = synchronized(stateLock) { activeProfile != null }
 
+    fun isPendingDelete(): Boolean = synchronized(stateLock) { _state.value.pendingDelete }
+
     fun shouldSkipSelfSpeech(): Boolean = synchronized(stateLock) {
-        activeProfile != null && _state.value.skipSelfSpeech
+        activeProfile != null && !_state.value.pendingDelete && _state.value.skipSelfSpeech
     }
 
     fun setSkipSelfSpeech(enabled: Boolean) {
@@ -200,17 +267,26 @@ internal class VoiceprintController(
                 val saved = store.save(profile)
                 if (saved.isFailure) {
                     val err = saved.exceptionOrNull()?.message ?: "本机声纹保存失败"
-                    _state.value = _state.value.copy(enrolling = false, errorMessage = err, statusMessage = null)
+                    _state.value = _state.value.copy(
+                        enrolling = false,
+                        noticeKind = VoiceprintNoticeKind.ENROLL_SAVE_FAILED,
+                        errorMessage = err,
+                        statusMessage = null,
+                    )
                     return Result.failure(saved.exceptionOrNull() ?: IllegalStateException(err))
                 }
+                writePendingDeletePref(false)
                 activeProfile = profile
                 _state.value = _state.value.copy(
                     enrolled = true,
+                    pendingDelete = false,
+                    clearFailed = false,
                     enrolledAtEpochMs = profile.enrolledAtEpochMs,
                     enrolledVoicedMillis = profile.voicedMillis,
                     enrolling = false,
                     enrollmentProgress = 1f,
                     audioLevel = 0f,
+                    noticeKind = VoiceprintNoticeKind.ENROLLED_SUCCESS,
                     statusMessage = "声纹已在本机注册完成（仅存数值特征，不保存录音）",
                     errorMessage = null,
                 )
@@ -219,6 +295,7 @@ internal class VoiceprintController(
                     enrolling = false,
                     enrollmentProgress = 0f,
                     audioLevel = 0f,
+                    noticeKind = VoiceprintNoticeKind.ENROLL_INSUFFICIENT_SPEECH,
                     errorMessage = error.message ?: "声纹注册失败，请重试",
                     statusMessage = null,
                 )
@@ -227,31 +304,64 @@ internal class VoiceprintController(
         }
     }
 
-    fun clearVoiceprint() {
-        val recorderToStop = synchronized(stateLock) {
+    /**
+     * Immediately disables and invalidates any active/in-flight voiceprint, writes a durable
+     * pending-delete tombstone before touching disk, and checks the actual deletion result.
+     * Returns true iff the underlying files were verified deleted; otherwise keeps pendingDelete=true
+     * so restart never loads the stale profile and the user can retry deletion.
+     */
+    fun clearVoiceprint(): Boolean {
+        val (cleared, recorderToStop) = synchronized(stateLock) {
             mutationGeneration++
             activeEnrollmentGeneration = null
             val recorder = activeRecorder
-            store.clear()
             activeProfile = null
-            _state.value = _state.value.copy(
-                enrolled = false,
-                enrolledAtEpochMs = 0L,
-                enrolledVoicedMillis = 0,
-                enrolling = false,
-                enrollmentProgress = 0f,
-                audioLevel = 0f,
-                statusMessage = "已清除本机声纹特征",
-                errorMessage = null,
-            )
-            recorder
+            writePendingDeletePref(true)
+            val deleted = store.clear()
+            if (deleted) {
+                writePendingDeletePref(false)
+                _state.value = _state.value.copy(
+                    enrolled = false,
+                    pendingDelete = false,
+                    clearFailed = false,
+                    enrolledAtEpochMs = 0L,
+                    enrolledVoicedMillis = 0,
+                    enrolling = false,
+                    enrollmentProgress = 0f,
+                    audioLevel = 0f,
+                    noticeKind = VoiceprintNoticeKind.CLEARED_SUCCESS,
+                    statusMessage = "已清除本机声纹特征",
+                    errorMessage = null,
+                )
+            } else {
+                _state.value = _state.value.copy(
+                    enrolled = false,
+                    pendingDelete = true,
+                    clearFailed = true,
+                    enrolledAtEpochMs = 0L,
+                    enrolledVoicedMillis = 0,
+                    enrolling = false,
+                    enrollmentProgress = 0f,
+                    audioLevel = 0f,
+                    noticeKind = VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE,
+                    statusMessage = null,
+                    errorMessage = CLEAR_FAILED_MESSAGE,
+                )
+            }
+            deleted to recorder
         }
         runCatching { recorderToStop?.stop() }
+        return cleared
     }
 
     fun clearNotice() {
         synchronized(stateLock) {
-            _state.value = _state.value.copy(statusMessage = null, errorMessage = null)
+            if (_state.value.pendingDelete) return
+            _state.value = _state.value.copy(
+                noticeKind = VoiceprintNoticeKind.NONE,
+                statusMessage = null,
+                errorMessage = null,
+            )
         }
     }
 
@@ -265,6 +375,7 @@ internal class VoiceprintController(
                 enrolling = false,
                 enrollmentProgress = 0f,
                 audioLevel = 0f,
+                noticeKind = VoiceprintNoticeKind.CANCELLED,
                 statusMessage = "已取消声纹注册",
                 errorMessage = null,
             )
@@ -282,6 +393,7 @@ internal class VoiceprintController(
         if (meetingCaptureActive()) {
             synchronized(stateLock) {
                 _state.value = _state.value.copy(
+                    noticeKind = VoiceprintNoticeKind.ENROLL_BLOCKED_CAPTURE_ACTIVE,
                     errorMessage = "请先停止正在进行的会议收音，再注册本人声纹",
                     statusMessage = null,
                 )
@@ -292,6 +404,7 @@ internal class VoiceprintController(
         if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             synchronized(stateLock) {
                 _state.value = _state.value.copy(
+                    noticeKind = VoiceprintNoticeKind.ENROLL_PERMISSION_DENIED,
                     errorMessage = "请先授予麦克风权限后再注册本人声纹",
                     statusMessage = null,
                 )
@@ -306,6 +419,7 @@ internal class VoiceprintController(
                 enrolling = true,
                 enrollmentProgress = 0f,
                 audioLevel = 0f,
+                noticeKind = VoiceprintNoticeKind.ENROLLING_PROMPT,
                 statusMessage = "请用平时面试语速清晰朗读屏幕上的句子…",
                 errorMessage = null,
             )
@@ -386,6 +500,7 @@ internal class VoiceprintController(
                             enrolling = false,
                             enrollmentProgress = 0f,
                             audioLevel = 0f,
+                            noticeKind = VoiceprintNoticeKind.ENROLL_RECORD_FAILED,
                             errorMessage = error.message ?: "声纹录制失败，请重试",
                             statusMessage = null,
                         )
@@ -409,14 +524,19 @@ internal class VoiceprintController(
         private const val CHUNK_SAMPLES = 1600 // 100 ms
         private const val MAX_ENROLL_SECONDS = 6
         private const val TARGET_VOICED_MS = 2_800
+        private const val PREF_SKIP_SELF = "skip_self_speech"
+        private const val PREF_PENDING_DELETE = "pending_delete_profile"
+        private const val CLEAR_FAILED_MESSAGE = "未能删除本机声纹文件；已立即停用且重启不会加载旧档，请点击重试删除"
 
         fun create(context: Context): VoiceprintController {
             val app = context.applicationContext
             val prefs = app.getSharedPreferences("voiceprint_prefs", Context.MODE_PRIVATE)
             return VoiceprintController(
                 store = VoiceprintStore(app),
-                readSkipSelfPref = { prefs.getBoolean("skip_self_speech", false) },
-                writeSkipSelfPref = { enabled -> prefs.edit().putBoolean("skip_self_speech", enabled).apply() },
+                readSkipSelfPref = { prefs.getBoolean(PREF_SKIP_SELF, false) },
+                writeSkipSelfPref = { enabled -> prefs.edit().putBoolean(PREF_SKIP_SELF, enabled).apply() },
+                readPendingDeletePref = { prefs.getBoolean(PREF_PENDING_DELETE, false) },
+                writePendingDeletePref = { pending -> prefs.edit().putBoolean(PREF_PENDING_DELETE, pending).commit() },
             )
         }
     }

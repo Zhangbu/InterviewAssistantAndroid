@@ -36,7 +36,8 @@ internal data class InterviewState(
     val activeQuestionIsFollowUp: Boolean = false,
     val activeQuestionTranslation: String = "",
     val bilingualTranslationEnabled: Boolean = true,
-    val skippedSelfCandidate: SkippedSelfCandidate? = null,
+    val skippedSelfCandidates: List<SkippedSelfCandidate> = emptyList(),
+    val skippedSelfOverflowCount: Int = 0,
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
@@ -126,7 +127,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     val updated = mutable.value
                     mutable.value = updated.copy(
                         queuedQuestions = questions.size,
-                        skippedSelfCandidate = questions.latestSkippedSelfCandidate(),
+                        skippedSelfCandidates = questions.skippedSelfCandidates(),
+                        skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
                         pipelineStage = resolveAutoAssistPipelineStage(
                             currentStage = updated.pipelineStage,
                             transcriptStage = transcript.stage,
@@ -632,17 +634,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
-        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0, skippedSelfCandidate = null,
+        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
     }
 
-    /** Manually confirms a locally held SELF-skipped question so misclassification never drops questions. */
-    fun confirmSkippedSelfQuestion() {
-        val candidate = mutable.value.skippedSelfCandidate ?: return
+    /** Manually confirms a specific locally held SELF-skipped question so misclassification never drops questions. */
+    fun confirmSkippedSelfQuestion(finalIndex: Long) {
         if (!configured()) return
-        val confirmed = questions.confirmSkippedSelfCandidate(candidate.finalIndex) ?: return
+        val confirmed = questions.confirmSkippedSelfCandidate(finalIndex) ?: return
         mutable.value = mutable.value.copy(
-            skippedSelfCandidate = questions.latestSkippedSelfCandidate(),
+            skippedSelfCandidates = questions.skippedSelfCandidates(),
+            skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
             queuedQuestions = questions.size,
             pipelineStage = if (mutable.value.generating) mutable.value.pipelineStage else AssistPipelineStage.ANSWER_PENDING,
             notice = "",
@@ -650,17 +653,29 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (!mutable.value.generating && mutable.value.answerError.isNotBlank()) {
             // If previous answer failed, start the user-confirmed question directly.
             val item = questions.nextQueued()
+            mutable.value = mutable.value.copy(queuedQuestions = questions.size)
             startAnswer(item?.prompt ?: confirmed.correctedText, preservePartial = false, dispatchedDedupKey = null)
         } else {
             drain()
         }
     }
 
-    /** Dismisses the locally held SELF-skipped candidate without sending anything to any provider. */
-    fun dismissSkippedSelfQuestion() {
-        val candidate = mutable.value.skippedSelfCandidate ?: return
-        questions.dismissSkippedSelfCandidate(candidate.finalIndex)
-        mutable.value = mutable.value.copy(skippedSelfCandidate = questions.latestSkippedSelfCandidate())
+    /** Dismisses one locally held SELF-skipped candidate without sending anything to any provider. */
+    fun dismissSkippedSelfQuestion(finalIndex: Long) {
+        questions.dismissSkippedSelfCandidate(finalIndex)
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidates = questions.skippedSelfCandidates(),
+            skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
+        )
+    }
+
+    /** Dismisses all locally held SELF-skipped candidates without sending anything to any provider. */
+    fun dismissAllSkippedSelfQuestions() {
+        questions.dismissAllSkippedSelfCandidates()
+        mutable.value = mutable.value.copy(
+            skippedSelfCandidates = emptyList(),
+            skippedSelfOverflowCount = 0,
+        )
     }
 
     internal fun assistSetupNotices(): List<String> = buildList {
@@ -863,7 +878,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         request = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
-            skippedSelfCandidate = null,
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
     }
@@ -921,7 +936,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
             activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
             activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
-            skippedSelfCandidate = null,
+            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             showingOfflinePreview = false, history = emptyList(),
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
     }

@@ -3,6 +3,20 @@ package com.interviewassistant.android
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -22,6 +36,7 @@ import java.util.Locale
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.exp
@@ -50,9 +65,15 @@ class AsrV2EmulatorTest {
             R.string.asr_followup_context_badge,
             R.string.voiceprint_card_title,
             R.string.voiceprint_privacy_banner,
+            R.string.voiceprint_status_pending_delete,
+            R.string.voiceprint_action_retry_clear,
+            R.string.voiceprint_notice_clear_failed,
+            R.string.voiceprint_notice_cleared,
             R.string.voiceprint_skipped_self_title,
+            R.string.voiceprint_skipped_self_privacy_hint,
             R.string.voiceprint_skipped_self_confirm,
             R.string.voiceprint_skipped_self_dismiss,
+            R.string.voiceprint_skipped_self_dismiss_all,
             R.string.asr_bilingual_card_title,
             R.string.asr_bilingual_translation_inline,
             R.string.asr_model_mgr_title,
@@ -67,6 +88,11 @@ class AsrV2EmulatorTest {
                 val text = localized.getString(resId)
                 assertTrue("Blank string for resId=$resId locale=$locale", text.isNotBlank())
             }
+            // Verify formatted strings with positional arguments also resolve cleanly in both locales
+            assertTrue(localized.getString(R.string.voiceprint_skipped_self_list_title, 4).contains("4"))
+            assertTrue(localized.getString(R.string.voiceprint_skipped_self_expand_list, 4).contains("4"))
+            assertTrue(localized.getString(R.string.voiceprint_skipped_self_collapse_list, 4).contains("4"))
+            assertTrue(localized.getString(R.string.voiceprint_skipped_self_overflow_warning, 32, 32, 2).contains("32"))
         }
     }
 
@@ -269,6 +295,249 @@ class AsrV2EmulatorTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun skippedSelfRecoveryCardUiInteractionRetainsFourItemsExpandsRecoversAndDismisses() {
+        val queue = QuestionQueue(maxSkippedSelfCandidates = 4)
+        val selfQuestions = listOf(
+            "Redis 缓存穿透怎么解决？",
+            "MySQL 事务隔离级别有哪些？",
+            "Kafka 如何保证消息不丢失？",
+            "JVM 垃圾回收器有哪些？",
+            "HTTPS 握手流程是怎么样的？",
+        )
+        queue.collectCorrected(
+            finals = selfQuestions,
+            count = selfQuestions.size.toLong(),
+            contextHints = "Redis MySQL Kafka JVM HTTPS",
+            speakers = List(selfQuestions.size) { SpeakerIdentity.SELF },
+            skipSelfSpeaker = true,
+        )
+        // Full capacity must NOT silently evict the 1st item; zero auto-send
+        assertEquals(0, queue.size)
+        assertEquals(listOf(1L, 2L, 3L, 4L), queue.skippedSelfCandidates().map { it.finalIndex })
+        assertEquals(1, queue.skippedSelfOverflowCount())
+
+        val candidatesState = mutableStateOf(queue.skippedSelfCandidates())
+        val overflowState = mutableIntStateOf(queue.skippedSelfOverflowCount())
+
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var listTitle4: String
+            lateinit var listTitle3: String
+            lateinit var listTitle2: String
+            lateinit var expandLabel: String
+            lateinit var collapseLabel: String
+            lateinit var dismissLabel: String
+            lateinit var confirmLabel: String
+            lateinit var dismissAllLabel: String
+
+            scenario.onActivity { activity ->
+                listTitle4 = activity.getString(R.string.voiceprint_skipped_self_list_title, 4)
+                listTitle3 = activity.getString(R.string.voiceprint_skipped_self_list_title, 3)
+                listTitle2 = activity.getString(R.string.voiceprint_skipped_self_list_title, 2)
+                expandLabel = activity.getString(R.string.voiceprint_skipped_self_expand_list, 4)
+                collapseLabel = activity.getString(R.string.voiceprint_skipped_self_collapse_list, 4)
+                dismissLabel = activity.getString(R.string.voiceprint_skipped_self_dismiss)
+                confirmLabel = activity.getString(R.string.voiceprint_skipped_self_confirm)
+                dismissAllLabel = activity.getString(R.string.voiceprint_skipped_self_dismiss_all)
+                activity.setContent {
+                    SchemeBTheme {
+                        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp),
+                            ) {
+                                if (candidatesState.value.isNotEmpty()) {
+                                    SkippedSelfRecoveryCard(
+                                        candidates = candidatesState.value,
+                                        overflowCount = overflowState.intValue,
+                                        onConfirmItem = { idx ->
+                                            queue.confirmSkippedSelfCandidate(idx)
+                                            candidatesState.value = queue.skippedSelfCandidates()
+                                            overflowState.intValue = queue.skippedSelfOverflowCount()
+                                        },
+                                        onDismissItem = { idx ->
+                                            queue.dismissSkippedSelfCandidate(idx)
+                                            candidatesState.value = queue.skippedSelfCandidates()
+                                            overflowState.intValue = queue.skippedSelfOverflowCount()
+                                        },
+                                        onDismissAll = {
+                                            queue.dismissAllSkippedSelfCandidates()
+                                            candidatesState.value = queue.skippedSelfCandidates()
+                                            overflowState.intValue = queue.skippedSelfOverflowCount()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Expand list of 4 items and verify oldest item #1 is visible
+            assertNotNull("Expected 4-item header", waitForNodeByExactText(listTitle4))
+            assertTrue("Expected expand button: $expandLabel", clickNodeByExactText(expandLabel))
+            assertNotNull("Expected collapse button after expand", waitForNodeByExactText(collapseLabel))
+            assertNotNull("Expected 1st item still retained", waitForNodeByExactText("Redis 缓存穿透怎么解决？"))
+
+            // Dismiss top item (#4) via real UI button click -> UI recomposes to 3 items, zero auto-send
+            assertTrue("Expected dismiss button", clickNodeByExactText(dismissLabel))
+            assertNotNull("Expected 3-item header after dismiss", waitForNodeByExactText(listTitle3))
+            assertEquals(3, queue.skippedSelfCandidates().size)
+            assertEquals(0, queue.size)
+
+            // Confirm next top item (#3) via real UI button click -> UI recomposes to 2 items, 1 item enqueued
+            assertTrue("Expected confirm button", clickNodeByExactText(confirmLabel))
+            assertNotNull("Expected 2-item header after confirm", waitForNodeByExactText(listTitle2))
+            assertEquals(2, queue.skippedSelfCandidates().size)
+            assertEquals(1, queue.size)
+            assertEquals("Kafka 如何保证消息不丢失？", queue.next())
+            assertNull(queue.next())
+
+            // Dismiss all remaining items via real UI button click -> list cleared, zero auto-send
+            assertTrue("Expected dismiss-all button", clickNodeByExactText(dismissAllLabel))
+            waitUntil { queue.skippedSelfCandidates().isEmpty() && queue.skippedSelfOverflowCount() == 0 }
+            assertEquals(0, queue.size)
+        }
+    }
+
+    @Test
+    fun voiceprintSettingsCardUiInteractionShowsDeleteFailureBlocksRestartAndRetries() {
+        val dir = File(context.noBackupFilesDir, "test-vp-ui-${System.nanoTime()}").apply { mkdirs() }
+        val allowDelete = AtomicBoolean(false)
+        var skipSelf = true
+        var pendingDelete = false
+        try {
+            val store = VoiceprintStore(dir, deleteFile = { file ->
+                if (allowDelete.get()) file.delete() else false
+            })
+            val controller = VoiceprintController(
+                store = store,
+                readSkipSelfPref = { skipSelf },
+                writeSkipSelfPref = { skipSelf = it },
+                readPendingDeletePref = { pendingDelete },
+                writePendingDeletePref = { pendingDelete = it },
+            )
+            val selfAudio = synthesizeVoice(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+            val selfProbe = synthesizeVoice(1.1, 122.0, doubleArrayOf(535.0, 1470.0, 2530.0))
+            assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
+            assertTrue(controller.isEnrolled())
+            assertTrue(store.hasProfileFile())
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var clearLabel: String
+                lateinit var retryClearLabel: String
+                lateinit var clearFailedNotice: String
+                lateinit var clearedNotice: String
+                lateinit var pendingDeleteStatus: String
+
+                scenario.onActivity { activity ->
+                    clearLabel = activity.getString(R.string.voiceprint_action_clear)
+                    retryClearLabel = activity.getString(R.string.voiceprint_action_retry_clear)
+                    clearFailedNotice = activity.getString(R.string.voiceprint_notice_clear_failed)
+                    clearedNotice = activity.getString(R.string.voiceprint_notice_cleared)
+                    pendingDeleteStatus = activity.getString(R.string.voiceprint_status_pending_delete)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(16.dp),
+                                ) {
+                                    VoiceprintSettingsCard(
+                                        controller = controller,
+                                        meetingCaptureActive = { false },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tap Clear while disk delete is failing -> must notify user, stop using profile, and show Retry button
+                assertTrue("Expected clear voiceprint button", clickNodeByExactText(clearLabel))
+                waitUntil { !controller.isEnrolled() && controller.isPendingDelete() && controller.state.value.clearFailed }
+                assertFalse(controller.shouldSkipSelfSpeech())
+                assertEquals(SpeakerIdentity.UNCERTAIN, controller.classifySegment(shortsToBytes(selfProbe)).identity)
+                assertNotNull("Expected pending-delete status pill", waitForNodeByExactText(pendingDeleteStatus))
+                assertNotNull("Expected clear-failed notice", waitForNodeByExactText(clearFailedNotice))
+                assertNotNull("Expected retry-delete button", waitForNodeByExactText(retryClearLabel))
+
+                // Simulate app restart while delete is still blocked -> stale file MUST NOT reload
+                val restarted = VoiceprintController(
+                    store = store,
+                    readSkipSelfPref = { skipSelf },
+                    writeSkipSelfPref = { skipSelf = it },
+                    readPendingDeletePref = { pendingDelete },
+                    writePendingDeletePref = { pendingDelete = it },
+                )
+                assertFalse(restarted.isEnrolled())
+                assertTrue(restarted.isPendingDelete())
+                assertEquals(SpeakerIdentity.UNCERTAIN, restarted.classifySegment(shortsToBytes(selfProbe)).identity)
+
+                // Disk recovers -> tap Retry delete in UI -> succeeds and clears file & error state
+                allowDelete.set(true)
+                assertTrue("Expected retry delete button click", clickNodeByExactText(retryClearLabel))
+                waitUntil { !controller.isPendingDelete() && !controller.state.value.clearFailed && !store.hasProfileFile() }
+                assertFalse(pendingDelete)
+                assertNotNull("Expected cleared notice after retry", waitForNodeByExactText(clearedNotice))
+            }
+        } finally {
+            allowDelete.set(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun waitForNodeByExactText(text: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
+        val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = uiAutomation.rootInActiveWindow
+            if (root != null) {
+                val match = findNodeByExactText(root, text)
+                if (match != null) return match
+            }
+            SystemClock.sleep(100)
+        }
+        return null
+    }
+
+    private fun clickNodeByExactText(text: String, timeoutMs: Long = 5_000L): Boolean {
+        val node = waitForNodeByExactText(text, timeoutMs) ?: return false
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun findNodeByExactText(node: AccessibilityNodeInfo, target: String): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()
+        val desc = node.contentDescription?.toString()
+        if (nodeText == target || desc == target) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findNodeByExactText(child, target)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun waitUntil(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (predicate()) return
+            SystemClock.sleep(80)
+        }
+        assertTrue("Condition timed out after ${timeoutMs}ms", predicate())
     }
 
     private fun synthesizeVoice(durationSeconds: Double, f0Hz: Double, formantsHz: DoubleArray): ShortArray {

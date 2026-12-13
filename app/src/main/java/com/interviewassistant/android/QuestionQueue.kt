@@ -48,12 +48,17 @@ private data class PendingUtteranceFragment(
 )
 
 /** Tracks finalized transcript IDs and conservatively submits only interview prompts. */
-internal class QuestionQueue(private val nowMs: () -> Long = System::currentTimeMillis) {
+internal class QuestionQueue(
+    maxSkippedSelfCandidates: Int = MAX_SKIPPED_SELF_RECOVERY,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
     private val lock = Any()
+    private val skippedSelfCapacity = maxSkippedSelfCandidates.coerceIn(1, MAX_SKIPPED_SELF_RECOVERY)
     private var consumed = 0L
     private val pending = ArrayDeque<QueuedQuestion>()
     private val background = ArrayDeque<String>()
     private val skippedSelf = ArrayDeque<SkippedSelfCandidate>()
+    private var skippedSelfOverflowCount = 0
     private var lastBackgroundFinalIndex = -1L
     private var pendingFragment: PendingUtteranceFragment? = null
     /** Exact dedup keys (including follow-up topic scope) of recently auto-queued/dispatched questions. */
@@ -64,6 +69,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
     fun hasPendingFragment(): Boolean = synchronized(lock) { pendingFragment != null }
     fun latestSkippedSelfCandidate(): SkippedSelfCandidate? = synchronized(lock) { skippedSelf.lastOrNull() }
     fun skippedSelfCandidates(): List<SkippedSelfCandidate> = synchronized(lock) { skippedSelf.toList() }
+    fun skippedSelfOverflowCount(): Int = synchronized(lock) { skippedSelfOverflowCount }
 
     fun baseline(count: Long) = synchronized(lock) {
         consumed = count
@@ -162,21 +168,23 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
             val speaker = speakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
             val effectiveContext = hasConversationContext || background.isNotEmpty() || pending.isNotEmpty() || activeTopicGeneration > 0L
 
-            // ASR-07: Respect opt-in SELF skip (never auto-submit), while retaining question-like candidates
-            // strictly in memory for one-tap local manual recovery so misclassification never silently drops a question.
+            // ASR-07: Respect opt-in SELF skip (never auto-submit), while retaining all unconfirmed
+            // question-like candidates in bounded session memory without silently evicting older items.
             if (skipSelfSpeaker && speaker == SpeakerIdentity.SELF) {
                 val candidateReason = if (isFiller(text)) QuestionReason.NONE else classifyQuestion(text, effectiveContext)
                 if (candidateReason != QuestionReason.NONE && text.isNotBlank()) {
-                    skippedSelf.removeAll { it.finalIndex == finalIndex }
-                    skippedSelf.addLast(
-                        SkippedSelfCandidate(
-                            finalIndex = finalIndex,
-                            rawText = rawText.take(400),
-                            correctedText = text.take(400),
-                            reason = candidateReason,
-                        ),
+                    val candidate = SkippedSelfCandidate(
+                        finalIndex = finalIndex,
+                        rawText = rawText.take(400),
+                        correctedText = text.take(400),
+                        reason = candidateReason,
                     )
-                    while (skippedSelf.size > MAX_SKIPPED_SELF_RECOVERY) skippedSelf.removeFirst()
+                    val existingIdx = skippedSelf.indexOfFirst { it.finalIndex == finalIndex }
+                    when {
+                        existingIdx >= 0 -> skippedSelf[existingIdx] = candidate
+                        skippedSelf.size < skippedSelfCapacity -> skippedSelf.addLast(candidate)
+                        else -> skippedSelfOverflowCount++ // Never silently drop an earlier unconfirmed item.
+                    }
                 }
                 results += SpeechClassification(finalIndex, SpeechDecision.SELF_SPEAKER_SKIPPED, candidateReason, text.length)
                 continue
@@ -254,6 +262,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
     fun confirmSkippedSelfCandidate(finalIndex: Long): SkippedSelfCandidate? = synchronized(lock) {
         val candidate = skippedSelf.firstOrNull { it.finalIndex == finalIndex } ?: return null
         skippedSelf.remove(candidate)
+        if (skippedSelf.isEmpty()) skippedSelfOverflowCount = 0
         enqueueLocked(
             text = candidate.correctedText,
             finalIndex = candidate.finalIndex,
@@ -267,6 +276,13 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
     /** Dismisses a locally held skipped SELF candidate without submitting anything. */
     fun dismissSkippedSelfCandidate(finalIndex: Long) = synchronized(lock) {
         skippedSelf.removeAll { it.finalIndex == finalIndex }
+        if (skippedSelf.isEmpty()) skippedSelfOverflowCount = 0
+    }
+
+    /** Clears all locally held skipped SELF candidates without submitting anything. */
+    fun dismissAllSkippedSelfCandidates() = synchronized(lock) {
+        skippedSelf.clear()
+        skippedSelfOverflowCount = 0
     }
 
     /** A question tail finalized separately ("有什么区别") is joined to the immediately preceding fragment. */
@@ -378,6 +394,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         pending.clear()
         background.clear()
         skippedSelf.clear()
+        skippedSelfOverflowCount = 0
         pendingFragment = null
         lastBackgroundFinalIndex = -1L
     }
@@ -388,7 +405,7 @@ internal class QuestionQueue(private val nowMs: () -> Long = System::currentTime
         const val FRAGMENT_TIMEOUT_MS = 3_200L
         const val FRAGMENT_MERGE_WINDOW_MS = 6_000L
         const val MAX_FRAGMENT_PARTS = 3
-        const val MAX_SKIPPED_SELF_RECOVERY = 3
+        const val MAX_SKIPPED_SELF_RECOVERY = 32
     }
 }
 
