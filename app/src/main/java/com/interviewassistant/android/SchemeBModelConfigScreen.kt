@@ -658,6 +658,7 @@ internal fun SchemeBModelConfigScreen(
                                     },
                                     allowReplace = true,
                                 )
+                                LocalAsrModelManagerSection(store = modelStore)
                             }
                         }
 

@@ -41,6 +41,30 @@ internal class OfflineAsrTranscription(
         classifySpeaker,
     )
 
+    constructor(
+        resolvedModel: ResolvedOfflineAsrModel,
+        language: String,
+        fallbackToInt8: (() -> ResolvedOfflineAsrModel?)? = null,
+        transcriptPublisher: OfflineAsrTranscriptPublisher = meetingTranscriptPublisher,
+        classifySpeaker: (ByteArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
+    ) : this(
+        openDecoder = {
+            try {
+                SenseVoiceDecoder(resolvedModel.modelFile, resolvedModel.tokensFile, language)
+            } catch (error: Exception) {
+                if (resolvedModel.variant == LocalAsrModelVariant.SENSEVOICE_FP32 && fallbackToInt8 != null) {
+                    val fallback = fallbackToInt8() ?: throw error
+                    SenseVoiceDecoder(fallback.modelFile, fallback.tokensFile, language)
+                } else {
+                    throw error
+                }
+            }
+        },
+        trace = { if (BuildConfig.DEBUG) Log.d("InterviewOfflineAsr", it) },
+        transcriptPublisher = transcriptPublisher,
+        classifySpeaker = classifySpeaker,
+    )
+
     private data class Pending(val segment: SpeechSegment, val enqueuedAt: Long)
 
     private val generation = transcriptPublisher.begin()
@@ -164,15 +188,21 @@ internal class OfflineAsrTranscription(
     }
 }
 
-private class SenseVoiceDecoder(modelDirectory: File, language: String) : OfflineSpeechDecoder {
+internal class SenseVoiceDecoder(modelFile: File, tokensFile: File, language: String) : OfflineSpeechDecoder {
+    constructor(modelDirectory: File, language: String) : this(
+        File(modelDirectory, LocalAsrModelVariant.SENSEVOICE_INT8.fileName),
+        File(modelDirectory, "tokens.txt"),
+        language,
+    )
+
     private val recognizer = OfflineRecognizer(null, OfflineRecognizerConfig().apply {
         modelConfig = OfflineModelConfig().apply {
             senseVoice = OfflineSenseVoiceModelConfig().apply {
-                model = File(modelDirectory, "model.int8.onnx").absolutePath
+                model = modelFile.absolutePath
                 this.language = language
                 useInverseTextNormalization = true
             }
-            tokens = File(modelDirectory, "tokens.txt").absolutePath
+            tokens = tokensFile.absolutePath
             numThreads = 2
             provider = "cpu"
             debug = false

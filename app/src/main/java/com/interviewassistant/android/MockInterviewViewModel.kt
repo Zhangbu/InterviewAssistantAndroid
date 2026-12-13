@@ -151,10 +151,12 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         val generation = ++microphoneGeneration
         runCatching {
             val asrLanguage = if (session.settings.language == MOCK_INTERVIEW_LANG_EN) "en" else "zh"
-            MockInterviewMicrophone(app, OfflineAsrModelStore.get(app).modelDirectory(), asrLanguage,
+            val store = OfflineAsrModelStore.get(app)
+            MockInterviewMicrophone(app, store.resolveActiveModel(), asrLanguage,
                 meetingCaptureActive,
                 onTranscript = { update -> onTranscript(generation, update) },
                 onAudioLevel = { level, seconds -> onAudioLevel(generation, level, seconds) },
+                fallbackToInt8 = store::fallbackToInt8AfterFailure,
             ).also { microphone = it; it.start() }
         }.onFailure { publish(recording = MockInterviewRecordingState(
             if (!localAsrReady) MockInterviewRecordingStatus.MODEL_MISSING else MockInterviewRecordingStatus.ERROR,

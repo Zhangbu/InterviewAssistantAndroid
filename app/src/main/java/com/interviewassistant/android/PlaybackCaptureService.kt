@@ -582,11 +582,14 @@ class PlaybackCaptureService : Service() {
             }
             LOCAL_ASR_ID -> {
                 val modelStore = OfflineAsrModelStore.get(this)
-                val modelDirectory = runCatching { modelStore.modelDirectory() }
+                val resolvedModel = runCatching { modelStore.resolveActiveModel() }
                     .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
-                offlineAsrTranscription = OfflineAsrTranscription(modelDirectory, secrets.offlineAsrLanguage) { pcm ->
-                    voiceprint.classifySegment(pcm).identity
-                }
+                offlineAsrTranscription = OfflineAsrTranscription(
+                    resolvedModel = resolvedModel,
+                    language = secrets.offlineAsrLanguage,
+                    fallbackToInt8 = modelStore::fallbackToInt8AfterFailure,
+                    classifySpeaker = { pcm -> voiceprint.classifySegment(pcm).identity },
+                )
                 complete(null)
             }
             else -> return reject("不支持的语音转写服务")

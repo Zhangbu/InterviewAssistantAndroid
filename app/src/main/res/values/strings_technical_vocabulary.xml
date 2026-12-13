@@ -140,4 +140,18 @@
     <string name="asr_bilingual_toggle_label">Show Chinese meaning for English questions</string>
     <string name="asr_bilingual_toggle_hint">Original English question is always preserved; zero extra request cost.</string>
     <string name="asr_bilingual_translation_inline">Chinese meaning: %1$s</string>
+
+    <!-- ASR-09 Local ASR Model Management -->
+    <string name="asr_model_mgr_title">Local ASR Model Management</string>
+    <string name="asr_model_mgr_subtitle">Switch between two verified local SenseVoice weights. Changes apply on next transcription start; corrupted weights automatically fall back to INT8.</string>
+    <string name="asr_model_variant_int8_title">SenseVoice Small · INT8 (Default)</string>
+    <string name="asr_model_variant_int8_ready">Ready · Fast and compact (~228 MiB)</string>
+    <string name="asr_model_variant_int8_missing">Install base SenseVoice INT8 first to provide verified tokens.txt</string>
+    <string name="asr_model_variant_fp32_title">SenseVoice Small · FP32 (High Precision)</string>
+    <string name="asr_model_variant_fp32_ready">Verified &amp; ready · Reuses local tokens.txt</string>
+    <string name="asr_model_variant_fp32_missing">Not imported · Import official model.onnx via system file picker</string>
+    <string name="asr_model_variant_fp32_verification_note">Upstream: %1$s (~%2$d MiB). Locally verified by exact byte size, SHA-256, and runtime load check. Manual SAF import only; no untrusted auto-download.</string>
+    <string name="asr_model_action_import_fp32">Import FP32 model.onnx (SAF)</string>
+    <string name="asr_model_action_replace_fp32">Re-import FP32</string>
+    <string name="asr_model_action_remove_fp32">Remove FP32</string>
 </resources>

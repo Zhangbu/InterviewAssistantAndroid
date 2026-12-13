@@ -140,4 +140,18 @@
     <string name="asr_bilingual_toggle_label">英文问题自动显示中文释义</string>
     <string name="asr_bilingual_toggle_hint">仅复用于同一次回答请求，不增加额外 API 调用。</string>
     <string name="asr_bilingual_translation_inline">中文释义：%1$s</string>
+
+    <!-- ASR-09 本地语音模型管理 -->
+    <string name="asr_model_mgr_title">本地语音模型管理</string>
+    <string name="asr_model_mgr_subtitle">支持在两套已校验的本地 SenseVoice 权重间切换，下次启动转写生效；权重异常时自动回退至默认 INT8。</string>
+    <string name="asr_model_variant_int8_title">SenseVoice Small · INT8（默认）</string>
+    <string name="asr_model_variant_int8_ready">已就绪 · 轻量快速（约 228 MiB）</string>
+    <string name="asr_model_variant_int8_missing">请先安装默认 INT8 模型以提供已校验的 tokens.txt 词表</string>
+    <string name="asr_model_variant_fp32_title">SenseVoice Small · FP32（高精度）</string>
+    <string name="asr_model_variant_fp32_ready">已校验就绪 · 复用本机 tokens.txt</string>
+    <string name="asr_model_variant_fp32_missing">尚未导入 · 请通过系统文件选择器（SAF）导入官方 model.onnx</string>
+    <string name="asr_model_variant_fp32_verification_note">上游来源：%1$s（约 %2$d MiB）。仅支持 SAF 手动导入，本机精确校验字节数、SHA-256 及加载自检，禁止不可信自动下载。</string>
+    <string name="asr_model_action_import_fp32">通过 SAF 导入 FP32 model.onnx</string>
+    <string name="asr_model_action_replace_fp32">重新导入 FP32</string>
+    <string name="asr_model_action_remove_fp32">移除 FP32 模型</string>
 </resources>
