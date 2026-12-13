@@ -67,12 +67,12 @@ internal fun AsrCalibrationScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {
-        controller.startReading()
+        controller.restartReading()
     }
 
     fun requestStartReading() {
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            controller.startReading()
+        if (controller.hasMicPermissionGranted()) {
+            controller.restartReading()
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -126,6 +126,12 @@ internal fun AsrCalibrationScreen(
                             tone = SchemeBStatusTone.SUCCESS,
                         )
                     }
+
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.asr_calibration_action_reread),
+                        onClick = ::requestStartReading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
                     HorizontalDivider(color = palette.borderHairline)
 
@@ -212,12 +218,6 @@ internal fun AsrCalibrationScreen(
                             }
                         }
                     }
-
-                    SchemeBSecondaryButton(
-                        text = stringResource(R.string.asr_calibration_action_reread),
-                        onClick = controller::retry,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
 

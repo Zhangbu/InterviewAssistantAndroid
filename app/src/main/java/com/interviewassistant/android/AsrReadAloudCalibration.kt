@@ -394,6 +394,26 @@ internal object CalibrationAligner {
     }
 }
 
+internal interface CalibrationAudioHandle {
+    fun stop()
+    fun release()
+}
+
+internal class CalibrationCaptureSession internal constructor(
+    val generation: Long,
+    private val controller: AsrCalibrationController,
+    private val onChunkCallback: (ShortArray, Int) -> Unit,
+    private val onLevelCallback: (Float, Int) -> Unit,
+    private val shouldContinueCallback: () -> Boolean,
+) {
+    fun isCurrentForRecording(): Boolean = shouldContinueCallback()
+    fun shouldContinue(): Boolean = shouldContinueCallback()
+    fun tryAttach(handle: CalibrationAudioHandle): Boolean = controller.tryAttachCaptureHandle(generation, handle)
+    fun detach(handle: CalibrationAudioHandle) = controller.detachCaptureHandle(generation, handle)
+    fun onChunk(chunk: ShortArray, count: Int) = onChunkCallback(chunk, count)
+    fun onLevel(peak: Float, seconds: Int) = onLevelCallback(peak, seconds)
+}
+
 /**
  * Isolated on-device personal read-aloud calibration controller (ASR-10).
  *
@@ -402,6 +422,9 @@ internal object CalibrationAligner {
  * - Zero paid API calls, zero network calls, zero persistent audio recordings (PCM wiped in `finally`).
  * - Completely isolated from live Q&A (`TranscriptStore`, `QuestionQueue`, `InterviewViewModel`) and
  *   completely isolated from local `VoiceprintController`.
+ * - Generation-scoped capture ownership + off-main-thread exclusive capture lock ensure cancelled
+ *   threads never start recording or clobber a newer recorder, and old mic resources finish releasing
+ *   before a new capture begins without blocking the UI thread.
  * - Not model training or fine-tuning; outputs user-confirmed text alias mappings into the existing
  *   editable/deletable local technical vocabulary only.
  */
@@ -411,23 +434,28 @@ internal class AsrCalibrationController(
     private val openDecoder: () -> OfflineSpeechDecoder,
     private val hasMicPermission: () -> Boolean,
     private val isCaptureConflictActive: () -> Boolean,
-    private val startAudioCapture: ((ShortArray, Int) -> Unit, (Float, Int) -> Unit, () -> Boolean) -> Result<Int> = { _, _, _ ->
+    private val startAudioCapture: (CalibrationCaptureSession) -> Result<Int> = { _ ->
         Result.failure(IllegalStateException("Audio capture not configured"))
     },
+    private val beforeAcquireCaptureHook: ((Long) -> Unit)? = null,
+    private val onPcmWipedHook: ((Long, Boolean) -> Unit)? = null,
 ) {
     private val lock = Any()
+    private val captureExclusiveLock = java.util.concurrent.locks.ReentrantLock()
     private var sessionGeneration = 0L
     @Volatile
     private var recordingRequested = false
     @Volatile
     private var finishRequested = false
-    @Volatile
-    private var activeRecorder: AudioRecord? = null
-    @Volatile
+    private var activeCaptureGeneration: Long? = null
+    private var activeCaptureHandle: CalibrationAudioHandle? = null
+    private var activeWorkerGeneration: Long? = null
     private var activeWorker: Thread? = null
 
     private val _state = MutableStateFlow(AsrCalibrationUiState())
     val state: StateFlow<AsrCalibrationUiState> get() = _state.asStateFlow()
+
+    internal fun hasMicPermissionGranted(): Boolean = hasMicPermission()
 
     fun selectPreset(presetId: String) {
         synchronized(lock) {
@@ -494,27 +522,48 @@ internal class AsrCalibrationController(
             val captured = ShortArray(MAX_CAPTURE_SAMPLES)
             var filled = 0
             try {
-                val captureResult = startAudioCapture(
-                    { chunk, count ->
-                        val copyLen = minOf(count, captured.size - filled)
-                        if (copyLen > 0) {
-                            System.arraycopy(chunk, 0, captured, filled, copyLen)
-                            filled += copyLen
-                        }
-                    },
-                    { peak, seconds ->
-                        synchronized(lock) {
-                            if (sessionGeneration == gen && _state.value.phase == AsrCalibrationPhase.RECORDING) {
-                                _state.value = _state.value.copy(audioLevel = peak, recordingSeconds = seconds)
+                beforeAcquireCaptureHook?.invoke(gen)
+                if (!isRecordingActiveFor(gen)) return@Thread
+
+                // Serialize microphone hardware lifecycle strictly off the caller/main thread so
+                // an older cancelled session finishes stop()+release() before any new capture opens.
+                captureExclusiveLock.lock()
+                val captureResult: Result<Int>
+                try {
+                    if (!isRecordingActiveFor(gen)) return@Thread
+                    if (isCaptureConflictActive()) {
+                        failIfCurrent(gen, AsrCalibrationErrorKind.CAPTURE_CONFLICT)
+                        return@Thread
+                    }
+                    val session = CalibrationCaptureSession(
+                        generation = gen,
+                        controller = this,
+                        onChunkCallback = { chunk, count ->
+                            if (!isRecordingActiveFor(gen)) return@CalibrationCaptureSession
+                            val copyLen = minOf(count, captured.size - filled)
+                            if (copyLen > 0) {
+                                System.arraycopy(chunk, 0, captured, filled, copyLen)
+                                filled += copyLen
                             }
-                        }
-                    },
-                    {
-                        synchronized(lock) {
-                            sessionGeneration == gen && recordingRequested && !finishRequested && filled < MAX_CAPTURE_SAMPLES
-                        }
-                    },
-                )
+                        },
+                        onLevelCallback = { peak, seconds ->
+                            synchronized(lock) {
+                                if (sessionGeneration == gen && _state.value.phase == AsrCalibrationPhase.RECORDING) {
+                                    _state.value = _state.value.copy(audioLevel = peak, recordingSeconds = seconds)
+                                }
+                            }
+                        },
+                        shouldContinueCallback = {
+                            synchronized(lock) {
+                                sessionGeneration == gen && recordingRequested && !finishRequested && filled < MAX_CAPTURE_SAMPLES
+                            }
+                        },
+                    )
+                    captureResult = startAudioCapture(session)
+                } finally {
+                    clearCaptureHandleForGeneration(gen)
+                    captureExclusiveLock.unlock()
+                }
 
                 if (!isSessionCurrent(gen)) return@Thread
                 if (captureResult.isFailure) {
@@ -533,26 +582,42 @@ internal class AsrCalibrationController(
             } finally {
                 // Privacy guarantee: immediately wipe all transient PCM from memory; zero disk persistence.
                 Arrays.fill(captured, 0.toShort())
+                onPcmWipedHook?.invoke(gen, captured.all { it == 0.toShort() })
                 synchronized(lock) {
                     if (sessionGeneration == gen) {
                         recordingRequested = false
                         finishRequested = false
                     }
-                    if (activeWorker === Thread.currentThread()) {
+                    if (activeWorkerGeneration == gen && activeWorker === Thread.currentThread()) {
+                        activeWorkerGeneration = null
                         activeWorker = null
                     }
                 }
             }
-        }, "AsrReadAloudCalibration")
+        }, "AsrReadAloudCalibration-$gen")
         synchronized(lock) {
+            if (sessionGeneration != gen) {
+                // Cancelled between state transition and worker launch: never start the stale thread!
+                return false
+            }
+            activeWorkerGeneration = gen
             activeWorker = worker
         }
         worker.start()
         return true
     }
 
+    /**
+     * Safely cancels any previous session (without blocking the UI thread) and immediately starts
+     * a new single-take recording, preserving capture-conflict, local-model, and mic-permission checks.
+     */
+    fun restartReading(): Boolean {
+        cancel()
+        return startReading()
+    }
+
     fun finishAndAnalyze() {
-        val recorderToStop = synchronized(lock) {
+        val handleToStop = synchronized(lock) {
             if (_state.value.phase != AsrCalibrationPhase.RECORDING) return
             finishRequested = true
             recordingRequested = false
@@ -560,9 +625,9 @@ internal class AsrCalibrationController(
                 phase = AsrCalibrationPhase.ANALYZING,
                 audioLevel = 0f,
             )
-            activeRecorder
+            if (activeCaptureGeneration == sessionGeneration) activeCaptureHandle else null
         }
-        runCatching { recorderToStop?.stop() }
+        runCatching { handleToStop?.stop() }
     }
 
     /**
@@ -696,15 +761,19 @@ internal class AsrCalibrationController(
         }
     }
 
-    fun retry() {
-        cancel()
-    }
+    fun retry(): Boolean = restartReading()
 
     fun cancel() {
-        val (recorderToStop, workerToInterrupt) = synchronized(lock) {
+        val (handleToStop, workerToInterrupt) = synchronized(lock) {
             sessionGeneration++
             recordingRequested = false
             finishRequested = false
+            val handle = activeCaptureHandle
+            activeCaptureGeneration = null
+            activeCaptureHandle = null
+            val worker = activeWorker
+            activeWorkerGeneration = null
+            activeWorker = null
             val preset = _state.value.activePreset
             _state.value = AsrCalibrationUiState(
                 selectedPresetId = preset.id,
@@ -713,13 +782,17 @@ internal class AsrCalibrationController(
                 referenceText = preset.referenceText,
                 totalTargetsCount = preset.targets.size,
             )
-            activeRecorder to activeWorker
+            handle to worker
         }
-        runCatching { recorderToStop?.stop() }
+        runCatching { handleToStop?.stop() }
         workerToInterrupt?.interrupt()
     }
 
     private fun isSessionCurrent(gen: Long): Boolean = synchronized(lock) { sessionGeneration == gen }
+
+    private fun isRecordingActiveFor(gen: Long): Boolean = synchronized(lock) {
+        sessionGeneration == gen && recordingRequested && !finishRequested
+    }
 
     private fun failIfCurrent(gen: Long, kind: AsrCalibrationErrorKind) {
         synchronized(lock) {
@@ -734,11 +807,35 @@ internal class AsrCalibrationController(
         }
     }
 
-    private fun attachRecorder(recorder: AudioRecord?) {
-        synchronized(lock) {
-            activeRecorder = recorder
+    internal fun tryAttachCaptureHandle(gen: Long, handle: CalibrationAudioHandle): Boolean = synchronized(lock) {
+        if (sessionGeneration != gen || !recordingRequested || finishRequested) {
+            false
+        } else {
+            activeCaptureGeneration = gen
+            activeCaptureHandle = handle
+            true
         }
     }
+
+    internal fun detachCaptureHandle(gen: Long, handle: CalibrationAudioHandle) {
+        synchronized(lock) {
+            if (activeCaptureGeneration == gen && activeCaptureHandle === handle) {
+                activeCaptureGeneration = null
+                activeCaptureHandle = null
+            }
+        }
+    }
+
+    private fun clearCaptureHandleForGeneration(gen: Long) {
+        synchronized(lock) {
+            if (activeCaptureGeneration == gen) {
+                activeCaptureGeneration = null
+                activeCaptureHandle = null
+            }
+        }
+    }
+
+    internal fun currentActiveCaptureGenerationForTest(): Long? = synchronized(lock) { activeCaptureGeneration }
 
     companion object {
         const val SAMPLE_RATE = 16_000
@@ -809,8 +906,9 @@ internal class AsrCalibrationController(
                     app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                 },
                 isCaptureConflictActive = isCaptureConflictActive,
-                startAudioCapture = { onChunk, onLevel, shouldContinue ->
+                startAudioCapture = { session ->
                     runCatching {
+                        if (!session.isCurrentForRecording()) return@runCatching 0
                         val minBuf = AudioRecord.getMinBufferSize(
                             SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_MONO,
@@ -832,30 +930,43 @@ internal class AsrCalibrationController(
                             recorder.release()
                             "Unable to initialize AudioRecord"
                         }
+                        val handle = object : CalibrationAudioHandle {
+                            override fun stop() {
+                                runCatching { recorder.stop() }
+                            }
+                            override fun release() {
+                                runCatching { recorder.release() }
+                            }
+                        }
+                        if (!session.tryAttach(handle)) {
+                            // Cancelled before recording started: release immediately without ever starting mic!
+                            handle.release()
+                            return@runCatching 0
+                        }
                         val chunk = ShortArray(CHUNK_SAMPLES)
                         var totalRead = 0
                         val startedAt = android.os.SystemClock.elapsedRealtime()
                         try {
-                            controller.attachRecorder(recorder)
+                            if (!session.isCurrentForRecording()) return@runCatching 0
                             recorder.startRecording()
                             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                                 "Unable to start AudioRecord"
                             }
-                            while (shouldContinue()) {
+                            while (session.shouldContinue()) {
                                 val read = recorder.read(chunk, 0, chunk.size, AudioRecord.READ_BLOCKING)
                                 if (read <= 0) break
-                                onChunk(chunk, read)
+                                session.onChunk(chunk, read)
                                 totalRead += read
                                 val peak = (0 until read).maxOf { abs(chunk[it].toInt()) } / 32768f
                                 val elapsedSec = ((android.os.SystemClock.elapsedRealtime() - startedAt) / 1_000L).toInt()
-                                onLevel(peak, elapsedSec)
+                                session.onLevel(peak, elapsedSec)
                             }
                             totalRead
                         } finally {
                             Arrays.fill(chunk, 0.toShort())
-                            controller.attachRecorder(null)
-                            runCatching { recorder.stop() }
-                            runCatching { recorder.release() }
+                            handle.stop()
+                            handle.release()
+                            session.detach(handle)
                         }
                     }
                 },

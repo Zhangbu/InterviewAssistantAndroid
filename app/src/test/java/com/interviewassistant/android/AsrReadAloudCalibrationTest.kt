@@ -9,8 +9,12 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -217,8 +221,8 @@ class AsrReadAloudCalibrationTest {
         assertEquals(AsrCalibrationErrorKind.DECODE_FAILED, failingController.state.value.errorKind)
         assertTrue("Decoder must be closed in finally", decoderClosed.get())
 
-        // Retry resets cleanly to IDLE
-        failingController.retry()
+        // Cancel resets cleanly to IDLE
+        failingController.cancel()
         assertEquals(AsrCalibrationPhase.IDLE, failingController.state.value.phase)
         assertEquals(AsrCalibrationErrorKind.NONE, failingController.state.value.errorKind)
 
@@ -336,5 +340,291 @@ class AsrReadAloudCalibrationTest {
             vocabularyEntries = reloadedVocab.state.value.entries,
         )
         assertEquals("circlecle数据库跟PostgreSQL数据库的区别。", afterDelete.correctedText)
+    }
+
+    @Test
+    fun cancelBeforeCaptureStartsPreventsRecordingAndWipesPcm() {
+        val dir = tempFolder.newFolder("vocab-cal-cancel-before-start")
+        val vocab = TechnicalVocabularyController(loadSeed(), TechnicalVocabularyStore(dir))
+        val reachedBeforeCapture = CountDownLatch(1)
+        val allowProceed = CountDownLatch(1)
+        val pcmWiped = CountDownLatch(1)
+        val pcmAllZero = AtomicBoolean(false)
+        val captureEnteredCount = AtomicInteger(0)
+
+        val controller = AsrCalibrationController(
+            vocabularyController = vocab,
+            isModelReady = { true },
+            openDecoder = { error("decoder must not open when cancelled before start") },
+            hasMicPermission = { true },
+            isCaptureConflictActive = { false },
+            startAudioCapture = {
+                captureEnteredCount.incrementAndGet()
+                Result.success(0)
+            },
+            beforeAcquireCaptureHook = {
+                reachedBeforeCapture.countDown()
+                assertTrue(allowProceed.await(5, TimeUnit.SECONDS))
+            },
+            onPcmWipedHook = { _, allZero ->
+                pcmAllZero.set(allZero)
+                pcmWiped.countDown()
+            },
+        )
+
+        assertTrue(controller.startReading())
+        assertTrue(reachedBeforeCapture.await(5, TimeUnit.SECONDS))
+        controller.cancel()
+        allowProceed.countDown()
+
+        assertTrue(pcmWiped.await(5, TimeUnit.SECONDS))
+        assertEquals("Cancelled thread must NEVER start recording", 0, captureEnteredCount.get())
+        assertTrue("Transient PCM buffer must be wiped to zeros", pcmAllZero.get())
+        assertEquals(AsrCalibrationPhase.IDLE, controller.state.value.phase)
+        assertEquals(null, controller.currentActiveCaptureGenerationForTest())
+    }
+
+    @Test
+    fun rapidRestartSerializesReleaseBeforeNewCaptureWithoutBlockingCaller() {
+        val dir = tempFolder.newFolder("vocab-cal-rapid-restart")
+        val vocab = TechnicalVocabularyController(loadSeed(), TechnicalVocabularyStore(dir))
+        val session1Attached = CountDownLatch(1)
+        val session1Stopped = CountDownLatch(1)
+        val enteringRelease1 = CountDownLatch(1)
+        val allowRelease1 = CountDownLatch(1)
+        val release1Done = AtomicBoolean(false)
+        val session2Started = AtomicBoolean(false)
+        val session2Done = CountDownLatch(1)
+        val activeRecorders = AtomicInteger(0)
+        val maxConcurrentRecorders = AtomicInteger(0)
+        val releasedHandles = AtomicInteger(0)
+        val wipedResults = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val sampleAudio = voicedPcmSamples(1.0)
+        val callIndex = AtomicInteger(0)
+
+        val controller = AsrCalibrationController(
+            vocabularyController = vocab,
+            isModelReady = { true },
+            openDecoder = {
+                object : OfflineSpeechDecoder {
+                    override fun decode(pcm: ByteArray): String =
+                        "请问 circlecle 数据库和 PostgreSQL 数据库以及 MySQL 索引与 SQL 分区有什么区别。"
+                    override fun close() = Unit
+                }
+            },
+            hasMicPermission = { true },
+            isCaptureConflictActive = { false },
+            startAudioCapture = { session ->
+                val runNum = callIndex.incrementAndGet()
+                val stopLatch = CountDownLatch(1)
+                val handle = object : CalibrationAudioHandle {
+                    override fun stop() {
+                        stopLatch.countDown()
+                        if (runNum == 1) session1Stopped.countDown()
+                    }
+                    override fun release() {
+                        if (runNum == 1) {
+                            enteringRelease1.countDown()
+                            assertTrue(allowRelease1.await(5, TimeUnit.SECONDS))
+                            release1Done.set(true)
+                        }
+                        releasedHandles.incrementAndGet()
+                    }
+                }
+                if (!session.tryAttach(handle)) {
+                    handle.release()
+                    return@AsrCalibrationController Result.success(0)
+                }
+                val concurrent = activeRecorders.incrementAndGet()
+                maxConcurrentRecorders.accumulateAndGet(concurrent, ::maxOf)
+                try {
+                    if (runNum == 1) {
+                        session1Attached.countDown()
+                        // Hold recording open until cancel/restart signals stop()
+                        assertTrue(stopLatch.await(5, TimeUnit.SECONDS))
+                    } else {
+                        assertTrue("Session 2 must NOT start before session 1 finishes releasing", release1Done.get())
+                        session2Started.set(true)
+                        session.onChunk(sampleAudio, sampleAudio.size)
+                    }
+                    Result.success(sampleAudio.size)
+                } finally {
+                    activeRecorders.decrementAndGet()
+                    handle.stop()
+                    handle.release()
+                    session.detach(handle)
+                    if (runNum == 2) session2Done.countDown()
+                }
+            },
+            onPcmWipedHook = { gen, allZero -> wipedResults.add(gen to allZero) },
+        )
+
+        assertTrue(controller.startReading())
+        assertTrue(session1Attached.await(5, TimeUnit.SECONDS))
+
+        // Rapid restart while session 1's release() is blocked: caller thread MUST NOT block!
+        val restartStartMs = System.nanoTime()
+        assertTrue(controller.restartReading())
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - restartStartMs)
+        assertTrue("restartReading() must not block caller thread (took ${elapsedMs}ms)", elapsedMs < 500L)
+
+        // Session 1 enters release() and stays blocked -> session 2 MUST NOT acquire mic concurrently
+        assertTrue(session1Stopped.await(5, TimeUnit.SECONDS))
+        assertTrue(enteringRelease1.await(5, TimeUnit.SECONDS))
+        Thread.sleep(80)
+        assertFalse("Session 2 started before session 1 released mic!", session2Started.get())
+
+        // Allow session 1 to finish releasing -> session 2 now runs and reaches REVIEW
+        allowRelease1.countDown()
+        assertTrue(session2Done.await(5, TimeUnit.SECONDS))
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (controller.state.value.phase != AsrCalibrationPhase.REVIEW && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertEquals(AsrCalibrationPhase.REVIEW, controller.state.value.phase)
+        assertEquals(1, maxConcurrentRecorders.get())
+        assertEquals(2, releasedHandles.get())
+        assertEquals(1, controller.state.value.candidates.size)
+        assertEquals("circlecle", controller.state.value.candidates.single().observedText)
+        assertTrue("Expected both generations to wipe PCM", wipedResults.size >= 2 && wipedResults.all { it.second })
+    }
+
+    @Test
+    fun lateStaleThreadAttachOrDetachCannotClobberNewerRecorder() {
+        val dir = tempFolder.newFolder("vocab-cal-stale-cleanup")
+        val vocab = TechnicalVocabularyController(loadSeed(), TechnicalVocabularyStore(dir))
+        val staleSessionRef = AtomicReference<CalibrationCaptureSession>()
+        val handle1Ref = AtomicReference<CalibrationAudioHandle>()
+        val handle2Stopped = AtomicBoolean(false)
+        val session2Attached = CountDownLatch(1)
+        val session2StopLatch = CountDownLatch(1)
+        val callNum = AtomicInteger(0)
+
+        val controller = AsrCalibrationController(
+            vocabularyController = vocab,
+            isModelReady = { true },
+            openDecoder = {
+                object : OfflineSpeechDecoder {
+                    override fun decode(pcm: ByteArray): String = AsrCalibrationPresets.databaseSql.referenceText
+                    override fun close() = Unit
+                }
+            },
+            hasMicPermission = { true },
+            isCaptureConflictActive = { false },
+            startAudioCapture = { session ->
+                val run = callNum.incrementAndGet()
+                if (run == 1) {
+                    staleSessionRef.set(session)
+                    val h1 = object : CalibrationAudioHandle {
+                        override fun stop() = Unit
+                        override fun release() = Unit
+                    }
+                    handle1Ref.set(h1)
+                    assertTrue(session.tryAttach(h1))
+                    session.detach(h1)
+                    Result.success(0)
+                } else {
+                    val h2 = object : CalibrationAudioHandle {
+                        override fun stop() {
+                            handle2Stopped.set(true)
+                            session2StopLatch.countDown()
+                        }
+                        override fun release() = Unit
+                    }
+                    assertTrue(session.tryAttach(h2))
+                    session2Attached.countDown()
+                    assertTrue(session2StopLatch.await(5, TimeUnit.SECONDS))
+                    session.detach(h2)
+                    Result.success(0)
+                }
+            },
+        )
+
+        // Run session 1 then cancel & start session 2
+        assertTrue(controller.startReading())
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (staleSessionRef.get() == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertTrue(controller.restartReading())
+        assertTrue(session2Attached.await(5, TimeUnit.SECONDS))
+
+        val activeGen2 = controller.currentActiveCaptureGenerationForTest()
+        assertNotNull(activeGen2)
+        val staleSession = staleSessionRef.get()!!
+        val staleHandle = object : CalibrationAudioHandle {
+            override fun stop() = Unit
+            override fun release() = Unit
+        }
+
+        // Late stale thread attempts to attach a new handle OR detach old handle -> MUST NOT clobber gen 2!
+        assertFalse(staleSession.tryAttach(staleHandle))
+        staleSession.detach(handle1Ref.get()!!)
+        assertEquals(activeGen2, controller.currentActiveCaptureGenerationForTest())
+
+        // finishAndAnalyze() must still stop handle2 cleanly!
+        controller.finishAndAnalyze()
+        assertTrue(session2StopLatch.await(5, TimeUnit.SECONDS))
+        assertTrue("Active session 2 handle must still receive stop()", handle2Stopped.get())
+    }
+
+    @Test
+    fun restartReadingPreservesConflictModelAndPermissionChecks() {
+        val dir = tempFolder.newFolder("vocab-cal-restart-checks")
+        val vocab = TechnicalVocabularyController(loadSeed(), TechnicalVocabularyStore(dir))
+        val conflict = AtomicBoolean(false)
+        val modelReady = AtomicBoolean(true)
+        val micPerm = AtomicBoolean(true)
+        val stopCapture = CountDownLatch(1)
+
+        val controller = AsrCalibrationController(
+            vocabularyController = vocab,
+            isModelReady = { modelReady.get() },
+            openDecoder = {
+                object : OfflineSpeechDecoder {
+                    override fun decode(pcm: ByteArray): String = AsrCalibrationPresets.databaseSql.referenceText
+                    override fun close() = Unit
+                }
+            },
+            hasMicPermission = { micPerm.get() },
+            isCaptureConflictActive = { conflict.get() },
+            startAudioCapture = { session ->
+                val handle = object : CalibrationAudioHandle {
+                    override fun stop() = stopCapture.countDown()
+                    override fun release() = Unit
+                }
+                if (session.tryAttach(handle)) {
+                    stopCapture.await(5, TimeUnit.SECONDS)
+                    session.detach(handle)
+                }
+                Result.success(0)
+            },
+        )
+
+        // Move to REVIEW first
+        assertNotNull(controller.runCalibrationOnSamples(voicedPcmSamples()))
+        assertEquals(AsrCalibrationPhase.REVIEW, controller.state.value.phase)
+
+        // Conflict blocks one-tap restart
+        conflict.set(true)
+        assertFalse(controller.restartReading())
+        assertEquals(AsrCalibrationErrorKind.CAPTURE_CONFLICT, controller.state.value.errorKind)
+        conflict.set(false)
+
+        // Missing model blocks one-tap restart
+        modelReady.set(false)
+        assertFalse(controller.restartReading())
+        assertEquals(AsrCalibrationErrorKind.NO_LOCAL_MODEL, controller.state.value.errorKind)
+        modelReady.set(true)
+
+        // Missing permission blocks one-tap restart
+        micPerm.set(false)
+        assertFalse(controller.restartReading())
+        assertEquals(AsrCalibrationErrorKind.NO_MIC_PERMISSION, controller.state.value.errorKind)
+        micPerm.set(true)
+
+        // When all checks pass, one-tap restartReading() transitions directly to RECORDING
+        assertTrue(controller.restartReading())
+        assertEquals(AsrCalibrationPhase.RECORDING, controller.state.value.phase)
+        controller.cancel()
     }
 }

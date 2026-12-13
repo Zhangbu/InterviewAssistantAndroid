@@ -545,6 +545,8 @@ class AsrV2EmulatorTest {
     @Test
     fun asr10CalibrationScreenUiInteractionConfirmsPersistsAndAppliesInLivePipeline() {
         val dir = File(context.cacheDir, "test-cal-ui-${System.nanoTime()}").apply { mkdirs() }
+        val captureConflict = AtomicBoolean(false)
+        val syntheticVoiced = synthesizeVoice(1.0, 130.0, doubleArrayOf(520.0, 1450.0, 2550.0))
         try {
             val seed = TechnicalVocabularySeedLoader.loadFromAssets(context)
             val vocabController = TechnicalVocabularyController(seed, TechnicalVocabularyStore(dir))
@@ -559,7 +561,28 @@ class AsrV2EmulatorTest {
                     }
                 },
                 hasMicPermission = { true },
-                isCaptureConflictActive = { false },
+                isCaptureConflictActive = { captureConflict.get() },
+                startAudioCapture = { session ->
+                    val stopLatch = CountDownLatch(1)
+                    val handle = object : CalibrationAudioHandle {
+                        override fun stop() = stopLatch.countDown()
+                        override fun release() = Unit
+                    }
+                    if (!session.tryAttach(handle)) {
+                        handle.release()
+                        return@AsrCalibrationController Result.success(0)
+                    }
+                    try {
+                        session.onChunk(syntheticVoiced, syntheticVoiced.size)
+                        session.onLevel(0.4f, 1)
+                        stopLatch.await(5, TimeUnit.SECONDS)
+                        Result.success(syntheticVoiced.size)
+                    } finally {
+                        handle.stop()
+                        handle.release()
+                        session.detach(handle)
+                    }
+                },
             )
             val beforeFinals = TranscriptStore.state.value.finalizedCount
 
@@ -569,6 +592,9 @@ class AsrV2EmulatorTest {
                 lateinit var confirmItemLabel: String
                 lateinit var ignoreItemLabel: String
                 lateinit var confirmedCountOne: String
+                lateinit var rereadButton: String
+                lateinit var finishButton: String
+                lateinit var conflictError: String
 
                 scenario.onActivity { activity ->
                     entryButton = activity.getString(R.string.asr_calibration_entry_button)
@@ -576,6 +602,9 @@ class AsrV2EmulatorTest {
                     confirmItemLabel = activity.getString(R.string.asr_calibration_action_confirm_item)
                     ignoreItemLabel = activity.getString(R.string.asr_calibration_action_ignore_item)
                     confirmedCountOne = activity.getString(R.string.asr_calibration_confirmed_count, 1)
+                    rereadButton = activity.getString(R.string.asr_calibration_action_reread)
+                    finishButton = activity.getString(R.string.asr_calibration_action_finish)
+                    conflictError = activity.getString(R.string.asr_calibration_error_capture_conflict)
                     activity.setContent {
                         SchemeBTheme {
                             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -594,7 +623,6 @@ class AsrV2EmulatorTest {
                 assertNotNull("Expected non-training privacy banner", waitForNodeByExactText(privacyTitle))
 
                 // 2. Feed synthetic voiced PCM through the real calibration pipeline (no real audio/network)
-                val syntheticVoiced = synthesizeVoice(1.0, 130.0, doubleArrayOf(520.0, 1450.0, 2550.0))
                 calibrationController.runCalibrationOnSamples(syntheticVoiced)
                 assertNotNull("Expected circlecle -> Oracle mapping", waitForNodeByExactText("circlecle → Oracle"))
                 assertNotNull("Expected post circle -> PostgreSQL mapping", waitForNodeByExactText("post circle → PostgreSQL"))
@@ -607,7 +635,21 @@ class AsrV2EmulatorTest {
                     calibrationController.state.value.candidates.count { it.status == CalibrationCandidateStatus.IGNORED } == 1
                 }
 
-                // 4. Verify TranscriptStore untouched (no Q&A triggered) and confirmed mapping persists & works
+                // 4. Real one-tap Read again button immediately starts a fresh recording, then Finish analyzes cleanly
+                assertTrue("Expected one-tap Read again button", clickNodeByExactText(rereadButton))
+                assertNotNull("Expected Finish button immediately after one-tap Read again", waitForNodeByExactText(finishButton))
+                assertEquals(AsrCalibrationPhase.RECORDING, calibrationController.state.value.phase)
+                assertTrue("Expected Finish & analyze button click", clickNodeByExactText(finishButton))
+                assertNotNull("Expected review mapping after 2nd take", waitForNodeByExactText("circlecle → Oracle"))
+
+                // 5. One-tap Read again preserves conflict check when meeting capture is active
+                captureConflict.set(true)
+                assertTrue("Expected Read again button under conflict", clickNodeByExactText(rereadButton))
+                assertNotNull("Expected capture conflict error message", waitForNodeByExactText(conflictError))
+                assertEquals(AsrCalibrationErrorKind.CAPTURE_CONFLICT, calibrationController.state.value.errorKind)
+                captureConflict.set(false)
+
+                // 6. Verify TranscriptStore untouched (no Q&A triggered) and confirmed mapping persists & works
                 assertEquals(beforeFinals, TranscriptStore.state.value.finalizedCount)
                 val reloaded = TechnicalVocabularyController(seed, TechnicalVocabularyStore(dir))
                 val corrected = AsrContextCorrector.correct(
@@ -619,8 +661,12 @@ class AsrV2EmulatorTest {
                 assertEquals("circlecle数据库跟post circle数据库的区别。", corrected.rawText)
             }
         } finally {
-            dir.deleteRecursively()
+            calibrationControllerCleanupSafe(dir)
         }
+    }
+
+    private fun calibrationControllerCleanupSafe(dir: File) {
+        dir.deleteRecursively()
     }
 
     private fun waitForNodeByExactText(text: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
