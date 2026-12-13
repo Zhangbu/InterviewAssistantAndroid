@@ -180,4 +180,40 @@
     <string name="asr_model_action_import_fp32">通过 SAF 导入 FP32 model.onnx</string>
     <string name="asr_model_action_replace_fp32">重新导入 FP32</string>
     <string name="asr_model_action_remove_fp32">移除 FP32 模型</string>
+
+    <!-- ASR-10 轻量个人朗读校准 -->
+    <string name="asr_calibration_entry_button">个人朗读校准（本机离线 ASR）</string>
+    <string name="asr_calibration_title">个人朗读校准</string>
+    <string name="asr_calibration_privacy_title">纯本机离线 · 非模型训练</string>
+    <string name="asr_calibration_privacy_body">仅复用本机离线 SenseVoice 模型识别，不联网、不调用收费 API，也不保存任何录音（内存 PCM 立即清零）。本功能不是声学模型训练或微调，仅将你逐条确认的语境限定映射写入可编辑、可删除的本机技术词库，不能保证对其他说话者生效。校准不会触发问答，也不与本机声纹混用。</string>
+    <string name="asr_calibration_prompt_card_title">一次朗读校准语句</string>
+    <string name="asr_calibration_prompt_card_subtitle">选择下方简短中英技术语句并按平时语速朗读一次，系统按中文锚点对齐识别结果，仅提取可靠差异。</string>
+    <string name="asr_calibration_preset_db">数据库与 SQL</string>
+    <string name="asr_calibration_preset_backend">后端与云原生</string>
+    <string name="asr_calibration_preset_ai_mobile">AI 与移动端</string>
+    <string name="asr_calibration_action_start">授权麦克风并开始朗读</string>
+    <string name="asr_calibration_action_finish">完成朗读并本机分析</string>
+    <string name="asr_calibration_action_cancel">取消</string>
+    <string name="asr_calibration_action_retry">重新朗读</string>
+    <string name="asr_calibration_action_reread">再读一次</string>
+    <string name="asr_calibration_recording_status">本机聆听中… %1$d 秒 / 15 秒（读完点击完成）</string>
+    <string name="asr_calibration_analyzing_status">正在调用本机离线 SenseVoice 分析（无联网）…</string>
+    <string name="asr_calibration_review_title">识别对照与候选映射</string>
+    <string name="asr_calibration_review_summary">准确命中 %1$d/%2$d 个目标词 · 提取 %3$d 条候选映射</string>
+    <string name="asr_calibration_reference_label">参考原文：%1$s</string>
+    <string name="asr_calibration_recognized_label">本机识别：%1$s</string>
+    <string name="asr_calibration_confirmed_count">已确认写入 %1$d 条到本机词库</string>
+    <string name="asr_calibration_candidates_hint">所有候选默认不生效；逐条确认后以“需同句技术语境”别名写入已有本机词库，随时可编辑或删除。</string>
+    <string name="asr_calibration_no_candidates">未发现需要校准的可靠误识别差异（目标词已准确命中，或因低置信度未强行猜测）。</string>
+    <string name="asr_calibration_anchor_snippet">对齐片段：%1$s</string>
+    <string name="asr_calibration_action_confirm_item">确认写入词库</string>
+    <string name="asr_calibration_action_ignore_item">忽略</string>
+    <string name="asr_calibration_status_confirmed">已写入</string>
+    <string name="asr_calibration_status_ignored">已忽略</string>
+    <string name="asr_calibration_error_no_model">尚未安装或校验本地 SenseVoice 离线模型，请先在服务设置中完成安装（校准绝不调用联网/收费识别）。</string>
+    <string name="asr_calibration_error_no_permission">请先授予麦克风权限后再使用个人朗读校准。</string>
+    <string name="asr_calibration_error_capture_conflict">请先停止正在进行的会议收音或声纹注册，再进行朗读校准。</string>
+    <string name="asr_calibration_error_empty_audio">未检测到有效人声，请清晰朗读参考语句后重试。</string>
+    <string name="asr_calibration_error_record_failed">麦克风录音失败，请检查系统麦克风状态后重试。</string>
+    <string name="asr_calibration_error_decode_failed">本机离线 SenseVoice 识别失败，请检查本地模型后重试。</string>
 </resources>

@@ -39,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -63,7 +64,29 @@ internal fun TechnicalVocabularyScreen(
     onBack: () -> Unit,
     onExportJsonToExternal: ((String) -> Unit)? = null,
     onRequestExternalImportJson: (((String) -> Unit) -> Unit)? = null,
+    calibrationControllerOverride: AsrCalibrationController? = null,
 ) {
+    val context = LocalContext.current
+    val calibrationController = calibrationControllerOverride ?: remember(context, controller) {
+        AsrCalibrationController.create(
+            context = context,
+            vocabularyController = controller,
+            isCaptureConflictActive = {
+                PlaybackCaptureService.state.value.running ||
+                    (context.applicationContext as? InterviewApplication)?.voiceprintController?.state?.value?.enrolling == true
+            },
+        )
+    }
+    var showCalibrationScreen by rememberSaveable { mutableStateOf(false) }
+
+    if (showCalibrationScreen) {
+        AsrCalibrationScreen(
+            controller = calibrationController,
+            onBack = { showCalibrationScreen = false },
+        )
+        return
+    }
+
     BackHandler(onBack = onBack)
     val state by controller.state.collectAsState()
     val palette = schemeBColors()
@@ -350,6 +373,13 @@ internal fun TechnicalVocabularyScreen(
                                 modifier = mod,
                             )
                         },
+                    )
+
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.asr_calibration_entry_button),
+                        onClick = { showCalibrationScreen = true },
+                        irisTint = true,
+                        modifier = Modifier.fillMaxWidth(),
                     )
 
                     SchemeBSecondaryButton(

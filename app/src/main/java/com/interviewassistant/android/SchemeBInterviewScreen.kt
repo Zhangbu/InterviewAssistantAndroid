@@ -931,7 +931,9 @@ private fun SchemeBLiveTabContent(
                         stringResource(R.string.offline_preview_question)
                     } else {
                         cleanActiveQuestion.ifBlank {
-                            transcript.finalized.lastOrNull() ?: stringResource(R.string.placeholder_waiting_question)
+                            interview.correctedFinalized(transcript).lastOrNull()
+                                ?: transcript.finalized.lastOrNull()
+                                ?: stringResource(R.string.placeholder_waiting_question)
                         }
                     }
                     Text(

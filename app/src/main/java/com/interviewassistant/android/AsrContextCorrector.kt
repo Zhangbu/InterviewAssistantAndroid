@@ -41,17 +41,28 @@ internal object AsrContextCorrector {
 
     private val sentenceTechnicalCue = Regex(
         "(?i)(?<![A-Za-z0-9_])(" +
-            "数据库|数据表|表结构|索引|慢查询|查询|事务|隔离级别|锁机制|主从|分库分表|持久层|持久化|缓存|穿透|击穿|雪崩|淘汰策略|" +
+            "数据库|数据表|表结构|分区|分表|分库|建表|表空间|存储过程|触发器|视图|执行计划|联合索引|聚集索引|回表|死锁|读写分离|主备|" +
+            "索引|慢查询|查询|事务|隔离级别|锁机制|主从|分库分表|持久层|持久化|缓存|穿透|击穿|雪崩|淘汰策略|" +
             "微服务|分布式|高并发|并发|多线程|线程池|协程|异步|挂起|调度|回调|消息队列|消费组|注册中心|配置中心|网关|熔断|限流|负载均衡|" +
             "容器|集群|镜像|调度|编排|部署|节点|接口|协议|握手|序列化|反序列化|鉴权|令牌|源码|注解|依赖注入|编译器|" +
             "内存安全|内存泄漏|所有权|垃圾回收|虚拟机|架构|框架|组件|后端|前端|移动端|客户端|服务端|排查|报错|性能|优化|延迟|吞吐|" +
             "向量|大模型|微调|推理|分词|召回|重排|检索|链路|引擎|管道|日志|监控|压测|容灾|高可用|扩容|降级|智能体|语音识别|转写|热词|词库|区别|差异|不同|对比|原理|底层|实现|问题|设计|方案|" +
-            "database|query|index|transaction|cache|concurrency|coroutine|goroutine|microservice|cluster|container|" +
-            "framework|compiler|memory|orm|dao|crud|api|sdk|jvm|k8s|sql|http|https|grpc|json|protobuf|backend|frontend|android|kotlin|java|redis|mysql|jwt|spring" +
+            "database|partition|sharding|replica|table|schema|query|index|transaction|cache|concurrency|coroutine|goroutine|microservice|cluster|container|" +
+            "framework|compiler|memory|orm|dao|crud|api|sdk|jvm|k8s|sql|http|https|grpc|json|protobuf|backend|frontend|android|kotlin|java|redis|mysql|jwt|spring|oracle|postgresql|postgres" +
+            ")(?![A-Za-z0-9_])",
+    )
+
+    private val databaseContextCue = Regex(
+        "(?i)(?<![A-Za-z0-9_])(" +
+            "数据库|数据表|表结构|分区|分表|分库|建表|表空间|索引|慢查询|查询|事务|隔离级别|锁机制|主从|分库分表|存储过程|执行计划|联合索引|聚集索引|回表|死锁|读写分离|主备|持久层|mvcc|wal|" +
+            "database|partition|sharding|table|schema|query|index|transaction|sql|mysql|oracle|postgresql|postgres|pgvector|innodb|binlog" +
             ")(?![A-Za-z0-9_])",
     )
 
     private val travelNegativeCue = Regex("机票|酒店|旅游|出行|携程网|订票|度假|景点|火车票")
+    private val nonTechNameOrMediaNegativeCue = Regex(
+        "(?i)(?<![A-Za-z0-9_])(?:movie|film|book|novel|whiteboard|drawing|draw|photo|picture|friends|pg-?13|p&g|mr\\.|mrs\\.|ms\\.|dr\\.|park|stadium|hotel|restaurant)(?![A-Za-z0-9_])|电影|续集|小说|朋友圈|画一个|画圆|照片|餐厅|公园",
+    )
 
     private val coroutineContextCue = Regex(
         "(?i)(?<![A-Za-z0-9_])(?:kotlin|android|coroutine|coroutines|suspend|flow|stateflow|async|并发|异步|线程|挂起|调度|协程|主线程|io线程)(?![A-Za-z0-9_])",
@@ -71,6 +82,7 @@ internal object AsrContextCorrector {
         val domainHintPattern: Regex,
         val reason: AsrCorrectionReason,
         val requireBothDomainAndNearbyCue: Boolean = false,
+        val requireDomainAndSentenceCue: Regex? = null,
         val requireContextCue: Regex? = null,
         val negativeSentenceCue: Regex? = null,
         val allowWithoutContextIfTechCueInSentence: Boolean = false,
@@ -192,9 +204,83 @@ internal object AsrContextCorrector {
             allowWithoutContextIfTechCueInSentence = true,
         ),
         MixedRule(
-            pattern = Regex("波斯特格雷斯|(?<![A-Za-z0-9_])(?:post[ -]+gres|postgre[ -]+sql)(?![A-Za-z0-9_])", RegexOption.IGNORE_CASE),
+            pattern = Regex(
+                "波斯特格雷斯|(?<![A-Za-z0-9_])(?:post[ -]+gres(?:ql)?|post[ -]+gress|postgre[ -]+sql|post[ -]+sql|post[ -]+sequel|post[ -]+circle(?:cle)?|pg[ -]+sql|pg[ -]+sequel|pg[ -]+circle)(?![A-Za-z0-9_])",
+                RegexOption.IGNORE_CASE,
+            ),
             canonical = "PostgreSQL",
-            domainHintPattern = boundaryRegex("postgresql|postgres|pgvector|数据库"),
+            domainHintPattern = boundaryRegex("postgresql|postgres|pgvector|pgsql"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            requireContextCue = databaseContextCue,
+            negativeSentenceCue = nonTechNameOrMediaNegativeCue,
+        ),
+        // Context-strict database ASR misrecognitions (NEVER globally forced without domain context):
+        // e.g. "circlecle数据库..." -> Oracle ONLY when Oracle is grounded in context/vocab + DB cue in sentence.
+        MixedRule(
+            pattern = Regex("(?i)(?<![A-Za-z0-9_])(?<!my )(?<!my-)circlecle(?![A-Za-z0-9_])"),
+            canonical = "Oracle",
+            domainHintPattern = boundaryRegex("oracle|pl/sql|甲骨文"),
+            reason = AsrCorrectionReason.CONTEXT_DISAMBIGUATION,
+            requireDomainAndSentenceCue = databaseContextCue,
+            negativeSentenceCue = nonTechNameOrMediaNegativeCue,
+        ),
+        // High-precision Oracle phonetic/spaced misspellings strictly gated by database context.
+        MixedRule(
+            pattern = Regex("奥拉科|奥拉克尔|(?<![A-Za-z0-9_])(?:ora[ -]+cle|oricle|oracal|oracl|oracel)(?![A-Za-z0-9_])", RegexOption.IGNORE_CASE),
+            canonical = "Oracle",
+            domainHintPattern = boundaryRegex("oracle|pl/sql|数据库"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            requireContextCue = databaseContextCue,
+            negativeSentenceCue = nonTechNameOrMediaNegativeCue,
+        ),
+        // e.g. "在PGCl上使用分区的功能吗" -> PostgreSQL ONLY when PostgreSQL/PGSQL is grounded in context/vocab + DB cue.
+        MixedRule(
+            pattern = boundaryRegex("pg[ -]?cl"),
+            canonical = "PostgreSQL",
+            domainHintPattern = boundaryRegex("postgresql|postgres|pgsql"),
+            reason = AsrCorrectionReason.CONTEXT_DISAMBIGUATION,
+            requireDomainAndSentenceCue = databaseContextCue,
+            negativeSentenceCue = nonTechNameOrMediaNegativeCue,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("pg[ -]+vector"),
+            canonical = "pgvector",
+            domainHintPattern = boundaryRegex("pgvector|postgresql|向量"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            allowWithoutContextIfTechCueInSentence = true,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("spring[ -]+m[ -]?v[ -]?c"),
+            canonical = "Spring MVC",
+            domainHintPattern = boundaryRegex("spring[ -]?mvc|spring|微服务|后端"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            allowWithoutContextIfTechCueInSentence = true,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("kuber[ -]+netes"),
+            canonical = "Kubernetes",
+            domainHintPattern = boundaryRegex("kubernetes|k8s|容器|集群"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            allowWithoutContextIfTechCueInSentence = true,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("docker[ -]+file"),
+            canonical = "Dockerfile",
+            domainHintPattern = boundaryRegex("dockerfile|docker|容器|镜像"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            allowWithoutContextIfTechCueInSentence = true,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("fast[ -]+api"),
+            canonical = "FastAPI",
+            domainHintPattern = boundaryRegex("fastapi|python|api|接口"),
+            reason = AsrCorrectionReason.MIXED_HOTWORD,
+            allowWithoutContextIfTechCueInSentence = true,
+        ),
+        MixedRule(
+            pattern = boundaryRegex("open[ -]+ai"),
+            canonical = "OpenAI",
+            domainHintPattern = boundaryRegex("openai|llm|大模型|gpt"),
             reason = AsrCorrectionReason.MIXED_HOTWORD,
             allowWithoutContextIfTechCueInSentence = true,
         ),
@@ -517,10 +603,15 @@ internal object AsrContextCorrector {
             if (TechnicalVocabularyValidator.canonicalKey(canonical) in disabledKeys) continue
             for (match in pattern.findAll(workingText)) {
                 if (match.value == canonical) continue
+                val start = match.range.first
+                val end = match.range.last + 1
+                if (TechnicalVocabularyMatcher.isInsideCodeOrIdentifier(workingText, start, end)) {
+                    continue
+                }
                 candidates.add(
                     ReplacementCandidate(
-                        startIndex = match.range.first,
-                        endIndex = match.range.last + 1,
+                        startIndex = start,
+                        endIndex = end,
                         original = match.value,
                         replacement = canonical,
                         reason = AsrCorrectionReason.MIXED_HOTWORD,
@@ -612,7 +703,35 @@ internal object AsrContextCorrector {
             val localEnd = end - sentenceStart
             val sentenceWithoutTarget = sentence.substring(0, localStart) + " " + sentence.substring(localEnd)
 
+            // Never rewrite inside code spans, dot-access, paths, snake/kebab identifiers, or function calls.
+            if (TechnicalVocabularyMatcher.isInsideCodeOrIdentifier(text, start, end)) {
+                continue
+            }
+
             if (rule.negativeSentenceCue != null && rule.negativeSentenceCue.containsMatchIn(sentence)) {
+                continue
+            }
+
+            // Guard English-only prose preceded by ordinary determiners (e.g. "a post circle", "the sequel")
+            if (hasDeterminerBeforeInPureEnglish(sentence, localStart)) {
+                continue
+            }
+
+            if (rule.requireDomainAndSentenceCue != null) {
+                val hasDomain = combinedContext.isNotBlank() && rule.domainHintPattern.containsMatchIn(combinedContext)
+                if (!hasDomain) continue
+                val hasCueInSentence = rule.requireDomainAndSentenceCue.containsMatchIn(sentenceWithoutTarget)
+                if (!hasCueInSentence) continue
+                out.add(
+                    ReplacementCandidate(
+                        startIndex = start,
+                        endIndex = end,
+                        original = match.value,
+                        replacement = rule.canonical,
+                        reason = rule.reason,
+                        evidence = listOf("context:${rule.canonical}", "sentence_domain_cue"),
+                    ),
+                )
                 continue
             }
 
@@ -713,6 +832,15 @@ internal object AsrContextCorrector {
             if (it < 0) text.length else it
         }
         return sentenceStart to sentenceEnd
+    }
+
+    private val pureEnglishDeterminerBefore = Regex("(?i)(?<![A-Za-z0-9_])(?:a|an|the|this|that|my|your|our|their|his|her)$")
+    private val cjkCharRegex = Regex("[\\p{IsHan}]")
+
+    private fun hasDeterminerBeforeInPureEnglish(sentence: String, localStart: Int): Boolean {
+        if (cjkCharRegex.containsMatchIn(sentence)) return false
+        val before = sentence.substring(0, localStart).trimEnd()
+        return before.isNotEmpty() && pureEnglishDeterminerBefore.containsMatchIn(before)
     }
 
     private fun boundaryRegex(inner: String): Regex =

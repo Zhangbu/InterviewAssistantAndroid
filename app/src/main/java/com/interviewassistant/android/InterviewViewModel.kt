@@ -295,7 +295,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private fun normalizationHints(): String {
         val current = mutable.value
         val activeVocabTerms = technicalVocabulary().state.value.let { vocab ->
-            vocab.entries.filter { it.id in vocab.matchedMaterialTermIds && it.isActive }.joinToString(" ") { it.term }
+            vocab.entries
+                .filter { it.isActive && (it.id in vocab.matchedMaterialTermIds || !it.isBuiltIn) }
+                .joinToString(" ") { it.term }
         }
         return listOf(current.resume, current.jd, loadProjectDocuments().joinToString(" ") { it.text }, activeVocabTerms)
             .filter(String::isNotBlank)
@@ -917,12 +919,17 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 return raw.trim() to result.spans
             }
         }
-        // Check joined two-fragment tail if merged across adjacent finals
+        // Check joined two-fragment tail if merged across adjacent finals (matching QuestionQueue.smartJoinFragments)
         if (recentFinals.size >= 2) {
-            val joinedRaw = recentFinals[1].trimEnd('。', '.', '，', ',') + recentFinals[0].trim()
-            val joinedResult = AsrContextCorrector.correct(joinedRaw, hints, recent, entries)
-            if (joinedResult.correctedText.trim() == correctedDisplayQuestion) {
-                return joinedRaw.trim() to joinedResult.spans
+            val candidateJoins = listOf(
+                smartJoinFragments(recentFinals[1], recentFinals[0]),
+                recentFinals[1].trimEnd('。', '.', '，', ',') + recentFinals[0].trim(),
+            ).distinct()
+            for (joinedRaw in candidateJoins) {
+                val joinedResult = AsrContextCorrector.correct(joinedRaw, hints, recent, entries)
+                if (joinedResult.correctedText.trim() == correctedDisplayQuestion) {
+                    return joinedRaw.trim() to joinedResult.spans
+                }
             }
         }
         return "" to emptyList()

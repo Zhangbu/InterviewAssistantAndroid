@@ -180,4 +180,40 @@
     <string name="asr_model_action_import_fp32">Import FP32 model.onnx (SAF)</string>
     <string name="asr_model_action_replace_fp32">Re-import FP32</string>
     <string name="asr_model_action_remove_fp32">Remove FP32</string>
+
+    <!-- ASR-10 Lightweight Personal Read-Aloud Calibration -->
+    <string name="asr_calibration_entry_button">Personal read-aloud calibration (local ASR)</string>
+    <string name="asr_calibration_title">Personal Read-Aloud Calibration</string>
+    <string name="asr_calibration_privacy_title">Local-only · Not model training</string>
+    <string name="asr_calibration_privacy_body">Reuses your local offline SenseVoice model only (no network or paid API). Transient mic audio is wiped immediately in memory and never saved. This is NOT acoustic model training or fine-tuning—it only extracts confirmed context-gated aliases into your editable/deletable local vocabulary and cannot guarantee accuracy for other speakers. Calibration never triggers answers or shares voiceprint data.</string>
+    <string name="asr_calibration_prompt_card_title">Single-take read-aloud prompt</string>
+    <string name="asr_calibration_prompt_card_subtitle">Choose a short technical prompt and read it once at your normal pace. Only reliable differences anchored by Chinese context are extracted.</string>
+    <string name="asr_calibration_preset_db">Database &amp; SQL</string>
+    <string name="asr_calibration_preset_backend">Backend &amp; Cloud</string>
+    <string name="asr_calibration_preset_ai_mobile">AI &amp; Mobile</string>
+    <string name="asr_calibration_action_start">Authorize mic &amp; start reading</string>
+    <string name="asr_calibration_action_finish">Finish &amp; analyze locally</string>
+    <string name="asr_calibration_action_cancel">Cancel</string>
+    <string name="asr_calibration_action_retry">Retry reading</string>
+    <string name="asr_calibration_action_reread">Read again</string>
+    <string name="asr_calibration_recording_status">Listening locally… %1$ds / 15s (tap Finish when done)</string>
+    <string name="asr_calibration_analyzing_status">Recognizing locally with offline SenseVoice (no network)…</string>
+    <string name="asr_calibration_review_title">Calibration comparison &amp; candidate mappings</string>
+    <string name="asr_calibration_review_summary">Matched %1$d/%2$d targets · %3$d candidate mapping(s)</string>
+    <string name="asr_calibration_reference_label">Reference prompt: %1$s</string>
+    <string name="asr_calibration_recognized_label">Local ASR result: %1$s</string>
+    <string name="asr_calibration_confirmed_count">Added %1$d mapping(s) to local vocabulary</string>
+    <string name="asr_calibration_candidates_hint">Nothing is saved automatically. Confirm mappings one by one to save them as context-gated aliases (editable/deletable anytime in Technical Vocabulary).</string>
+    <string name="asr_calibration_no_candidates">No reliable misrecognition differences found. Target terms either matched cleanly or stayed low-confidence without risky guesses.</string>
+    <string name="asr_calibration_anchor_snippet">Context alignment: %1$s</string>
+    <string name="asr_calibration_action_confirm_item">Confirm &amp; add</string>
+    <string name="asr_calibration_action_ignore_item">Ignore</string>
+    <string name="asr_calibration_status_confirmed">Added</string>
+    <string name="asr_calibration_status_ignored">Ignored</string>
+    <string name="asr_calibration_error_no_model">Local SenseVoice model is not installed or verified yet. Install it in Settings first (calibration never calls online/paid ASR).</string>
+    <string name="asr_calibration_error_no_permission">Microphone permission is required for local read-aloud calibration.</string>
+    <string name="asr_calibration_error_capture_conflict">Stop active meeting capture or voiceprint enrollment before running calibration.</string>
+    <string name="asr_calibration_error_empty_audio">No usable speech was detected. Please read aloud clearly and retry.</string>
+    <string name="asr_calibration_error_record_failed">Microphone recording failed. Check microphone availability and retry.</string>
+    <string name="asr_calibration_error_decode_failed">Local offline SenseVoice decoding failed. Check the local model and retry.</string>
 </resources>

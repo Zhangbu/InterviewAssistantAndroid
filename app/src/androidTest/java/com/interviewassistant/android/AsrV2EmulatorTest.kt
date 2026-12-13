@@ -84,6 +84,17 @@ class AsrV2EmulatorTest {
             R.string.asr_model_variant_int8_title,
             R.string.asr_model_variant_fp32_title,
             R.string.asr_model_action_import_fp32,
+            R.string.asr_calibration_entry_button,
+            R.string.asr_calibration_title,
+            R.string.asr_calibration_privacy_title,
+            R.string.asr_calibration_privacy_body,
+            R.string.asr_calibration_action_start,
+            R.string.asr_calibration_action_confirm_item,
+            R.string.asr_calibration_action_ignore_item,
+            R.string.asr_calibration_error_no_model,
+            R.string.asr_calibration_error_no_permission,
+            R.string.asr_calibration_error_capture_conflict,
+            R.string.asr_calibration_error_empty_audio,
         )
         listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
             val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
@@ -94,6 +105,8 @@ class AsrV2EmulatorTest {
             }
             // Verify formatted strings with positional arguments also resolve cleanly in both locales
             assertTrue(localized.getString(R.string.voiceprint_status_awaiting_confirmation, 2.4f).contains("2.4"))
+            assertTrue(localized.getString(R.string.asr_calibration_review_summary, 2, 4, 2).contains("4"))
+            assertTrue(localized.getString(R.string.asr_calibration_recording_status, 3).contains("3"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_list_title, 4).contains("4"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_expand_list, 4).contains("4"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_collapse_list, 4).contains("4"))
@@ -525,6 +538,87 @@ class AsrV2EmulatorTest {
         } finally {
             allowDelete.set(true)
             allowPrefCommit.set(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun asr10CalibrationScreenUiInteractionConfirmsPersistsAndAppliesInLivePipeline() {
+        val dir = File(context.cacheDir, "test-cal-ui-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val seed = TechnicalVocabularySeedLoader.loadFromAssets(context)
+            val vocabController = TechnicalVocabularyController(seed, TechnicalVocabularyStore(dir))
+            val calibrationController = AsrCalibrationController(
+                vocabularyController = vocabController,
+                isModelReady = { true },
+                openDecoder = {
+                    object : OfflineSpeechDecoder {
+                        override fun decode(pcm: ByteArray): String =
+                            "请问 circlecle 数据库和 post circle 数据库以及 MySQL 索引与 SQL 分区有什么区别。"
+                        override fun close() = Unit
+                    }
+                },
+                hasMicPermission = { true },
+                isCaptureConflictActive = { false },
+            )
+            val beforeFinals = TranscriptStore.state.value.finalizedCount
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var entryButton: String
+                lateinit var privacyTitle: String
+                lateinit var confirmItemLabel: String
+                lateinit var ignoreItemLabel: String
+                lateinit var confirmedCountOne: String
+
+                scenario.onActivity { activity ->
+                    entryButton = activity.getString(R.string.asr_calibration_entry_button)
+                    privacyTitle = activity.getString(R.string.asr_calibration_privacy_title)
+                    confirmItemLabel = activity.getString(R.string.asr_calibration_action_confirm_item)
+                    ignoreItemLabel = activity.getString(R.string.asr_calibration_action_ignore_item)
+                    confirmedCountOne = activity.getString(R.string.asr_calibration_confirmed_count, 1)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                TechnicalVocabularyScreen(
+                                    controller = vocabController,
+                                    onBack = {},
+                                    calibrationControllerOverride = calibrationController,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 1. Open personal read-aloud calibration from Technical Vocabulary entry button
+                assertTrue("Expected calibration entry button", clickNodeByExactText(entryButton))
+                assertNotNull("Expected non-training privacy banner", waitForNodeByExactText(privacyTitle))
+
+                // 2. Feed synthetic voiced PCM through the real calibration pipeline (no real audio/network)
+                val syntheticVoiced = synthesizeVoice(1.0, 130.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+                calibrationController.runCalibrationOnSamples(syntheticVoiced)
+                assertNotNull("Expected circlecle -> Oracle mapping", waitForNodeByExactText("circlecle → Oracle"))
+                assertNotNull("Expected post circle -> PostgreSQL mapping", waitForNodeByExactText("post circle → PostgreSQL"))
+
+                // 3. Confirm 1st mapping via real UI click, then ignore 2nd mapping via real UI click
+                assertTrue("Expected confirm mapping button", clickNodeByExactText(confirmItemLabel))
+                assertNotNull("Expected confirmed count badge", waitForNodeByExactText(confirmedCountOne))
+                assertTrue("Expected ignore mapping button", clickNodeByExactText(ignoreItemLabel))
+                waitUntil {
+                    calibrationController.state.value.candidates.count { it.status == CalibrationCandidateStatus.IGNORED } == 1
+                }
+
+                // 4. Verify TranscriptStore untouched (no Q&A triggered) and confirmed mapping persists & works
+                assertEquals(beforeFinals, TranscriptStore.state.value.finalizedCount)
+                val reloaded = TechnicalVocabularyController(seed, TechnicalVocabularyStore(dir))
+                val corrected = AsrContextCorrector.correct(
+                    rawText = "circlecle数据库跟post circle数据库的区别。",
+                    contextHints = "",
+                    vocabularyEntries = reloaded.state.value.entries,
+                )
+                assertEquals("Oracle数据库跟PostgreSQL数据库的区别。", corrected.correctedText)
+                assertEquals("circlecle数据库跟post circle数据库的区别。", corrected.rawText)
+            }
+        } finally {
             dir.deleteRecursively()
         }
     }
