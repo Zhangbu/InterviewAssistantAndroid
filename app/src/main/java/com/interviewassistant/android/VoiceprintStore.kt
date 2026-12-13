@@ -24,9 +24,11 @@ internal enum class VoiceprintNoticeKind {
     NONE,
     ENROLLING_PROMPT,
     ENROLLED_SUCCESS,
+    SESSION_CONFIRMED,
     CLEARED_SUCCESS,
     CANCELLED,
     CLEAR_FAILED_RETRYABLE,
+    CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE,
     ENROLL_BLOCKED_CAPTURE_ACTIVE,
     ENROLL_PERMISSION_DENIED,
     ENROLL_INSUFFICIENT_SPEECH,
@@ -36,9 +38,12 @@ internal enum class VoiceprintNoticeKind {
 
 internal data class VoiceprintUiState(
     val enrolled: Boolean = false,
+    val awaitingRestartConfirmation: Boolean = false,
+    val storedProfileVoicedMillis: Int = 0,
     val skipSelfSpeech: Boolean = false,
     val pendingDelete: Boolean = false,
     val clearFailed: Boolean = false,
+    val clearStatePersistFailed: Boolean = false,
     val enrolledAtEpochMs: Long = 0L,
     val enrolledVoicedMillis: Int = 0,
     val enrolling: Boolean = false,
@@ -148,8 +153,9 @@ internal class VoiceprintStore(
 }
 
 /**
- * Manages optional local voiceprint enrollment, deletion with pending-delete tombstone safety,
- * preference toggle (skipSelfSpeech defaults to false), and real-time classification.
+ * Manages optional local voiceprint enrollment, verified deletion with checked persistence,
+ * fail-closed startup (stored profiles remain disabled across restarts until explicitly confirmed
+ * or re-enrolled), preference toggle (skipSelfSpeech defaults to false), and real-time classification.
  * Never persists raw recordings and always wipes transient enrollment PCM arrays in `finally`.
  */
 internal class VoiceprintController(
@@ -157,7 +163,7 @@ internal class VoiceprintController(
     private val readSkipSelfPref: () -> Boolean,
     private val writeSkipSelfPref: (Boolean) -> Unit,
     private val readPendingDeletePref: () -> Boolean = { false },
-    private val writePendingDeletePref: (Boolean) -> Unit = {},
+    private val writePendingDeletePref: (Boolean) -> Boolean = { true },
     private val nowProvider: () -> Long = System::currentTimeMillis,
 ) {
     private val stateLock = Any()
@@ -166,6 +172,7 @@ internal class VoiceprintController(
 
     @Volatile
     private var activeProfile: VoiceprintProfile? = null
+    private var stagedSavedProfile: VoiceprintProfile? = null
 
     @Volatile
     private var activeRecorder: AudioRecord? = null
@@ -174,43 +181,67 @@ internal class VoiceprintController(
     val state: StateFlow<VoiceprintUiState> get() = _state.asStateFlow()
 
     init {
-        val pendingDeleteOnStart = readPendingDeletePref()
+        // Fail-closed privacy invariant: never auto-activate a stored voiceprint on startup,
+        // even if both deletion-marker persistence and file deletion previously failed.
+        activeProfile = null
+        val pendingDeleteOnStart = runCatching { readPendingDeletePref() }.getOrDefault(true)
         val initialPendingDelete: Boolean
         val initialClearFailed: Boolean
+        val initialClearStatePersistFailed: Boolean
+        val initialAwaitingConfirmation: Boolean
+        val initialStoredVoicedMs: Int
         val initialNotice: VoiceprintNoticeKind
         val initialError: String?
         if (pendingDeleteOnStart) {
-            // Never load a stale profile that the user previously asked to delete.
-            activeProfile = null
+            stagedSavedProfile = null
+            initialAwaitingConfirmation = false
+            initialStoredVoicedMs = 0
             val cleaned = store.clear()
             if (cleaned) {
-                writePendingDeletePref(false)
-                initialPendingDelete = false
-                initialClearFailed = false
-                initialNotice = VoiceprintNoticeKind.NONE
-                initialError = null
+                val markerCleared = runCatching { writePendingDeletePref(false) }.getOrDefault(false)
+                if (markerCleared) {
+                    initialPendingDelete = false
+                    initialClearFailed = false
+                    initialClearStatePersistFailed = false
+                    initialNotice = VoiceprintNoticeKind.NONE
+                    initialError = null
+                } else {
+                    initialPendingDelete = true
+                    initialClearFailed = true
+                    initialClearStatePersistFailed = true
+                    initialNotice = VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE
+                    initialError = CLEAR_AND_STATE_SAVE_FAILED_MESSAGE
+                }
             } else {
                 initialPendingDelete = true
                 initialClearFailed = true
+                initialClearStatePersistFailed = false
                 initialNotice = VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE
                 initialError = CLEAR_FAILED_MESSAGE
             }
         } else {
-            activeProfile = store.load()
+            val stored = store.load()
+            stagedSavedProfile = stored
+            initialAwaitingConfirmation = stored != null
+            initialStoredVoicedMs = stored?.voicedMillis ?: 0
             initialPendingDelete = false
             initialClearFailed = false
+            initialClearStatePersistFailed = false
             initialNotice = VoiceprintNoticeKind.NONE
             initialError = null
         }
 
         _state = MutableStateFlow(
             VoiceprintUiState(
-                enrolled = activeProfile != null,
+                enrolled = false,
+                awaitingRestartConfirmation = initialAwaitingConfirmation,
+                storedProfileVoicedMillis = initialStoredVoicedMs,
                 skipSelfSpeech = readSkipSelfPref(),
                 pendingDelete = initialPendingDelete,
                 clearFailed = initialClearFailed,
-                enrolledAtEpochMs = activeProfile?.enrolledAtEpochMs ?: 0L,
-                enrolledVoicedMillis = activeProfile?.voicedMillis ?: 0,
+                clearStatePersistFailed = initialClearStatePersistFailed,
+                enrolledAtEpochMs = 0L,
+                enrolledVoicedMillis = 0,
                 noticeKind = initialNotice,
                 errorMessage = initialError,
             ),
@@ -219,10 +250,37 @@ internal class VoiceprintController(
 
     fun isEnrolled(): Boolean = synchronized(stateLock) { activeProfile != null }
 
+    fun isAwaitingRestartConfirmation(): Boolean = synchronized(stateLock) {
+        stagedSavedProfile != null && activeProfile == null && !_state.value.pendingDelete && !_state.value.clearFailed
+    }
+
     fun isPendingDelete(): Boolean = synchronized(stateLock) { _state.value.pendingDelete }
 
     fun shouldSkipSelfSpeech(): Boolean = synchronized(stateLock) {
-        activeProfile != null && !_state.value.pendingDelete && _state.value.skipSelfSpeech
+        activeProfile != null && !_state.value.pendingDelete && !_state.value.clearFailed && _state.value.skipSelfSpeech
+    }
+
+    /**
+     * Explicitly activates a stored on-device voiceprint for the current session after restart.
+     * Never called automatically; rejected if deletion is pending or failed.
+     */
+    fun confirmStoredVoiceprintForSession(): Boolean = synchronized(stateLock) {
+        if (_state.value.pendingDelete || _state.value.clearFailed || _state.value.enrolling) return false
+        val stored = stagedSavedProfile ?: return false
+        mutationGeneration++
+        activeProfile = stored
+        stagedSavedProfile = null
+        _state.value = _state.value.copy(
+            enrolled = true,
+            awaitingRestartConfirmation = false,
+            storedProfileVoicedMillis = 0,
+            enrolledAtEpochMs = stored.enrolledAtEpochMs,
+            enrolledVoicedMillis = stored.voicedMillis,
+            noticeKind = VoiceprintNoticeKind.SESSION_CONFIRMED,
+            statusMessage = "已确认启用本机已存声纹（仅限本次会话）",
+            errorMessage = null,
+        )
+        true
     }
 
     fun setSkipSelfSpeech(enabled: Boolean) {
@@ -275,12 +333,38 @@ internal class VoiceprintController(
                     )
                     return Result.failure(saved.exceptionOrNull() ?: IllegalStateException(err))
                 }
-                writePendingDeletePref(false)
+                val hasPersistedTombstone = runCatching { readPendingDeletePref() }.getOrDefault(true)
+                if (hasPersistedTombstone) {
+                    val clearedMarker = runCatching { writePendingDeletePref(false) }.getOrDefault(false)
+                    if (!clearedMarker) {
+                        activeProfile = null
+                        stagedSavedProfile = null
+                        _state.value = _state.value.copy(
+                            enrolled = false,
+                            awaitingRestartConfirmation = false,
+                            storedProfileVoicedMillis = 0,
+                            pendingDelete = true,
+                            clearFailed = true,
+                            clearStatePersistFailed = true,
+                            enrolling = false,
+                            enrollmentProgress = 0f,
+                            audioLevel = 0f,
+                            noticeKind = VoiceprintNoticeKind.ENROLL_SAVE_FAILED,
+                            statusMessage = null,
+                            errorMessage = CLEAR_AND_STATE_SAVE_FAILED_MESSAGE,
+                        )
+                        return Result.failure(IllegalStateException(CLEAR_AND_STATE_SAVE_FAILED_MESSAGE))
+                    }
+                }
                 activeProfile = profile
+                stagedSavedProfile = null
                 _state.value = _state.value.copy(
                     enrolled = true,
+                    awaitingRestartConfirmation = false,
+                    storedProfileVoicedMillis = 0,
                     pendingDelete = false,
                     clearFailed = false,
+                    clearStatePersistFailed = false,
                     enrolledAtEpochMs = profile.enrolledAtEpochMs,
                     enrolledVoicedMillis = profile.voicedMillis,
                     enrolling = false,
@@ -305,10 +389,11 @@ internal class VoiceprintController(
     }
 
     /**
-     * Immediately disables and invalidates any active/in-flight voiceprint, writes a durable
-     * pending-delete tombstone before touching disk, and checks the actual deletion result.
-     * Returns true iff the underlying files were verified deleted; otherwise keeps pendingDelete=true
-     * so restart never loads the stale profile and the user can retry deletion.
+     * Immediately disables and invalidates any active/staged/in-flight voiceprint, writes a checked
+     * durable pending-delete tombstone before touching disk, and checks both file deletion and
+     * tombstone persistence results. Even under dual failure (tombstone write fails AND file delete
+     * fails), activeProfile is cleared immediately, the user is explicitly notified with a retry
+     * control, and fail-closed startup prevents silent reactivation after restart.
      */
     fun clearVoiceprint(): Boolean {
         val (cleared, recorderToStop) = synchronized(stateLock) {
@@ -316,39 +401,77 @@ internal class VoiceprintController(
             activeEnrollmentGeneration = null
             val recorder = activeRecorder
             activeProfile = null
-            writePendingDeletePref(true)
-            val deleted = store.clear()
-            if (deleted) {
-                writePendingDeletePref(false)
-                _state.value = _state.value.copy(
-                    enrolled = false,
-                    pendingDelete = false,
-                    clearFailed = false,
-                    enrolledAtEpochMs = 0L,
-                    enrolledVoicedMillis = 0,
-                    enrolling = false,
-                    enrollmentProgress = 0f,
-                    audioLevel = 0f,
-                    noticeKind = VoiceprintNoticeKind.CLEARED_SUCCESS,
-                    statusMessage = "已清除本机声纹特征",
-                    errorMessage = null,
-                )
+            stagedSavedProfile = null
+            val tombstonePersisted = runCatching { writePendingDeletePref(true) }.getOrDefault(false)
+            val fileDeleted = store.clear()
+            if (fileDeleted) {
+                val mustClearPersistedMarker = tombstonePersisted || runCatching { readPendingDeletePref() }.getOrDefault(true)
+                val markerCleared = if (mustClearPersistedMarker) {
+                    runCatching { writePendingDeletePref(false) }.getOrDefault(false)
+                } else {
+                    true
+                }
+                if (markerCleared) {
+                    _state.value = _state.value.copy(
+                        enrolled = false,
+                        awaitingRestartConfirmation = false,
+                        storedProfileVoicedMillis = 0,
+                        pendingDelete = false,
+                        clearFailed = false,
+                        clearStatePersistFailed = false,
+                        enrolledAtEpochMs = 0L,
+                        enrolledVoicedMillis = 0,
+                        enrolling = false,
+                        enrollmentProgress = 0f,
+                        audioLevel = 0f,
+                        noticeKind = VoiceprintNoticeKind.CLEARED_SUCCESS,
+                        statusMessage = "已清除本机声纹特征",
+                        errorMessage = null,
+                    )
+                    true to recorder
+                } else {
+                    _state.value = _state.value.copy(
+                        enrolled = false,
+                        awaitingRestartConfirmation = false,
+                        storedProfileVoicedMillis = 0,
+                        pendingDelete = true,
+                        clearFailed = true,
+                        clearStatePersistFailed = true,
+                        enrolledAtEpochMs = 0L,
+                        enrolledVoicedMillis = 0,
+                        enrolling = false,
+                        enrollmentProgress = 0f,
+                        audioLevel = 0f,
+                        noticeKind = VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE,
+                        statusMessage = null,
+                        errorMessage = CLEAR_AND_STATE_SAVE_FAILED_MESSAGE,
+                    )
+                    false to recorder
+                }
             } else {
+                val dualFailure = !tombstonePersisted
                 _state.value = _state.value.copy(
                     enrolled = false,
+                    awaitingRestartConfirmation = false,
+                    storedProfileVoicedMillis = 0,
                     pendingDelete = true,
                     clearFailed = true,
+                    clearStatePersistFailed = dualFailure,
                     enrolledAtEpochMs = 0L,
                     enrolledVoicedMillis = 0,
                     enrolling = false,
                     enrollmentProgress = 0f,
                     audioLevel = 0f,
-                    noticeKind = VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE,
+                    noticeKind = if (dualFailure) {
+                        VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE
+                    } else {
+                        VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE
+                    },
                     statusMessage = null,
-                    errorMessage = CLEAR_FAILED_MESSAGE,
+                    errorMessage = if (dualFailure) CLEAR_AND_STATE_SAVE_FAILED_MESSAGE else CLEAR_FAILED_MESSAGE,
                 )
+                false to recorder
             }
-            deleted to recorder
         }
         runCatching { recorderToStop?.stop() }
         return cleared
@@ -356,7 +479,7 @@ internal class VoiceprintController(
 
     fun clearNotice() {
         synchronized(stateLock) {
-            if (_state.value.pendingDelete) return
+            if (_state.value.pendingDelete || _state.value.clearFailed) return
             _state.value = _state.value.copy(
                 noticeKind = VoiceprintNoticeKind.NONE,
                 statusMessage = null,
@@ -526,7 +649,9 @@ internal class VoiceprintController(
         private const val TARGET_VOICED_MS = 2_800
         private const val PREF_SKIP_SELF = "skip_self_speech"
         private const val PREF_PENDING_DELETE = "pending_delete_profile"
-        private const val CLEAR_FAILED_MESSAGE = "未能删除本机声纹文件；已立即停用且重启不会加载旧档，请点击重试删除"
+        private const val CLEAR_FAILED_MESSAGE = "未能删除本机声纹文件；已立即停用且重启不会自动启用旧档，请点击重试删除"
+        private const val CLEAR_AND_STATE_SAVE_FAILED_MESSAGE =
+            "删除本机声纹文件或持久化删除标记失败；已立即停用且重启默认禁用旧档，请点击重试删除"
 
         fun create(context: Context): VoiceprintController {
             val app = context.applicationContext
@@ -536,7 +661,9 @@ internal class VoiceprintController(
                 readSkipSelfPref = { prefs.getBoolean(PREF_SKIP_SELF, false) },
                 writeSkipSelfPref = { enabled -> prefs.edit().putBoolean(PREF_SKIP_SELF, enabled).apply() },
                 readPendingDeletePref = { prefs.getBoolean(PREF_PENDING_DELETE, false) },
-                writePendingDeletePref = { pending -> prefs.edit().putBoolean(PREF_PENDING_DELETE, pending).commit() },
+                writePendingDeletePref = { pending ->
+                    runCatching { prefs.edit().putBoolean(PREF_PENDING_DELETE, pending).commit() }.getOrDefault(false)
+                },
             )
         }
     }

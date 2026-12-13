@@ -427,7 +427,7 @@ class SpeakerVoiceprintTest {
             readSkipSelfPref = { skipSelf },
             writeSkipSelfPref = { skipSelf = it },
             readPendingDeletePref = { pendingDelete },
-            writePendingDeletePref = { pendingDelete = it },
+            writePendingDeletePref = { pendingDelete = it; true },
             nowProvider = { 1_700_000_000_000L },
         )
         assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
@@ -460,7 +460,7 @@ class SpeakerVoiceprintTest {
             readSkipSelfPref = { skipSelf },
             writeSkipSelfPref = { skipSelf = it },
             readPendingDeletePref = { pendingDelete },
-            writePendingDeletePref = { pendingDelete = it },
+            writePendingDeletePref = { pendingDelete = it; true },
         )
         assertFalse(restartedStillBlocked.isEnrolled())
         assertTrue(restartedStillBlocked.isPendingDelete())
@@ -492,7 +492,7 @@ class SpeakerVoiceprintTest {
             readSkipSelfPref = { skipSelf },
             writeSkipSelfPref = { skipSelf = it },
             readPendingDeletePref = { pendingDelete },
-            writePendingDeletePref = { pendingDelete = it },
+            writePendingDeletePref = { pendingDelete = it; true },
         )
         assertFalse(restartedAutoCleaned.isEnrolled())
         assertFalse(restartedAutoCleaned.isPendingDelete())
@@ -515,7 +515,7 @@ class SpeakerVoiceprintTest {
             readSkipSelfPref = { skipSelf },
             writeSkipSelfPref = { skipSelf = it },
             readPendingDeletePref = { pendingDelete },
-            writePendingDeletePref = { pendingDelete = it },
+            writePendingDeletePref = { pendingDelete = it; true },
         )
         val enrollAudio = synthesizeSpeakerPcm(2.4, 122.0, doubleArrayOf(520.0, 1450.0, 2550.0))
         // Seed existing file on disk so clear() actually fails deletion
@@ -553,9 +553,202 @@ class SpeakerVoiceprintTest {
             readSkipSelfPref = { skipSelf },
             writeSkipSelfPref = { skipSelf = it },
             readPendingDeletePref = { pendingDelete },
-            writePendingDeletePref = { pendingDelete = it },
+            writePendingDeletePref = { pendingDelete = it; true },
         )
         assertFalse(restarted.isEnrolled())
         assertTrue(restarted.isPendingDelete())
+    }
+
+    @Test
+    fun dualFailureCommitAndDeleteStopsImmediatelyNeverReactivatesOnRestartAndSupportsRetryAndReEnroll() {
+        val dir = tempFolder.newFolder("voiceprint-dual-failure")
+        val allowDelete = AtomicBoolean(false)
+        val allowPrefCommit = AtomicBoolean(false)
+        val store = VoiceprintStore(dir, deleteFile = { file ->
+            if (allowDelete.get()) file.delete() else false
+        })
+        var skipSelf = true
+        var pendingDelete = false
+        val selfAudio = synthesizeSpeakerPcm(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+        val selfProbe = synthesizeSpeakerPcm(1.2, 122.0, doubleArrayOf(535.0, 1470.0, 2530.0))
+        val otherAudio = synthesizeSpeakerPcm(2.4, 235.0, doubleArrayOf(820.0, 2250.0, 3400.0))
+        val otherProbe = synthesizeSpeakerPcm(1.2, 238.0, doubleArrayOf(830.0, 2260.0, 3390.0))
+
+        fun newController(): VoiceprintController = VoiceprintController(
+            store = store,
+            readSkipSelfPref = { skipSelf },
+            writeSkipSelfPref = { skipSelf = it },
+            readPendingDeletePref = { pendingDelete },
+            writePendingDeletePref = { value ->
+                if (allowPrefCommit.get()) {
+                    pendingDelete = value
+                    true
+                } else {
+                    false
+                }
+            },
+            nowProvider = { 1_700_000_000_000L },
+        )
+
+        val controller = newController()
+        assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
+        assertTrue(controller.isEnrolled())
+        assertTrue(controller.shouldSkipSelfSpeech())
+        assertEquals(SpeakerIdentity.SELF, controller.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+
+        // DUAL FAILURE: both pending-delete pref commit AND file deletion fail
+        assertFalse(controller.clearVoiceprint())
+        assertFalse(pendingDelete) // Marker truly did NOT persist
+        assertTrue(store.hasProfileFile()) // File truly was NOT deleted
+        assertFalse(controller.isEnrolled()) // Stopped immediately
+        assertFalse(controller.shouldSkipSelfSpeech())
+        assertEquals(SpeakerIdentity.UNCERTAIN, controller.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+        assertTrue(controller.isPendingDelete())
+        assertTrue(controller.state.value.clearFailed)
+        assertTrue(controller.state.value.clearStatePersistFailed)
+        assertEquals(VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE, controller.state.value.noticeKind)
+        assertFalse(controller.confirmStoredVoiceprintForSession())
+
+        // clearNotice must NOT hide dual failure
+        controller.clearNotice()
+        assertTrue(controller.state.value.clearFailed)
+        assertTrue(controller.state.value.clearStatePersistFailed)
+
+        // RESTART AFTER DUAL FAILURE: pendingDelete pref is false and old file is still on disk,
+        // yet fail-closed startup MUST NOT silently activate the old voiceprint!
+        val restartedAfterDualFailure = newController()
+        assertFalse(restartedAfterDualFailure.isEnrolled())
+        assertFalse(restartedAfterDualFailure.shouldSkipSelfSpeech())
+        assertEquals(SpeakerIdentity.UNCERTAIN, restartedAfterDualFailure.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+        assertTrue(restartedAfterDualFailure.isAwaitingRestartConfirmation())
+        assertTrue(restartedAfterDualFailure.state.value.awaitingRestartConfirmation)
+
+        // Retry delete after restart while disk/pref still fail -> still disabled & reports dual failure
+        assertFalse(restartedAfterDualFailure.clearVoiceprint())
+        assertFalse(restartedAfterDualFailure.isEnrolled())
+        assertFalse(restartedAfterDualFailure.isAwaitingRestartConfirmation())
+        assertTrue(restartedAfterDualFailure.state.value.clearStatePersistFailed)
+
+        // Retry delete succeeds once storage recovers
+        allowDelete.set(true)
+        allowPrefCommit.set(true)
+        assertTrue(restartedAfterDualFailure.clearVoiceprint())
+        assertFalse(store.hasProfileFile())
+        assertFalse(restartedAfterDualFailure.isEnrolled())
+        assertFalse(restartedAfterDualFailure.isPendingDelete())
+        assertFalse(restartedAfterDualFailure.state.value.clearFailed)
+        assertFalse(restartedAfterDualFailure.state.value.clearStatePersistFailed)
+        assertEquals(VoiceprintNoticeKind.CLEARED_SUCCESS, restartedAfterDualFailure.state.value.noticeKind)
+
+        // Re-enrollment after dual failure must NOT corrupt the newly enrolled profile
+        assertTrue(restartedAfterDualFailure.enrollFromSamples(selfAudio).isSuccess)
+        allowDelete.set(false)
+        allowPrefCommit.set(false)
+        assertFalse(restartedAfterDualFailure.clearVoiceprint())
+        assertTrue(restartedAfterDualFailure.state.value.clearStatePersistFailed)
+        assertTrue(restartedAfterDualFailure.enrollFromSamples(otherAudio).isSuccess)
+        assertTrue(restartedAfterDualFailure.isEnrolled())
+        assertFalse(restartedAfterDualFailure.isPendingDelete())
+        assertFalse(restartedAfterDualFailure.state.value.clearFailed)
+        assertEquals(SpeakerIdentity.SELF, restartedAfterDualFailure.classifySegment(shortsToPcmBytes(otherProbe)).identity)
+        assertEquals(SpeakerIdentity.OTHER, restartedAfterDualFailure.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+    }
+
+    @Test
+    fun normalRestartKeepsStoredVoiceprintDisabledUntilExplicitConfirmationAndAllowsReEnroll() {
+        val dir = tempFolder.newFolder("voiceprint-normal-restart")
+        val store = VoiceprintStore(dir)
+        var skipSelf = true
+        var pendingDelete = false
+        val selfAudio = synthesizeSpeakerPcm(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+        val selfProbe = synthesizeSpeakerPcm(1.2, 122.0, doubleArrayOf(535.0, 1470.0, 2530.0))
+        val otherAudio = synthesizeSpeakerPcm(2.4, 235.0, doubleArrayOf(820.0, 2250.0, 3400.0))
+        val otherProbe = synthesizeSpeakerPcm(1.2, 238.0, doubleArrayOf(830.0, 2260.0, 3390.0))
+
+        fun newController() = VoiceprintController(
+            store = store,
+            readSkipSelfPref = { skipSelf },
+            writeSkipSelfPref = { skipSelf = it },
+            readPendingDeletePref = { pendingDelete },
+            writePendingDeletePref = { pendingDelete = it; true },
+        )
+
+        val firstSession = newController()
+        assertTrue(firstSession.enrollFromSamples(selfAudio).isSuccess)
+        assertTrue(firstSession.isEnrolled())
+        assertEquals(SpeakerIdentity.SELF, firstSession.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+
+        // Normal restart: stored file stays disabled by default until user confirms
+        val secondSession = newController()
+        assertFalse(secondSession.isEnrolled())
+        assertFalse(secondSession.shouldSkipSelfSpeech())
+        assertTrue(secondSession.isAwaitingRestartConfirmation())
+        assertEquals(SpeakerIdentity.UNCERTAIN, secondSession.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+
+        // Explicit 1-tap confirmation activates stored voiceprint for this session
+        assertTrue(secondSession.confirmStoredVoiceprintForSession())
+        assertTrue(secondSession.isEnrolled())
+        assertFalse(secondSession.isAwaitingRestartConfirmation())
+        assertTrue(secondSession.shouldSkipSelfSpeech())
+        assertEquals(VoiceprintNoticeKind.SESSION_CONFIRMED, secondSession.state.value.noticeKind)
+        assertEquals(SpeakerIdentity.SELF, secondSession.classifySegment(shortsToPcmBytes(selfProbe)).identity)
+
+        // Another restart -> user chooses to re-enroll a different voice cleanly
+        val thirdSession = newController()
+        assertFalse(thirdSession.isEnrolled())
+        assertTrue(thirdSession.isAwaitingRestartConfirmation())
+        assertTrue(thirdSession.enrollFromSamples(otherAudio).isSuccess)
+        assertTrue(thirdSession.isEnrolled())
+        assertFalse(thirdSession.isAwaitingRestartConfirmation())
+        assertEquals(SpeakerIdentity.SELF, thirdSession.classifySegment(shortsToPcmBytes(otherProbe)).identity)
+    }
+
+    @Test
+    fun clearingPersistedMarkerFailureIsReportedHonestlyAndRetryable() {
+        val dir = tempFolder.newFolder("voiceprint-marker-clear-fail")
+        val store = VoiceprintStore(dir)
+        var skipSelf = true
+        var pendingDelete = false
+        var failClearingMarker = false
+        val selfAudio = synthesizeSpeakerPcm(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
+
+        val controller = VoiceprintController(
+            store = store,
+            readSkipSelfPref = { skipSelf },
+            writeSkipSelfPref = { skipSelf = it },
+            readPendingDeletePref = { pendingDelete },
+            writePendingDeletePref = { value ->
+                if (!value && failClearingMarker) {
+                    false
+                } else {
+                    pendingDelete = value
+                    true
+                }
+            },
+        )
+        assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
+
+        // File deletes, tombstone=true persisted, but clearing tombstone=false fails -> reported honestly
+        failClearingMarker = true
+        assertFalse(controller.clearVoiceprint())
+        assertFalse(store.hasProfileFile())
+        assertTrue(pendingDelete)
+        assertTrue(controller.isPendingDelete())
+        assertTrue(controller.state.value.clearFailed)
+        assertTrue(controller.state.value.clearStatePersistFailed)
+        assertEquals(VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE, controller.state.value.noticeKind)
+
+        // Re-enrolling while persisted tombstone cannot be cleared fails honestly instead of activating a doomed profile
+        assertTrue(controller.enrollFromSamples(selfAudio).isFailure)
+        assertFalse(controller.isEnrolled())
+        assertTrue(controller.isPendingDelete())
+
+        // Retry clear succeeds once pref commit recovers
+        failClearingMarker = false
+        assertTrue(controller.clearVoiceprint())
+        assertFalse(pendingDelete)
+        assertFalse(controller.isPendingDelete())
+        assertFalse(controller.state.value.clearFailed)
+        assertEquals(VoiceprintNoticeKind.CLEARED_SUCCESS, controller.state.value.noticeKind)
     }
 }

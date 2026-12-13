@@ -75,6 +75,13 @@ internal fun VoiceprintSettingsCard(
                 label = stringResource(R.string.voiceprint_status_enrolled, state.enrolledVoicedMillis / 1000f),
                 tone = SchemeBStatusTone.SUCCESS,
             )
+            state.awaitingRestartConfirmation -> SchemeBStatusPill(
+                label = stringResource(
+                    R.string.voiceprint_status_awaiting_confirmation,
+                    state.storedProfileVoicedMillis / 1000f,
+                ),
+                tone = SchemeBStatusTone.WARNING,
+            )
             else -> SchemeBStatusPill(
                 label = stringResource(R.string.voiceprint_status_not_enrolled),
                 tone = SchemeBStatusTone.MUTED_DASHED,
@@ -93,7 +100,13 @@ internal fun VoiceprintSettingsCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.voiceprint_notice_clear_failed),
+                        text = stringResource(
+                            if (state.clearStatePersistFailed) {
+                                R.string.voiceprint_notice_clear_and_state_failed
+                            } else {
+                                R.string.voiceprint_notice_clear_failed
+                            },
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.semanticDangerInk,
                     )
@@ -171,6 +184,46 @@ internal fun VoiceprintSettingsCard(
                         )
                     },
                 )
+            } else if (state.awaitingRestartConfirmation) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.semanticWarningBg,
+                    border = BorderStroke(1.dp, palette.semanticWarningBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.voiceprint_restart_confirm_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.semanticWarning,
+                        )
+                        SchemeBSecondaryButton(
+                            text = stringResource(R.string.voiceprint_action_confirm_stored),
+                            onClick = { controller.confirmStoredVoiceprintForSession() },
+                            irisTint = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        SchemeBResponsiveTwoButtons(
+                            first = { mod ->
+                                SchemeBSecondaryButton(
+                                    text = stringResource(R.string.voiceprint_action_reenroll),
+                                    onClick = ::requestEnroll,
+                                    modifier = mod,
+                                )
+                            },
+                            second = { mod ->
+                                SchemeBDangerButton(
+                                    text = stringResource(R.string.voiceprint_action_clear),
+                                    onClick = { controller.clearVoiceprint() },
+                                    modifier = mod,
+                                )
+                            },
+                        )
+                    }
+                }
             } else {
                 Text(
                     text = stringResource(R.string.voiceprint_enroll_prompt),
@@ -190,9 +243,11 @@ internal fun VoiceprintSettingsCard(
             VoiceprintNoticeKind.NONE -> null
             VoiceprintNoticeKind.ENROLLING_PROMPT -> stringResource(R.string.voiceprint_notice_enrolling) to false
             VoiceprintNoticeKind.ENROLLED_SUCCESS -> stringResource(R.string.voiceprint_notice_enrolled) to false
+            VoiceprintNoticeKind.SESSION_CONFIRMED -> stringResource(R.string.voiceprint_notice_session_confirmed) to false
             VoiceprintNoticeKind.CLEARED_SUCCESS -> stringResource(R.string.voiceprint_notice_cleared) to false
             VoiceprintNoticeKind.CANCELLED -> stringResource(R.string.voiceprint_notice_cancelled) to false
             VoiceprintNoticeKind.CLEAR_FAILED_RETRYABLE -> null // Shown in dedicated retry card above
+            VoiceprintNoticeKind.CLEAR_AND_STATE_SAVE_FAILED_RETRYABLE -> null // Shown in dedicated retry card above
             VoiceprintNoticeKind.ENROLL_BLOCKED_CAPTURE_ACTIVE -> stringResource(R.string.voiceprint_notice_capture_active) to true
             VoiceprintNoticeKind.ENROLL_PERMISSION_DENIED -> stringResource(R.string.voiceprint_notice_permission_denied) to true
             VoiceprintNoticeKind.ENROLL_INSUFFICIENT_SPEECH -> stringResource(R.string.voiceprint_notice_insufficient_speech) to true

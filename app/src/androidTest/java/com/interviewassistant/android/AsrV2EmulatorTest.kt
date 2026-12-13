@@ -66,8 +66,12 @@ class AsrV2EmulatorTest {
             R.string.voiceprint_card_title,
             R.string.voiceprint_privacy_banner,
             R.string.voiceprint_status_pending_delete,
+            R.string.voiceprint_restart_confirm_hint,
+            R.string.voiceprint_action_confirm_stored,
             R.string.voiceprint_action_retry_clear,
+            R.string.voiceprint_notice_session_confirmed,
             R.string.voiceprint_notice_clear_failed,
+            R.string.voiceprint_notice_clear_and_state_failed,
             R.string.voiceprint_notice_cleared,
             R.string.voiceprint_skipped_self_title,
             R.string.voiceprint_skipped_self_privacy_hint,
@@ -89,6 +93,7 @@ class AsrV2EmulatorTest {
                 assertTrue("Blank string for resId=$resId locale=$locale", text.isNotBlank())
             }
             // Verify formatted strings with positional arguments also resolve cleanly in both locales
+            assertTrue(localized.getString(R.string.voiceprint_status_awaiting_confirmation, 2.4f).contains("2.4"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_list_title, 4).contains("4"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_expand_list, 4).contains("4"))
             assertTrue(localized.getString(R.string.voiceprint_skipped_self_collapse_list, 4).contains("4"))
@@ -408,19 +413,28 @@ class AsrV2EmulatorTest {
     fun voiceprintSettingsCardUiInteractionShowsDeleteFailureBlocksRestartAndRetries() {
         val dir = File(context.noBackupFilesDir, "test-vp-ui-${System.nanoTime()}").apply { mkdirs() }
         val allowDelete = AtomicBoolean(false)
+        val allowPrefCommit = AtomicBoolean(false)
         var skipSelf = true
         var pendingDelete = false
         try {
             val store = VoiceprintStore(dir, deleteFile = { file ->
                 if (allowDelete.get()) file.delete() else false
             })
-            val controller = VoiceprintController(
+            fun newController() = VoiceprintController(
                 store = store,
                 readSkipSelfPref = { skipSelf },
                 writeSkipSelfPref = { skipSelf = it },
                 readPendingDeletePref = { pendingDelete },
-                writePendingDeletePref = { pendingDelete = it },
+                writePendingDeletePref = { value ->
+                    if (allowPrefCommit.get()) {
+                        pendingDelete = value
+                        true
+                    } else {
+                        false
+                    }
+                },
             )
+            val controller = newController()
             val selfAudio = synthesizeVoice(2.4, 120.0, doubleArrayOf(520.0, 1450.0, 2550.0))
             val selfProbe = synthesizeVoice(1.1, 122.0, doubleArrayOf(535.0, 1470.0, 2530.0))
             assertTrue(controller.enrollFromSamples(selfAudio).isSuccess)
@@ -430,16 +444,23 @@ class AsrV2EmulatorTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var clearLabel: String
                 lateinit var retryClearLabel: String
-                lateinit var clearFailedNotice: String
+                lateinit var dualFailNotice: String
                 lateinit var clearedNotice: String
                 lateinit var pendingDeleteStatus: String
+                lateinit var confirmStoredLabel: String
+                lateinit var sessionConfirmedNotice: String
+                lateinit var restartHint: String
+                val activeControllerState = mutableStateOf(controller)
 
                 scenario.onActivity { activity ->
                     clearLabel = activity.getString(R.string.voiceprint_action_clear)
                     retryClearLabel = activity.getString(R.string.voiceprint_action_retry_clear)
-                    clearFailedNotice = activity.getString(R.string.voiceprint_notice_clear_failed)
+                    dualFailNotice = activity.getString(R.string.voiceprint_notice_clear_and_state_failed)
                     clearedNotice = activity.getString(R.string.voiceprint_notice_cleared)
                     pendingDeleteStatus = activity.getString(R.string.voiceprint_status_pending_delete)
+                    confirmStoredLabel = activity.getString(R.string.voiceprint_action_confirm_stored)
+                    sessionConfirmedNotice = activity.getString(R.string.voiceprint_notice_session_confirmed)
+                    restartHint = activity.getString(R.string.voiceprint_restart_confirm_hint)
                     activity.setContent {
                         SchemeBTheme {
                             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -450,7 +471,7 @@ class AsrV2EmulatorTest {
                                         .padding(16.dp),
                                 ) {
                                     VoiceprintSettingsCard(
-                                        controller = controller,
+                                        controller = activeControllerState.value,
                                         meetingCaptureActive = { false },
                                     )
                                 }
@@ -459,36 +480,51 @@ class AsrV2EmulatorTest {
                     }
                 }
 
-                // Tap Clear while disk delete is failing -> must notify user, stop using profile, and show Retry button
+                // 1. DUAL FAILURE: tap Clear while BOTH pref commit AND disk delete fail
                 assertTrue("Expected clear voiceprint button", clickNodeByExactText(clearLabel))
-                waitUntil { !controller.isEnrolled() && controller.isPendingDelete() && controller.state.value.clearFailed }
+                waitUntil {
+                    !controller.isEnrolled() &&
+                        controller.isPendingDelete() &&
+                        controller.state.value.clearFailed &&
+                        controller.state.value.clearStatePersistFailed
+                }
+                assertFalse(pendingDelete)
+                assertTrue(store.hasProfileFile())
                 assertFalse(controller.shouldSkipSelfSpeech())
                 assertEquals(SpeakerIdentity.UNCERTAIN, controller.classifySegment(shortsToBytes(selfProbe)).identity)
                 assertNotNull("Expected pending-delete status pill", waitForNodeByExactText(pendingDeleteStatus))
-                assertNotNull("Expected clear-failed notice", waitForNodeByExactText(clearFailedNotice))
+                assertNotNull("Expected dual-failure notice", waitForNodeByExactText(dualFailNotice))
                 assertNotNull("Expected retry-delete button", waitForNodeByExactText(retryClearLabel))
 
-                // Simulate app restart while delete is still blocked -> stale file MUST NOT reload
-                val restarted = VoiceprintController(
-                    store = store,
-                    readSkipSelfPref = { skipSelf },
-                    writeSkipSelfPref = { skipSelf = it },
-                    readPendingDeletePref = { pendingDelete },
-                    writePendingDeletePref = { pendingDelete = it },
-                )
-                assertFalse(restarted.isEnrolled())
-                assertTrue(restarted.isPendingDelete())
-                assertEquals(SpeakerIdentity.UNCERTAIN, restarted.classifySegment(shortsToBytes(selfProbe)).identity)
+                // 2. RESTART AFTER DUAL FAILURE: stale file stays DISABLED (never auto-activated)
+                val restartedAfterDualFailure = newController()
+                assertFalse(restartedAfterDualFailure.isEnrolled())
+                assertTrue(restartedAfterDualFailure.isAwaitingRestartConfirmation())
+                assertEquals(SpeakerIdentity.UNCERTAIN, restartedAfterDualFailure.classifySegment(shortsToBytes(selfProbe)).identity)
+                scenario.onActivity { activeControllerState.value = restartedAfterDualFailure }
+                assertNotNull("Expected fail-closed restart hint", waitForNodeByExactText(restartHint))
+                assertNotNull("Expected explicit confirm button", waitForNodeByExactText(confirmStoredLabel))
 
-                // Disk recovers -> tap Retry delete in UI -> succeeds and clears file & error state
+                // 3. Normal explicit confirmation enables stored profile for this session only
+                assertTrue("Expected confirm stored button click", clickNodeByExactText(confirmStoredLabel))
+                waitUntil { restartedAfterDualFailure.isEnrolled() && !restartedAfterDualFailure.isAwaitingRestartConfirmation() }
+                assertEquals(SpeakerIdentity.SELF, restartedAfterDualFailure.classifySegment(shortsToBytes(selfProbe)).identity)
+                assertNotNull("Expected session-confirmed notice", waitForNodeByExactText(sessionConfirmedNotice))
+
+                // 4. Trigger delete failure then verify real UI Retry button deletes cleanly once storage recovers
+                allowPrefCommit.set(true)
+                assertTrue("Expected clear voiceprint button after confirm", clickNodeByExactText(clearLabel))
+                waitUntil { !restartedAfterDualFailure.isEnrolled() && restartedAfterDualFailure.isPendingDelete() && restartedAfterDualFailure.state.value.clearFailed }
+                assertNotNull("Expected retry-delete button before recovery", waitForNodeByExactText(retryClearLabel))
                 allowDelete.set(true)
-                assertTrue("Expected retry delete button click", clickNodeByExactText(retryClearLabel))
-                waitUntil { !controller.isPendingDelete() && !controller.state.value.clearFailed && !store.hasProfileFile() }
+                assertTrue("Expected retry-delete button click", clickNodeByExactText(retryClearLabel))
+                waitUntil { !restartedAfterDualFailure.isPendingDelete() && !restartedAfterDualFailure.state.value.clearFailed && !store.hasProfileFile() }
                 assertFalse(pendingDelete)
-                assertNotNull("Expected cleared notice after retry", waitForNodeByExactText(clearedNotice))
+                assertNotNull("Expected cleared notice", waitForNodeByExactText(clearedNotice))
             }
         } finally {
             allowDelete.set(true)
+            allowPrefCommit.set(true)
             dir.deleteRecursively()
         }
     }
