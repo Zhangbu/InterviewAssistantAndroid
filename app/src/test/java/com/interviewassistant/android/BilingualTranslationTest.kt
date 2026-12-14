@@ -930,4 +930,105 @@ class BilingualTranslationTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bilAuditSpelledEnglishAndChineseNumbersUnitsDuplicatesAndProseSafety() {
+        // Exact audit example: "We reduced latency by thirty-eight percent."
+        val en38 = "We reduced latency by thirty-eight percent."
+        assertEquals(listOf("38%"), BilingualTranslation.extractNumericMetricTokens(en38))
+        assertFalse("Omitted number in Chinese MUST be rejected", BilingualTranslation.checkNumericConsistency(en38, "我们降低了延迟。").isConsistent)
+        assertFalse("Wrong percentage 83% MUST be rejected", BilingualTranslation.checkNumericConsistency(en38, "我们将延迟降低了 83%。").isConsistent)
+        assertFalse("Wrong Chinese percentage 百分之八十三 MUST be rejected", BilingualTranslation.checkNumericConsistency(en38, "我们将延迟降低了百分之八十三。").isConsistent)
+        assertTrue("38% MUST pass", BilingualTranslation.checkNumericConsistency(en38, "我们将延迟降低了 38%。").isConsistent)
+        assertTrue("百分之三十八 MUST pass", BilingualTranslation.checkNumericConsistency(en38, "我们将延迟降低了百分之三十八。").isConsistent)
+
+        // Compound numbers, hyphenated compounds, scales, decimals, and units
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We cut p95 latency from three hundred and twenty milliseconds to two hundred and ten milliseconds.",
+                "我们将 p95 延迟从三百二十毫秒降至 210 ms。",
+            ).isConsistent,
+        )
+        assertFalse(
+            "Unit mismatch (milliseconds -> seconds) MUST fail",
+            BilingualTranslation.checkNumericConsistency(
+                "Latency dropped to three hundred and twenty milliseconds.",
+                "延迟降至三百二十秒。",
+            ).isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We scaled to two point five million QPS with ten gigabytes of RAM.",
+                "我们用十 GB 内存支撑了二百五十万 QPS。",
+            ).isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We scaled to 2.5 million QPS with 10 gigabytes of RAM.",
+                "我们用 10 GB 内存支撑了 250 万 QPS。",
+            ).isConsistent,
+        )
+        assertFalse(
+            BilingualTranslation.checkNumericConsistency(
+                "We scaled to two point five million QPS with ten gigabytes of RAM.",
+                "我们用 10 MB 内存支撑了 250 万 QPS。",
+            ).isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "A five-second timeout with a thirty-eight-percent drop and tenfold throughput, three times faster than before.",
+                "5 秒超时下实现百分之三十八降幅与十倍吞吐，比之前快 3 倍。",
+            ).isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "Zero point five percent error rate and one hundred percent compliance within one second.",
+                "错误率 百分之零点五，在 1 秒内达到百分百合规。",
+            ).isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We retried three times across three nodes.",
+                "我们在三个节点上重试了三次。",
+            ).isConsistent,
+        )
+
+        // Duplicate count fidelity
+        val enDup = "We cut latency by thirty-eight percent and memory by thirty-eight percent."
+        assertEquals(listOf("38%", "38%"), BilingualTranslation.extractNumericMetricTokens(enDup))
+        assertFalse(
+            "Missing second occurrence of 38% MUST fail",
+            BilingualTranslation.checkNumericConsistency(enDup, "我们将延迟和内存降低了 38%。").isConsistent,
+        )
+        assertTrue(
+            "Both occurrences preserved (38% + 百分之三十八) MUST pass",
+            BilingualTranslation.checkNumericConsistency(enDup, "我们将延迟降低了 38%，内存降低了百分之三十八。").isConsistent,
+        )
+
+        // Ordinary English & Chinese prose words MUST NOT be misclassified as numbers,
+        // while version numbers & real metrics remain strictly checked!
+        assertEquals(
+            emptyList<String>(),
+            BilingualTranslation.extractNumericMetricTokens("Consistent latency often requires attention to weight and content."),
+        )
+        assertEquals(
+            emptyList<String>(),
+            BilingualTranslation.extractNumericMetricTokens("为了保证一致性，我们一般在第一阶段统一采用二进制协议，千万不要引入零散逻辑，十分稳定，还有一点需要注意。"),
+        )
+        val enProseAndMetrics = "One of our key zero-copy two-phase wins upgraded v2.1 to v3.2 and reduced latency by thirty-eight percent."
+        assertEquals(listOf("v2.1", "v3.2", "38%"), BilingualTranslation.extractNumericMetricTokens(enProseAndMetrics))
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                enProseAndMetrics,
+                "我们从 v2.1 升级到 v3.2，采用零拷贝和两阶段方案，这是核心收益之一，延迟降低了百分之三十八。",
+            ).isConsistent,
+        )
+        assertFalse(
+            "Version mismatch v2.1 -> v3.1 MUST still fail",
+            BilingualTranslation.checkNumericConsistency(
+                enProseAndMetrics,
+                "我们从 v3.1 升级到 v3.2，延迟降低了百分之三十八。",
+            ).isConsistent,
+        )
+    }
 }

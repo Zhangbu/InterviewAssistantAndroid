@@ -3298,6 +3298,146 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun bilAuditSpelledNumberFidelityStreamingEmbeddedAndHistoryOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-bil-spelled-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_799_600_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "SpelledNumCorp",
+                position = "Backend Engineer",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            ivm.setLanguage("en-US")
+
+            // 1. Streaming path: "thirty-eight percent" with omitted number -> FAILED, NOT persisted, English intact!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们降低了延迟。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We reduced latency by thirty-eight percent.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How much did you reduce latency? (case 1 omitted)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == "We reduced latency by thirty-eight percent." &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED
+            }
+            assertEquals("English answer MUST NOT be blocked", "", ivm.state.value.answerError)
+            assertEquals("Omitted-number Chinese MUST be cleared from UI", "", ivm.state.value.answerChinese)
+            assertEquals("Omitted-number Chinese MUST NOT be saved to history", "", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 2. Streaming path: "thirty-eight percent" translated as 83% -> FAILED, NOT persisted, English intact!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们将延迟降低了 83%。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How much did you reduce latency? (case 2 wrong 83%)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 2
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertFalse(ivm.state.value.answerChinese.contains("83%"))
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 3. Streaming path: "thirty-eight percent" translated as 百分之三十八 -> READY & persisted!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们将延迟降低了百分之三十八。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How much did you reduce latency? (case 3 valid Chinese percent)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 3 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "我们将延迟降低了百分之三十八。"
+            }
+            assertEquals("我们将延迟降低了百分之三十八。", ivm.state.value.answerChinese)
+
+            // 4. Streaming path: "thirty-eight percent" translated as 38% -> READY & persisted!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们将延迟降低了 38%。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How much did you reduce latency? (case 4 valid 38%)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 4 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "我们将延迟降低了 38%。"
+            }
+            assertEquals("我们将延迟降低了 38%。", ivm.state.value.answerChinese)
+
+            // 5. Embedded [中文回答] path: omitted number -> FAILED, NOT persisted, English intact!
+            ivm.translationRequesterForTest = { _, _, _, _, _ -> null }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We reduced latency by thirty-eight percent.\n\n[中文回答]\n我们降低了延迟。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Embedded case 5 omitted")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == "We reduced latency by thirty-eight percent." &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 5
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 6. Embedded [中文回答] path: wrong 83% -> FAILED, NOT persisted, English intact!
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We reduced latency by thirty-eight percent.\n\n[中文回答]\n我们将延迟降低了 83%。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Embedded case 6 wrong 83%")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 6
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertFalse(ivm.state.value.answerChinese.contains("83%"))
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 7. Embedded [中文回答] path: valid 百分之三十八 -> READY & persisted!
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We reduced latency by thirty-eight percent.\n\n[中文回答]\n我们将延迟降低了百分之三十八。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Embedded case 7 valid Chinese percent")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 7
+            }
+            assertEquals("我们将延迟降低了百分之三十八。", ivm.state.value.answerChinese)
+            assertEquals("我们将延迟降低了百分之三十八。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun waitForNodeContainingText(substring: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs
