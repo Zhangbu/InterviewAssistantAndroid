@@ -1157,6 +1157,7 @@ internal fun HistorySettingsScreen(
     onConfirmBackupRestore: () -> Unit,
     onDismissBackupRestore: () -> Unit,
     onBack: () -> Unit,
+    restoreInProgress: Boolean = false,
 ) {
     BackHandler(onBack = onBack)
     val palette = schemeBColors()
@@ -1195,7 +1196,7 @@ internal fun HistorySettingsScreen(
 
     if (pendingRestorePreview != null) {
         AlertDialog(
-            onDismissRequest = onDismissBackupRestore,
+            onDismissRequest = { if (!restoreInProgress) onDismissBackupRestore() },
             title = { Text(stringResource(R.string.history_backup_import_preview_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1217,15 +1218,31 @@ internal fun HistorySettingsScreen(
                             color = palette.semanticWarning,
                         )
                     }
+                    if (restoreInProgress) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = stringResource(R.string.history_backup_restoring),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.accentIris,
+                        )
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = onConfirmBackupRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                TextButton(
+                    onClick = onConfirmBackupRestore,
+                    enabled = !restoreInProgress,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.history_backup_import_confirm_action), color = palette.accentIris)
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismissBackupRestore, modifier = Modifier.heightIn(min = 48.dp)) {
+                TextButton(
+                    onClick = onDismissBackupRestore,
+                    enabled = !restoreInProgress,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.action_cancel))
                 }
             },
@@ -1406,6 +1423,7 @@ internal fun HistorySettingsScreen(
                     first = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_export),
+                            enabled = !restoreInProgress,
                             irisTint = true,
                             onClick = { showExportPrivacyConfirm = true },
                             modifier = mod,
@@ -1414,6 +1432,7 @@ internal fun HistorySettingsScreen(
                     second = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_import),
+                            enabled = !restoreInProgress,
                             onClick = onRequestBackupImport,
                             modifier = mod,
                         )

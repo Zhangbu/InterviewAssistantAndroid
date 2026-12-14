@@ -123,6 +123,7 @@
     <string name="history_export_success">导出成功（%1$s）。</string>
     <string name="history_export_pdf_success">PDF 导出成功（共 %1$d 页）。</string>
     <string name="history_export_failed">导出失败：%1$s</string>
+    <string name="history_export_session_missing">该面试场次已删除或不存在</string>
 
     <!-- 删除确认 (HIS-10) -->
     <string name="history_delete_dialog_title">确认删除该场次？</string>
@@ -158,6 +159,7 @@
     <string name="history_backup_import_preview_title">确认恢复并合并备份</string>
     <string name="history_backup_import_preview_body">备份来源版本：%1$s\n备份场次数：%2$d\n• 新增场次：%3$d\n• 幂等合并：%4$d\n• 已一致跳过：%5$d\n\n采用幂等合并，校验或写入异常时原有数据不会被破坏。</string>
     <string name="history_backup_import_confirm_action">确认恢复合并</string>
+    <string name="history_backup_restoring">正在恢复备份，请稍候…</string>
     <string name="history_backup_import_success">备份恢复完成：新增 %1$d 场，合并 %2$d 场，未变 %3$d 场。</string>
     <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
     <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>

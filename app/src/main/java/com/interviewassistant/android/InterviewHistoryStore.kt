@@ -279,6 +279,51 @@ internal object InterviewHistoryCodec {
             pendingLegacyMockDeletes = pendingLegacyDeletes,
         )
     }
+
+    fun encodePendingCleanup(state: PendingHistoryCleanupState): String = JSONObject().apply {
+        put("pendingDeleteSessionIds", JSONArray(state.pendingDeleteSessionIds.take(HistoryLimits.MAX_TOMBSTONES)))
+        val mockObj = JSONObject()
+        state.pendingDeleteExactMockIds.entries.take(HistoryLimits.MAX_TOMBSTONES).forEach { (k, v) ->
+            mockObj.put(k, v)
+        }
+        put("pendingDeleteExactMockIds", mockObj)
+        state.pendingRetentionPolicy?.let { put("pendingRetentionPolicy", it.wireValue) }
+        state.pendingRetentionAppliedAtEpochMs?.let { put("pendingRetentionAppliedAtEpochMs", it) }
+    }.toString()
+
+    fun decodePendingCleanup(raw: String): PendingHistoryCleanupState {
+        val obj = JSONObject(raw)
+        val ids = LinkedHashSet<String>()
+        obj.optJSONArray("pendingDeleteSessionIds")?.let { arr ->
+            for (i in 0 until minOf(arr.length(), HistoryLimits.MAX_TOMBSTONES)) {
+                arr.optString(i, "").trim().takeIf(HistoryLimits::isSafeId)?.let(ids::add)
+            }
+        }
+        val mockMap = LinkedHashMap<String, String>()
+        obj.optJSONObject("pendingDeleteExactMockIds")?.let { mapObj ->
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = mapObj.optString(k, "").trim()
+                if (HistoryLimits.isSafeId(k) && v.isNotBlank()) mockMap[k] = v
+            }
+        }
+        val policyWire = obj.optString("pendingRetentionPolicy", "").trim()
+        val policy = policyWire.takeIf(String::isNotBlank)?.let { wire ->
+            HistoryRetentionPolicy.entries.firstOrNull { it.wireValue.equals(wire, ignoreCase = true) }
+        }
+        val appliedAt = if (obj.has("pendingRetentionAppliedAtEpochMs") && !obj.isNull("pendingRetentionAppliedAtEpochMs")) {
+            obj.optLong("pendingRetentionAppliedAtEpochMs", 0L).takeIf { it > 0L }
+        } else {
+            null
+        }
+        return PendingHistoryCleanupState(
+            pendingDeleteSessionIds = ids,
+            pendingDeleteExactMockIds = mockMap,
+            pendingRetentionPolicy = policy,
+            pendingRetentionAppliedAtEpochMs = appliedAt,
+        )
+    }
 }
 
 /**
@@ -405,11 +450,14 @@ internal class InterviewHistoryStore(
 
     /**
      * Failure-safe multi-session commit for backup restore (HIS-09, P1-1).
-     * Never clears or overwrites an existing incomplete `restore_in_progress` journal.
-     * Stages pre-restore snapshots first; if apply fails, rolls back via [atomicFileWriter]/[deleteFile];
-     * if rollback or cleanup fails, preserves journal intact and reports explicit failure.
+     * Atomically journals session files together with settings tombstones / pending legacy mock deletes
+     * and independent [PendingHistoryCleanupState] so process crashes, write failures, or cleanup failures
+     * converge strictly to ALL-OLD or ALL-NEW and NEVER re-delete restored records.
      */
-    fun commitMergedSessionsSafely(sessionsToWrite: List<InterviewHistorySession>): Result<Unit> {
+    fun commitMergedSessionsSafely(
+        sessionsToWrite: List<InterviewHistorySession>,
+        metadataTransition: RestoreMetadataTransition? = null,
+    ): Result<Unit> {
         if (hasInterruptedRestore()) {
             return Result.failure(
                 IOException("存在未完成的备份恢复日志，已拒绝新的恢复提交以保护原始快照，请先完成恢复重试"),
@@ -429,6 +477,22 @@ internal class InterviewHistoryStore(
             encoded[session.id] = bytes
         }
 
+        val nextSettingsBytes = if (metadataTransition != null && metadataTransition.settingsChanged) {
+            InterviewHistoryCodec.encodeSettings(metadataTransition.nextSettings).toByteArray(StandardCharsets.UTF_8)
+        } else {
+            null
+        }
+        val prevCleanupBytes = if (metadataTransition != null && metadataTransition.cleanupChanged) {
+            InterviewHistoryCodec.encodePendingCleanup(metadataTransition.previousCleanup).toByteArray(StandardCharsets.UTF_8)
+        } else {
+            null
+        }
+        val nextCleanupBytes = if (metadataTransition != null && metadataTransition.cleanupChanged) {
+            InterviewHistoryCodec.encodePendingCleanup(metadataTransition.nextCleanup).toByteArray(StandardCharsets.UTF_8)
+        } else {
+            null
+        }
+
         var transactionMarkedActive = false
         val result = runCatching {
             ensureDirectories()
@@ -446,25 +510,51 @@ internal class InterviewHistoryStore(
                     atomicFileWriter(File(restoreDir, "$sessionId.snapshot"), old)
                 }
             }
+            if (nextSettingsBytes != null) {
+                val oldSettingsBytes = if (settingsFile.isFile) settingsFile.readBytes() else null
+                if (oldSettingsBytes == null) {
+                    atomicFileWriter(File(restoreDir, JOURNAL_SETTINGS_ABSENT), ByteArray(0))
+                } else {
+                    atomicFileWriter(File(restoreDir, JOURNAL_SETTINGS_SNAPSHOT), oldSettingsBytes)
+                }
+                atomicFileWriter(File(restoreDir, JOURNAL_SETTINGS_NEXT), nextSettingsBytes)
+            }
+            if (prevCleanupBytes != null && nextCleanupBytes != null) {
+                atomicFileWriter(File(restoreDir, JOURNAL_CLEANUP_SNAPSHOT), prevCleanupBytes)
+                atomicFileWriter(File(restoreDir, JOURNAL_CLEANUP_NEXT), nextCleanupBytes)
+            }
+
+            // Activate journal ONLY after all snapshots & next states are durably staged.
             atomicFileWriter(restoreActiveMarker, "active".toByteArray(StandardCharsets.UTF_8))
             transactionMarkedActive = true
+
+            // Apply all targets (sessions + settings + independent pending cleanup).
             for ((sessionId, bytes) in encoded) {
                 val target = sessionFileFor(sessionId)
                 atomicFileWriter(target, bytes)
             }
+            if (nextSettingsBytes != null) {
+                atomicFileWriter(settingsFile, nextSettingsBytes)
+            }
+            if (metadataTransition != null && metadataTransition.cleanupChanged) {
+                val cleanupOk = runCatching { metadataTransition.writeCleanup(metadataTransition.nextCleanup) }.getOrDefault(false)
+                check(cleanupOk) { "无法持久化恢复后的待清理意图，已中止恢复并回滚原有状态" }
+            }
         }
+        val rollbackCleanupWriter = metadataTransition?.writeCleanup
         if (result.isFailure) {
             if (!transactionMarkedActive) {
-                // Failed before writing any target session; best-effort clean staging without harming sessions.
+                // Failed before writing any live target; best-effort clean staging without harming live data.
                 runCatching { deleteJournalDirectory() }
                 return result
             }
-            // Roll back every journaled target from the ON-DISK journal and verify byte-for-byte.
+            // Roll back every journaled target (sessions + settings + pendingCleanup) from the ON-DISK journal.
             return rollbackActiveJournalThenCleanup(
                 cause = result.exceptionOrNull(),
                 rollbackIncompleteMessage = "备份恢复失败且回滚未完成，原始快照已保留，请先完成恢复重试后再操作",
                 cleanupFailedMessage = "备份恢复失败后已回滚原数据，但清理恢复日志失败，请重试恢复清理",
                 successMessage = null,
+                writeCleanup = rollbackCleanupWriter,
             )
         }
 
@@ -480,6 +570,7 @@ internal class InterviewHistoryStore(
                 rollbackIncompleteMessage = "备份恢复提交标记写入失败且回滚未完成，原始快照与恢复日志已完整保留，请检查存储后重试恢复",
                 cleanupFailedMessage = "备份恢复提交标记写入失败，已完整回滚至恢复前数据，但清理恢复日志失败，请重试恢复清理",
                 successMessage = "备份恢复提交标记写入失败，已完整回滚至恢复前数据，原有记录未改变，请稍后重试恢复",
+                writeCleanup = rollbackCleanupWriter,
             )
         }
 
@@ -497,16 +588,17 @@ internal class InterviewHistoryStore(
 
     /**
      * Rolls back an ACTIVE (uncommitted) journal using the snapshots/absent markers persisted on disk,
-     * verifies every target, and only then cleans the journal with fail-stop ordering.
-     * Returns failure in all cases except [successMessage] == null with a clean rollback.
+     * verifies every target (sessions + settings + pendingCleanup), and only then cleans the journal
+     * with fail-stop ordering.
      */
     private fun rollbackActiveJournalThenCleanup(
         cause: Throwable?,
         rollbackIncompleteMessage: String,
         cleanupFailedMessage: String,
         successMessage: String?,
+        writeCleanup: ((PendingHistoryCleanupState) -> Boolean)?,
     ): Result<Unit> {
-        val (verified, rollbackError) = rollbackActiveJournalAndVerify()
+        val (verified, rollbackError) = rollbackActiveJournalAndVerify(writeCleanup)
         if (!verified) {
             val failure = IOException(rollbackIncompleteMessage, cause)
             rollbackError?.let(failure::addSuppressed)
@@ -522,12 +614,15 @@ internal class InterviewHistoryStore(
 
     private fun journalEntries(): List<File> = restoreDir.listFiles().orEmpty().filter { file ->
         file.isFile &&
+            file.name !in METADATA_JOURNAL_FILES &&
             (file.name.endsWith(JOURNAL_SNAPSHOT_SUFFIX) || file.name.endsWith(JOURNAL_ABSENT_SUFFIX)) &&
             HistoryLimits.isSafeId(file.name.substringBeforeLast('.'))
     }
 
-    /** Restores every journaled target and verifies byte-for-byte. Never deletes any journal file. */
-    private fun rollbackActiveJournalAndVerify(): Pair<Boolean, Throwable?> {
+    /** Restores every journaled target (sessions + settings + pendingCleanup) and verifies. Never deletes journal files. */
+    private fun rollbackActiveJournalAndVerify(
+        writeCleanup: ((PendingHistoryCleanupState) -> Boolean)?,
+    ): Pair<Boolean, Throwable?> {
         val entries = journalEntries()
         var rollbackError: Throwable? = null
         for (entry in entries) {
@@ -544,7 +639,36 @@ internal class InterviewHistoryStore(
             }
             if (step.isFailure && rollbackError == null) rollbackError = step.exceptionOrNull()
         }
-        val allVerified = entries.all { entry ->
+
+        val settingsSnap = File(restoreDir, JOURNAL_SETTINGS_SNAPSHOT)
+        val settingsAbsent = File(restoreDir, JOURNAL_SETTINGS_ABSENT)
+        if (settingsSnap.isFile) {
+            val step = runCatching { atomicFileWriter(settingsFile, settingsSnap.readBytes()) }
+            if (step.isFailure && rollbackError == null) rollbackError = step.exceptionOrNull()
+        } else if (settingsAbsent.isFile) {
+            val step = runCatching {
+                if (settingsFile.exists()) {
+                    check(deleteFile(settingsFile) && !settingsFile.exists()) { "无法移除未提交的设置文件" }
+                }
+            }
+            if (step.isFailure && rollbackError == null) rollbackError = step.exceptionOrNull()
+        }
+
+        val cleanupSnap = File(restoreDir, JOURNAL_CLEANUP_SNAPSHOT)
+        var cleanupVerified = true
+        if (cleanupSnap.isFile) {
+            val step = runCatching {
+                val decoded = InterviewHistoryCodec.decodePendingCleanup(cleanupSnap.readText(StandardCharsets.UTF_8))
+                val writer = writeCleanup ?: throw IOException("缺少待清理意图回滚写入器")
+                check(writer(decoded)) { "回滚待清理意图失败" }
+            }
+            if (step.isFailure) {
+                cleanupVerified = false
+                if (rollbackError == null) rollbackError = step.exceptionOrNull()
+            }
+        }
+
+        val sessionsVerified = entries.all { entry ->
             val target = sessionFileFor(entry.name.substringBeforeLast('.'))
             if (entry.name.endsWith(JOURNAL_ABSENT_SUFFIX)) {
                 !target.exists()
@@ -552,14 +676,65 @@ internal class InterviewHistoryStore(
                 runCatching { target.isFile && target.readBytes().contentEquals(entry.readBytes()) }.getOrDefault(false)
             }
         }
-        return allVerified to rollbackError
+        val settingsVerified = when {
+            settingsSnap.isFile -> runCatching {
+                settingsFile.isFile && settingsFile.readBytes().contentEquals(settingsSnap.readBytes())
+            }.getOrDefault(false)
+            settingsAbsent.isFile -> !settingsFile.exists()
+            else -> true
+        }
+        return (sessionsVerified && settingsVerified && cleanupVerified) to rollbackError
+    }
+
+    /**
+     * Ensures committed metadata (`settings_v1.json` & independent `PendingHistoryCleanupState`)
+     * matches the committed transaction before deleting journal files.
+     */
+    private fun finalizeCommittedMetadata(
+        writeCleanup: ((PendingHistoryCleanupState) -> Boolean)?,
+    ): Pair<Boolean, Throwable?> {
+        var error: Throwable? = null
+        val settingsNext = File(restoreDir, JOURNAL_SETTINGS_NEXT)
+        var settingsOk = true
+        if (settingsNext.isFile) {
+            val step = runCatching {
+                val expected = settingsNext.readBytes()
+                if (!settingsFile.isFile || !settingsFile.readBytes().contentEquals(expected)) {
+                    atomicFileWriter(settingsFile, expected)
+                }
+                check(settingsFile.isFile && settingsFile.readBytes().contentEquals(expected)) {
+                    "已提交的恢复设置文件校验失败"
+                }
+            }
+            if (step.isFailure) {
+                settingsOk = false
+                error = step.exceptionOrNull()
+            }
+        }
+
+        val cleanupNext = File(restoreDir, JOURNAL_CLEANUP_NEXT)
+        var cleanupOk = true
+        if (cleanupNext.isFile) {
+            val step = runCatching {
+                val decoded = InterviewHistoryCodec.decodePendingCleanup(cleanupNext.readText(StandardCharsets.UTF_8))
+                val writer = writeCleanup ?: throw IOException("缺少已提交待清理意图写入器")
+                check(writer(decoded)) { "同步已提交的待清理意图失败" }
+            }
+            if (step.isFailure) {
+                cleanupOk = false
+                if (error == null) error = step.exceptionOrNull()
+            }
+        }
+        return (settingsOk && cleanupOk) to error
     }
 
     /**
      * Recovers an interrupted backup restore journal without ever destroying snapshots before
      * verifying target restoration, and explicitly reports cleanup failures (P1-1).
      */
-    fun recoverInterruptedRestoreResult(): RestoreRecoveryResult {
+    fun recoverInterruptedRestoreResult(
+        writeCleanup: ((PendingHistoryCleanupState) -> Boolean)? = null,
+    ): RestoreRecoveryResult {
         if (!restoreDir.exists()) {
             return RestoreRecoveryResult(pending = false, recovered = true)
         }
@@ -578,8 +753,18 @@ internal class InterviewHistoryStore(
             }
         }
 
-        // Committed restore whose cleanup was interrupted: NEVER roll back, only finish cleanup.
+        // Committed restore whose cleanup was interrupted: NEVER roll back; ensure committed metadata
+        // (settings + pendingCleanup) is durably synchronized, then finish FAIL-STOP journal cleanup.
         if (restoreCommittedMarker.isFile) {
+            val (metaOk, metaError) = finalizeCommittedMetadata(writeCleanup)
+            if (!metaOk) {
+                return RestoreRecoveryResult(
+                    pending = true,
+                    recovered = false,
+                    cleanupFailed = false,
+                    errorMessage = "备份已提交，但同步恢复设置或待清理意图失败，请重试恢复：${metaError?.message ?: "存储错误"}",
+                )
+            }
             val cleaned = deleteJournalDirectory()
             return if (cleaned) {
                 RestoreRecoveryResult(pending = false, recovered = true)
@@ -595,7 +780,7 @@ internal class InterviewHistoryStore(
 
         // Active (uncommitted) restore journal: restore every target from its snapshot / absent marker.
         // Stray `.tmp` leftovers are ignored for verification and removed during cleanup.
-        val (allVerified, rollbackError) = rollbackActiveJournalAndVerify()
+        val (allVerified, rollbackError) = rollbackActiveJournalAndVerify(writeCleanup)
 
         if (!allVerified) {
             // Keep ALL snapshots & active marker completely untouched for future retry!
@@ -669,6 +854,18 @@ internal class InterviewHistoryStore(
         const val RESTORE_COMMITTED_MARKER: String = "committed"
         const val JOURNAL_SNAPSHOT_SUFFIX: String = ".snapshot"
         const val JOURNAL_ABSENT_SUFFIX: String = ".absent"
+        const val JOURNAL_SETTINGS_SNAPSHOT: String = "meta.settings.snapshot"
+        const val JOURNAL_SETTINGS_ABSENT: String = "meta.settings.absent"
+        const val JOURNAL_SETTINGS_NEXT: String = "meta.settings.next"
+        const val JOURNAL_CLEANUP_SNAPSHOT: String = "meta.cleanup.snapshot"
+        const val JOURNAL_CLEANUP_NEXT: String = "meta.cleanup.next"
+        private val METADATA_JOURNAL_FILES: Set<String> = setOf(
+            JOURNAL_SETTINGS_SNAPSHOT,
+            JOURNAL_SETTINGS_ABSENT,
+            JOURNAL_SETTINGS_NEXT,
+            JOURNAL_CLEANUP_SNAPSHOT,
+            JOURNAL_CLEANUP_NEXT,
+        )
 
         fun defaultAtomicWrite(target: File, bytes: ByteArray) {
             val parent = target.parentFile ?: throw IOException("Target has no parent directory")
@@ -845,17 +1042,26 @@ internal object InterviewHistoryBackupCodec {
         bytes
     }
 
-    fun exportBackupJson(
+    /**
+     * Serializes a restorable backup bundle and strictly enforces the exact same UTF-8 byte ceiling
+     * ([maxBytes], default 16 MiB) and session cap ([HistoryLimits.MAX_SESSIONS]) as [readBoundedBytes]
+     * and [previewRestore]. NEVER silently truncates sessions or emits an unrestorable oversized backup.
+     */
+    fun exportBackupBytes(
         sessions: List<InterviewHistorySession>,
         appVersion: String = BuildConfig.VERSION_NAME,
         exportedAtEpochMs: Long = System.currentTimeMillis(),
-    ): String {
-        val sorted = sessions.sortedByDescending { it.updatedAtEpochMs }.take(HistoryLimits.MAX_SESSIONS)
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+    ): Result<ByteArray> = runCatching {
+        require(sessions.size <= HistoryLimits.MAX_SESSIONS) {
+            "Backup contains too many sessions (${sessions.size} > max ${HistoryLimits.MAX_SESSIONS})"
+        }
+        val sorted = sessions.sortedByDescending { it.updatedAtEpochMs }
         val sessionsArray = JSONArray().apply {
             sorted.forEach { put(InterviewHistoryCodec.encodeSession(it)) }
         }
         val checksum = sha256Hex(sessionsArray.toString())
-        return JSONObject().apply {
+        val bundle = JSONObject().apply {
             put("format", HistoryLimits.BACKUP_BUNDLE_FORMAT)
             put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
             put("appVersion", appVersion)
@@ -865,19 +1071,41 @@ internal object InterviewHistoryBackupCodec {
             put("sessionCount", sorted.size)
             put("sha256", checksum)
             put("sessions", sessionsArray)
-        }.toString(2)
+        }
+        val prettyBytes = bundle.toString(2).toByteArray(StandardCharsets.UTF_8)
+        val finalBytes = if (prettyBytes.size <= maxBytes) {
+            prettyBytes
+        } else {
+            // Switch to compact JSON without losing any data before failing the hard UTF-8 byte cap.
+            bundle.toString().toByteArray(StandardCharsets.UTF_8)
+        }
+        require(finalBytes.size <= maxBytes) {
+            "Backup exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB / $maxBytes UTF-8 bytes; actual ${finalBytes.size} bytes)"
+        }
+        finalBytes
     }
+
+    fun exportBackupJson(
+        sessions: List<InterviewHistorySession>,
+        appVersion: String = BuildConfig.VERSION_NAME,
+        exportedAtEpochMs: Long = System.currentTimeMillis(),
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+    ): String = String(
+        exportBackupBytes(sessions, appVersion, exportedAtEpochMs, maxBytes).getOrThrow(),
+        StandardCharsets.UTF_8,
+    )
 
     fun previewRestore(
         rawBytes: ByteArray,
         existingSessions: List<InterviewHistorySession>,
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
     ): Result<HistoryBackupPreview> {
         if (rawBytes.isEmpty()) {
             return Result.failure(IllegalArgumentException("Backup file is empty"))
         }
-        if (rawBytes.size > HistoryLimits.MAX_BACKUP_BYTES) {
+        if (rawBytes.size > maxBytes) {
             return Result.failure(
-                IllegalArgumentException("Backup file exceeds maximum allowed size (${HistoryLimits.MAX_BACKUP_BYTES / (1024 * 1024)} MB)"),
+                IllegalArgumentException("Backup file exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MB / $maxBytes UTF-8 bytes)"),
             )
         }
 

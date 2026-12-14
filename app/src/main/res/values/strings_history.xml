@@ -123,6 +123,7 @@
     <string name="history_export_success">Exported successfully (%1$s).</string>
     <string name="history_export_pdf_success">Exported PDF successfully (%1$d page(s)).</string>
     <string name="history_export_failed">Export failed: %1$s</string>
+    <string name="history_export_session_missing">Session was deleted or no longer exists</string>
 
     <!-- Delete confirmation (HIS-10) -->
     <string name="history_delete_dialog_title">Delete this session?</string>
@@ -158,6 +159,7 @@
     <string name="history_backup_import_preview_title">Confirm Backup Restore</string>
     <string name="history_backup_import_preview_body">Source app version: %1$s\nIncoming sessions: %2$d\n• New to add: %3$d\n• Existing to merge: %4$d\n• Already identical: %5$d\n\nRestoring uses idempotent merge. If any error occurs, existing data stays intact.</string>
     <string name="history_backup_import_confirm_action">Restore &amp; Merge</string>
+    <string name="history_backup_restoring">Restoring backup…</string>
     <string name="history_backup_import_success">Restore complete: %1$d added, %2$d merged, %3$d unchanged.</string>
     <string name="history_backup_import_failed">Backup validation or restore failed (existing data untouched): %1$s</string>
     <string name="history_action_retry_restore_recovery">Retry Restore Recovery</string>

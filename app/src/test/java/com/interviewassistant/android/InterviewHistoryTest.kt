@@ -2164,4 +2164,436 @@ class InterviewHistoryTest {
         assertEquals("新公司1", finalRestartB.sessionById("sess-old-1")?.company)
         assertEquals("恢复墓碑公司", finalRestartB.sessionById("sess-tomb")?.company)
     }
+
+    @Test
+    fun p1Audit5AtomicRestoreWithPendingCleanupExactMockIdAndTombstonesAllOldOrAllNew() = withTempDir { dir ->
+        val now = 1_770_000_000_000L
+        val exactMockId = "exact-mock-restore-a5"
+        val mockHistoryId = InterviewHistoryController.mockSessionHistoryId(exactMockId)
+        val restoredSession = InterviewHistorySession(
+            id = mockHistoryId,
+            kind = InterviewSessionKind.MOCK,
+            company = "恢复的模拟公司",
+            sourceMockSessionId = exactMockId,
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 2_000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "mockq-q1",
+                    question = "恢复的模拟题1",
+                    candidateActualAnswer = "我的真实回答",
+                    candidateAnswerSource = CandidateAnswerSource.MOCK_USER_ANSWER,
+                    candidateAnswerUpdatedAtEpochMs = now + 1_000L,
+                ),
+            ),
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+            listOf(restoredSession),
+            appVersion = "0.0.8",
+            exportedAtEpochMs = now + 3_000L,
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        // Seed initial state: session was previously deleted with tombstone, pendingLegacyMockDeletes,
+        // AND independent PendingHistoryCleanupState (including exactMockId).
+        val seedStore = InterviewHistoryStore(dir)
+        seedStore.saveSettings(
+            HistorySettings(
+                recordingEnabled = true,
+                deletedSessionTombstones = setOf(mockHistoryId),
+                pendingLegacyMockDeletes = setOf(exactMockId),
+            ),
+        ).getOrThrow()
+        var persistedCleanup = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = setOf(mockHistoryId),
+            pendingDeleteExactMockIds = mapOf(mockHistoryId to exactMockId),
+        )
+        var failCleanupWrite = false
+        var failCleanupRollback = false
+        var failDeleteNames = mutableSetOf<String>()
+        val legacyDeleteCalls = mutableListOf<Pair<String?, String>>()
+        var legacyDeleteSucceeds = false
+
+        fun makeCtrl() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                deleteFile = { f -> if (f.name in failDeleteNames) false else f.delete() },
+            ),
+            nowProvider = { now + 5_000L },
+            deleteLegacyMockSession = { exactId, histId ->
+                legacyDeleteCalls += exactId to histId
+                legacyDeleteSucceeds
+            },
+            readPendingCleanup = { persistedCleanup },
+            writePendingCleanup = { state ->
+                if (failCleanupWrite && mockHistoryId !in state.pendingDeleteSessionIds) {
+                    false
+                } else if (failCleanupRollback && mockHistoryId in state.pendingDeleteSessionIds) {
+                    false
+                } else {
+                    persistedCleanup = state
+                    true
+                }
+            },
+        )
+
+        // Sub-case A: writePendingCleanup fails on apply, rollback succeeds -> MUST fail (never report success) and converge to ALL-OLD!
+        val ctrlA = makeCtrl()
+        val previewA = ctrlA.previewBackupRestore(backupBytes).getOrThrow()
+        failCleanupWrite = true
+        val resA = ctrlA.applyBackupRestore(previewA)
+        assertTrue("Restore MUST fail when writePendingCleanup fails", resA.isFailure)
+        assertFalse("Uncommitted session file must be rolled back", seedStore.hasSessionFile(mockHistoryId))
+        assertTrue(mockHistoryId in seedStore.loadSettings().deletedSessionTombstones)
+        assertTrue(exactMockId in seedStore.loadSettings().pendingLegacyMockDeletes)
+        assertTrue(mockHistoryId in persistedCleanup.pendingDeleteSessionIds)
+        assertEquals(exactMockId, persistedCleanup.pendingDeleteExactMockIds[mockHistoryId])
+
+        // Sub-case B: writePendingCleanup fails on BOTH apply AND rollback -> keeps journal intact; restart after recovery restores ALL-OLD!
+        failCleanupRollback = true
+        val previewB = ctrlA.previewBackupRestore(backupBytes).getOrThrow()
+        val resB = ctrlA.applyBackupRestore(previewB)
+        assertTrue(resB.isFailure)
+        assertTrue(ctrlA.state.value.restoreRecoveryPending)
+        val journalDir = File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        assertTrue(File(journalDir, InterviewHistoryStore.JOURNAL_CLEANUP_SNAPSHOT).isFile)
+
+        val restartBFailing = makeCtrl()
+        assertTrue(restartBFailing.state.value.restoreRecoveryPending)
+        assertTrue(restartBFailing.state.value.sessions.isEmpty())
+
+        failCleanupWrite = false
+        failCleanupRollback = false
+        val restartBRecovered = makeCtrl()
+        assertFalse(restartBRecovered.state.value.restoreRecoveryPending)
+        assertFalse(seedStore.hasSessionFile(mockHistoryId))
+        assertTrue(mockHistoryId in restartBRecovered.state.value.deletedSessionTombstones)
+        assertTrue(mockHistoryId in persistedCleanup.pendingDeleteSessionIds)
+
+        // Sub-case C: Committed restore with partial cleanup failure on `active` -> restart & retry MUST be ALL-NEW
+        // and MUST NEVER re-delete the restored session or call legacy mock delete for it!
+        legacyDeleteCalls.clear()
+        legacyDeleteSucceeds = true
+        val previewC = restartBRecovered.previewBackupRestore(backupBytes).getOrThrow()
+        failDeleteNames.add(InterviewHistoryStore.RESTORE_ACTIVE_MARKER)
+        val resC = restartBRecovered.applyBackupRestore(previewC)
+        assertTrue(resC.isFailure)
+        assertTrue(resC.exceptionOrNull() is RestoreCommittedCleanupPendingException)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+
+        // Simulate stale pre-commit cleanup sneaking back before restart -> committed recovery MUST re-apply cleanup.next!
+        persistedCleanup = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = setOf(mockHistoryId),
+            pendingDeleteExactMockIds = mapOf(mockHistoryId to exactMockId),
+        )
+        failDeleteNames.clear()
+        legacyDeleteCalls.clear()
+        val restartCAfterCommit = makeCtrl()
+        assertFalse(restartCAfterCommit.state.value.restoreRecoveryPending)
+        assertFalse(journalDir.exists())
+        assertEquals(listOf(mockHistoryId), restartCAfterCommit.state.value.sessions.map { it.id })
+        assertEquals("恢复的模拟公司", restartCAfterCommit.sessionById(mockHistoryId)?.company)
+        assertTrue("Restored session MUST NOT be re-deleted on restart", legacyDeleteCalls.isEmpty())
+        assertFalse(mockHistoryId in restartCAfterCommit.state.value.deletedSessionTombstones)
+        assertFalse(mockHistoryId in persistedCleanup.pendingDeleteSessionIds)
+        assertFalse(mockHistoryId in persistedCleanup.pendingDeleteExactMockIds)
+        assertFalse(exactMockId in seedStore.loadSettings().pendingLegacyMockDeletes)
+    }
+
+    @Test
+    fun p1Audit5ZeroAndPartialEvidenceReviewsBlockMaliciousZhAndEnHallucinationsInReviewAndExports() {
+        val now = 1_770_000_100_000L
+
+        // 1. Zero-evidence Chinese session with malicious fabricated claims in EVERY model field
+        val zhZeroSession = InterviewHistorySession(
+            id = "sess-zh-zero",
+            company = "某大厂",
+            position = "后端工程师",
+            round = "一面",
+            language = "zh-CN",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(
+                HistoryTurnRecord(id = "t1", question = "Redis 持久化 RDB 和 AOF 区别？", aiSuggestedAnswer = "RDB 是快照，AOF 是追加日志。"),
+                HistoryTurnRecord(id = "t2", question = "Raft 选举流程是什么？", aiSuggestedAnswer = "Follower 超时变 Candidate 发起投票。"),
+            ),
+        )
+        val maliciousZhJson = JSONObject().apply {
+            put("overallSummary", "候选人整体回答流畅准确，表现出色，把 Redis 讲得很透彻。")
+            put("evidenceNotice", "候选人每道题都亲自完整作答了。")
+            put("strengths", JSONArray(listOf("候选人清晰阐述了 RDB 与 AOF", "你回答 Raft 投票逻辑非常扎实")))
+            put("gapsAndRisks", JSONArray(listOf("你在第2题把 Raft 任期号讲错了", "候选人表现较差存在明显卡顿")))
+            put("actionItems", JSONArray(listOf("改正你刚才答错的 Raft 日志复制细节")))
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t1")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "你回答得非常流畅准确，完整覆盖了 RDB 和 AOF。")
+                            put("improvementSuggestions", JSONArray(listOf("你漏掉了混合持久化细节", "梳理 RDB 与 AOF 混合持久化触发条件")))
+                            put("followUpRecommendations", JSONArray(listOf("针对你讲错的 fork 阻塞追问", "AOF rewrite 期间写放大如何控制？")))
+                        },
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t2")
+                            put("evidenceStatus", "no_evidence")
+                            put("assessment", "未记录答案，但候选人明显对 Raft 选举答得很模糊。")
+                            put("improvementSuggestions", JSONArray(listOf("你表现薄弱需要重背 Raft")))
+                            put("followUpRecommendations", JSONArray(listOf("Raft 脑裂如何避免？")))
+                        },
+                    )
+                },
+            )
+        }.toString()
+
+        val zhReview = parseSessionAiReview(maliciousZhJson, zhZeroSession, "DeepSeek", now)
+        val zhExportedMd = InterviewHistoryExporter.exportMarkdown(zhZeroSession.copy(aiReview = zhReview), useChinese = true)
+        val zhExportedJson = InterviewHistoryExporter.exportSessionJson(zhZeroSession.copy(aiReview = zhReview))
+        val zhPdfText = InterviewHistoryExporter.buildPdfBlocks(zhZeroSession.copy(aiReview = zhReview), useChinese = true).joinToString("\n") { it.text }
+        val forbiddenZhPhrases = listOf(
+            "回答流畅准确", "亲自完整作答", "清晰阐述了", "答错的 Raft", "讲错了", "明显卡顿",
+            "答得很模糊", "你漏掉了", "你表现薄弱", "针对你讲错的",
+        )
+        listOf(
+            zhReview.overallSummary,
+            zhReview.evidenceNotice,
+            zhReview.strengths.joinToString("\n"),
+            zhReview.gapsAndRisks.joinToString("\n"),
+            zhReview.actionItems.joinToString("\n"),
+            zhReview.questionReviews.joinToString("\n") { "${it.assessment}\n${it.improvementSuggestions}\n${it.followUpRecommendations}" },
+            zhExportedMd,
+            zhExportedJson,
+            zhPdfText,
+        ).forEach { corpus ->
+            forbiddenZhPhrases.forEach { bad ->
+                assertFalse("Forbidden fabricated ZH phrase '$bad' leaked into: $corpus", corpus.contains(bad))
+            }
+        }
+        assertTrue(zhReview.strengths.isEmpty())
+        assertTrue(zhReview.questionReviews.all { it.evidenceStatus == AnswerEvidenceStatus.NO_EVIDENCE })
+        assertTrue(zhReview.questionReviews[0].improvementSuggestions.contains("梳理 RDB 与 AOF 混合持久化触发条件"))
+        assertTrue(zhReview.questionReviews[0].followUpRecommendations.contains("AOF rewrite 期间写放大如何控制？"))
+
+        // 2. Zero-evidence English session with malicious EN fake praise/critique
+        val enZeroSession = zhZeroSession.copy(
+            id = "sess-en-zero",
+            language = "en-US",
+            turns = listOf(
+                HistoryTurnRecord(id = "t1", question = "Explain Raft leader election.", aiSuggestedAnswer = "Randomized election timeout."),
+            ),
+        )
+        val maliciousEnJson = JSONObject().apply {
+            put("overallSummary", "The candidate answered fluently and delivered an impressive explanation of Raft.")
+            put("evidenceNotice", "Candidate delivered every answer clearly.")
+            put("strengths", JSONArray(listOf("Your answer demonstrated strong Raft mastery")))
+            put("gapsAndRisks", JSONArray(listOf("You stumbled when explaining split votes")))
+            put("actionItems", JSONArray(listOf("Fix the mistake you said about Raft terms")))
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t1")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "You explained Raft brilliantly and spoke fluently.")
+                            put("improvementSuggestions", JSONArray(listOf("You missed pre-vote optimization", "Compare election timeout tuning ranges.")))
+                            put("followUpRecommendations", JSONArray(listOf("Because you confused terms, expect follow-up", "How does Pre-Vote prevent disruption?")))
+                        },
+                    )
+                },
+            )
+        }.toString()
+        val enReview = parseSessionAiReview(maliciousEnJson, enZeroSession, "OpenAI", now)
+        val enMd = InterviewHistoryExporter.exportMarkdown(enZeroSession.copy(aiReview = enReview), useChinese = false)
+        listOf("answered fluently", "impressive explanation", "delivered every answer", "stumbled", "brilliantly", "You missed", "you confused").forEach { bad ->
+            assertFalse("Forbidden EN phrase '$bad' leaked into review/export", enMd.contains(bad, ignoreCase = true))
+        }
+        assertTrue(enReview.strengths.isEmpty())
+        assertTrue(enReview.questionReviews[0].improvementSuggestions.contains("Compare election timeout tuning ranges."))
+
+        // 3. Partial-evidence session (t1 recorded, t2 missing): keep valid t1 feedback, strip ALL fabricated t2 & blanket all-questions claims!
+        val partialSession = zhZeroSession.copy(
+            id = "sess-partial",
+            turns = listOf(
+                zhZeroSession.turns[0].copy(
+                    candidateActualAnswer = "我在项目中采用 AOF everysec 配合定期 RDB 做灾备。",
+                    candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                    candidateAnswerUpdatedAtEpochMs = now,
+                ),
+                zhZeroSession.turns[1], // NO_EVIDENCE (Raft)
+            ),
+        )
+        val maliciousPartialJson = JSONObject().apply {
+            put("overallSummary", "你在 Redis 持久化问题上结合项目给出了清晰实践。所有题目你都回答得非常流畅。第2题中你把 Raft 选举流程讲错了。")
+            put("evidenceNotice", "两道题全部都有本人完整表现。")
+            put("strengths", JSONArray(listOf("Redis 持久化结合项目实践清晰", "第2题 Raft 选举表现出色", "全部题目表现优秀")))
+            put("gapsAndRisks", JSONArray(listOf("Redis 缺少 AOF rewrite 内存开销量化", "候选人在 Raft 选举中回答结巴且遗漏任期号")))
+            put("actionItems", JSONArray(listOf("补充 Redis 持久化故障恢复 RTO 数据", "改正你在第2题答错的 Raft 选举步骤")))
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t1")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "你结合 AOF everysec 和 RDB 灾备给出了清晰回答。")
+                        },
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t2")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "你回答 Raft 选举非常流畅，只是漏了 Pre-Vote。")
+                        },
+                    )
+                },
+            )
+        }.toString()
+        val partialReview = parseSessionAiReview(maliciousPartialJson, partialSession, "DeepSeek", now)
+        val partialMd = InterviewHistoryExporter.exportMarkdown(partialSession.copy(aiReview = partialReview), useChinese = true)
+        assertTrue(partialReview.overallSummary.contains("Redis 持久化"))
+        assertFalse(partialReview.overallSummary.contains("所有题目"))
+        assertFalse(partialReview.overallSummary.contains("讲错了"))
+        assertFalse(partialReview.evidenceNotice.contains("全部都有本人完整表现"))
+        assertEquals(listOf("Redis 持久化结合项目实践清晰"), partialReview.strengths)
+        assertEquals(listOf("Redis 缺少 AOF rewrite 内存开销量化"), partialReview.gapsAndRisks)
+        assertEquals(listOf("补充 Redis 持久化故障恢复 RTO 数据"), partialReview.actionItems)
+        assertEquals(AnswerEvidenceStatus.RECORDED, partialReview.questionReviews[0].evidenceStatus)
+        assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, partialReview.questionReviews[1].evidenceStatus)
+        assertFalse(partialReview.questionReviews[1].assessment.contains("非常流畅"))
+        assertFalse(partialMd.contains("第2题 Raft 选举表现出色"))
+        assertFalse(partialMd.contains("回答结巴"))
+    }
+
+    @Test
+    fun p1Audit5BackupExportAndImport16MiBUtf8ByteLimitParityRoundTrip() = withTempDir { dir ->
+        val now = 1_770_000_200_000L
+        // 1. Multi-byte UTF-8 exact boundary test (Chinese chars = 3 UTF-8 bytes each, where chars < bytes!):
+        val session = InterviewHistorySession(
+            id = "sess-utf8-cap",
+            company = "边界测试公司",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(HistoryTurnRecord(id = "t1", question = "中文多字节测试", aiSuggestedAnswer = "甲".repeat(400))),
+        )
+        val exactCompactBytes = InterviewHistoryBackupCodec.exportBackupBytes(listOf(session), "0.0.8", now, maxBytes = 1024 * 1024).getOrThrow()
+        // Force compact size measurement by passing maxBytes just below pretty size:
+        val prettySize = exactCompactBytes.size
+        val compactBytes = InterviewHistoryBackupCodec.exportBackupBytes(listOf(session), "0.0.8", now, maxBytes = prettySize - 1).getOrThrow()
+        val exactBoundary = compactBytes.size
+        assertTrue("UTF-8 byte length must exceed char length for Chinese payload", exactBoundary > String(compactBytes, StandardCharsets.UTF_8).length)
+
+        // Exact boundary (bytes == maxBytes): export AND readBoundedBytes AND previewRestore MUST all succeed!
+        val atBoundary = InterviewHistoryBackupCodec.exportBackupBytes(listOf(session), "0.0.8", now, maxBytes = exactBoundary).getOrThrow()
+        assertEquals(exactBoundary, atBoundary.size)
+        val readAtBoundary = InterviewHistoryBackupCodec.readBoundedBytes(ByteArrayInputStream(atBoundary), maxBytes = exactBoundary).getOrThrow()
+        val previewAtBoundary = InterviewHistoryBackupCodec.previewRestore(readAtBoundary, emptyList(), maxBytes = exactBoundary).getOrThrow()
+        assertEquals(1, previewAtBoundary.addedCount)
+
+        // 1 byte over boundary (bytes == maxBytes + 1): export MUST fail explicitly (never truncate / never succeed!)
+        val overByOne = InterviewHistoryBackupCodec.exportBackupBytes(listOf(session), "0.0.8", now, maxBytes = exactBoundary - 1)
+        assertTrue("Export MUST fail when final UTF-8 bytes exceed cap by 1 byte", overByOne.isFailure)
+        assertTrue(InterviewHistoryBackupCodec.readBoundedBytes(ByteArrayInputStream(atBoundary), maxBytes = exactBoundary - 1).isFailure)
+        assertTrue(InterviewHistoryBackupCodec.previewRestore(atBoundary, emptyList(), maxBytes = exactBoundary - 1).isFailure)
+
+        // 2. MAX_SESSIONS + 1 MUST fail explicitly instead of silently truncating with .take(MAX_SESSIONS)!
+        val tooManySessions = (0..HistoryLimits.MAX_SESSIONS).map { idx ->
+            InterviewHistorySession(id = "sess-cap-$idx", startedAtEpochMs = now + idx, updatedAtEpochMs = now + idx)
+        }
+        assertTrue(InterviewHistoryBackupCodec.exportBackupBytes(tooManySessions, "0.0.8", now).isFailure)
+
+        // 3. Real 16 MiB (HistoryLimits.MAX_BACKUP_BYTES) over-limit check via Controller.exportBackupPayload():
+        // Create 120 sessions x ~160 KB UTF-8 (> 16 MiB total, well within MAX_SESSIONS=500 & MAX_SINGLE_SESSION_BYTES=4 MiB).
+        val bigText = "测".repeat(15_000) // 45 KB UTF-8 per turn
+        val bigTurns = (1..4).map { i -> HistoryTurnRecord(id = "bt$i", question = "大题$i", aiSuggestedAnswer = bigText) } // ~180 KB per session
+        val over16MiBSessions = (1..100).map { idx ->
+            InterviewHistorySession(id = "sess-big-$idx", startedAtEpochMs = now + idx, updatedAtEpochMs = now + idx, turns = bigTurns)
+        }
+        val over16MiBExport = InterviewHistoryBackupCodec.exportBackupBytes(over16MiBSessions, "0.0.8", now)
+        assertTrue("Backup > 16 MiB UTF-8 MUST fail export instead of producing unrestorable file", over16MiBExport.isFailure)
+
+        // Within 16 MiB via controller.exportBackupPayload() -> round-trips cleanly!
+        val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val tok = ctrl.captureLiveWriteToken()!!
+        assertTrue(ctrl.recordLiveTurn(tok, HistoryTurnRecord(id = "rt1", question = "往返题", aiSuggestedAnswer = "往返答")))
+        val (payloadBytes, count) = ctrl.exportBackupPayload("0.0.8").getOrThrow()
+        assertEquals(1, count)
+        assertTrue(payloadBytes.size <= HistoryLimits.MAX_BACKUP_BYTES)
+        val boundedRead = InterviewHistoryBackupCodec.readBoundedBytes(ByteArrayInputStream(payloadBytes)).getOrThrow()
+        assertEquals(1, ctrl.previewBackupRestore(boundedRead).getOrThrow().incomingCount)
+    }
+
+    @Test
+    fun p2Audit5MetadataChangeInvalidatesExistingAndInFlightAiReview() = withTempDir { dir ->
+        var now = 1_770_000_300_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val tok = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(tok, HistoryTurnRecord(id = "t1", question = "系统设计题？", aiSuggestedAnswer = "分库分表。")))
+        val sessionId = controller.activeLiveSession()!!.id
+        assertTrue(controller.updateSessionMetadata(sessionId, "公司A", "后端工程师", "一面").isSuccess)
+        assertTrue(controller.updateCandidateActualAnswer(sessionId, "t1", "我讲了分库分表方案。").isSuccess)
+
+        val validReviewJson = """{"overallSummary":"复盘完成","evidenceNotice":"ok","strengths":["清晰"],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"t1","evidenceStatus":"recorded","assessment":"不错"}]}"""
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                onResult(Result.success(validReviewJson))
+                object : SessionReviewRequestHandle {
+                    override fun cancel() = Unit
+                }
+            }),
+        )
+        assertNotNull(controller.sessionById(sessionId)!!.aiReview)
+
+        // No-op metadata update (same company/position/round) preserves existing review.
+        now += 1_000L
+        assertTrue(controller.updateSessionMetadata(sessionId, "公司A", "后端工程师", "一面").isSuccess)
+        assertNotNull("Unchanged metadata should preserve review", controller.sessionById(sessionId)!!.aiReview)
+
+        // Changing company invalidates existing review in memory AND on disk!
+        now += 1_000L
+        assertTrue(controller.updateSessionMetadata(sessionId, "公司B", "后端工程师", "一面").isSuccess)
+        assertNull(controller.sessionById(sessionId)!!.aiReview)
+        assertNull(InterviewHistoryController(InterviewHistoryStore(dir)).sessionById(sessionId)!!.aiReview)
+
+        // Changing position cancels in-flight review AND discards late callback!
+        var lateCallback1: ((Result<String>) -> Unit)? = null
+        var cancelled1 = false
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                lateCallback1 = onResult
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        cancelled1 = true
+                    }
+                }
+            }),
+        )
+        now += 1_000L
+        assertTrue(controller.updateSessionMetadata(sessionId, "公司B", "架构师", "一面").isSuccess)
+        assertTrue("Position change must cancel in-flight review", cancelled1)
+        lateCallback1?.invoke(Result.success(validReviewJson))
+        assertNull("Late callback after position change must be discarded", controller.sessionById(sessionId)!!.aiReview)
+
+        // Changing round cancels in-flight review AND discards late callback!
+        var lateCallback2: ((Result<String>) -> Unit)? = null
+        var cancelled2 = false
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                lateCallback2 = onResult
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        cancelled2 = true
+                    }
+                }
+            }),
+        )
+        now += 1_000L
+        assertTrue(controller.updateSessionMetadata(sessionId, "公司B", "架构师", "终面").isSuccess)
+        assertTrue("Round change must cancel in-flight review", cancelled2)
+        lateCallback2?.invoke(Result.success(validReviewJson))
+        assertNull("Late callback after round change must be discarded", controller.sessionById(sessionId)!!.aiReview)
+    }
 }

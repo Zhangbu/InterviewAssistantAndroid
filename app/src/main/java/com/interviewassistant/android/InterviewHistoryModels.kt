@@ -272,6 +272,20 @@ internal class RestoreCommittedCleanupPendingException(
 ) : IOException(message, cause)
 
 /**
+ * Metadata (settings tombstones / pending legacy mock deletes + independent pending cleanup intent)
+ * committed atomically alongside session files inside the `restore_in_progress` journal (P1-1).
+ */
+internal data class RestoreMetadataTransition(
+    val previousSettings: HistorySettings,
+    val nextSettings: HistorySettings,
+    val previousCleanup: PendingHistoryCleanupState,
+    val nextCleanup: PendingHistoryCleanupState,
+    val writeCleanup: (PendingHistoryCleanupState) -> Boolean,
+    val settingsChanged: Boolean,
+    val cleanupChanged: Boolean,
+)
+
+/**
  * Independent durable cleanup intent stored outside `settings_v1.json` so combined
  * file-delete + settings-save failures can NEVER resurrect deleted or expired records on restart (P1-2).
  */

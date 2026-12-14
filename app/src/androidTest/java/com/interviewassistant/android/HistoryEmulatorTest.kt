@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -37,6 +39,9 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * On-emulator end-to-end verification suite for Release 0.0.8 (versionCode 37)
@@ -110,6 +115,8 @@ class HistoryEmulatorTest {
             R.string.history_live_restore_blocked_retry_save_body,
             R.string.history_live_restore_blocked_recover_only_body,
             R.string.history_live_action_retry_restore_and_save,
+            R.string.history_export_session_missing,
+            R.string.history_backup_restoring,
         )
         listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
             val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
@@ -1374,6 +1381,195 @@ class HistoryEmulatorTest {
             assertEquals(setOf("sess-emu-a4-old", "sess-emu-a4-new"), finalRestart.state.value.sessions.map { it.id }.toSet())
             assertEquals("新公司-A4", finalRestart.sessionById("sess-emu-a4-old")?.company)
             assertEquals("新增公司-A4", finalRestart.sessionById("sess-emu-a4-new")?.company)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit5SafRecreateExportAsyncRestoreOnIoAndEvidenceSafeReviewOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit5-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = 1_770_000_500_000L
+            // 1. P2-4: Real ActivityScenario.recreate() preserves pending export sessionId & format,
+            //    handles success, cancel, deleted session, and I/O failure cleanly!
+            val dirExport = File(dir, "export-recreate").apply { mkdirs() }
+            val exportCtrl = InterviewHistoryController(InterviewHistoryStore(dirExport), nowProvider = { now })
+            val tok = exportCtrl.captureLiveWriteToken()!!
+            assertTrue(exportCtrl.recordLiveTurn(tok, HistoryTurnRecord(id = "e1", question = "重建导出题", aiSuggestedAnswer = "重建导出建议")))
+            val sessionId = exportCtrl.activeLiveSession()!!.id
+
+            val outMdFile = File(dir, "recreated-export.md")
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(exportCtrl)
+                    activity.preparePendingExportForTest(sessionId, HistoryExportFormat.MARKDOWN)
+                }
+                // Simulate Android destroying & recreating Activity while system SAF picker is open!
+                scenario.recreate()
+
+                val exportResult = AtomicReference<Result<Int>?>(null)
+                val exportLatch = CountDownLatch(1)
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(exportCtrl)
+                    val (restoredId, restoredFormat) = activity.pendingExportStateForTest()
+                    assertEquals(sessionId, restoredId)
+                    assertEquals(HistoryExportFormat.MARKDOWN, restoredFormat)
+                    activity.deliverPendingExportUriForTest(Uri.fromFile(outMdFile), HistoryExportFormat.MARKDOWN) { res ->
+                        exportResult.set(res)
+                        exportLatch.countDown()
+                    }
+                }
+                assertTrue("Expected recreated SAF export to complete", exportLatch.await(5, TimeUnit.SECONDS))
+                assertTrue(exportResult.get()?.isSuccess == true)
+                assertTrue(outMdFile.isFile)
+                assertTrue(outMdFile.readText(StandardCharsets.UTF_8).contains("重建导出题"))
+
+                // Cancel (null URI) after recreate clears pending state without error
+                scenario.onActivity { activity ->
+                    activity.preparePendingExportForTest(sessionId, HistoryExportFormat.JSON)
+                }
+                scenario.recreate()
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(exportCtrl)
+                    assertEquals(sessionId to HistoryExportFormat.JSON, activity.pendingExportStateForTest())
+                    activity.deliverPendingExportUriForTest(null, HistoryExportFormat.JSON)
+                    assertNull(activity.pendingExportStateForTest().first)
+                }
+
+                // Session deleted while SAF picker was open -> explicit failure, no crash!
+                scenario.onActivity { activity ->
+                    activity.preparePendingExportForTest(sessionId, HistoryExportFormat.MARKDOWN)
+                }
+                scenario.recreate()
+                assertTrue(exportCtrl.deleteSession(sessionId))
+                val deletedResult = AtomicReference<Result<Int>?>(null)
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(exportCtrl)
+                    activity.deliverPendingExportUriForTest(Uri.fromFile(File(dir, "should-not-write.md")), HistoryExportFormat.MARKDOWN) { res ->
+                        deletedResult.set(res)
+                    }
+                }
+                assertTrue("Deleted session export MUST fail explicitly", deletedResult.get()?.isFailure == true)
+
+                // I/O failure (directory path instead of writable file) -> explicit failure!
+                val tok2 = exportCtrl.captureLiveWriteToken()!!
+                assertTrue(exportCtrl.recordLiveTurn(tok2, HistoryTurnRecord(id = "e2", question = "失败导出题")))
+                val sid2 = exportCtrl.activeLiveSession()!!.id
+                val ioFailLatch = CountDownLatch(1)
+                val ioFailResult = AtomicReference<Result<Int>?>(null)
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(exportCtrl)
+                    activity.preparePendingExportForTest(sid2, HistoryExportFormat.JSON)
+                    activity.deliverPendingExportUriForTest(Uri.fromFile(dirExport), HistoryExportFormat.JSON) { res ->
+                        ioFailResult.set(res)
+                        ioFailLatch.countDown()
+                    }
+                }
+                assertTrue(ioFailLatch.await(5, TimeUnit.SECONDS))
+                assertTrue("Unwritable URI export MUST fail explicitly", ioFailResult.get()?.isFailure == true)
+                scenario.onActivity { it.setHistoryControllerForTest(null) }
+            }
+
+            // 2. P2-5: confirmHistoryBackupRestore executes off UI thread (Dispatchers.IO) & rejects duplicate clicks!
+            val dirAsync = File(dir, "async-restore").apply { mkdirs() }
+            val restoreStartedOnBg = AtomicBoolean(false)
+            val restoreEntered = CountDownLatch(1)
+            val allowRestoreFinish = CountDownLatch(1)
+            val writeCalls = AtomicInteger(0)
+            val asyncCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirAsync,
+                    atomicFileWriter = { file, bytes ->
+                        if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            writeCalls.incrementAndGet()
+                            restoreStartedOnBg.set(Looper.myLooper() != Looper.getMainLooper())
+                            restoreEntered.countDown()
+                            allowRestoreFinish.await(5, TimeUnit.SECONDS)
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            val backupSession = InterviewHistorySession(
+                id = "sess-async-emu",
+                company = "异步恢复公司",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now + 1_000L,
+                turns = listOf(HistoryTurnRecord(id = "a1", question = "异步恢复题")),
+            )
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(listOf(backupSession), "0.0.8", now).getOrThrow()
+            val preview = asyncCtrl.previewBackupRestore(backupBytes).getOrThrow()
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val doneLatch = CountDownLatch(1)
+                val restoreOutcome = AtomicReference<Result<HistoryRestoreOutcome>?>(null)
+                val firstAccepted = AtomicBoolean(false)
+                val duplicateAccepted = AtomicBoolean(true)
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(asyncCtrl)
+                    activity.setPendingRestorePreviewForTest(preview)
+                    firstAccepted.set(
+                        activity.confirmHistoryBackupRestore { res ->
+                            restoreOutcome.set(res)
+                            doneLatch.countDown()
+                        },
+                    )
+                    // Immediate duplicate click MUST be rejected!
+                    duplicateAccepted.set(activity.confirmHistoryBackupRestore())
+                }
+                assertTrue("First confirm must be accepted", firstAccepted.get())
+                assertFalse("Duplicate confirm click MUST be rejected", duplicateAccepted.get())
+                assertTrue("Restore must start on background IO thread", restoreEntered.await(5, TimeUnit.SECONDS))
+                assertTrue("Restore disk IO MUST NOT run on Main/UI thread", restoreStartedOnBg.get())
+                allowRestoreFinish.countDown()
+                assertTrue("Async restore must finish", doneLatch.await(5, TimeUnit.SECONDS))
+                assertTrue(restoreOutcome.get()?.isSuccess == true)
+                assertEquals(1, writeCalls.get())
+                assertEquals("异步恢复公司", asyncCtrl.sessionById("sess-async-emu")?.company)
+                scenario.onActivity { it.setHistoryControllerForTest(null) }
+            }
+
+            // 3. P1-2 on device: Malicious zero-evidence review renders ONLY controlled notice on Detail screen (no fabricated praise).
+            val dirReview = File(dir, "evidence-review").apply { mkdirs() }
+            val reviewCtrl = InterviewHistoryController(InterviewHistoryStore(dirReview), nowProvider = { now })
+            val rTok = reviewCtrl.captureLiveWriteToken()!!
+            assertTrue(reviewCtrl.recordLiveTurn(rTok, HistoryTurnRecord(id = "rq1", question = "解释事务隔离级别", aiSuggestedAnswer = "RC 和 RR。")))
+            val rSid = reviewCtrl.activeLiveSession()!!.id
+            val maliciousPayload = """{"overallSummary":"候选人回答非常流畅出色","evidenceNotice":"每题都答得很好","strengths":["回答流利"],"gapsAndRisks":["你答错了幻读"],"actionItems":["改正你答错的地方"],"questionReviews":[{"turnId":"rq1","evidenceStatus":"recorded","assessment":"你把隔离级别讲得很透彻"}]}"""
+            assertTrue(
+                reviewCtrl.triggerAiReview(rSid, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                    onResult(Result.success(maliciousPayload))
+                    object : SessionReviewRequestHandle {
+                        override fun cancel() = Unit
+                    }
+                }),
+            )
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var reviewTabLabel: String
+                scenario.onActivity { activity ->
+                    reviewTabLabel = activity.getString(R.string.history_detail_tab_review)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistorySessionDetailScreen(
+                                    sessionId = rSid,
+                                    historyController = reviewCtrl,
+                                    credentials = testCredentials(),
+                                    onExportSession = { _, _ -> },
+                                    onOpenPrivacySettings = {},
+                                    onBack = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                assertTrue(clickNodeByExactText(reviewTabLabel))
+                val controlledSummary = reviewCtrl.sessionById(rSid)!!.aiReview!!.overallSummary
+                assertNotNull("Expected controlled zero-evidence summary on Detail screen", waitForNodeByExactText(controlledSummary))
+                assertNull("Fabricated praise MUST NOT appear on Detail screen", waitForNodeByExactText("候选人回答非常流畅出色", timeoutMs = 400L))
+            }
         } finally {
             dir.deleteRecursively()
         }

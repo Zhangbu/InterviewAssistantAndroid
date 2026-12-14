@@ -76,6 +76,11 @@ internal class InterviewHistoryController(
     init {
         val lockdownRecording = runCatching { readLockdownRecordingOff() }.getOrDefault(true)
         val lockdownTimeline = runCatching { readLockdownTimelineOff() }.getOrDefault(true)
+        // P1-1: Recover/finalize any interrupted restore journal (sessions + settings + pendingCleanup)
+        // BEFORE reading settings_v1.json and PendingHistoryCleanupState so startup never acts on stale state.
+        val recovery = store.recoverInterruptedRestoreResult(writeCleanup = writePendingCleanup)
+        restoreRecoveryPending = !recovery.isClean
+
         val initialPendingCleanup = runCatching { readPendingCleanup() }.getOrDefault(PendingHistoryCleanupState())
         val loadResult = store.loadSettingsResult(
             lockdownRecordingOff = lockdownRecording,
@@ -83,8 +88,6 @@ internal class InterviewHistoryController(
         )
         settingsCorruptedOnLoad = loadResult.corrupted
         val loadedSettings = loadResult.settings
-        val recovery = store.recoverInterruptedRestoreResult()
-        restoreRecoveryPending = !recovery.isClean
 
         val loadedSessions = if (restoreRecoveryPending) {
             mutableListOf()
@@ -752,40 +755,63 @@ internal class InterviewHistoryController(
     }
 
     /**
-     * Updates company / position / round metadata on an existing session (HIS-02).
+     * Updates company / position / round metadata on an existing session (HIS-02, P2-6).
+     * When company, position, or round actually changes, invalidates any stale [SessionAiReview]
+     * AND cancels/discards any in-flight AI review for this session.
      */
     fun updateSessionMetadata(
         sessionId: String,
         company: String,
         position: String,
         round: String,
-    ): Result<InterviewHistorySession> = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改场次，请先完成恢复重试")
-            publish(lastError = err.message)
-            return Result.failure(err)
+    ): Result<InterviewHistorySession> {
+        val (result, handleToCancel) = synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改场次，请先完成恢复重试")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
+            if (sessionId in settings.deletedSessionTombstones) {
+                return Result.failure(IllegalStateException("该场次已删除"))
+            }
+            val existing = sessions.firstOrNull { it.id == sessionId }
+                ?: return Result.failure(IllegalArgumentException("未找到对应场次"))
+            val nextCompany = HistoryLimits.sanitizeMeta(company)
+            val nextPosition = HistoryLimits.sanitizeMeta(position)
+            val nextRound = HistoryLimits.sanitizeMeta(round)
+            val metadataChanged = existing.company != nextCompany ||
+                existing.position != nextPosition ||
+                existing.round != nextRound
+
+            var cancelReview: SessionReviewRequestHandle? = null
+            if (metadataChanged && activeReviewSessionId == sessionId) {
+                cancelReview = activeReviewHandle
+                activeReviewHandle = null
+                activeReviewSessionId = null
+                activeReviewTurnsDigest = emptyList()
+                activeReviewGeneration++
+            }
+
+            val updated = existing.copy(
+                company = nextCompany,
+                position = nextPosition,
+                round = nextRound,
+                aiReview = if (metadataChanged) null else existing.aiReview,
+                updatedAtEpochMs = nowProvider(),
+            )
+            val saved = store.saveSession(updated)
+            if (saved.isFailure) {
+                val err = saved.exceptionOrNull() ?: IllegalStateException("场次信息保存失败")
+                publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
+                return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
+            }
+            upsertInMemory(updated)
+            storeStateVersion++
+            publish(reviewingSessionId = activeReviewSessionId, lastError = null)
+            Result.success(updated) to cancelReview
         }
-        if (sessionId in settings.deletedSessionTombstones) {
-            return Result.failure(IllegalStateException("该场次已删除"))
-        }
-        val existing = sessions.firstOrNull { it.id == sessionId }
-            ?: return Result.failure(IllegalArgumentException("未找到对应场次"))
-        val updated = existing.copy(
-            company = HistoryLimits.sanitizeMeta(company),
-            position = HistoryLimits.sanitizeMeta(position),
-            round = HistoryLimits.sanitizeMeta(round),
-            updatedAtEpochMs = nowProvider(),
-        )
-        val saved = store.saveSession(updated)
-        if (saved.isFailure) {
-            val err = saved.exceptionOrNull() ?: IllegalStateException("场次信息保存失败")
-            publish(lastError = err.message)
-            return Result.failure(err)
-        }
-        upsertInMemory(updated)
-        storeStateVersion++
-        publish(lastError = null)
-        Result.success(updated)
+        runCatching { handleToCancel?.cancel() }
+        return result
     }
 
     /**
@@ -897,7 +923,7 @@ internal class InterviewHistoryController(
             activeReviewHandle?.cancel()
             activeReviewHandle = null
             val nextGen = ++activeReviewGeneration
-            val digest = turnsEvidenceDigest(target.turns)
+            val digest = reviewEvidenceDigest(target)
             activeReviewSessionId = sessionId
             activeReviewTurnsDigest = digest
             publish(
@@ -985,8 +1011,8 @@ internal class InterviewHistoryController(
                 publish(reviewingSessionId = null)
                 return
             }
-            // P2-1: if candidate answers or turns changed while review was in flight, discard stale review.
-            if (turnsEvidenceDigest(current.turns) != expectedDigest) {
+            // P2-1 & P2-6: if session metadata (company/position/round) or turns changed while review was in flight, discard stale review.
+            if (reviewEvidenceDigest(current) != expectedDigest) {
                 publish(reviewingSessionId = null)
                 return
             }
@@ -1434,7 +1460,7 @@ internal class InterviewHistoryController(
      * tombstones, pending cleanup, and retention policies.
      */
     fun retryInterruptedRestoreRecovery(): Result<Int> = synchronized(lock) {
-        val recovery = store.recoverInterruptedRestoreResult()
+        val recovery = store.recoverInterruptedRestoreResult(writeCleanup = writePendingCleanup)
         if (!recovery.isClean) {
             restoreRecoveryPending = true
             val msg = recovery.errorMessage ?: "备份恢复回滚或日志清理仍未完成，请检查存储后重试"
@@ -1442,6 +1468,17 @@ internal class InterviewHistoryController(
             return Result.failure(IOException(msg))
         }
         restoreRecoveryPending = false
+        // Reload post-recovery settings and pendingCleanup so memory matches the committed/rolled-back state.
+        val lockdownRecording = runCatching { readLockdownRecordingOff() }.getOrDefault(true)
+        val lockdownTimeline = runCatching { readLockdownTimelineOff() }.getOrDefault(true)
+        val reloadedSettingsResult = store.loadSettingsResult(
+            lockdownRecordingOff = lockdownRecording,
+            lockdownTimelineOff = lockdownTimeline,
+        )
+        settingsCorruptedOnLoad = reloadedSettingsResult.corrupted
+        settings = reloadedSettingsResult.settings
+        pendingCleanup = runCatching { readPendingCleanup() }.getOrDefault(pendingCleanup)
+
         val reloaded = store.loadAllSessions().toMutableList()
         val tombstones = (settings.deletedSessionTombstones + pendingCleanup.pendingDeleteSessionIds).toMutableSet()
         val remainingPending = LinkedHashSet<String>()
@@ -1620,22 +1657,42 @@ internal class InterviewHistoryController(
             InterviewHistorySearch.search(sessions.toList(), query, kindFilter)
         }
 
-    fun exportBackupJson(appVersion: String = BuildConfig.VERSION_NAME): String = synchronized(lock) {
-        InterviewHistoryBackupCodec.exportBackupJson(sessions.toList(), appVersion, nowProvider())
+    fun exportBackupJson(
+        appVersion: String = BuildConfig.VERSION_NAME,
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+    ): String = synchronized(lock) {
+        InterviewHistoryBackupCodec.exportBackupJson(sessions.toList(), appVersion, nowProvider(), maxBytes)
     }
 
-    fun previewBackupRestore(rawBytes: ByteArray): Result<HistoryBackupPreview> = synchronized(lock) {
+    /**
+     * Atomically snapshots sessions and serializes the final UTF-8 backup payload, enforcing the exact
+     * same 16 MiB UTF-8 byte cap as import so oversized backups fail BEFORE touching the output file (P1-3).
+     */
+    fun exportBackupPayload(
+        appVersion: String = BuildConfig.VERSION_NAME,
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+    ): Result<Pair<ByteArray, Int>> = synchronized(lock) {
+        val snapshot = sessions.toList()
+        InterviewHistoryBackupCodec.exportBackupBytes(snapshot, appVersion, nowProvider(), maxBytes)
+            .map { bytes -> bytes to snapshot.size }
+    }
+
+    fun previewBackupRestore(
+        rawBytes: ByteArray,
+        maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+    ): Result<HistoryBackupPreview> = synchronized(lock) {
         if (isRestoreBlockedLocked()) {
             return Result.failure(IllegalStateException("存在未完成的备份恢复回滚，请先完成恢复重试后再导入备份"))
         }
-        InterviewHistoryBackupCodec.previewRestore(rawBytes, sessions.toList())
+        InterviewHistoryBackupCodec.previewRestore(rawBytes, sessions.toList(), maxBytes)
             .map { preview -> preview.copy(baseStateVersion = storeStateVersion) }
     }
 
     /**
      * Commits a previously validated [HistoryBackupPreview] atomically and idempotently (HIS-09, P1-1, P1-3).
-     * Rejects immediately BEFORE modifying tombstones if an interrupted restore journal exists,
-     * and strictly verifies [HistoryBackupPreview.baseStateVersion] under lock.
+     * Journals sessions together with tombstones, legacy mock delete intents, and [PendingHistoryCleanupState]
+     * inside `restore_in_progress` BEFORE mutating live state so failures never report success, never leave
+     * partial state, and never re-delete restored sessions on restart.
      */
     fun applyBackupRestore(preview: HistoryBackupPreview): Result<HistoryRestoreOutcome> = synchronized(lock) {
         // P1-1: NEVER mutate tombstones or start a new restore while a prior interrupted restore journal exists!
@@ -1662,40 +1719,51 @@ internal class InterviewHistoryController(
             )
         }
 
-        // Persist tombstone cleanup FIRST if needed so restored sessions won't be wiped on restart.
+        val restoredExactMockIds = buildSet {
+            sessionsToWrite.forEach { s ->
+                s.sourceMockSessionId.takeIf(String::isNotBlank)?.let(::add)
+            }
+            preview.restoredSessionIds.forEach { id ->
+                pendingCleanup.pendingDeleteExactMockIds[id]?.takeIf(String::isNotBlank)?.let(::add)
+            }
+        }
         val previousSettings = settings
         val previousCleanup = pendingCleanup
-        val nextTombstones = settings.deletedSessionTombstones - preview.restoredSessionIds
-        val nextPendingDeleteIds = pendingCleanup.pendingDeleteSessionIds - preview.restoredSessionIds
-        val tombstonesChanged = nextTombstones != settings.deletedSessionTombstones
-        val cleanupChanged = nextPendingDeleteIds != pendingCleanup.pendingDeleteSessionIds
-        if (tombstonesChanged) {
-            val updatedSettings = settings.copy(deletedSessionTombstones = nextTombstones)
-            val savedSettings = store.saveSettings(updatedSettings)
-            if (savedSettings.isFailure) {
-                val err = savedSettings.exceptionOrNull() ?: IllegalStateException("保存恢复状态失败，原有数据未被修改")
-                publish(lastError = err.message)
-                return Result.failure(err)
-            }
-            settings = updatedSettings
-        }
-        if (cleanupChanged) {
-            val updatedCleanup = pendingCleanup.copy(
-                pendingDeleteSessionIds = nextPendingDeleteIds,
-                pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds - preview.restoredSessionIds,
+        val nextSettings = settings.copy(
+            deletedSessionTombstones = settings.deletedSessionTombstones - preview.restoredSessionIds,
+            pendingLegacyMockDeletes = settings.pendingLegacyMockDeletes.filterNotTo(LinkedHashSet()) { exactId ->
+                exactId in restoredExactMockIds || mockSessionHistoryId(exactId) in preview.restoredSessionIds
+            },
+        )
+        val nextCleanup = pendingCleanup.copy(
+            pendingDeleteSessionIds = pendingCleanup.pendingDeleteSessionIds - preview.restoredSessionIds,
+            pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds - preview.restoredSessionIds,
+        )
+        val settingsChanged = nextSettings != previousSettings
+        val cleanupChanged = nextCleanup != previousCleanup
+        val metadataTransition = if (settingsChanged || cleanupChanged) {
+            RestoreMetadataTransition(
+                previousSettings = previousSettings,
+                nextSettings = nextSettings,
+                previousCleanup = previousCleanup,
+                nextCleanup = nextCleanup,
+                writeCleanup = writePendingCleanup,
+                settingsChanged = settingsChanged,
+                cleanupChanged = cleanupChanged,
             )
-            if (runCatching { writePendingCleanup(updatedCleanup) }.getOrDefault(false)) {
-                pendingCleanup = updatedCleanup
-            }
+        } else {
+            null
         }
 
-        val commitResult = store.commitMergedSessionsSafely(sessionsToWrite)
+        val commitResult = store.commitMergedSessionsSafely(sessionsToWrite, metadataTransition)
         if (commitResult.isFailure) {
             val err = commitResult.exceptionOrNull() ?: IllegalStateException("恢复备份失败，原有数据未被修改")
             val committedCleanupPending = err is RestoreCommittedCleanupPendingException
             if (committedCleanupPending) {
-                // Restore IS durably committed (ALL-NEW); NEVER revert tombstones or roll back sessions.
+                // Restore IS durably committed (ALL-NEW); sync in-memory settings/cleanup/sessions with committed state.
                 restoreRecoveryPending = true
+                if (settingsChanged) settings = nextSettings
+                if (cleanupChanged) pendingCleanup = nextCleanup
                 val currentById = sessions.associateBy { it.id }.toMutableMap()
                 sessionsToWrite.forEach { currentById[it.id] = it }
                 sessions = currentById.values.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
@@ -1706,19 +1774,13 @@ internal class InterviewHistoryController(
             if (store.hasInterruptedRestore()) {
                 restoreRecoveryPending = true
             }
-            if (tombstonesChanged) {
-                settings = previousSettings
-                store.saveSettings(previousSettings)
-            }
-            if (cleanupChanged) {
-                pendingCleanup = previousCleanup
-                runCatching { writePendingCleanup(previousCleanup) }
-            }
             publish(lastError = err.message)
             return Result.failure(err)
         }
 
-        // Apply ONLY the restored/merged sessions on top of current in-memory sessions.
+        // Apply committed metadata and ONLY the restored/merged sessions on top of current in-memory sessions.
+        if (settingsChanged) settings = nextSettings
+        if (cleanupChanged) pendingCleanup = nextCleanup
         val currentById = sessions.associateBy { it.id }.toMutableMap()
         sessionsToWrite.forEach { currentById[it.id] = it }
         sessions = currentById.values.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
@@ -1737,6 +1799,10 @@ internal class InterviewHistoryController(
     fun clearNotices() = synchronized(lock) {
         publish(lastNotice = null, lastError = null)
     }
+
+    private fun reviewEvidenceDigest(session: InterviewHistorySession): List<String> =
+        listOf("meta\u0000${session.company}\u0000${session.position}\u0000${session.round}") +
+            turnsEvidenceDigest(session.turns)
 
     private fun turnsEvidenceDigest(turns: List<HistoryTurnRecord>): List<String> =
         turns.map { "${it.id}\u0000${it.question}\u0000${it.timestampEpochMs}\u0000${it.candidateActualAnswer}\u0000${it.candidateAnswerSource}\u0000${it.aiSuggestedAnswer}" }

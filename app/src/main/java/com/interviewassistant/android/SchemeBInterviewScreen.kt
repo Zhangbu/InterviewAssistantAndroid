@@ -121,6 +121,7 @@ internal fun InterviewScreen(
     historyController: InterviewHistoryController? = null,
     pendingRestorePreview: HistoryBackupPreview? = null,
     historyBackupFeedback: String? = null,
+    historyRestoreInProgress: Boolean = false,
     onExportHistorySession: (InterviewHistorySession, HistoryExportFormat) -> Unit = { _, _ -> },
     onRequestHistoryBackupExport: () -> Unit = {},
     onRequestHistoryBackupImport: () -> Unit = {},
@@ -286,6 +287,7 @@ internal fun InterviewScreen(
             onConfirmBackupRestore = onConfirmHistoryBackupRestore,
             onDismissBackupRestore = onDismissHistoryBackupRestore,
             onBack = { showHistorySettings = false },
+            restoreInProgress = historyRestoreInProgress,
         )
         return
     }

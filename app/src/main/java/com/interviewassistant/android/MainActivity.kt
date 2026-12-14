@@ -24,7 +24,9 @@ import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -160,37 +162,40 @@ class MainActivity : ComponentActivity() {
         } else interview.prepareJdOcr(uris)
     }
     private var pendingMockJdBaseline: String? = null
-    private var pendingExportSession: InterviewHistorySession? = null
+    private var pendingExportSessionId: String? = null
     private var pendingExportFormat: HistoryExportFormat = HistoryExportFormat.MARKDOWN
     private var pendingRestorePreview by mutableStateOf<HistoryBackupPreview?>(null)
     private var historyBackupFeedback by mutableStateOf<String?>(null)
+    private var historyRestoreInProgress by mutableStateOf(false)
+    private val historyRestoreGuard = AtomicBoolean(false)
 
-    private val historyController get() = (application as InterviewApplication).historyController
+    private var historyControllerOverrideForTest: InterviewHistoryController? = null
+    private val historyController get() = historyControllerOverrideForTest ?: (application as InterviewApplication).historyController
 
     private val exportMarkdownLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
-        if (uri != null) writePendingHistoryExport(uri, HistoryExportFormat.MARKDOWN)
+        writePendingHistoryExport(uri, HistoryExportFormat.MARKDOWN)
     }
     private val exportPdfLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) writePendingHistoryExport(uri, HistoryExportFormat.PDF)
+        writePendingHistoryExport(uri, HistoryExportFormat.PDF)
     }
     private val exportJsonLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) writePendingHistoryExport(uri, HistoryExportFormat.JSON)
+        writePendingHistoryExport(uri, HistoryExportFormat.JSON)
     }
     private val exportBackupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@registerForActivityResult
-        val count = historyController.state.value.sessions.size
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = historyController.exportBackupJson()
+                    val (bytes, exportedCount) = historyController.exportBackupPayload().getOrThrow()
                     contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
+                        out.write(bytes)
                         out.flush()
                     } ?: error("Cannot open output stream")
+                    exportedCount
                 }
             }
             val msg = result.fold(
-                onSuccess = { getString(R.string.history_backup_export_success, count) },
+                onSuccess = { exportedCount -> getString(R.string.history_backup_export_success, exportedCount) },
                 onFailure = { getString(R.string.history_backup_export_failed, it.message ?: "I/O error") },
             )
             historyBackupFeedback = msg
@@ -198,7 +203,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@registerForActivityResult
+        if (uri == null || historyRestoreInProgress) return@registerForActivityResult
         lifecycleScope.launch {
             val previewResult = withContext(Dispatchers.IO) {
                 runCatching {
@@ -209,8 +214,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
             previewResult.onSuccess { preview ->
-                pendingRestorePreview = preview
-                historyBackupFeedback = null
+                if (!historyRestoreInProgress) {
+                    pendingRestorePreview = preview
+                    historyBackupFeedback = null
+                }
             }.onFailure { err ->
                 val msg = getString(R.string.history_backup_import_failed, err.message ?: "Invalid backup")
                 historyBackupFeedback = msg
@@ -220,7 +227,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startHistoryExport(session: InterviewHistorySession, format: HistoryExportFormat) {
-        pendingExportSession = session
+        pendingExportSessionId = session.id
         pendingExportFormat = format
         val fileName = InterviewHistoryExporter.suggestFileName(session, format)
         when (format) {
@@ -230,14 +237,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun writePendingHistoryExport(uri: Uri, format: HistoryExportFormat) {
-        val target = pendingExportSession ?: return
+    private fun writePendingHistoryExport(
+        uri: Uri?,
+        format: HistoryExportFormat,
+        onFinished: ((Result<Int>) -> Unit)? = null,
+    ) {
+        val sessionId = pendingExportSessionId
+        val effectiveFormat = pendingExportFormat
+        pendingExportSessionId = null
+        pendingExportFormat = HistoryExportFormat.MARKDOWN
+        if (uri == null || sessionId.isNullOrBlank()) {
+            onFinished?.invoke(Result.success(0))
+            return
+        }
+        val target = historyController.sessionById(sessionId)
+        if (target == null) {
+            val missingReason = getString(R.string.history_export_session_missing)
+            val msg = getString(R.string.history_export_failed, missingReason)
+            interview.notice(msg)
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+            onFinished?.invoke(Result.failure(IllegalStateException(missingReason)))
+            return
+        }
         val useChinese = resources.configuration.locales.get(0)?.language?.startsWith("zh", ignoreCase = true) ?: true
+        val resolvedFormat = if (format == effectiveFormat) format else effectiveFormat
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     contentResolver.openOutputStream(uri)?.use { out ->
-                        when (format) {
+                        when (resolvedFormat) {
                             HistoryExportFormat.MARKDOWN -> {
                                 val md = InterviewHistoryExporter.exportMarkdown(target, useChinese = useChinese)
                                 out.write(md.toByteArray(Charsets.UTF_8))
@@ -259,16 +289,96 @@ class MainActivity : ComponentActivity() {
             }
             val msg = result.fold(
                 onSuccess = { pages ->
-                    if (format == HistoryExportFormat.PDF) getString(R.string.history_export_pdf_success, pages)
-                    else getString(R.string.history_export_success, format.extension.uppercase())
+                    if (resolvedFormat == HistoryExportFormat.PDF) getString(R.string.history_export_pdf_success, pages)
+                    else getString(R.string.history_export_success, resolvedFormat.extension.uppercase())
                 },
                 onFailure = { err ->
                     getString(R.string.history_export_failed, err.message ?: "I/O error")
                 },
             )
             interview.notice(msg)
-            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+            onFinished?.invoke(result)
         }
+    }
+
+    internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
+        historyControllerOverrideForTest = controller
+    }
+
+    internal fun preparePendingExportForTest(sessionId: String, format: HistoryExportFormat) {
+        pendingExportSessionId = sessionId
+        pendingExportFormat = format
+    }
+
+    internal fun pendingExportStateForTest(): Pair<String?, HistoryExportFormat> =
+        pendingExportSessionId to pendingExportFormat
+
+    internal fun deliverPendingExportUriForTest(
+        uri: Uri?,
+        format: HistoryExportFormat,
+        onFinished: ((Result<Int>) -> Unit)? = null,
+    ) {
+        writePendingHistoryExport(uri, format, onFinished)
+    }
+
+    internal fun setPendingRestorePreviewForTest(preview: HistoryBackupPreview?) {
+        pendingRestorePreview = preview
+    }
+
+    internal fun isHistoryRestoreInProgressForTest(): Boolean = historyRestoreInProgress
+
+    internal fun confirmHistoryBackupRestore(
+        onDone: ((Result<HistoryRestoreOutcome>) -> Unit)? = null,
+    ): Boolean {
+        if (historyRestoreInProgress || !historyRestoreGuard.compareAndSet(false, true)) {
+            return false
+        }
+        val preview = pendingRestorePreview
+        if (preview == null) {
+            historyRestoreGuard.set(false)
+            return false
+        }
+        val controller = historyController
+        val appContext = applicationContext
+        historyRestoreInProgress = true
+        lifecycleScope.launch {
+            var outcome: Result<HistoryRestoreOutcome>? = null
+            var msg = ""
+            try {
+                val completed = withContext(Dispatchers.IO + NonCancellable) {
+                    val res = controller.applyBackupRestore(preview)
+                    val noticeMsg = res.fold(
+                        onSuccess = {
+                            appContext.getString(
+                                R.string.history_backup_import_success,
+                                it.addedCount,
+                                it.mergedCount,
+                                it.unchangedCount,
+                            )
+                        },
+                        onFailure = {
+                            appContext.getString(R.string.history_backup_import_failed, it.message ?: "Restore error")
+                        },
+                    )
+                    interview.notice(noticeMsg)
+                    res to noticeMsg
+                }
+                outcome = completed.first
+                msg = completed.second
+            } finally {
+                historyRestoreGuard.set(false)
+                if (!isDestroyed && !isFinishing) {
+                    pendingRestorePreview = null
+                    historyRestoreInProgress = false
+                    if (msg.isNotBlank()) historyBackupFeedback = msg
+                }
+                outcome?.let { onDone?.invoke(it) }
+            }
+        }
+        return true
     }
 
     private fun discoverInstalledMeetingApps(): Set<MeetingPlatform> = MeetingPlatform.entries
@@ -341,6 +451,10 @@ class MainActivity : ComponentActivity() {
             )
         showMockInterview = savedInstanceState?.getBoolean("show_mock_interview") ?: false
         pendingMockJdBaseline = savedInstanceState?.getString("pending_mock_jd_baseline")
+        pendingExportSessionId = savedInstanceState?.getString("pending_export_session_id")
+        pendingExportFormat = savedInstanceState?.getString("pending_export_format")
+            ?.let { savedName -> HistoryExportFormat.entries.firstOrNull { it.name == savedName } }
+            ?: HistoryExportFormat.MARKDOWN
         modelStore.installBundled()
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         if (savedInstanceState == null && intent.getBooleanExtra("audio_bridge", false)) {
@@ -523,36 +637,22 @@ class MainActivity : ComponentActivity() {
                          historyController = historyController,
                          pendingRestorePreview = pendingRestorePreview,
                          historyBackupFeedback = historyBackupFeedback,
+                         historyRestoreInProgress = historyRestoreInProgress,
                          onExportHistorySession = ::startHistoryExport,
                          onRequestHistoryBackupExport = {
-                             exportBackupLauncher.launch(InterviewHistoryExporter.suggestBackupFileName())
-                         },
-                         onRequestHistoryBackupImport = {
-                             importBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
-                         },
-                         onConfirmHistoryBackupRestore = {
-                             val preview = pendingRestorePreview
-                             if (preview != null) {
-                                 val outcome = historyController.applyBackupRestore(preview)
-                                 pendingRestorePreview = null
-                                 val msg = outcome.fold(
-                                     onSuccess = {
-                                         getString(
-                                             R.string.history_backup_import_success,
-                                             it.addedCount,
-                                             it.mergedCount,
-                                             it.unchangedCount,
-                                         )
-                                     },
-                                     onFailure = {
-                                         getString(R.string.history_backup_import_failed, it.message ?: "Restore error")
-                                     },
-                                 )
-                                 historyBackupFeedback = msg
-                                 interview.notice(msg)
+                             if (!historyRestoreInProgress) {
+                                 exportBackupLauncher.launch(InterviewHistoryExporter.suggestBackupFileName())
                              }
                          },
-                         onDismissHistoryBackupRestore = { pendingRestorePreview = null },
+                         onRequestHistoryBackupImport = {
+                             if (!historyRestoreInProgress) {
+                                 importBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
+                             }
+                         },
+                         onConfirmHistoryBackupRestore = { confirmHistoryBackupRestore() },
+                         onDismissHistoryBackupRestore = {
+                             if (!historyRestoreInProgress) pendingRestorePreview = null
+                         },
                       )
                     if (showSetup) SetupDialog(capture, session.autoAssist || phoneCapturePending)
                     if (showUpdates) AppUpdateDialog(updates, updateState, openPage = { url ->
@@ -594,6 +694,8 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("show_first_run_setup", showSetup)
         outState.putBoolean("show_mock_interview", showMockInterview)
         outState.putString("pending_mock_jd_baseline", pendingMockJdBaseline)
+        outState.putString("pending_export_session_id", pendingExportSessionId)
+        outState.putString("pending_export_format", pendingExportFormat.name)
     }
 
     override fun onDestroy() {
