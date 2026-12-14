@@ -92,6 +92,18 @@ internal typealias LiveAnswerRequester = (
  * - Privacy/lifecycle rejections (recording OFF, deleted/switched session, stale/null token) NEVER
  *   misreport disk errors, mint new tokens, auto-backfill, or resurrect across sessions.
  */
+internal fun InterviewState.copyHistorySaveFieldsFrom(other: InterviewState): InterviewState = copy(
+    liveHistorySaveStatus = other.liveHistorySaveStatus,
+    liveHistorySaveError = other.liveHistorySaveError,
+    unsavedHistoryTurnCount = other.unsavedHistoryTurnCount,
+    unsavedTranscriptEntryCount = other.unsavedTranscriptEntryCount,
+    droppedTranscriptEntryCount = other.droppedTranscriptEntryCount,
+    droppedUpstreamTranscriptCount = other.droppedUpstreamTranscriptCount,
+    droppedRetryQueueTranscriptCount = other.droppedRetryQueueTranscriptCount,
+    transcriptOverflowWarning = other.transcriptOverflowWarning,
+    unsavedHistoryCanRetrySave = other.unsavedHistoryCanRetrySave,
+)
+
 internal class LiveHistorySaveCoordinator(
     private val isEnglishUiProvider: () -> Boolean = {
         java.util.Locale.getDefault().language.equals("en", ignoreCase = true)
@@ -100,6 +112,7 @@ internal class LiveHistorySaveCoordinator(
     private val lock = Any()
     private val pendingTurns = ArrayList<PendingUnsavedLiveTurn>()
     private val pendingTranscripts = ArrayList<PendingUnsavedTranscriptEntry>()
+    private val pendingChineseUpdates = ArrayList<PendingUnsavedTurnChineseUpdate>()
     private var droppedUpstreamCount: Int = 0
     private var droppedRetryQueueCount: Int = 0
     private var droppedTranscriptWarning: String = ""
@@ -173,6 +186,7 @@ internal class LiveHistorySaveCoordinator(
             answerChinese = finalChinese,
             answerLanguage = answerLanguage,
             englishSpokenStyle = englishSpokenStyle,
+            id = turnId,
         )
         val turnRecord = HistoryTurnRecord(
             id = turnId,
@@ -221,12 +235,13 @@ internal class LiveHistorySaveCoordinator(
                 LiveTurnRecordStatus.STORAGE_FAILED,
                 LiveTurnRecordStatus.RESTORE_BLOCKED -> {
                     pendingTurns.removeAll { it.id == turnRecord.id }
+                    pendingChineseUpdates.removeAll { it.turnId == turnRecord.id }
                     pendingTurns.add(
                         PendingUnsavedLiveTurn(
                             id = turnRecord.id,
                             token = historyWriteToken,
                             turn = turnRecord,
-                            language = completed.language,
+                            language = answerLanguage,
                             resumeName = selectedResumeName,
                             jdExcerpt = completed.jd,
                             status = recordResult.status,
@@ -241,6 +256,7 @@ internal class LiveHistorySaveCoordinator(
                 }
 
                 LiveTurnRecordStatus.SAVED -> {
+                    pendingTurns.removeAll { it.id == turnRecord.id }
                     if (hasPendingLocked()) {
                         applyPendingSnapshotLocked(deliveredBase)
                     } else {
@@ -273,6 +289,153 @@ internal class LiveHistorySaveCoordinator(
                             transcriptOverflowWarning = droppedTranscriptWarning,
                             unsavedHistoryCanRetrySave = false,
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * BIL-05 & BIL-08: Persists a validated late Chinese follow-up translation for [turnId]:
+     * - If [turnId]'s primary save is still pending in [pendingTurns] with a valid matching token,
+     *   updates the pending turn payload in-place so retrying writes the latest translation without duplicating turns.
+     * - Otherwise invokes [updateChinese]; `STORAGE_FAILED` / `RESTORE_BLOCKED` with a valid non-null token is
+     *   queued deduplicated by [turnId] in [pendingChineseUpdates] for visible, idempotent retry (never duplicating turns).
+     * - Strictly preserves token, privacy-revocation, deletion, session-switch, and restore-block guards.
+     *
+     * Returns `Pair(persistedOrUpdatedPending, updatedState)`.
+     */
+    fun recordTurnChineseUpdate(
+        currentState: InterviewState,
+        controller: InterviewHistoryController,
+        token: HistoryWriteToken?,
+        turnId: String,
+        chineseAnswer: String,
+        updateChinese: (
+            token: HistoryWriteToken?,
+            turnId: String,
+            chineseAnswer: String,
+        ) -> LiveTurnRecordResult,
+    ): Pair<Boolean, InterviewState> {
+        val cleanChinese = HistoryLimits.sanitizeBody(chineseAnswer)
+        if (cleanChinese.isBlank()) return false to currentState
+
+        val pendingHandled: Pair<Boolean, InterviewState>? = synchronized(lock) {
+            val idx = pendingTurns.indexOfFirst { it.id == turnId }
+            if (idx < 0) return@synchronized null
+            val entry = pendingTurns[idx]
+            if (entry.token == null) {
+                // Null-token RESTORE_BLOCKED turn: NEVER mint a token or make retry-writable.
+                if (controller.state.value.restoreRecoveryPending && controller.isRecordingEnabled()) {
+                    false to applyPendingSnapshotLocked(currentState)
+                } else {
+                    pendingTurns.removeAt(idx)
+                    false to if (hasPendingLocked()) {
+                        applyPendingSnapshotLocked(currentState)
+                    } else {
+                        currentState.copy(
+                            liveHistorySaveStatus = if (!controller.isRecordingEnabled()) {
+                                LiveHistorySaveStatus.PRIVACY_SKIPPED
+                            } else {
+                                LiveHistorySaveStatus.IDLE
+                            },
+                            liveHistorySaveError = "",
+                            unsavedHistoryTurnCount = 0,
+                            unsavedTranscriptEntryCount = 0,
+                            unsavedHistoryCanRetrySave = false,
+                        )
+                    }
+                }
+            } else if (!controller.isLiveWriteTokenValid(entry.token) || token != entry.token) {
+                pendingTurns.removeAt(idx)
+                false to if (hasPendingLocked()) {
+                    applyPendingSnapshotLocked(currentState)
+                } else {
+                    currentState.copy(
+                        liveHistorySaveStatus = if (!controller.isRecordingEnabled()) {
+                            LiveHistorySaveStatus.PRIVACY_SKIPPED
+                        } else {
+                            LiveHistorySaveStatus.IDLE
+                        },
+                        liveHistorySaveError = "",
+                        unsavedHistoryTurnCount = 0,
+                        unsavedTranscriptEntryCount = 0,
+                        unsavedHistoryCanRetrySave = false,
+                    )
+                }
+            } else {
+                pendingTurns[idx] = entry.copy(
+                    turn = entry.turn.copy(aiSuggestedAnswerChinese = cleanChinese),
+                )
+                true to applyPendingSnapshotLocked(currentState)
+            }
+        }
+        if (pendingHandled != null) return pendingHandled
+
+        val result = runCatching {
+            updateChinese(token, turnId, cleanChinese)
+        }.getOrElse { error ->
+            LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = error.message?.takeIf(String::isNotBlank) ?: "双语中文对照落盘失败",
+                sessionId = token?.sessionId,
+            )
+        }
+        return synchronized(lock) {
+            when (result.status) {
+                LiveTurnRecordStatus.SAVED -> {
+                    pendingChineseUpdates.removeAll { it.turnId == turnId }
+                    true to if (hasPendingLocked()) {
+                        applyPendingSnapshotLocked(currentState)
+                    } else if (currentState.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED ||
+                        currentState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+                    ) {
+                        currentState.copy(
+                            liveHistorySaveStatus = LiveHistorySaveStatus.SAVED,
+                            liveHistorySaveError = "",
+                            unsavedHistoryTurnCount = 0,
+                            unsavedTranscriptEntryCount = 0,
+                            droppedTranscriptEntryCount = totalDroppedTranscriptCountLocked,
+                            droppedUpstreamTranscriptCount = droppedUpstreamCount,
+                            droppedRetryQueueTranscriptCount = droppedRetryQueueCount,
+                            transcriptOverflowWarning = droppedTranscriptWarning,
+                            unsavedHistoryCanRetrySave = false,
+                        )
+                    } else {
+                        currentState
+                    }
+                }
+
+                LiveTurnRecordStatus.PRIVACY_REJECTED -> {
+                    pendingChineseUpdates.removeAll { it.turnId == turnId }
+                    false to if (hasPendingLocked()) applyPendingSnapshotLocked(currentState) else currentState
+                }
+
+                LiveTurnRecordStatus.STORAGE_FAILED,
+                LiveTurnRecordStatus.RESTORE_BLOCKED -> {
+                    if (token == null) {
+                        false to if (hasPendingLocked()) applyPendingSnapshotLocked(currentState) else currentState
+                    } else {
+                        val detail = result.errorMessage?.takeIf(String::isNotBlank) ?: if (result.status == LiveTurnRecordStatus.RESTORE_BLOCKED) {
+                            "存在未完成的备份恢复回滚，暂未更新双语中文对照"
+                        } else {
+                            "双语中文对照落盘失败，请重试保存到历史"
+                        }
+                        pendingChineseUpdates.removeAll { it.turnId == turnId }
+                        pendingChineseUpdates.add(
+                            PendingUnsavedTurnChineseUpdate(
+                                turnId = turnId,
+                                token = token,
+                                chineseAnswer = cleanChinese,
+                                status = result.status,
+                                errorDetail = detail,
+                            ),
+                        )
+                        if (pendingChineseUpdates.size > 30) {
+                            val dropCount = pendingChineseUpdates.size - 30
+                            repeat(dropCount) { pendingChineseUpdates.removeAt(0) }
+                        }
+                        false to applyPendingSnapshotLocked(currentState)
                     }
                 }
             }
@@ -471,7 +634,8 @@ internal class LiveHistorySaveCoordinator(
 
         val needsRestoreRecovery = (
             pendingTurns.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
-                pendingTranscripts.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
+                pendingTranscripts.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
+                pendingChineseUpdates.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
             ) && controller.state.value.restoreRecoveryPending
         if (needsRestoreRecovery) {
             val recovery = runCatching { controller.retryInterruptedRestoreRecovery() }
@@ -488,12 +652,18 @@ internal class LiveHistorySaveCoordinator(
                         pendingTranscripts[idx] = pendingTranscripts[idx].copy(errorDetail = err)
                     }
                 }
+                for (idx in pendingChineseUpdates.indices) {
+                    if (pendingChineseUpdates[idx].status == LiveTurnRecordStatus.RESTORE_BLOCKED) {
+                        pendingChineseUpdates[idx] = pendingChineseUpdates[idx].copy(errorDetail = err)
+                    }
+                }
                 return@synchronized false to applyPendingSnapshotLocked(currentState)
             }
         }
 
         val remainingTurns = ArrayList<PendingUnsavedLiveTurn>()
         val remainingTranscripts = ArrayList<PendingUnsavedTranscriptEntry>()
+        val remainingChineseUpdates = ArrayList<PendingUnsavedTurnChineseUpdate>()
         var savedCount = 0
         var privacyDroppedCount = 0
         var clearedNullRestoreBlocked = false
@@ -577,10 +747,39 @@ internal class LiveHistorySaveCoordinator(
             }
         }
 
+        for (entry in pendingChineseUpdates) {
+            val result = runCatching {
+                controller.updateTurnAiSuggestedChinese(
+                    token = entry.token,
+                    turnId = entry.turnId,
+                    chineseAnswer = entry.chineseAnswer,
+                )
+            }.getOrElse { error ->
+                LiveTurnRecordResult(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    errorMessage = error.message?.takeIf(String::isNotBlank) ?: "双语中文对照落盘失败",
+                    sessionId = entry.token.sessionId,
+                )
+            }
+            when (result.status) {
+                LiveTurnRecordStatus.SAVED -> savedCount++
+                LiveTurnRecordStatus.PRIVACY_REJECTED -> privacyDroppedCount++
+                LiveTurnRecordStatus.STORAGE_FAILED,
+                LiveTurnRecordStatus.RESTORE_BLOCKED -> remainingChineseUpdates.add(
+                    entry.copy(
+                        status = result.status,
+                        errorDetail = result.errorMessage.orEmpty(),
+                    ),
+                )
+            }
+        }
+
         pendingTurns.clear()
         pendingTurns.addAll(remainingTurns)
         pendingTranscripts.clear()
         pendingTranscripts.addAll(remainingTranscripts)
+        pendingChineseUpdates.clear()
+        pendingChineseUpdates.addAll(remainingChineseUpdates)
 
         if (hasPendingLocked()) {
             false to applyPendingSnapshotLocked(currentState)
@@ -667,7 +866,7 @@ internal class LiveHistorySaveCoordinator(
                 unsavedHistoryCanRetrySave = false,
             )
         }
-        val beforeSize = pendingTurns.size + pendingTranscripts.size
+        val beforeSize = pendingTurns.size + pendingTranscripts.size + pendingChineseUpdates.size
         pendingTurns.retainAll { entry ->
             if (entry.token != null) {
                 controller.isLiveWriteTokenValid(entry.token)
@@ -687,7 +886,10 @@ internal class LiveHistorySaveCoordinator(
                     controller.state.value.restoreRecoveryPending
             }
         }
-        if (pendingTurns.size + pendingTranscripts.size == beforeSize &&
+        pendingChineseUpdates.retainAll { entry ->
+            controller.isLiveWriteTokenValid(entry.token)
+        }
+        if (pendingTurns.size + pendingTranscripts.size + pendingChineseUpdates.size == beforeSize &&
             currentState.droppedTranscriptEntryCount == totalDropped &&
             currentState.droppedUpstreamTranscriptCount == droppedUpstreamCount &&
             currentState.droppedRetryQueueTranscriptCount == droppedRetryQueueCount &&
@@ -718,6 +920,7 @@ internal class LiveHistorySaveCoordinator(
     fun clearAll(currentState: InterviewState): InterviewState = synchronized(lock) {
         pendingTurns.clear()
         pendingTranscripts.clear()
+        pendingChineseUpdates.clear()
         resetOverflowLocked()
         currentState.copy(
             liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
@@ -732,34 +935,43 @@ internal class LiveHistorySaveCoordinator(
         )
     }
 
-    internal fun pendingCount(): Int = synchronized(lock) { pendingTurns.size + pendingTranscripts.size }
+    internal fun pendingCount(): Int = synchronized(lock) {
+        pendingTurns.size + pendingTranscripts.size + pendingChineseUpdates.size
+    }
 
     internal fun pendingTranscriptCount(): Int = synchronized(lock) { pendingTranscripts.size }
 
+    internal fun pendingChineseUpdateCount(): Int = synchronized(lock) { pendingChineseUpdates.size }
+
     internal fun droppedTranscriptCount(): Int = synchronized(lock) { totalDroppedTranscriptCountLocked }
 
-    private fun hasPendingLocked(): Boolean = pendingTurns.isNotEmpty() || pendingTranscripts.isNotEmpty()
+    private fun hasPendingLocked(): Boolean =
+        pendingTurns.isNotEmpty() || pendingTranscripts.isNotEmpty() || pendingChineseUpdates.isNotEmpty()
 
     private fun applyPendingSnapshotLocked(state: InterviewState): InterviewState {
         val hasRestoreBlock = pendingTurns.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
-            pendingTranscripts.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
+            pendingTranscripts.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
+            pendingChineseUpdates.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
         val status = if (hasRestoreBlock) {
             LiveHistorySaveStatus.RESTORE_BLOCKED
         } else {
             LiveHistorySaveStatus.STORAGE_FAILED
         }
-        val baseError = pendingTranscripts.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail
+        val baseError = pendingChineseUpdates.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail
+            ?: pendingTranscripts.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail
             ?: pendingTurns.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail.orEmpty()
         return state.copy(
             liveHistorySaveStatus = status,
             liveHistorySaveError = baseError,
-            unsavedHistoryTurnCount = pendingTurns.size + pendingTranscripts.size,
+            unsavedHistoryTurnCount = pendingTurns.size + pendingTranscripts.size + pendingChineseUpdates.size,
             unsavedTranscriptEntryCount = pendingTranscripts.size,
             droppedTranscriptEntryCount = totalDroppedTranscriptCountLocked,
             droppedUpstreamTranscriptCount = droppedUpstreamCount,
             droppedRetryQueueTranscriptCount = droppedRetryQueueCount,
             transcriptOverflowWarning = droppedTranscriptWarning,
-            unsavedHistoryCanRetrySave = pendingTurns.any { it.token != null } || pendingTranscripts.any { it.token != null },
+            unsavedHistoryCanRetrySave = pendingTurns.any { it.token != null } ||
+                pendingTranscripts.any { it.token != null } ||
+                pendingChineseUpdates.isNotEmpty(),
         )
     }
 }
@@ -819,22 +1031,88 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     internal var translationRequesterForTest: LiveAnswerRequester? = null
     internal var retrievalSuspendHookForTest: (suspend () -> Unit)? = null
     internal var preSendHookForTest: (() -> Unit)? = null
-    private val activeTranslationCalls = java.util.Collections.synchronizedList(ArrayList<Call>())
-    private val activeTranslationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private class TurnTranslationScope(
+        val turnId: String,
+        val requestId: Long,
+        val sessionGeneration: Long,
+        val requestSessionId: String?,
+        val requestSessionEpoch: Long,
+        val historyWriteToken: HistoryWriteToken?,
+    ) {
+        val lock = Any()
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val calls = ArrayList<Call>()
+        var dispatchedParagraphCount = 0
+        var completedParagraphCount = 0
+        var primaryCompleted = false
+        var embeddedChineseDetected = false
+        var embeddedChineseWon = false
+        var embeddedChineseRejected = false
+        var persistedTurnId: String? = null
+        var lastPersistedChinese: String = ""
+        val streamingParagraphs = java.util.TreeMap<Int, String>()
+        val validatedParagraphs = java.util.TreeMap<Int, String>()
+        val failedParagraphIndices = LinkedHashSet<Int>()
+        var lastTranslationError = ""
+
+        fun addCall(call: Call): Boolean {
+            val added = synchronized(lock) {
+                if (cancelled.get() || embeddedChineseWon || embeddedChineseRejected) {
+                    false
+                } else {
+                    calls.add(call)
+                    true
+                }
+            }
+            if (!added) runCatching { call.cancel() }
+            return added
+        }
+
+        fun cancelCallsOnly() {
+            val toCancel = synchronized(lock) {
+                val copy = calls.toList()
+                calls.clear()
+                copy
+            }
+            toCancel.forEach { runCatching { it.cancel() } }
+        }
+
+        fun cancelAll() {
+            cancelled.set(true)
+            cancelCallsOnly()
+        }
+    }
+
+    private val turnTranslationScopes = java.util.concurrent.ConcurrentHashMap<String, TurnTranslationScope>()
+    @Volatile
+    private var activeUiTurnTranslationScope: TurnTranslationScope? = null
+    private val sessionTranslationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var boundLiveSessionId: String? = null
     @Volatile
     private var boundLiveSessionEpoch: Long = 0L
 
     private fun cancelActiveTranslations() {
-        activeTranslationGeneration.incrementAndGet()
-        val callsToCancel = synchronized(activeTranslationCalls) {
-            val copy = activeTranslationCalls.toList()
-            activeTranslationCalls.clear()
-            copy
-        }
-        callsToCancel.forEach { runCatching { it.cancel() } }
+        sessionTranslationGeneration.incrementAndGet()
+        activeUiTurnTranslationScope = null
+        val scopes = turnTranslationScopes.values.toList()
+        turnTranslationScopes.clear()
+        scopes.forEach { it.cancelAll() }
     }
+
+    private fun cancelTurnTranslationScope(scope: TurnTranslationScope?) {
+        if (scope == null) return
+        turnTranslationScopes.remove(scope.turnId, scope)
+        if (activeUiTurnTranslationScope === scope) {
+            activeUiTurnTranslationScope = null
+        }
+        scope.cancelAll()
+    }
+
+    internal fun activeTranslationScopeCountForTest(): Int = turnTranslationScopes.size
+
+    internal fun pendingHistoryChineseUpdateCountForTest(): Int =
+        liveHistorySaveCoordinator.pendingChineseUpdateCount()
 
     init {
         TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
@@ -853,6 +1131,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             answer = turn.aiSuggestedAnswer,
                             rawQuestion = turn.rawQuestion,
                             questionTranslation = turn.questionTranslation,
+                            answerChinese = turn.aiSuggestedAnswerChinese,
+                            answerLanguage = turn.answerLanguage,
+                            englishSpokenStyle = turn.englishSpokenStyle,
+                            id = turn.id,
                         )
                     },
                 )
@@ -1087,6 +1369,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
         synchronized(historySyncLock) {
+            cancelActiveTranslations()
             historyObserverJob?.cancel()
             historyControllerOverrideForTest = controller
             val hc = runCatching { historyController() }.getOrNull()
@@ -1108,6 +1391,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 answer = turn.aiSuggestedAnswer,
                                 rawQuestion = turn.rawQuestion,
                                 questionTranslation = turn.questionTranslation,
+                                answerChinese = turn.aiSuggestedAnswerChinese,
+                                answerLanguage = turn.answerLanguage,
+                                englishSpokenStyle = turn.englishSpokenStyle,
+                                id = turn.id,
                             )
                         },
                     ),
@@ -1159,6 +1446,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answerChinese = turn.aiSuggestedAnswerChinese,
                     answerLanguage = turn.answerLanguage,
                     englishSpokenStyle = turn.englishSpokenStyle,
+                    id = turn.id,
                 )
             }
             mutable.update { current ->
@@ -1201,6 +1489,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     answer = turn.aiSuggestedAnswer,
                                     rawQuestion = turn.rawQuestion,
                                     questionTranslation = turn.questionTranslation,
+                                    answerChinese = turn.aiSuggestedAnswerChinese,
+                                    answerLanguage = turn.answerLanguage,
+                                    englishSpokenStyle = turn.englishSpokenStyle,
+                                    id = turn.id,
                                 )
                             },
                         ),
@@ -1884,7 +2176,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val id = answerRequests.begin()
         val historyWriteToken = runCatching { historyController().captureLiveWriteToken() }.getOrNull()
         val requestSessionEpoch = runCatching { historyController().currentLiveSessionEpoch() }.getOrDefault(boundLiveSessionEpoch)
-        if (boundLiveSessionId == null && historyWriteToken != null) {
+        val currentActiveSessionId = runCatching { historyController().state.value.activeLiveSessionId }.getOrNull()
+        if (historyWriteToken != null && (boundLiveSessionId == null || currentActiveSessionId == null)) {
             boundLiveSessionId = historyWriteToken.sessionId
         }
         val requestSessionId = historyWriteToken?.sessionId ?: boundLiveSessionId
@@ -1903,8 +2196,22 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             question = displayQuestion,
             bilingualTranslationEnabled = current.bilingualTranslationEnabled,
         )
-        cancelActiveTranslations()
-        val translationGen = activeTranslationGeneration.get()
+        // BIL-05 & BIL-10: Isolate translation tasks per session AND per turn (do NOT cancel earlier
+        // completed turns' in-flight final-paragraph translations in the same session when A -> B drains).
+        val translationScope = TurnTranslationScope(
+            turnId = turnId,
+            requestId = id,
+            sessionGeneration = sessionTranslationGeneration.get(),
+            requestSessionId = requestSessionId,
+            requestSessionEpoch = requestSessionEpoch,
+            historyWriteToken = historyWriteToken,
+        )
+        if (isBilingualEnglishTurn) {
+            turnTranslationScopes[turnId] = translationScope
+            activeUiTurnTranslationScope = translationScope
+        } else {
+            activeUiTurnTranslationScope = null
+        }
         val turnStartedAt = System.currentTimeMillis()
         val selectedResumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
         activeAnswerDedupKey = dispatchedDedupKey
@@ -1974,7 +2281,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             remoteContext.isNotBlank() -> "题库引用 ${sources.size} 个来源"
                             else -> "题库暂不可用或无匹配，使用本地资料继续回答"
                         })
-                }) return@launch
+                }) {
+                cancelTurnTranslationScope(translationScope)
+                return@launch
+            }
             val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
                 InterviewNetwork.requestAnswer(creds, prompt, q, onToken = onTok, onDone = onDone)
             }
@@ -1982,6 +2292,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             // synchronously reconcile before building/sending the payload and abort if this session was deleted or switched.
             runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
             if (isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) || !answerRequests.isCurrent(id)) {
+                cancelTurnTranslationScope(translationScope)
                 return@launch
             }
             val liveStateBeforeRequest = mutable.value
@@ -2026,15 +2337,6 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }
-            val translationLock = Any()
-            var dispatchedParagraphCount = 0
-            var completedParagraphCount = 0
-            var primaryCompleted = false
-            var embeddedChineseDetected = false
-            var persistedTurnId: String? = null
-            val translatedParagraphs = java.util.TreeMap<Int, String>()
-            val failedParagraphIndices = LinkedHashSet<Int>()
-            var lastTranslationError = ""
             val translationPrompt = if (isBilingualEnglishTurn) {
                 BilingualTranslation.chineseFollowUpTranslationPrompt(preserveTerms)
             } else {
@@ -2042,121 +2344,230 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             fun isTranslationStillValid(): Boolean =
-                translationGen == activeTranslationGeneration.get() &&
+                !translationScope.cancelled.get() &&
+                    translationScope.sessionGeneration == sessionTranslationGeneration.get() &&
                     !isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
 
-            fun joinedChineseLocked(): String =
-                (0 until dispatchedParagraphCount)
-                    .mapNotNull { idx -> translatedParagraphs[idx]?.trim()?.takeIf(String::isNotBlank) }
-                    .joinToString("\n")
+            fun isActiveUiTurn(): Boolean = answerRequests.isCurrent(id)
 
-            fun publishTranslationProgressLocked(persistToHistory: Boolean) {
+            fun joinedUiChineseLocked(): String =
+                (0 until translationScope.dispatchedParagraphCount).mapNotNull { idx ->
+                    if (idx in translationScope.failedParagraphIndices) {
+                        null
+                    } else {
+                        (translationScope.validatedParagraphs[idx] ?: translationScope.streamingParagraphs[idx])
+                            ?.trim()
+                            ?.takeIf(String::isNotBlank)
+                    }
+                }.joinToString("\n")
+
+            fun joinedValidatedChineseLocked(): String =
+                (0 until translationScope.dispatchedParagraphCount).mapNotNull { idx ->
+                    if (idx in translationScope.failedParagraphIndices) {
+                        null
+                    } else {
+                        translationScope.validatedParagraphs[idx]?.trim()?.takeIf(String::isNotBlank)
+                    }
+                }.joinToString("\n")
+
+            fun persistValidatedChineseForTurn(targetTurnId: String, validatedChinese: String) {
                 if (!isTranslationStillValid()) return
-                val joined = joinedChineseLocked()
-                val allDone = primaryCompleted && completedParagraphCount >= dispatchedParagraphCount
-                val nextStatus = when {
-                    embeddedChineseDetected -> BilingualTranslationStatus.READY
-                    allDone && failedParagraphIndices.isEmpty() && joined.isNotBlank() -> BilingualTranslationStatus.READY
-                    allDone && (failedParagraphIndices.isNotEmpty() || joined.isBlank()) -> BilingualTranslationStatus.FAILED
-                    failedParagraphIndices.isNotEmpty() -> BilingualTranslationStatus.FAILED
-                    dispatchedParagraphCount > 0 || !primaryCompleted -> BilingualTranslationStatus.STREAMING
-                    else -> BilingualTranslationStatus.IDLE
+                val blockedByEmbedded = synchronized(translationScope.lock) {
+                    translationScope.embeddedChineseWon || translationScope.embeddedChineseRejected
                 }
-                val errText = if (nextStatus == BilingualTranslationStatus.FAILED) {
-                    lastTranslationError.ifBlank { "中文对照生成失败" }
-                } else {
-                    ""
+                if (blockedByEmbedded) return
+                val hc = runCatching { historyController() }.getOrNull() ?: return
+                val (persistedOrUpdated, updatedSaveState) = liveHistorySaveCoordinator.recordTurnChineseUpdate(
+                    currentState = mutable.value,
+                    controller = hc,
+                    token = historyWriteToken,
+                    turnId = targetTurnId,
+                    chineseAnswer = validatedChinese,
+                    updateChinese = { tok, tid, zh ->
+                        hc.updateTurnAiSuggestedChinese(
+                            token = tok,
+                            turnId = tid,
+                            chineseAnswer = zh,
+                        )
+                    },
+                )
+                if (persistedOrUpdated) {
+                    synchronized(translationScope.lock) {
+                        translationScope.lastPersistedChinese = validatedChinese
+                    }
                 }
+                mutable.update { current -> current.copyHistorySaveFieldsFrom(updatedSaveState) }
+            }
+
+            fun publishTranslationProgress(persistToHistory: Boolean) {
+                var uiJoined = ""
+                var validatedJoined = ""
+                var nextStatus = BilingualTranslationStatus.IDLE
+                var errText = ""
+                var suppressUiForStreamingEmbedded = false
+                var targetTurnId: String? = null
+                var shouldPersistValidated = false
+
+                synchronized(translationScope.lock) {
+                    if (!isTranslationStillValid()) return
+                    if (translationScope.embeddedChineseWon || translationScope.embeddedChineseRejected) return
+                    uiJoined = joinedUiChineseLocked()
+                    validatedJoined = joinedValidatedChineseLocked()
+                    val allDone = translationScope.primaryCompleted &&
+                        translationScope.completedParagraphCount >= translationScope.dispatchedParagraphCount
+                    nextStatus = when {
+                        allDone && translationScope.failedParagraphIndices.isEmpty() && validatedJoined.isNotBlank() ->
+                            BilingualTranslationStatus.READY
+                        allDone && (translationScope.failedParagraphIndices.isNotEmpty() || validatedJoined.isBlank()) ->
+                            BilingualTranslationStatus.FAILED
+                        translationScope.failedParagraphIndices.isNotEmpty() ->
+                            BilingualTranslationStatus.FAILED
+                        translationScope.dispatchedParagraphCount > 0 || !translationScope.primaryCompleted ->
+                            BilingualTranslationStatus.STREAMING
+                        else -> BilingualTranslationStatus.IDLE
+                    }
+                    errText = if (nextStatus == BilingualTranslationStatus.FAILED) {
+                        translationScope.lastTranslationError.ifBlank { "中文对照生成失败" }
+                    } else {
+                        ""
+                    }
+                    suppressUiForStreamingEmbedded = translationScope.embeddedChineseDetected
+                    targetTurnId = translationScope.persistedTurnId
+                    shouldPersistValidated = persistToHistory &&
+                        targetTurnId != null &&
+                        validatedJoined.isNotBlank() &&
+                        validatedJoined != translationScope.lastPersistedChinese
+                    if (allDone) {
+                        turnTranslationScopes.remove(turnId, translationScope)
+                    }
+                }
+
+                val activeUi = isActiveUiTurn()
                 mutable.update { stateNow ->
-                    val updatedHistory = if (persistToHistory && joined.isNotBlank() && stateNow.history.isNotEmpty()) {
-                        val last = stateNow.history.last()
-                        if (last.question == displayQuestion && last.answerLanguage == "en-US") {
-                            stateNow.history.dropLast(1) + last.copy(answerChinese = joined)
-                        } else {
-                            stateNow.history
+                    val updatedHistory = if (persistToHistory && validatedJoined.isNotBlank() && stateNow.history.isNotEmpty()) {
+                        var matched = false
+                        val mapped = stateNow.history.map { turn ->
+                            if (turn.id == turnId) {
+                                matched = true
+                                turn.copy(answerChinese = validatedJoined)
+                            } else {
+                                turn
+                            }
                         }
+                        if (matched) mapped else stateNow.history
                     } else {
                         stateNow.history
                     }
-                    stateNow.copy(
-                        answerChinese = joined.ifBlank { stateNow.answerChinese },
-                        answerTranslationStatus = nextStatus,
-                        answerTranslationError = errText,
-                        history = updatedHistory,
-                    )
-                }
-                val targetTurnId = persistedTurnId
-                if (persistToHistory && targetTurnId != null && joined.isNotBlank()) {
-                    runCatching {
-                        historyController().updateTurnAiSuggestedChinese(
-                            token = historyWriteToken,
-                            turnId = targetTurnId,
-                            chineseAnswer = joined,
+                    if (activeUi && !suppressUiForStreamingEmbedded) {
+                        stateNow.copy(
+                            answerChinese = uiJoined,
+                            answerTranslationStatus = nextStatus,
+                            answerTranslationError = errText,
+                            history = updatedHistory,
                         )
+                    } else {
+                        stateNow.copy(history = updatedHistory)
                     }
+                }
+                if (shouldPersistValidated && targetTurnId != null) {
+                    persistValidatedChineseForTurn(targetTurnId!!, validatedJoined)
                 }
             }
 
             fun dispatchChineseParagraphs(englishBody: String, isPrimaryFinal: Boolean) {
-                if (!isBilingualEnglishTurn || embeddedChineseDetected) return
+                if (!isBilingualEnglishTurn) return
                 val toDispatch = ArrayList<Pair<Int, String>>()
-                synchronized(translationLock) {
-                    if (isPrimaryFinal) primaryCompleted = true
+                var triggerEmptyFinalPublish = false
+                synchronized(translationScope.lock) {
+                    if (translationScope.embeddedChineseDetected || translationScope.embeddedChineseWon || translationScope.embeddedChineseRejected) {
+                        return
+                    }
+                    if (isPrimaryFinal) translationScope.primaryCompleted = true
                     val completedParagraphs = BilingualTranslation.extractCompletedParagraphs(englishBody, isFinal = isPrimaryFinal)
-                    if (completedParagraphs.size > dispatchedParagraphCount) {
-                        for (idx in dispatchedParagraphCount until completedParagraphs.size) {
+                    if (completedParagraphs.size > translationScope.dispatchedParagraphCount) {
+                        for (idx in translationScope.dispatchedParagraphCount until completedParagraphs.size) {
                             toDispatch.add(idx to completedParagraphs[idx])
                         }
-                        dispatchedParagraphCount = completedParagraphs.size
+                        translationScope.dispatchedParagraphCount = completedParagraphs.size
                     }
-                    if (toDispatch.isEmpty() && isPrimaryFinal && dispatchedParagraphCount == 0) {
-                        publishTranslationProgressLocked(persistToHistory = false)
+                    if (toDispatch.isEmpty() && isPrimaryFinal && translationScope.dispatchedParagraphCount == 0) {
+                        triggerEmptyFinalPublish = true
                     }
+                }
+                if (triggerEmptyFinalPublish) {
+                    publishTranslationProgress(persistToHistory = false)
                 }
                 if (toDispatch.isEmpty()) return
                 val trRequester = translationRequester
                 if (trRequester == null) {
-                    synchronized(translationLock) {
+                    synchronized(translationScope.lock) {
                         toDispatch.forEach { (idx, _) ->
-                            failedParagraphIndices.add(idx)
-                            completedParagraphCount++
+                            translationScope.failedParagraphIndices.add(idx)
+                            translationScope.completedParagraphCount++
                         }
-                        lastTranslationError = "中文对照暂不可用"
-                        publishTranslationProgressLocked(persistToHistory = false)
+                        translationScope.lastTranslationError = "中文对照暂不可用"
                     }
+                    publishTranslationProgress(persistToHistory = false)
                     return
                 }
                 val hc = runCatching { historyController() }.getOrNull()
                 for ((paraIdx, paraText) in toDispatch) {
                     if (!isTranslationStillValid()) return
                     val paraBuffer = StringBuilder()
+                    val paragraphFinished = java.util.concurrent.atomic.AtomicBoolean(false)
                     val onTrTok: (String) -> Unit = { trTok ->
                         main.post {
-                            if (!isTranslationStillValid()) return@post
-                            synchronized(translationLock) {
-                                paraBuffer.append(trTok)
-                                translatedParagraphs[paraIdx] = paraBuffer.toString()
-                                publishTranslationProgressLocked(persistToHistory = false)
+                            if (paragraphFinished.get() || !isTranslationStillValid()) return@post
+                            val accepted = synchronized(translationScope.lock) {
+                                if (paragraphFinished.get() || translationScope.embeddedChineseWon || translationScope.embeddedChineseRejected) {
+                                    false
+                                } else {
+                                    paraBuffer.append(trTok)
+                                    translationScope.streamingParagraphs[paraIdx] = paraBuffer.toString()
+                                    true
+                                }
+                            }
+                            if (accepted) {
+                                publishTranslationProgress(persistToHistory = false)
                             }
                         }
                     }
                     val onTrDone: (String?) -> Unit = { trErr ->
                         main.post {
+                            if (!paragraphFinished.compareAndSet(false, true)) return@post
                             if (!isTranslationStillValid()) return@post
-                            synchronized(translationLock) {
-                                completedParagraphCount++
+                            var shouldPublish = false
+                            var shouldPersist = false
+                            synchronized(translationScope.lock) {
+                                if (translationScope.embeddedChineseWon || translationScope.embeddedChineseRejected) {
+                                    return@synchronized
+                                }
+                                shouldPublish = true
+                                translationScope.completedParagraphCount++
+                                translationScope.streamingParagraphs.remove(paraIdx)
                                 val text = paraBuffer.toString().trim()
                                 if (trErr == null && text.isNotBlank()) {
-                                    translatedParagraphs[paraIdx] = text
+                                    val consistency = BilingualTranslation.checkNumericConsistency(paraText, text)
+                                    if (consistency.isConsistent) {
+                                        translationScope.validatedParagraphs[paraIdx] = text
+                                        translationScope.failedParagraphIndices.remove(paraIdx)
+                                    } else {
+                                        translationScope.validatedParagraphs.remove(paraIdx)
+                                        translationScope.failedParagraphIndices.add(paraIdx)
+                                        translationScope.lastTranslationError = "中文对照与英文数字或单位不一致，已跳过该段，请以英文为准"
+                                    }
                                 } else {
-                                    failedParagraphIndices.add(paraIdx)
-                                    if (!trErr.isNullOrBlank()) lastTranslationError = trErr
+                                    translationScope.validatedParagraphs.remove(paraIdx)
+                                    translationScope.failedParagraphIndices.add(paraIdx)
+                                    if (!trErr.isNullOrBlank()) translationScope.lastTranslationError = trErr
                                 }
-                                val shouldPersist = persistedTurnId != null && (
-                                    (primaryCompleted && completedParagraphCount >= dispatchedParagraphCount) ||
-                                        (trErr == null && text.isNotBlank())
+                                shouldPersist = translationScope.persistedTurnId != null && (
+                                    (translationScope.primaryCompleted && translationScope.completedParagraphCount >= translationScope.dispatchedParagraphCount) ||
+                                        translationScope.validatedParagraphs.containsKey(paraIdx)
                                     )
-                                publishTranslationProgressLocked(persistToHistory = shouldPersist)
+                            }
+                            if (shouldPublish) {
+                                publishTranslationProgress(persistToHistory = shouldPersist)
                             }
                         }
                     }
@@ -2186,7 +2597,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     if (enqueuedCall != null) {
                         if (isTranslationStillValid()) {
-                            activeTranslationCalls.add(enqueuedCall)
+                            translationScope.addCall(enqueuedCall)
                         } else {
                             runCatching { enqueuedCall.cancel() }
                         }
@@ -2201,7 +2612,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         output += token
                         val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
                         if (parsed.embeddedChineseAnswer.isNotBlank()) {
-                            synchronized(translationLock) { embeddedChineseDetected = true }
+                            synchronized(translationScope.lock) { translationScope.embeddedChineseDetected = true }
                         }
                         if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
                             mutable.value = mutable.value.copy(
@@ -2236,12 +2647,65 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         if (error == null) {
                             val finalParsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
                             val finalBody = finalParsed.answerBody.ifBlank { output }
-                            if (finalParsed.embeddedChineseAnswer.isNotBlank()) {
-                                synchronized(translationLock) { embeddedChineseDetected = true }
+                            val rawEmbedded = finalParsed.embeddedChineseAnswer.trim()
+                            var persistedInitialChinese = ""
+                            var uiInitialChinese = ""
+                            var postStatus = if (isBilingualEnglishTurn) {
+                                completed.answerTranslationStatus
+                            } else {
+                                BilingualTranslationStatus.NOT_NEEDED
                             }
-                            val currentChinese = synchronized(translationLock) {
-                                finalParsed.embeddedChineseAnswer.ifBlank { joinedChineseLocked().ifBlank { completed.answerChinese } }
+                            var postError = completed.answerTranslationError
+                            var embeddedHandled = false
+
+                            if (isBilingualEnglishTurn && rawEmbedded.isNotBlank()) {
+                                embeddedHandled = true
+                                val embeddedConsistency = BilingualTranslation.checkNumericConsistency(finalBody, rawEmbedded)
+                                if (embeddedConsistency.isConsistent) {
+                                    synchronized(translationScope.lock) {
+                                        translationScope.embeddedChineseDetected = true
+                                        translationScope.embeddedChineseWon = true
+                                        translationScope.primaryCompleted = true
+                                        translationScope.streamingParagraphs.clear()
+                                        translationScope.validatedParagraphs.clear()
+                                        translationScope.failedParagraphIndices.clear()
+                                    }
+                                    // Item 4: Cancel all previously dispatched paragraph calls so stale callbacks
+                                    // can NEVER overwrite UI or history after valid embedded Chinese wins.
+                                    translationScope.cancelCallsOnly()
+                                    turnTranslationScopes.remove(turnId, translationScope)
+                                    persistedInitialChinese = rawEmbedded
+                                    uiInitialChinese = rawEmbedded
+                                    postStatus = BilingualTranslationStatus.READY
+                                    postError = ""
+                                } else {
+                                    val safeValidatedFallback = synchronized(translationScope.lock) {
+                                        translationScope.embeddedChineseDetected = true
+                                        translationScope.embeddedChineseRejected = true
+                                        translationScope.primaryCompleted = true
+                                        translationScope.streamingParagraphs.clear()
+                                        translationScope.lastTranslationError = "中文对照与英文数字或单位不一致，请以英文原文为准"
+                                        joinedValidatedChineseLocked()
+                                    }
+                                    translationScope.cancelCallsOnly()
+                                    turnTranslationScopes.remove(turnId, translationScope)
+                                    persistedInitialChinese = safeValidatedFallback
+                                    uiInitialChinese = safeValidatedFallback
+                                    postStatus = BilingualTranslationStatus.FAILED
+                                    postError = "中文对照与英文数字或单位不一致，请以英文原文为准"
+                                }
+                            } else if (isBilingualEnglishTurn) {
+                                synchronized(translationScope.lock) {
+                                    persistedInitialChinese = joinedValidatedChineseLocked()
+                                    uiInitialChinese = joinedUiChineseLocked()
+                                }
+                            } else {
+                                persistedInitialChinese = ""
+                                uiInitialChinese = ""
+                                postStatus = BilingualTranslationStatus.NOT_NEEDED
+                                postError = ""
                             }
+
                             val deliveredState = liveHistorySaveCoordinator.completeAnswerDelivery(
                                 completed = completed,
                                 rawOutput = output,
@@ -2263,23 +2727,28 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 turnId = turnId,
                                 answerLanguage = effectiveAnswerLanguage,
                                 englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
-                                answerChineseOverride = currentChinese,
+                                answerChineseOverride = persistedInitialChinese,
                             )
-                            val postStatus = when {
-                                !isBilingualEnglishTurn -> BilingualTranslationStatus.NOT_NEEDED
-                                finalParsed.embeddedChineseAnswer.isNotBlank() -> BilingualTranslationStatus.READY
-                                else -> deliveredState.answerTranslationStatus
+                            mutable.value = deliveredState.copy(
+                                answerChinese = uiInitialChinese,
+                                answerTranslationStatus = postStatus,
+                                answerTranslationError = postError,
+                            )
+                            synchronized(translationScope.lock) {
+                                translationScope.persistedTurnId = turnId
+                                if (persistedInitialChinese.isNotBlank() &&
+                                    deliveredState.liveHistorySaveStatus == LiveHistorySaveStatus.SAVED
+                                ) {
+                                    translationScope.lastPersistedChinese = persistedInitialChinese
+                                }
                             }
-                            mutable.value = deliveredState.copy(answerTranslationStatus = postStatus)
-                            synchronized(translationLock) {
-                                persistedTurnId = turnId
-                            }
-                            if (isBilingualEnglishTurn && finalParsed.embeddedChineseAnswer.isBlank()) {
+                            if (isBilingualEnglishTurn && !embeddedHandled) {
                                 dispatchChineseParagraphs(finalBody, isPrimaryFinal = true)
-                                synchronized(translationLock) {
-                                    if (completedParagraphCount >= dispatchedParagraphCount) {
-                                        publishTranslationProgressLocked(persistToHistory = true)
-                                    }
+                                val alreadyAllDone = synchronized(translationScope.lock) {
+                                    translationScope.completedParagraphCount >= translationScope.dispatchedParagraphCount
+                                }
+                                if (alreadyAllDone) {
+                                    publishTranslationProgress(persistToHistory = true)
                                 }
                             }
                             val postActiveId = runCatching { historyController().state.value.activeLiveSessionId }.getOrNull()
@@ -2288,7 +2757,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                             drain()
                         } else {
-                            cancelActiveTranslations()
+                            cancelTurnTranslationScope(translationScope)
                             transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
                             mutable.value = completed.withAnswerFailure(error)
                         }
@@ -2330,15 +2799,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 null
             }
             if (!dispatched) {
+                cancelTurnTranslationScope(translationScope)
                 runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
                 return@launch
             }
             if (syncDispatchFailure != null) {
+                cancelTurnTranslationScope(translationScope)
                 transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
                 mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
                 return@launch
             }
             if (isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) || !answerRequests.isCurrent(id)) {
+                cancelTurnTranslationScope(translationScope)
                 dispatchedCall?.cancel()
                 request = null
                 runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
@@ -2365,7 +2837,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Stops the current answer request while keeping the live capture/assistant session running. */
     fun stopAnswerGeneration() {
-        cancelActiveTranslations()
+        cancelTurnTranslationScope(activeUiTurnTranslationScope)
         answerRequests.invalidate()
         val stoppedKey = activeAnswerDedupKey
         activeAnswerDedupKey = null

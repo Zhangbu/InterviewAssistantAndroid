@@ -753,7 +753,7 @@ internal class InterviewHistoryController(
                 resumeName = existing.resumeName.ifBlank { HistoryLimits.sanitizeMeta(resumeName) },
                 jdExcerpt = existing.jdExcerpt.ifBlank { HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH) },
                 turns = nextTurns,
-                aiReview = if (existing.turns != nextTurns) null else existing.aiReview,
+                aiReview = if (turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(nextTurns)) null else existing.aiReview,
             )
         }
 
@@ -820,6 +820,9 @@ internal class InterviewHistoryController(
         ) {
             return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
         }
+        if (settings.activeLiveSessionId != null && settings.activeLiveSessionId != effectiveToken.sessionId) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
         if (isRestoreBlockedLocked()) {
             return LiveTurnRecordResult(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
@@ -844,7 +847,7 @@ internal class InterviewHistoryController(
         val updated = existing.copy(
             updatedAtEpochMs = maxOf(now, existing.updatedAtEpochMs),
             turns = nextTurns,
-            aiReview = null,
+            aiReview = if (turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(nextTurns)) null else existing.aiReview,
         )
         val saveResult = store.saveSession(updated)
         if (saveResult.isFailure) {

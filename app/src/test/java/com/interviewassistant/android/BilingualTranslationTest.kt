@@ -328,4 +328,606 @@ class BilingualTranslationTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bilAudit2NumericPercentageAndUnitConsistencyChecks() {
+        // Exact matches & normalized unit equivalents pass
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "I cut p95 latency by 38% from 320 ms to 210 ms at 1,200 QPS (2.5x faster).",
+                "我将 p95 延迟降低了 百分之 38，从 320 毫秒降至 210ms，支撑 1200 QPS（提速 2.5 倍）。",
+            ).isConsistent,
+        )
+        // Newline after number MUST NOT falsely glue next-line leading letter as unit
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We ran 10\nsmoke checks on v2.1.",
+                "我们在 v2.1 上跑了 10 次冒烟检查。",
+            ).isConsistent,
+        )
+
+        // 38% -> 83% substitution MUST fail consistency check!
+        val swappedPercent = BilingualTranslation.checkNumericConsistency(
+            "We cut p95 latency by 38%.",
+            "我们将 p95 延迟降低了 83%。",
+        )
+        assertFalse(swappedPercent.isConsistent)
+        assertTrue(swappedPercent.missingInChinese.contains("38%"))
+        assertTrue(swappedPercent.unexpectedInChinese.contains("83%"))
+
+        // Dropped % unit MUST fail
+        val droppedPercent = BilingualTranslation.checkNumericConsistency(
+            "We improved throughput by 38%.",
+            "我们将吞吐提升了 38。",
+        )
+        assertFalse(droppedPercent.isConsistent)
+        assertTrue(droppedPercent.missingInChinese.contains("38%"))
+
+        // Hallucinated extra metric MUST fail even when original 38% is present
+        val hallucinated = BilingualTranslation.checkNumericConsistency(
+            "We cut latency by 38%.",
+            "我们将延迟降低了 38%（实际达到 83%）。",
+        )
+        assertFalse(hallucinated.isConsistent)
+        assertTrue(hallucinated.unexpectedInChinese.contains("83%"))
+
+        // Unit changes (ms -> s, GB -> MB, p95 -> p99, v2.1 -> v3.1) MUST fail
+        assertFalse(BilingualTranslation.checkNumericConsistency("Latency was 320 ms.", "延迟为 320 s。").isConsistent)
+        assertFalse(BilingualTranslation.checkNumericConsistency("Memory limit was 10 GB.", "内存上限为 10 MB。").isConsistent)
+        assertFalse(BilingualTranslation.checkNumericConsistency("Tracked p95 latency.", "跟踪了 p99 延迟。").isConsistent)
+        assertFalse(BilingualTranslation.checkNumericConsistency("Upgraded to v2.1.", "升级到了 v3.1。").isConsistent)
+    }
+
+    @Test
+    fun bilAudit3PendingTurnChineseUpdateAndSeparateBackfillRetryWithPrivacyGuards() {
+        val dir = java.io.File.createTempFile("bil-audit3-", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val now = 1_799_100_000_000L
+            val failSessionWrites = java.util.concurrent.atomic.AtomicBoolean(false)
+            val ctrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dir,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSessionWrites.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw java.io.IOException("injected disk failure")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "RetryCorp",
+                position = "Backend",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+            val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+
+            // 3A: Primary save fails (STORAGE_FAILED) -> late Chinese updates pendingTurns in-place -> retry writes turn ONCE with latest Chinese!
+            val tok1 = ctrl.captureLiveWriteToken()!!
+            failSessionWrites.set(true)
+            var uiState = coordinator.completeAnswerDelivery(
+                completed = InterviewState(language = "en-US", activeAnswerEffectiveLanguage = "en-US"),
+                rawOutput = "I cut p95 latency by 38%.",
+                question = "How did you cut latency?",
+                displayQuestion = "How did you cut latency?",
+                requestChineseTranslation = false,
+                historyWriteToken = tok1,
+                turnStartedAt = now + 1_000L,
+                selectedResumeName = "ResumeA",
+                recordTurn = { tok, turn, lang, res, jd ->
+                    ctrl.recordLiveTurnDetailed(tok, turn, lang, res, jd)
+                },
+                turnId = "turn-3a",
+                answerLanguage = "en-US",
+                englishSpokenStyle = EnglishSpokenStyle.NATURAL.wireValue,
+                answerChineseOverride = "",
+            )
+            assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+            assertEquals(1, uiState.unsavedHistoryTurnCount)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+            assertTrue(uiState.unsavedHistoryCanRetrySave)
+
+            // Late Chinese finishes while primary turn is still pending -> updates pending turn in-place without calling updateTurnAiSuggestedChinese!
+            var separateBackfillCalls = 0
+            val (updatedPending, stateAfterPendingZh) = coordinator.recordTurnChineseUpdate(
+                currentState = uiState,
+                controller = ctrl,
+                token = tok1,
+                turnId = "turn-3a",
+                chineseAnswer = "我将 p95 延迟降低了 38%。",
+                updateChinese = { _, _, _ ->
+                    separateBackfillCalls++
+                    LiveTurnRecordResult(LiveTurnRecordStatus.SAVED)
+                },
+            )
+            assertTrue(updatedPending)
+            assertEquals(0, separateBackfillCalls)
+            assertEquals(1, stateAfterPendingZh.unsavedHistoryTurnCount)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+
+            // Recover storage -> retry persists Turn 3A ONCE WITH the latest Chinese translation!
+            failSessionWrites.set(false)
+            val (retry3aOk, stateAfterRetry3a) = coordinator.retryPendingSaves(ctrl, stateAfterPendingZh)
+            assertTrue(retry3aOk)
+            assertEquals(LiveHistorySaveStatus.SAVED, stateAfterRetry3a.liveHistorySaveStatus)
+            assertEquals(0, stateAfterRetry3a.unsavedHistoryTurnCount)
+            val persistedAfter3a = ctrl.sessionById(sess.id)!!
+            assertEquals(1, persistedAfter3a.turns.size)
+            assertEquals("turn-3a", persistedAfter3a.turns.single().id)
+            assertEquals("我将 p95 延迟降低了 38%。", persistedAfter3a.turns.single().aiSuggestedAnswerChinese)
+
+            // 3B: Primary save SUCCEEDS -> separate Chinese backfill hits STORAGE_FAILED -> queued & deduplicated -> idempotent retry without duplicating turn!
+            val tok2 = ctrl.captureLiveWriteToken()!!
+            uiState = coordinator.completeAnswerDelivery(
+                completed = stateAfterRetry3a,
+                rawOutput = "We added Redis caching for 10000 QPS.",
+                question = "How did you handle scale?",
+                displayQuestion = "How did you handle scale?",
+                requestChineseTranslation = false,
+                historyWriteToken = tok2,
+                turnStartedAt = now + 2_000L,
+                selectedResumeName = "ResumeA",
+                recordTurn = { tok, turn, lang, res, jd ->
+                    ctrl.recordLiveTurnDetailed(tok, turn, lang, res, jd)
+                },
+                turnId = "turn-3b",
+                answerLanguage = "en-US",
+                englishSpokenStyle = EnglishSpokenStyle.PROFESSIONAL.wireValue,
+                answerChineseOverride = "",
+            )
+            assertEquals(LiveHistorySaveStatus.SAVED, uiState.liveHistorySaveStatus)
+            assertEquals(2, ctrl.sessionById(sess.id)!!.turns.size)
+
+            failSessionWrites.set(true)
+            val (saved1, failState1) = coordinator.recordTurnChineseUpdate(
+                currentState = uiState,
+                controller = ctrl,
+                token = tok2,
+                turnId = "turn-3b",
+                chineseAnswer = "第一段：我们为 10000 QPS 增加了 Redis 缓存。",
+                updateChinese = { tok, tid, zh -> ctrl.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertFalse(saved1)
+            assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, failState1.liveHistorySaveStatus)
+            assertEquals(1, failState1.unsavedHistoryTurnCount)
+            assertEquals(1, coordinator.pendingChineseUpdateCount())
+            assertTrue(failState1.unsavedHistoryCanRetrySave)
+
+            // Second paragraph update while still failing deduplicates by turnId (still count == 1, latest Chinese wins!)
+            val (saved2, failState2) = coordinator.recordTurnChineseUpdate(
+                currentState = failState1,
+                controller = ctrl,
+                token = tok2,
+                turnId = "turn-3b",
+                chineseAnswer = "第一段：我们为 10000 QPS 增加了 Redis 缓存。\n第二段：并配置了降级策略。",
+                updateChinese = { tok, tid, zh -> ctrl.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertFalse(saved2)
+            assertEquals(1, failState2.unsavedHistoryTurnCount)
+            assertEquals(1, coordinator.pendingChineseUpdateCount())
+
+            // Recover storage -> retry writes Chinese ONLY (no duplicate turn!) and repeated retry is idempotent!
+            failSessionWrites.set(false)
+            val (retry3bOk, stateAfterRetry3b) = coordinator.retryPendingSaves(ctrl, failState2)
+            assertTrue(retry3bOk)
+            assertEquals(LiveHistorySaveStatus.SAVED, stateAfterRetry3b.liveHistorySaveStatus)
+            assertEquals(0, stateAfterRetry3b.unsavedHistoryTurnCount)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+            val turnsAfter3b = ctrl.sessionById(sess.id)!!.turns
+            assertEquals("Retry MUST NOT duplicate turns", 2, turnsAfter3b.size)
+            assertEquals(
+                "第一段：我们为 10000 QPS 增加了 Redis 缓存。\n第二段：并配置了降级策略。",
+                turnsAfter3b.first { it.id == "turn-3b" }.aiSuggestedAnswerChinese,
+            )
+            // Idempotent second retry
+            val (retryAgainOk, _) = coordinator.retryPendingSaves(ctrl, stateAfterRetry3b)
+            assertTrue(retryAgainOk)
+            assertEquals(2, ctrl.sessionById(sess.id)!!.turns.size)
+
+            // 3C: Privacy revocation (recording OFF -> ON) immediately purges pending Chinese backfill & blocks retry!
+            failSessionWrites.set(true)
+            val (_, failForRevoke) = coordinator.recordTurnChineseUpdate(
+                currentState = stateAfterRetry3b,
+                controller = ctrl,
+                token = tok2,
+                turnId = "turn-3b",
+                chineseAnswer = "撤权前待补写内容-MUST-NOT-WRITE",
+                updateChinese = { tok, tid, zh -> ctrl.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertEquals(1, coordinator.pendingChineseUpdateCount())
+            failSessionWrites.set(false)
+            assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+            val reconciledOff = coordinator.reconcile(ctrl, failForRevoke)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+            assertEquals(0, reconciledOff.unsavedHistoryTurnCount)
+            assertTrue(ctrl.setRecordingEnabled(true).isSuccess)
+            // Even calling update directly with stale token after OFF->ON MUST be PRIVACY_REJECTED!
+            assertEquals(
+                LiveTurnRecordStatus.PRIVACY_REJECTED,
+                ctrl.updateTurnAiSuggestedChinese(tok2, "turn-3b", "撤权后重试-MUST-NOT-WRITE").status,
+            )
+            assertFalse(
+                ctrl.sessionById(sess.id)!!.turns.first { it.id == "turn-3b" }.aiSuggestedAnswerChinese.contains("MUST-NOT-WRITE"),
+            )
+
+            // 3D: Session switch invalidates pending Chinese backfill (never leaks across sessions)
+            val tok3 = ctrl.captureLiveWriteToken()!!
+            // Create a fresh session & save turn so tok3 is valid on sess2
+            val sess2 = ctrl.startNewLiveSessionDetailed(company = "Sess2", persistImmediately = true).getOrThrow()
+            val tokSess2 = ctrl.captureLiveWriteToken()!!
+            assertTrue(
+                ctrl.recordLiveTurnDetailed(
+                    tokSess2,
+                    HistoryTurnRecord(id = "t-s2", timestampEpochMs = now + 3_000L, question = "Q2", aiSuggestedAnswer = "A2"),
+                    "en-US",
+                ).isSaved,
+            )
+            failSessionWrites.set(true)
+            coordinator.recordTurnChineseUpdate(
+                currentState = stateAfterRetry3b,
+                controller = ctrl,
+                token = tokSess2,
+                turnId = "t-s2",
+                chineseAnswer = "切场待补写-MUST-NOT-WRITE",
+                updateChinese = { tok, tid, zh -> ctrl.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertEquals(1, coordinator.pendingChineseUpdateCount())
+            failSessionWrites.set(false)
+            // Switch to sess3 -> tokSess2 becomes invalid!
+            val sess3 = ctrl.startNewLiveSessionDetailed(company = "Sess3", persistImmediately = true).getOrThrow()
+            assertTrue(sess3.id != sess2.id && tok3.sessionId != sess3.id)
+            coordinator.reconcile(ctrl, failForRevoke)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+            assertEquals(
+                LiveTurnRecordStatus.PRIVACY_REJECTED,
+                ctrl.updateTurnAiSuggestedChinese(tokSess2, "t-s2", "切场后-MUST-NOT-WRITE").status,
+            )
+            assertEquals("", ctrl.sessionById(sess2.id)!!.turns.single().aiSuggestedAnswerChinese)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bilAudit5ChineseBackfillPreservesExistingAndInFlightAiReview() {
+        val dir = java.io.File.createTempFile("bil-audit5-", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val now = 1_799_200_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "ReviewSafeCorp",
+                position = "Staff Engineer",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+            val tok = ctrl.captureLiveWriteToken()!!
+            val turnId = "turn-review-1"
+            assertTrue(
+                ctrl.recordLiveTurnDetailed(
+                    token = tok,
+                    turn = HistoryTurnRecord(
+                        id = turnId,
+                        timestampEpochMs = now + 1_000L,
+                        question = "How did you optimize Redis p95 latency?",
+                        aiSuggestedAnswer = "I cut Redis p95 latency by 38% to 42ms.",
+                        aiSuggestedAnswerChinese = "",
+                        answerLanguage = "en-US",
+                    ),
+                    language = "en-US",
+                ).isSaved,
+            )
+            assertTrue(
+                ctrl.updateCandidateActualAnswer(
+                    sess.id,
+                    turnId,
+                    "I added local caching and pipelining to reduce p95 by 38%.",
+                ).isSuccess,
+            )
+            val reviewPayload = """
+                {
+                  "overallSummary": "候选人结合本地缓存与 pipelining 说明了 p95 降低 38% 的优化路径。",
+                  "evidenceNotice": "已基于本人实际回答评估。",
+                  "strengths": ["在 Redis p95 优化题中给出了量化结果 38%。"],
+                  "gapsAndRisks": ["可进一步补充缓存一致性边界条件。"],
+                  "actionItems": ["准备热点 key 击穿的口述案例。"],
+                  "questionReviews": [
+                    {
+                      "turnId": "$turnId",
+                      "evidenceStatus": "recorded",
+                      "assessment": "回答紧扣 Redis p95 延迟优化并给出 38% 指标。",
+                      "improvementSuggestions": ["补充压测 QPS 规模。"],
+                      "followUpRecommendations": ["追问缓存雪崩防护。"]
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val creds = Credentials(deepSeekKey = "test-key", activeProviderId = DEEPSEEK_PROVIDER_ID)
+
+            // 1. In-flight AI review MUST survive concurrent Chinese translation backfill (evidence unchanged)!
+            var completeReview: ((Result<String>) -> Unit)? = null
+            var reviewCancelled = false
+            assertTrue(
+                ctrl.triggerAiReview(sess.id, creds, runnerOverride = { _, _, _, onResult ->
+                    completeReview = onResult
+                    object : SessionReviewRequestHandle {
+                        override fun cancel() {
+                            reviewCancelled = true
+                        }
+                    }
+                }),
+            )
+            assertTrue(
+                ctrl.updateTurnAiSuggestedChinese(
+                    token = tok,
+                    turnId = turnId,
+                    chineseAnswer = "我将 Redis 的 p95 延迟降低了 38% 至 42ms。",
+                ).isSaved,
+            )
+            assertFalse("Chinese backfill MUST NOT cancel in-flight AI review", reviewCancelled)
+            completeReview!!.invoke(Result.success(reviewPayload))
+            val afterInFlight = ctrl.sessionById(sess.id)!!
+            assertTrue("In-flight AI review MUST be saved when only Chinese translation was backfilled", afterInFlight.aiReview != null)
+            val savedReview = afterInFlight.aiReview!!
+            assertEquals("我将 Redis 的 p95 延迟降低了 38% 至 42ms。", afterInFlight.turns.single().aiSuggestedAnswerChinese)
+
+            // 2. Subsequent Chinese translation update MUST NOT clear existing aiReview!
+            assertTrue(
+                ctrl.updateTurnAiSuggestedChinese(
+                    token = tok,
+                    turnId = turnId,
+                    chineseAnswer = "我通过 Redis 优化将 p95 延迟降低了 38%，降至 42ms。",
+                ).isSaved,
+            )
+            val afterSecondBackfill = ctrl.sessionById(sess.id)!!
+            assertEquals(savedReview, afterSecondBackfill.aiReview)
+            assertEquals("我通过 Redis 优化将 p95 延迟降低了 38%，降至 42ms。", afterSecondBackfill.turns.single().aiSuggestedAnswerChinese)
+
+            // 3. Backup merge that only backfills aiSuggestedAnswerChinese MUST preserve aiReview!
+            val withoutZhButReviewed = afterSecondBackfill.copy(
+                turns = listOf(afterSecondBackfill.turns.single().copy(aiSuggestedAnswerChinese = "")),
+            )
+            val withZhNoReview = afterSecondBackfill.copy(aiReview = null)
+            val merged = InterviewHistoryBackupCodec.mergeSessionIdempotently(withoutZhButReviewed, withZhNoReview)
+            assertEquals(savedReview, merged.aiReview)
+            assertEquals("我通过 Redis 优化将 p95 延迟降低了 38%，降至 42ms。", merged.turns.single().aiSuggestedAnswerChinese)
+
+            // 4. Editing real evidence (candidateActualAnswer) STILL invalidates aiReview as required by HIS!
+            assertTrue(
+                ctrl.updateCandidateActualAnswer(
+                    sess.id,
+                    turnId,
+                    "Changed my actual answer evidence completely.",
+                ).isSuccess,
+            )
+            assertNull("Changing candidate actual answer MUST still invalidate stale aiReview", ctrl.sessionById(sess.id)!!.aiReview)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bilAudit3RestoreBlockedNonNullAndNullTokenInvariantsOnChineseBackfill() {
+        val dir = java.io.File.createTempFile("bil-audit3-restore-", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val now = 1_799_300_000_000L
+            val failRestoreWrite = java.util.concurrent.atomic.AtomicBoolean(false)
+            val restoreWriteCounter = java.util.concurrent.atomic.AtomicInteger(0)
+            val store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failRestoreWrite.get() &&
+                        file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR &&
+                        restoreWriteCounter.incrementAndGet() >= 2
+                    ) {
+                        throw java.io.IOException("simulated mid-restore failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            )
+            val ctrl = InterviewHistoryController(store = store, nowProvider = { now })
+            val sess = ctrl.startNewLiveSessionDetailed(company = "OrigRestore", language = "en-US", persistImmediately = true).getOrThrow()
+            val validTokenBeforeBlock = ctrl.captureLiveWriteToken()!!
+            val turnId = "turn-restore-1"
+            assertTrue(
+                ctrl.recordLiveTurnDetailed(
+                    token = validTokenBeforeBlock,
+                    turn = HistoryTurnRecord(
+                        id = turnId,
+                        timestampEpochMs = now + 1_000L,
+                        question = "Explain Redis eviction.",
+                        aiSuggestedAnswer = "We use allkeys-lru with 10 GB cap.",
+                        answerLanguage = "en-US",
+                    ),
+                    language = "en-US",
+                ).isSaved,
+            )
+
+            // Trigger an interrupted restore so restoreRecoveryPending == true!
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+                listOf(
+                    sess.copy(company = "UpdatedRestore", updatedAtEpochMs = now + 5_000L),
+                    InterviewHistorySession(
+                        id = "sess-extra-restore",
+                        startedAtEpochMs = now,
+                        updatedAtEpochMs = now + 4_000L,
+                        turns = listOf(HistoryTurnRecord(id = "q-extra", question = "Extra Q")),
+                    ),
+                ),
+                "0.0.8",
+                now + 6_000L,
+            ).getOrThrow()
+            val preview = ctrl.previewBackupRestore(backupBytes).getOrThrow()
+            failRestoreWrite.set(true)
+            assertTrue(ctrl.applyBackupRestore(preview).isFailure)
+            // Keep store failing during rollback check by reloading while blocked if rollback succeeded?
+            // Note: applyBackupRestore rolls back cleanly unless rollback itself fails; verify interrupted journal case directly:
+            failRestoreWrite.set(false)
+            val failRollbackDir = java.io.File(dir, "interrupted-journal").apply { mkdirs() }
+            val blockSessionWrites = java.util.concurrent.atomic.AtomicBoolean(false)
+            val journalStore = InterviewHistoryStore(
+                storageDir = failRollbackDir,
+                atomicFileWriter = { file, bytes ->
+                    if (blockSessionWrites.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw java.io.IOException("rollback blocked")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            )
+            val ctrl2 = InterviewHistoryController(store = journalStore, nowProvider = { now })
+            val s2 = ctrl2.startNewLiveSessionDetailed(company = "BlockedCo", language = "en-US", persistImmediately = true).getOrThrow()
+            val tokBeforeBlock2 = ctrl2.captureLiveWriteToken()!!
+            assertTrue(
+                ctrl2.recordLiveTurnDetailed(
+                    tokBeforeBlock2,
+                    HistoryTurnRecord(id = "t-blk-1", timestampEpochMs = now + 1_000L, question = "Q", aiSuggestedAnswer = "A 38%"),
+                    "en-US",
+                ).isSaved,
+            )
+            // Stage an interrupted active restore journal on disk and reload ctrl2 so restoreRecoveryPending == true!
+            val backup2 = InterviewHistoryBackupCodec.exportBackupBytes(
+                listOf(
+                    s2.copy(company = "NewCo", updatedAtEpochMs = now + 2_000L),
+                    InterviewHistorySession(id = "sess-blk-extra", startedAtEpochMs = now, updatedAtEpochMs = now + 1_500L, turns = listOf(HistoryTurnRecord(id = "qe", question = "QE"))),
+                ),
+                "0.0.8",
+                now + 3_000L,
+            ).getOrThrow()
+            val writes2 = java.util.concurrent.atomic.AtomicInteger(0)
+            val failFailingApplyWrites = java.util.concurrent.atomic.AtomicBoolean(false)
+            val failingApplyCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = failRollbackDir,
+                    atomicFileWriter = { file, bytes ->
+                        if (failFailingApplyWrites.get() &&
+                            file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR &&
+                            writes2.incrementAndGet() >= 2
+                        ) {
+                            throw java.io.IOException("mid-apply and rollback fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now + 3_500L },
+            )
+            // Capture a valid non-null token BEFORE the interrupted restore blocks storage!
+            val nonNullTokenBeforeRestoreBlock = failingApplyCtrl.captureLiveWriteToken()!!
+            failFailingApplyWrites.set(true)
+            assertTrue(failingApplyCtrl.applyBackupRestore(failingApplyCtrl.previewBackupRestore(backup2).getOrThrow()).isFailure)
+            assertTrue("Restore recovery MUST be pending after failed rollback", failingApplyCtrl.state.value.restoreRecoveryPending)
+
+            // Non-null token captured BEFORE restore block -> Chinese backfill returns RESTORE_BLOCKED ->
+            // queued in pendingChineseUpdates -> after I/O recovers, retryPendingSaves recovers restore & writes Chinese!
+            val nonNullCoord = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+            val (savedBlocked, blockedState) = nonNullCoord.recordTurnChineseUpdate(
+                currentState = InterviewState(language = "en-US"),
+                controller = failingApplyCtrl,
+                token = nonNullTokenBeforeRestoreBlock,
+                turnId = "t-blk-1",
+                chineseAnswer = "恢复后补写的 38% 中文对照。",
+                updateChinese = { tok, tid, zh -> failingApplyCtrl.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertFalse(savedBlocked)
+            assertEquals(LiveHistorySaveStatus.RESTORE_BLOCKED, blockedState.liveHistorySaveStatus)
+            assertEquals(1, nonNullCoord.pendingChineseUpdateCount())
+            assertTrue(blockedState.unsavedHistoryCanRetrySave)
+
+            failFailingApplyWrites.set(false)
+            val (retryNonNullOk, afterNonNullRetry) = nonNullCoord.retryPendingSaves(failingApplyCtrl, blockedState)
+            assertTrue(retryNonNullOk)
+            assertFalse(failingApplyCtrl.state.value.restoreRecoveryPending)
+            assertEquals(LiveHistorySaveStatus.SAVED, afterNonNullRetry.liveHistorySaveStatus)
+            assertEquals(0, nonNullCoord.pendingChineseUpdateCount())
+            assertEquals(1, failingApplyCtrl.sessionById(s2.id)!!.turns.size)
+            assertEquals("恢复后补写的 38% 中文对照。", failingApplyCtrl.sessionById(s2.id)!!.turns.single().aiSuggestedAnswerChinese)
+
+            // Now re-stage an interrupted restore journal (with newer timestamps so 2 sessions write & fail mid-restore) to test the null-token case!
+            val backup3 = InterviewHistoryBackupCodec.exportBackupBytes(
+                listOf(
+                    s2.copy(company = "NewCo3", updatedAtEpochMs = now + 6_000L),
+                    InterviewHistorySession(id = "sess-blk-extra-3", startedAtEpochMs = now, updatedAtEpochMs = now + 5_500L, turns = listOf(HistoryTurnRecord(id = "qe3", question = "QE3"))),
+                ),
+                "0.0.8",
+                now + 6_500L,
+            ).getOrThrow()
+            writes2.set(0)
+            failFailingApplyWrites.set(true)
+            assertTrue(failingApplyCtrl.applyBackupRestore(failingApplyCtrl.previewBackupRestore(backup3).getOrThrow()).isFailure)
+            assertTrue(failingApplyCtrl.state.value.restoreRecoveryPending)
+
+            // Reload while session writes are still failing so restoreRecoveryPending stays true across restart
+            blockSessionWrites.set(true)
+            val blockedCtrlReloaded = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = failRollbackDir,
+                    atomicFileWriter = { file, bytes ->
+                        if (blockSessionWrites.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw java.io.IOException("still blocked")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now + 7_000L },
+            )
+            assertTrue(blockedCtrlReloaded.state.value.restoreRecoveryPending)
+
+            // While restore is ALREADY blocked, captureLiveWriteToken() MUST return null!
+            val nullTok = blockedCtrlReloaded.captureLiveWriteToken()
+            assertNull("captureLiveWriteToken MUST return null while restore blocked", nullTok)
+            val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+            val nullBlockState = coordinator.completeAnswerDelivery(
+                completed = InterviewState(language = "en-US", activeAnswerEffectiveLanguage = "en-US"),
+                rawOutput = "We cut latency by 38%.",
+                question = "How?",
+                displayQuestion = "How?",
+                requestChineseTranslation = false,
+                historyWriteToken = null,
+                turnStartedAt = now + 4_200L,
+                selectedResumeName = "",
+                recordTurn = { tok, turn, lang, res, jd ->
+                    blockedCtrlReloaded.recordLiveTurnDetailed(tok, turn, lang, res, jd)
+                },
+                turnId = "t-null-blk",
+                answerLanguage = "en-US",
+                answerChineseOverride = "",
+            )
+            assertEquals(LiveHistorySaveStatus.RESTORE_BLOCKED, nullBlockState.liveHistorySaveStatus)
+            assertFalse("Null-token restore-blocked turn MUST NOT be retry-writable", nullBlockState.unsavedHistoryCanRetrySave)
+            // Late Chinese update with null token MUST NOT mint a token or make it retry-writable!
+            val (zhUpdatedNull, afterNullZh) = coordinator.recordTurnChineseUpdate(
+                currentState = nullBlockState,
+                controller = blockedCtrlReloaded,
+                token = null,
+                turnId = "t-null-blk",
+                chineseAnswer = "我们将延迟降低了 38%。",
+                updateChinese = { tok, tid, zh -> blockedCtrlReloaded.updateTurnAiSuggestedChinese(tok, tid, zh) },
+            )
+            assertFalse(zhUpdatedNull)
+            assertFalse(afterNullZh.unsavedHistoryCanRetrySave)
+            assertEquals(0, coordinator.pendingChineseUpdateCount())
+
+            // Even after storage recovers & retry clears restore block, null-token turn MUST NOT be written to disk!
+            blockSessionWrites.set(false)
+            val (recoveredOk, afterRecover) = coordinator.retryPendingSaves(blockedCtrlReloaded, afterNullZh)
+            assertTrue(recoveredOk)
+            assertFalse(blockedCtrlReloaded.state.value.restoreRecoveryPending)
+            assertEquals(0, afterRecover.unsavedHistoryTurnCount)
+            assertFalse(
+                "Null-token turn MUST NEVER be auto-written after restore recovery",
+                blockedCtrlReloaded.sessionById(s2.id)!!.turns.any { it.id == "t-null-blk" },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

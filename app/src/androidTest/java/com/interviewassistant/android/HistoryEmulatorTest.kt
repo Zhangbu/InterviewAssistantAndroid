@@ -2862,6 +2862,442 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun bilAudit1To5ContinuousQueueConsistencyRetryEmbeddedRaceAndReviewPreservationOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-bil-audit-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        val failSessionWrites = AtomicBoolean(false)
+        fun spyCall(cancelledFlag: AtomicBoolean): okhttp3.Call = object : okhttp3.Call {
+            override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("https://offline.local/test").build()
+            override fun execute(): okhttp3.Response = throw UnsupportedOperationException()
+            override fun enqueue(responseCallback: okhttp3.Callback) = Unit
+            override fun cancel() { cancelledFlag.set(true) }
+            override fun isExecuted(): Boolean = false
+            override fun isCanceled(): Boolean = cancelledFlag.get()
+            override fun timeout(): okio.Timeout = okio.Timeout.NONE
+            override fun clone(): okhttp3.Call = this
+        }
+        try {
+            val now = 1_799_500_000_000L
+            val ctrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dir,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSessionWrites.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("emu injected bil storage failure")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "BilAuditCorp",
+                position = "Staff Engineer",
+                round = "Bilingual Audit",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            ivm.setLanguage("en-US")
+            ivm.setEnglishSpokenStyle(EnglishSpokenStyle.NATURAL)
+
+            // =========================================================================
+            // AUDIT ITEM 1 (P1): Continuous A -> B queueing MUST NOT cancel A's final-paragraph
+            // translation; B's English starts immediately without waiting; A's late callback
+            // backfills ONLY A's history without touching B's UI!
+            // =========================================================================
+            val aFinalParaCancelled = AtomicBoolean(false)
+            val aFinalParaTok = AtomicReference<((String) -> Unit)?>(null)
+            val aFinalParaDone = AtomicReference<((String?) -> Unit)?>(null)
+            val bPrimaryStarted = CountDownLatch(1)
+            val releaseBPrimary = CountDownLatch(1)
+            val aPrimaryDone = AtomicReference<((String?) -> Unit)?>(null)
+
+            ivm.translationRequesterForTest = { _, _, para, onTok, onDone ->
+                when {
+                    para.contains("38%") -> {
+                        onTok("我将 Redis p95 延迟降低了 38%。")
+                        onDone(null)
+                        null
+                    }
+                    para.contains("42ms") -> {
+                        // Hold Turn A's final paragraph so Turn B starts BEFORE A's Chinese finishes!
+                        aFinalParaTok.set(onTok)
+                        aFinalParaDone.set(onDone)
+                        spyCall(aFinalParaCancelled)
+                    }
+                    para.contains("10000 QPS") -> {
+                        onTok("我们用 Kafka 分区支撑了 10000 QPS。")
+                        onDone(null)
+                        null
+                    }
+                    else -> {
+                        onDone(null)
+                        null
+                    }
+                }
+            }
+            ivm.answerRequesterForTest = { _, _, q, onTok, onDone ->
+                if (q.contains("Question A")) {
+                    onTok("I cut Redis p95 latency by 38%.\n")
+                    onTok("- Final latency stabilized at 42ms.")
+                    aPrimaryDone.set(onDone)
+                } else {
+                    bPrimaryStarted.countDown()
+                    Thread {
+                        releaseBPrimary.await(5, TimeUnit.SECONDS)
+                        onTok("We scaled Kafka partitions to 10000 QPS.")
+                        onDone(null)
+                    }.start()
+                }
+                null
+            }
+
+            // Enqueue A and B back-to-back while A is still generating so drain() immediately runs B after A!
+            ivm.enqueueQuestionForTest("Question A: How did you tune Redis?")
+            waitUntil(5_000L) { aPrimaryDone.get() != null }
+            ivm.enqueueQuestionForTest("Question B: How did you scale Kafka?")
+            aPrimaryDone.get()!!.invoke(null)
+
+            // B's English MUST start immediately without waiting for A's final paragraph translation!
+            assertTrue("Turn B English MUST start without waiting for Turn A's final translation", bPrimaryStarted.await(5, TimeUnit.SECONDS))
+            waitUntil(5_000L) { aFinalParaDone.get() != null }
+            assertFalse("Turn A's final-paragraph translation MUST NOT be cancelled by Turn B starting", aFinalParaCancelled.get())
+
+            // Let Turn B finish its English + Chinese FIRST (out-of-order relative to Turn A's late final paragraph!)
+            releaseBPrimary.countDown()
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("10000 QPS") &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ivm.state.value.answerChinese.contains("Kafka 分区")
+            }
+
+            // Now deliver Turn A's late final-paragraph translation!
+            aFinalParaTok.get()!!.invoke("- 最终延迟稳定在 42ms。")
+            aFinalParaDone.get()!!.invoke(null)
+            waitUntil(5_000L) {
+                val turnA = ctrl.sessionById(sess.id)?.turns?.firstOrNull { it.question.contains("Question A") }
+                turnA != null && turnA.aiSuggestedAnswerChinese.contains("42ms")
+            }
+            val turnsAfterAB = ctrl.sessionById(sess.id)!!.turns
+            assertEquals(2, turnsAfterAB.size)
+            val turnADisk = turnsAfterAB.first { it.question.contains("Question A") }
+            val turnBDisk = turnsAfterAB.first { it.question.contains("Question B") }
+            assertTrue(turnADisk.aiSuggestedAnswerChinese.contains("38%"))
+            assertTrue(turnADisk.aiSuggestedAnswerChinese.contains("42ms"))
+            assertEquals("我们用 Kafka 分区支撑了 10000 QPS。", turnBDisk.aiSuggestedAnswerChinese)
+            // Turn B's active UI MUST NOT be overwritten by Turn A's late callback!
+            assertEquals("我们用 Kafka 分区支撑了 10000 QPS。", ivm.state.value.answerChinese)
+            assertEquals(BilingualTranslationStatus.READY, ivm.state.value.answerTranslationStatus)
+            assertTrue(ivm.state.value.history.first { it.id == turnADisk.id }.answerChinese.contains("42ms"))
+
+            // =========================================================================
+            // AUDIT ITEM 2 (P1): Streaming + embedded numeric/unit consistency validation
+            // (38% -> 83% MUST NOT be READY or persisted) AND failed-paragraph half-residue removal
+            // while preserving earlier succeeded paragraphs and keeping English intact!
+            // =========================================================================
+            // 2A: Streaming para 0 succeeds, para 1 streams half-residue then fails with timeout
+            ivm.translationRequesterForTest = { _, _, para, onTok, onDone ->
+                if (para.contains("25%")) {
+                    onTok("我们将 GC 停顿减少了 25%。")
+                    onDone(null)
+                } else {
+                    onTok("- 半截残文-MUST-BE-REMOVED")
+                    onDone("Simulated timeout")
+                }
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("I reduced GC pauses by 25%.\n")
+                onTok("- Throughput rose to 5000 QPS.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How did you tune JVM GC?")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("5000 QPS") &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertTrue("Succeeded paragraph 0 MUST be preserved", ivm.state.value.answerChinese.contains("25%"))
+            assertFalse("Failed paragraph half-residue MUST be removed from UI", ivm.state.value.answerChinese.contains("MUST-BE-REMOVED"))
+            val gcTurnDisk = ctrl.sessionById(sess.id)!!.turns.last()
+            assertTrue(gcTurnDisk.aiSuggestedAnswerChinese.contains("25%"))
+            assertFalse("Failed paragraph half-residue MUST NOT be persisted", gcTurnDisk.aiSuggestedAnswerChinese.contains("MUST-BE-REMOVED"))
+
+            // 2B: Streaming numeric mismatch (38% -> 83%) MUST NOT be READY or persisted!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们将延迟降低了 83%。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We cut tail latency by 38%.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Describe your tail latency win.")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("38%") &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertFalse("Mismatched 83% MUST NOT stay in UI", ivm.state.value.answerChinese.contains("83%"))
+            val mismatchStreamTurn = ctrl.sessionById(sess.id)!!.turns.last()
+            assertEquals("Mismatched streaming translation MUST NOT be persisted", "", mismatchStreamTurn.aiSuggestedAnswerChinese)
+
+            // 2C: Embedded [中文回答] numeric/unit mismatch (38% / 120 ms -> 83% / 120 s) MUST NOT be READY or persisted!
+            ivm.translationRequesterForTest = { _, _, _, _, _ -> null }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We cut latency by 38% in 120 ms.\n\n[中文回答]\n我们将延迟降低了 83%，耗时 120 s。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Explain embedded mismatch handling.")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("120 ms") &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertFalse("Invalid embedded 83% MUST NOT stay in UI", ivm.state.value.answerChinese.contains("83%"))
+            val mismatchEmbeddedTurn = ctrl.sessionById(sess.id)!!.turns.last()
+            assertEquals("Invalid embedded Chinese MUST NOT be persisted", "", mismatchEmbeddedTurn.aiSuggestedAnswerChinese)
+
+            // =========================================================================
+            // AUDIT ITEM 4 (P2): Valid embedded [中文回答] wins -> cancels old paragraph calls
+            // and stale paragraph callbacks CANNOT overwrite UI or history!
+            // =========================================================================
+            val staleParaCancelled = AtomicBoolean(false)
+            val staleParaTok = AtomicReference<((String) -> Unit)?>(null)
+            val staleParaDone = AtomicReference<((String?) -> Unit)?>(null)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                staleParaTok.set(onTok)
+                staleParaDone.set(onDone)
+                spyCall(staleParaCancelled)
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                // First emit paragraph 0 with newline so old paragraph translation gets dispatched!
+                onTok("We cut Redis latency by 38% to 42ms.\n")
+                Thread {
+                    SystemClock.sleep(100)
+                    onTok("\n[中文回答]\n我们将 Redis 延迟降低了 38% 至 42ms，并完成了全链路压测。")
+                    onDone(null)
+                }.start()
+                null
+            }
+            ivm.enqueueQuestionForTest("Explain valid embedded Chinese precedence.")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ivm.state.value.answerChinese.contains("全链路压测")
+            }
+            assertTrue("Old paragraph call MUST be cancelled once valid embedded Chinese wins", staleParaCancelled.get())
+            val embeddedWinnerTurnId = ctrl.sessionById(sess.id)!!.turns.last().id
+            // Fire stale old paragraph callback late -> MUST NOT overwrite UI or history!
+            staleParaTok.get()?.invoke("旧段回调-MUST-NOT-OVERWRITE 38% 42ms")
+            staleParaDone.get()?.invoke(null)
+            SystemClock.sleep(150)
+            assertEquals("我们将 Redis 延迟降低了 38% 至 42ms，并完成了全链路压测。", ivm.state.value.answerChinese)
+            assertEquals(
+                "我们将 Redis 延迟降低了 38% 至 42ms，并完成了全链路压测。",
+                ctrl.sessionById(sess.id)!!.turns.first { it.id == embeddedWinnerTurnId }.aiSuggestedAnswerChinese,
+            )
+
+            // =========================================================================
+            // AUDIT ITEM 3 (P1): Primary save failure updates pending with late Chinese -> retry;
+            // Separate Chinese backfill STORAGE_FAILED -> visible retry -> idempotent without duplicates;
+            // Privacy revocation purges pending backfill!
+            // =========================================================================
+            // 3A: Primary save fails -> late Chinese arrives -> retry persists ONCE with latest Chinese!
+            val countBefore3a = ctrl.sessionById(sess.id)!!.turns.size
+            val release3aZh = CountDownLatch(1)
+            failSessionWrites.set(true)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                Thread {
+                    release3aZh.await(5, TimeUnit.SECONDS)
+                    onTok("主保存失败后补到的 15% 中文译文。")
+                    onDone(null)
+                }.start()
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We lowered memory overhead by 15%.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("How did you optimize memory?")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED &&
+                    ivm.state.value.unsavedHistoryTurnCount == 1
+            }
+            release3aZh.countDown()
+            waitUntil(5_000L) { ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY }
+            assertEquals(0, ivm.pendingHistoryChineseUpdateCountForTest())
+            failSessionWrites.set(false)
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(LiveHistorySaveStatus.SAVED, ivm.state.value.liveHistorySaveStatus)
+            assertEquals(countBefore3a + 1, ctrl.sessionById(sess.id)!!.turns.size)
+            assertEquals("主保存失败后补到的 15% 中文译文。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 3B: Primary save SUCCEEDS -> separate Chinese backfill hits STORAGE_FAILED ->
+            // visible pending retry -> retry writes Chinese WITHOUT duplicating turn!
+            val countBefore3b = ctrl.sessionById(sess.id)!!.turns.size
+            val release3bZh = CountDownLatch(1)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                Thread {
+                    release3bZh.await(5, TimeUnit.SECONDS)
+                    onTok("单独补写失败后重试成功的 p95 60ms 中文译文。")
+                    onDone(null)
+                }.start()
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("Our p95 stayed under 60ms.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What was your final p95 SLA?")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ctrl.sessionById(sess.id)!!.turns.size == countBefore3b + 1
+            }
+            failSessionWrites.set(true)
+            release3bZh.countDown()
+            waitUntil(5_000L) {
+                ivm.state.value.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED &&
+                    ivm.pendingHistoryChineseUpdateCountForTest() == 1 &&
+                    ivm.state.value.unsavedHistoryCanRetrySave
+            }
+            failSessionWrites.set(false)
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(LiveHistorySaveStatus.SAVED, ivm.state.value.liveHistorySaveStatus)
+            assertEquals(0, ivm.pendingHistoryChineseUpdateCountForTest())
+            assertEquals("Retrying Chinese backfill MUST NOT duplicate turn", countBefore3b + 1, ctrl.sessionById(sess.id)!!.turns.size)
+            assertEquals("单独补写失败后重试成功的 p95 60ms 中文译文。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // =========================================================================
+            // AUDIT ITEM 5 (P2): Backfilling Chinese translation MUST NOT wipe an existing AI review!
+            // =========================================================================
+            val reviewTurnId = ctrl.sessionById(sess.id)!!.turns.last().id
+            assertTrue(ctrl.updateCandidateActualAnswer(sess.id, reviewTurnId, "I kept p95 below 60ms with connection pooling.").isSuccess)
+            val validReviewJson = JSONObject().apply {
+                put("overallSummary", "候选人围绕 60ms p95 给出了连接池优化证据。")
+                put("evidenceNotice", "基于已记录作答评估。")
+                put("strengths", JSONArray(listOf("结合 60ms 目标说明了连接池策略。")))
+                put("gapsAndRisks", JSONArray())
+                put("actionItems", JSONArray())
+                put(
+                    "questionReviews",
+                    JSONArray().apply {
+                        ctrl.sessionById(sess.id)!!.turns.forEach { t ->
+                            put(
+                                JSONObject().apply {
+                                    put("turnId", t.id)
+                                    put("evidenceStatus", if (t.id == reviewTurnId) "recorded" else "no_evidence")
+                                    put("assessment", if (t.id == reviewTurnId) "有效作答。" else "暂无本人实际回答记录。")
+                                    put("improvementSuggestions", JSONArray())
+                                    put("followUpRecommendations", JSONArray())
+                                },
+                            )
+                        }
+                    },
+                )
+            }.toString()
+            assertTrue(
+                ctrl.triggerAiReview(sess.id, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                    onResult(Result.success(validReviewJson))
+                    object : SessionReviewRequestHandle { override fun cancel() = Unit }
+                }),
+            )
+            val savedReviewBeforeBackfill = ctrl.sessionById(sess.id)!!.aiReview
+            assertNotNull("Expected saved AI review before Chinese backfill", savedReviewBeforeBackfill)
+            val reviewTok = ctrl.captureLiveWriteToken()!!
+            assertTrue(
+                ctrl.updateTurnAiSuggestedChinese(reviewTok, reviewTurnId, "我们通过连接池将 p95 稳定控制在 60ms 以内。").isSaved,
+            )
+            assertEquals(
+                "Backfilling Chinese translation MUST preserve unchanged-evidence AI review",
+                savedReviewBeforeBackfill,
+                ctrl.sessionById(sess.id)!!.aiReview,
+            )
+
+            // Privacy revocation purges pending Chinese backfill & session switch cancels in-flight translation scopes!
+            val releaseRevokedZh = CountDownLatch(1)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                Thread {
+                    releaseRevokedZh.await(5, TimeUnit.SECONDS)
+                    onTok("撤权后待重试-MUST-NOT-PERSIST 70ms")
+                    onDone(null)
+                }.start()
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("Target latency was 70ms.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Check privacy revoke on backfill retry.")
+            waitUntil(5_000L) { !ivm.state.value.generating && ivm.state.value.answer.contains("70ms") }
+            failSessionWrites.set(true)
+            releaseRevokedZh.countDown()
+            waitUntil(5_000L) { ivm.pendingHistoryChineseUpdateCountForTest() == 1 }
+            failSessionWrites.set(false)
+            assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+            waitUntil(5_000L) { ivm.pendingHistoryChineseUpdateCountForTest() == 0 }
+            assertTrue(ctrl.setRecordingEnabled(true).isSuccess)
+            ivm.retryUnsavedHistorySaves()
+            assertFalse(
+                "Revoked pending Chinese backfill MUST NEVER be written after OFF->ON",
+                ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese.contains("MUST-NOT-PERSIST"),
+            )
+
+            // Session switch cancels in-flight translation scope & drops late old-session callbacks!
+            val oldSessTrCancelled = AtomicBoolean(false)
+            val oldSessTrTok = AtomicReference<((String) -> Unit)?>(null)
+            val oldSessTrDone = AtomicReference<((String?) -> Unit)?>(null)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                oldSessTrTok.set(onTok)
+                oldSessTrDone.set(onDone)
+                spyCall(oldSessTrCancelled)
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("We achieved 99.9% availability.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What availability SLA did you hit?")
+            waitUntil(5_000L) { !ivm.state.value.generating && oldSessTrDone.get() != null }
+            val preSwitchSessionId = ctrl.activeLiveSession()!!.id
+            val switchedSess = ctrl.startNewLiveSessionDetailed(
+                company = "SwitchedCorp",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+            waitUntil(5_000L) { oldSessTrCancelled.get() && ivm.activeTranslationScopeCountForTest() == 0 }
+            oldSessTrTok.get()?.invoke("切场后旧回调-99.9%-MUST-NOT-LEAK")
+            oldSessTrDone.get()?.invoke(null)
+            SystemClock.sleep(150)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertTrue("New switched session must remain empty", ctrl.sessionById(switchedSess.id)!!.turns.isEmpty())
+            assertFalse(
+                "Pre-switch session must NOT be modified by cancelled late callback after session switch",
+                ctrl.sessionById(preSwitchSessionId)!!.turns.last().aiSuggestedAnswerChinese.contains("MUST-NOT-LEAK"),
+            )
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun waitForNodeContainingText(substring: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs

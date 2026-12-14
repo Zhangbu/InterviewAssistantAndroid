@@ -23,6 +23,7 @@ internal data class InterviewTurn(
     val answerChinese: String = "",
     val answerLanguage: String = "",
     val englishSpokenStyle: String = "",
+    val id: String = "",
 )
 
 internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) {

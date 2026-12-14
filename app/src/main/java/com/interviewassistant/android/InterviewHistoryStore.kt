@@ -1333,7 +1333,6 @@ internal object InterviewHistoryBackupCodec {
             if (a.id != b.id ||
                 a.question != b.question ||
                 a.aiSuggestedAnswer != b.aiSuggestedAnswer ||
-                a.aiSuggestedAnswerChinese != b.aiSuggestedAnswerChinese ||
                 a.candidateActualAnswer != b.candidateActualAnswer ||
                 a.candidateAnswerSource != b.candidateAnswerSource
             ) {

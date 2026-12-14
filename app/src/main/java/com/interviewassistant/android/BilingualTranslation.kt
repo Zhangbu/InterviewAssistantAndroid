@@ -69,14 +69,28 @@ internal data class BilingualAnswerSplit(
     val embeddedChineseAnswer: String = "",
 )
 
+/**
+ * BIL-04 & BIL-05: Result of deterministic numeric, percentage, and unit consistency verification
+ * between an English source answer (or paragraph) and its Simplified Chinese translation.
+ */
+internal data class NumericConsistencyResult(
+    val missingInChinese: List<String>,
+    val unexpectedInChinese: List<String>,
+) {
+    val isConsistent: Boolean
+        get() = missingInChinese.isEmpty() && unexpectedInChinese.isEmpty()
+}
+
 internal object BilingualTranslation {
     const val HEADER_TAG: String = "[中文释义]"
     const val CHINESE_ANSWER_TAG: String = "[中文回答]"
 
     private val latinWordRegex = Regex("[A-Za-z]{2,}")
     private val hanRegex = Regex("\\p{IsHan}")
+    private val chinesePercentPrefixRegex = Regex("百分之[ \\t]*(\\d+(?:,\\d{3})*(?:\\.\\d+)?)")
     private val numericMetricRegex = Regex(
-        "(?<![A-Za-z0-9_])(?:p(?:50|90|95|99)|\\d+(?:[.,]\\d+)?(?:%|ms|s|us|ns|k|K|m|M|g|G|GB|MB|KB|TB|x|X|QPS|RPS|TPS)?)(?![A-Za-z0-9_])",
+        "(?<![A-Za-z0-9_.])(?:(p(?:50|90|95|99))|(v\\d+(?:\\.\\d+)+)|(\\d+(?:,\\d{3})*(?:\\.\\d+)?)(?:[ \\t]*(%|ms|毫秒|us|μs|µs|微秒|ns|纳秒|seconds?|secs?|s|秒|minutes?|mins?|分钟|hours?|hrs?|h|小时|kb|mb|gb|tb|pb|qps|rps|tps|fps|bps|kbps|mbps|gbps|hz|khz|mhz|ghz|倍|x)|([kmbg]))?)(?![A-Za-z0-9_])",
+        RegexOption.IGNORE_CASE,
     )
     private val shortEnglishInterrogative = Regex(
         "^(?:why|how|what|when|where|which|who|elaborate|continue|explain|clarify|example)[?.!]*$",
@@ -265,21 +279,80 @@ internal object BilingualTranslation {
         return result
     }
 
+    private fun normalizeUnit(rawUnit: String): String = when (rawUnit.lowercase()) {
+        "毫秒", "ms" -> "ms"
+        "微秒", "μs", "µs", "us" -> "us"
+        "纳秒", "ns" -> "ns"
+        "秒", "sec", "secs", "second", "seconds", "s" -> "s"
+        "分钟", "min", "mins", "minute", "minutes" -> "min"
+        "小时", "hr", "hrs", "hour", "hours", "h" -> "h"
+        "倍", "x" -> "x"
+        else -> rawUnit.lowercase()
+    }
+
     /**
-     * BIL-04 & BIL-06: Extracts numeric facts and latency/scale metrics for deterministic consistency checks.
+     * BIL-04 & BIL-06: Extracts normalized numeric facts, percentages, versions, and latency/scale
+     * unit tokens in order (preserving multiplicity) for deterministic consistency validation.
+     */
+    fun extractNumericMetricTokens(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        val preprocessed = chinesePercentPrefixRegex.replace(text) { m -> "${m.groupValues[1]}%" }
+        return numericMetricRegex.findAll(preprocessed).map { match ->
+            val percentile = match.groupValues[1]
+            val version = match.groupValues[2]
+            when {
+                percentile.isNotEmpty() -> percentile.lowercase()
+                version.isNotEmpty() -> version.lowercase()
+                else -> {
+                    val numberPart = match.groupValues[3].replace(",", "")
+                    val rawUnit = match.groupValues[4].ifEmpty { match.groupValues[5] }
+                    val unitPart = if (rawUnit.isNotEmpty()) normalizeUnit(rawUnit) else ""
+                    numberPart + unitPart
+                }
+            }
+        }.toList()
+    }
+
+    /**
+     * BIL-04 & BIL-06: Extracts distinct normalized numeric facts and latency/scale metrics.
      */
     fun extractNumbersAndMetrics(text: String): Set<String> =
-        numericMetricRegex.findAll(text).map { it.value.lowercase() }.toSet()
+        extractNumericMetricTokens(text).toCollection(LinkedHashSet())
+
+    /**
+     * BIL-04 & BIL-05: Verifies multiset consistency of numbers, percentages, percentiles, versions,
+     * and units between [english] and [chinese]. Catches omissions (e.g. missing 38%), substitutions
+     * (e.g. 38% -> 83%), unit changes (e.g. 320 ms -> 320 s, 10 GB -> 10 MB), and hallucinated metrics.
+     */
+    fun checkNumericConsistency(english: String, chinese: String): NumericConsistencyResult {
+        val enTokens = extractNumericMetricTokens(english)
+        val zhTokens = extractNumericMetricTokens(chinese)
+        if (enTokens.isEmpty() && zhTokens.isEmpty()) {
+            return NumericConsistencyResult(emptyList(), emptyList())
+        }
+        val enCounts = LinkedHashMap<String, Int>()
+        enTokens.forEach { tok -> enCounts[tok] = (enCounts[tok] ?: 0) + 1 }
+        val zhCounts = LinkedHashMap<String, Int>()
+        zhTokens.forEach { tok -> zhCounts[tok] = (zhCounts[tok] ?: 0) + 1 }
+
+        val missing = ArrayList<String>()
+        for ((tok, count) in enCounts) {
+            val diff = count - (zhCounts[tok] ?: 0)
+            if (diff > 0) repeat(diff) { missing.add(tok) }
+        }
+        val unexpected = ArrayList<String>()
+        for ((tok, count) in zhCounts) {
+            val diff = count - (enCounts[tok] ?: 0)
+            if (diff > 0) repeat(diff) { unexpected.add(tok) }
+        }
+        return NumericConsistencyResult(missingInChinese = missing, unexpectedInChinese = unexpected)
+    }
 
     /**
      * Returns any numeric facts/metrics present in [english] that are missing from [chinese].
      */
-    fun missingFactsOrNumbers(english: String, chinese: String): Set<String> {
-        val enNums = extractNumbersAndMetrics(english)
-        if (enNums.isEmpty()) return emptySet()
-        val zhLower = chinese.lowercase()
-        return enNums.filterNotTo(LinkedHashSet()) { token -> zhLower.contains(token) }
-    }
+    fun missingFactsOrNumbers(english: String, chinese: String): Set<String> =
+        checkNumericConsistency(english, chinese).missingInChinese.toCollection(LinkedHashSet())
 
     /**
      * Parses a streaming or finalized LLM response that was instructed to place `[中文释义] ...`

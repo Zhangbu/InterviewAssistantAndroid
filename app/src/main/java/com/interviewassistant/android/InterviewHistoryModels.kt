@@ -400,3 +400,11 @@ internal data class PendingUnsavedTranscriptEntry(
     val status: LiveTurnRecordStatus,
     val errorDetail: String = "",
 )
+
+internal data class PendingUnsavedTurnChineseUpdate(
+    val turnId: String,
+    val token: HistoryWriteToken,
+    val chineseAnswer: String,
+    val status: LiveTurnRecordStatus,
+    val errorDetail: String = "",
+)
