@@ -3576,4 +3576,255 @@ class InterviewHistoryTest {
         assertFalse("Ambiguous shared-topic gap must be replaced with controlled copy", sharedReview.gapsAndRisks.any { it.contains("Redis 回答缺少深度") })
         assertTrue(sharedReview.gapsAndRisks.single().contains("暂无本人作答证据"))
     }
+
+    @Test
+    fun p2Audit8TranscriptStoreLosslessQueueHandlesBurstOver60DedupRevocationAndFailureRetry() = withTempDir { dir ->
+        val now = 1_795_000_000_000L
+        val failSessionWrite = AtomicBoolean(false)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Disk full during >60 transcript burst")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+        )
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val coordinator = LiveHistorySaveCoordinator()
+        var uiState = InterviewState(language = "zh-CN", jd = "Android")
+
+        TranscriptStore.clear()
+        TranscriptStore.setHistoryTokenProvider { ctrl.captureTranscriptWriteToken() }
+        try {
+            val gen = TranscriptStore.begin()
+            // 1. Single-frame burst of 75 utterances (> 60 bounded UI snapshot!):
+            val burst75 = (1..75).map { idx -> "突发定稿语句-$idx" }
+            TranscriptStore.appendFinalized(
+                id = gen,
+                confirmed = burst75,
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 1_000L,
+                maxUiItems = 60,
+            )
+            // UI snapshot remains bounded at 60 while lossless queue retains ALL 75!
+            assertEquals(60, TranscriptStore.state.value.finalized.size)
+            val drainedBurst = TranscriptStore.drainTimelineEvents()
+            assertEquals("Single-frame >60 burst MUST NOT drop any finalized utterances", 75, drainedBurst.size)
+            assertEquals("突发定稿语句-1", drainedBurst.first().rawText)
+            assertEquals("突发定稿语句-75", drainedBurst.last().rawText)
+            assertTrue("Second drain must be empty (no duplicate replay)", TranscriptStore.drainTimelineEvents().isEmpty())
+
+            // Simulate storage failure across ALL 75 burst items -> NONE silently dropped, retry persists all 75 with zero duplicates!
+            failSessionWrite.set(true)
+            for (ev in drainedBurst) {
+                uiState = coordinator.recordTranscriptEntry(
+                    currentState = uiState,
+                    token = ev.historyToken,
+                    entry = HistoryTranscriptEntry(
+                        id = ev.entryId,
+                        timestampEpochMs = ev.timestampEpochMs,
+                        source = ev.source,
+                        speaker = ev.speaker,
+                        rawText = ev.rawText,
+                        correctedText = ev.rawText,
+                    ),
+                    language = uiState.language,
+                    resumeName = "林晓",
+                    jdExcerpt = uiState.jd,
+                    recordEntry = ctrl::recordTranscriptEntryDetailed,
+                )
+            }
+            assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+            assertEquals(75, uiState.unsavedTranscriptEntryCount)
+
+            failSessionWrite.set(false)
+            val (retryOk, afterRetry) = coordinator.retryPendingSaves(ctrl, uiState)
+            assertTrue(retryOk)
+            uiState = afterRetry
+            assertEquals(0, uiState.unsavedTranscriptEntryCount)
+            assertEquals(75, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+            // Idempotent re-record of first and last items creates ZERO duplicates.
+            assertTrue(ctrl.recordTranscriptEntryDetailed(drainedBurst.first().historyToken, HistoryTranscriptEntry(id = drainedBurst.first().entryId, timestampEpochMs = drainedBurst.first().timestampEpochMs, source = drainedBurst.first().source, speaker = drainedBurst.first().speaker, rawText = drainedBurst.first().rawText, correctedText = drainedBurst.first().rawText)).isSaved)
+            assertEquals(75, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+
+            // 2. Slow-consumer rapid consecutive TranscriptStore.update burst (65 individual updates before draining) + revocation:
+            for (i in 1..65) {
+                TranscriptStore.update(gen) { cur ->
+                    val ts = now + 2_000L + i
+                    cur.copy(
+                        finalized = (cur.finalized + "连续更新-$i").takeLast(60),
+                        finalizedSpeakers = (cur.finalizedSpeakers + SpeakerIdentity.SELF).takeLast(60),
+                        finalizedTimestamps = (cur.finalizedTimestamps + ts).takeLast(60),
+                        source = TranscriptEntrySource.LOCAL_ASR,
+                        finalizedCount = cur.finalizedCount + 1,
+                        stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                    )
+                }
+            }
+            assertEquals(60, TranscriptStore.state.value.finalized.size)
+            val drainedSlow = TranscriptStore.drainTimelineEvents()
+            assertEquals("Slow consumer across 65 rapid updates MUST receive all 65 events", 65, drainedSlow.size)
+
+            // Queue first 5 under disk failure, then revoke timeline authorization -> retry MUST drop them with ZERO writes!
+            failSessionWrite.set(true)
+            for (ev in drainedSlow.take(5)) {
+                uiState = coordinator.recordTranscriptEntry(
+                    currentState = uiState,
+                    token = ev.historyToken,
+                    entry = HistoryTranscriptEntry(
+                        id = ev.entryId,
+                        timestampEpochMs = ev.timestampEpochMs,
+                        source = ev.source,
+                        speaker = ev.speaker,
+                        rawText = ev.rawText,
+                        correctedText = ev.rawText,
+                    ),
+                    language = uiState.language,
+                    resumeName = "林晓",
+                    jdExcerpt = uiState.jd,
+                    recordEntry = ctrl::recordTranscriptEntryDetailed,
+                )
+            }
+            assertEquals(5, uiState.unsavedTranscriptEntryCount)
+            failSessionWrite.set(false)
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+            val (revokedRetryOk, afterRevoke) = coordinator.retryPendingSaves(ctrl, uiState)
+            assertFalse(revokedRetryOk)
+            assertEquals(0, afterRevoke.unsavedTranscriptEntryCount)
+            assertEquals("Revoked pending burst entries MUST NOT be written", 75, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+        }
+    }
+
+    @Test
+    fun p2Audit8FirstSessionSaveSuccessWithSettingsFailureNeverReportsSavedRetriesSafelyAndNeverReattachesOldSessionOnRestart() = withTempDir { dir ->
+        var clock = 1_795_100_000_000L
+        val failSettings = AtomicBoolean(false)
+        val fallbackPtr = AtomicReference<String?>(null)
+
+        fun makeCtrl(useFallback: Boolean = true): InterviewHistoryController = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettings.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Simulated settings_v1.json write failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { clock },
+            readActiveLivePointerFallback = { if (useFallback) fallbackPtr.get() else null },
+            writeActiveLivePointerFallback = { value ->
+                if (useFallback) fallbackPtr.set(value)
+                true
+            },
+        )
+
+        // 1. Create and cleanly persist sess-OLD (activeLiveSessionId = sess-OLD on disk).
+        val ctrl = makeCtrl()
+        val oldTok = ctrl.captureLiveWriteToken()!!
+        val oldTurn = HistoryTurnRecord(id = "old-t1", question = "旧场问题", aiSuggestedAnswer = "旧场答案")
+        assertEquals(LiveTurnRecordStatus.SAVED, ctrl.recordLiveTurnDetailed(oldTok, oldTurn).status)
+        val oldSessionId = ctrl.activeLiveSession()!!.id
+        assertFalse(ctrl.state.value.hasPendingActiveSessionSync)
+
+        // 2. Start a NEW live session; now settings_v1.json writes FAIL while session file writes SUCCEED!
+        clock += 5_000L
+        ctrl.startNewLiveSession(persistImmediately = false)
+        failSettings.set(true)
+        val newTok = ctrl.captureLiveWriteToken()!!
+        assertFalse(newTok.sessionId == oldSessionId)
+        val newTurn1 = HistoryTurnRecord(id = "new-t1", question = "新场首题", aiSuggestedAnswer = "新场首答")
+        val firstRes = ctrl.recordLiveTurnDetailed(newTok, newTurn1)
+        assertEquals("Session file succeeded but settings pointer failed -> MUST NOT report SAVED", LiveTurnRecordStatus.STORAGE_FAILED, firstRes.status)
+        assertTrue(ctrl.state.value.hasPendingActiveSessionSync)
+        assertEquals(newTok.sessionId, ctrl.activeLiveSession()?.id)
+        assertEquals(1, ctrl.sessionById(newTok.sessionId)?.turns?.size)
+
+        // 3. Subsequent write while pointer is still dirty MUST go to newSession (NEVER re-attach to oldSession) and NOT duplicate!
+        clock += 1_000L
+        val nextTok = ctrl.captureLiveWriteToken()!!
+        assertEquals("Subsequent token MUST target newSession, never oldSession", newTok.sessionId, nextTok.sessionId)
+        val newTurn2 = HistoryTurnRecord(id = "new-t2", question = "新场第二题", aiSuggestedAnswer = "新场第二答")
+        val secondRes = ctrl.recordLiveTurnDetailed(nextTok, newTurn2)
+        assertEquals("Still fails until settings pointer persists", LiveTurnRecordStatus.STORAGE_FAILED, secondRes.status)
+        assertEquals(2, ctrl.sessionById(newTok.sessionId)?.turns?.size)
+        assertEquals("Old session must remain untouched with 1 turn", 1, ctrl.sessionById(oldSessionId)?.turns?.size)
+
+        // 4. Storage recovers -> retrying the first turn safely syncs pointer WITHOUT duplicating new-t1!
+        failSettings.set(false)
+        val retryTurn1 = ctrl.recordLiveTurnDetailed(newTok, newTurn1)
+        assertEquals(LiveTurnRecordStatus.SAVED, retryTurn1.status)
+        assertFalse(ctrl.state.value.hasPendingActiveSessionSync)
+        assertEquals("Retrying pointer sync MUST NOT duplicate turns", 2, ctrl.sessionById(newTok.sessionId)?.turns?.size)
+        assertEquals(listOf("new-t1", "new-t2"), ctrl.sessionById(newTok.sessionId)?.turns?.map { it.id })
+
+        // 5. Also verify recordTranscriptEntryDetailed fails (never false SAVED) on settings failure & retries safely without duplicating!
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        clock += 5_000L
+        // Fail settings BEFORE detaching so settings_v1.json on disk STILL points to newTok.sessionId (old active session)!
+        failSettings.set(true)
+        ctrl.startNewLiveSession(persistImmediately = false)
+        val trTok = ctrl.captureTranscriptWriteToken()!!
+        val trEntry = HistoryTranscriptEntry(
+            id = "tr-ptr-1",
+            timestampEpochMs = clock,
+            source = TranscriptEntrySource.LOCAL_ASR,
+            speaker = SpeakerIdentity.OTHER,
+            rawText = "指针失败转写",
+            correctedText = "指针失败转写",
+        )
+        val trFirstRes = ctrl.recordTranscriptEntryDetailed(trTok, trEntry)
+        assertEquals("Transcript write with failed settings pointer MUST NOT report SAVED", LiveTurnRecordStatus.STORAGE_FAILED, trFirstRes.status)
+        assertTrue(ctrl.state.value.hasPendingActiveSessionSync)
+
+        // 6. Restart WITHOUT retrying first:
+        //    (a) Even WITHOUT SharedPreferences fallback, restarted controller MUST advance to newer trTok.sessionId
+        //        instead of re-attaching back to stale settings_v1.json activeLiveSessionId (newTok.sessionId)!
+        //    (b) WITH SharedPreferences fallback, restarted controller also recovers trTok.sessionId cleanly.
+        failSettings.set(false)
+        val restartedWithFallback = makeCtrl(useFallback = true)
+        assertEquals("Restart with fallback MUST point to trTok.sessionId, never previous session", trTok.sessionId, restartedWithFallback.activeLiveSession()?.id)
+
+        // Re-simulate stale settings_v1.json pointing to newTok.sessionId while trTok.sessionId exists on disk (no fallback).
+        InterviewHistoryStore(dir).saveSettings(
+            InterviewHistoryStore(dir).loadSettingsResult().settings.copy(activeLiveSessionId = newTok.sessionId),
+        ).getOrThrow()
+        val restartedNoFallback = makeCtrl(useFallback = false)
+        assertEquals("Restart without fallback MUST advance to newest live session on disk, never old session", trTok.sessionId, restartedNoFallback.activeLiveSession()?.id)
+        assertEquals(1, restartedNoFallback.sessionById(trTok.sessionId)?.transcriptTimeline?.size)
+        assertEquals(1, restartedNoFallback.sessionById(oldSessionId)?.turns?.size)
+
+        // Subsequent write after restart appends to trTok.sessionId without duplicating tr-ptr-1 or touching oldSession!
+        val postRestartTok = restartedNoFallback.captureLiveWriteToken()!!
+        assertEquals(trTok.sessionId, postRestartTok.sessionId)
+        assertEquals(
+            LiveTurnRecordStatus.SAVED,
+            restartedNoFallback.recordLiveTurnDetailed(postRestartTok, HistoryTurnRecord(id = "post-t1", question = "重启后新题")).status,
+        )
+        assertEquals(1, restartedNoFallback.sessionById(trTok.sessionId)?.turns?.size)
+        assertEquals(1, restartedNoFallback.sessionById(trTok.sessionId)?.transcriptTimeline?.size)
+        assertEquals(1, restartedNoFallback.sessionById(oldSessionId)?.turns?.size)
+
+        // 7. Also verify startNewLiveSessionDetailed fails explicitly when settings pointer save fails,
+        //    and retryPendingActiveSessionSync heals it cleanly!
+        clock += 5_000L
+        failSettings.set(true)
+        val metaRes = restartedNoFallback.startNewLiveSessionDetailed(company = "首次元数据公司", position = "研发", round = "一面", persistImmediately = true)
+        assertTrue("startNewLiveSessionDetailed MUST return failure when settings pointer save fails", metaRes.isFailure)
+        assertTrue(restartedNoFallback.state.value.hasPendingActiveSessionSync)
+        failSettings.set(false)
+        assertTrue(restartedNoFallback.retryPendingActiveSessionSync().isSuccess)
+        assertFalse(restartedNoFallback.state.value.hasPendingActiveSessionSync)
+        assertEquals("首次元数据公司", restartedNoFallback.activeLiveSession()?.company)
+    }
 }

@@ -20,6 +20,7 @@ internal data class InterviewHistoryUiState(
     val restoreRecoveryPending: Boolean = false,
     val pendingCleanupCount: Int = 0,
     val hasPendingPrivacySettingsSync: Boolean = false,
+    val hasPendingActiveSessionSync: Boolean = false,
     val reviewingSessionId: String? = null,
     val reviewErrorBySessionId: Map<String, String> = emptyMap(),
     val lastNotice: String? = null,
@@ -55,6 +56,8 @@ internal class InterviewHistoryController(
     private val writeLockdownTimelineOff: (Boolean) -> Boolean = { true },
     private val readPendingCleanup: () -> PendingHistoryCleanupState = { PendingHistoryCleanupState() },
     private val writePendingCleanup: (PendingHistoryCleanupState) -> Boolean = { true },
+    private val readActiveLivePointerFallback: () -> String? = { null },
+    private val writeActiveLivePointerFallback: (String?) -> Boolean = { true },
 ) {
     private val lock = Any()
     private var settings: HistorySettings
@@ -63,6 +66,7 @@ internal class InterviewHistoryController(
     private var settingsCorruptedOnLoad: Boolean = false
     private var recordingOffPersistPending: Boolean = false
     private var timelineOffPersistPending: Boolean = false
+    private var activeLivePointerPersistPending: Boolean = false
     private var sessions: MutableList<InterviewHistorySession>
     private var storeStateVersion: Long = 1L
     private var recordingGeneration: Long = 1L
@@ -209,13 +213,36 @@ internal class InterviewHistoryController(
             startupErrors.add("启动清理时有 $totalRemaining 条待清理的历史或关联模拟记录尚未完全清除，已隐藏残留，请重试清理")
         }
 
+        val fallbackActivePointer = runCatching { readActiveLivePointerFallback() }.getOrNull()
+        val candidateActiveId = when {
+            restoreRecoveryPending -> loadedSettings.activeLiveSessionId
+            fallbackActivePointer == ACTIVE_LIVE_POINTER_NONE -> null
+            !fallbackActivePointer.isNullOrBlank() -> fallbackActivePointer
+            else -> loadedSettings.activeLiveSessionId
+        }
+        val existingCandidateSession = candidateActiveId
+            ?.takeIf { id -> id !in tombstones }
+            ?.let { id -> loadedSessions.firstOrNull { it.id == id && it.kind == InterviewSessionKind.LIVE } }
+        // If settings_v1.json failed to update activeLiveSessionId after a newer LIVE session was written,
+        // NEVER re-attach back to an older LIVE session on restart!
+        val newerLiveOnDisk = if (!restoreRecoveryPending && fallbackActivePointer == null && existingCandidateSession != null) {
+            loadedSessions
+                .filter {
+                    it.kind == InterviewSessionKind.LIVE &&
+                        it.id !in tombstones &&
+                        it.id != existingCandidateSession.id &&
+                        it.startedAtEpochMs > existingCandidateSession.startedAtEpochMs
+                }
+                .maxByOrNull { it.startedAtEpochMs }
+        } else {
+            null
+        }
         val validActiveId = if (restoreRecoveryPending) {
             loadedSettings.activeLiveSessionId
         } else {
-            loadedSettings.activeLiveSessionId
-                ?.takeIf { id -> id !in tombstones && loadedSessions.any { it.id == id && it.kind == InterviewSessionKind.LIVE } }
+            newerLiveOnDisk?.id ?: existingCandidateSession?.id
         }
-        if (validActiveId != loadedSettings.activeLiveSessionId) {
+        if (validActiveId != loadedSettings.activeLiveSessionId || fallbackActivePointer != null) {
             settingsChanged = true
         }
 
@@ -233,7 +260,12 @@ internal class InterviewHistoryController(
             val saved = store.saveSettings(settings)
             if (saved.isFailure) {
                 settingsSyncOk = false
+                if (validActiveId != loadedSettings.activeLiveSessionId || fallbackActivePointer != null) {
+                    activeLivePointerPersistPending = true
+                }
                 startupErrors.add(saved.exceptionOrNull()?.message ?: "启动同步历史设置失败")
+            } else if (fallbackActivePointer != null) {
+                runCatching { writeActiveLivePointerFallback(null) }
             }
         } else if (loadResult.corrupted && initialPendingCleanup.pendingRetentionPolicy != null) {
             settingsSyncOk = false
@@ -405,6 +437,42 @@ internal class InterviewHistoryController(
         Result.success(true)
     }
 
+    private fun persistActiveLivePointerLocked(targetActiveId: String?): Result<Unit> {
+        settings = settings.copy(activeLiveSessionId = targetActiveId)
+        val savedSettings = store.saveSettings(settings)
+        return if (savedSettings.isSuccess) {
+            activeLivePointerPersistPending = false
+            runCatching { writeActiveLivePointerFallback(null) }
+            Result.success(Unit)
+        } else {
+            activeLivePointerPersistPending = true
+            runCatching { writeActiveLivePointerFallback(targetActiveId ?: ACTIVE_LIVE_POINTER_NONE) }
+            val err = savedSettings.exceptionOrNull()
+                ?: IllegalStateException("活跃场次指针保存失败，请重试")
+            Result.failure(err)
+        }
+    }
+
+    /**
+     * Retries persisting a dirty `activeLiveSessionId` pointer after an earlier `saveSettings` failure,
+     * without rewriting or duplicating any session turns or transcript entries.
+     */
+    fun retryPendingActiveSessionSync(): Result<Unit> = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            val err = IllegalStateException("存在未完成的备份恢复回滚，请先完成恢复重试")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
+        if (!activeLivePointerPersistPending) return Result.success(Unit)
+        val res = persistActiveLivePointerLocked(settings.activeLiveSessionId)
+        if (res.isSuccess) {
+            publish(lastError = null)
+        } else {
+            publish(lastError = res.exceptionOrNull()?.message ?: "活跃场次指针保存失败，请重试")
+        }
+        res
+    }
+
     /**
      * Starts a fresh live session (detaching from any previous saved session without deleting it).
      */
@@ -416,19 +484,64 @@ internal class InterviewHistoryController(
         resumeName: String = "",
         jdExcerpt: String = "",
         persistImmediately: Boolean = false,
-    ): InterviewHistorySession? = synchronized(lock) {
+    ): InterviewHistorySession? {
+        val shouldPersist = persistImmediately || company.isNotBlank() || position.isNotBlank() || round.isNotBlank()
+        if (shouldPersist) {
+            return startNewLiveSessionDetailed(
+                company = company,
+                position = position,
+                round = round,
+                language = language,
+                resumeName = resumeName,
+                jdExcerpt = jdExcerpt,
+                persistImmediately = true,
+            ).getOrNull()
+        }
+        return synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                publish(lastError = "存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
+                return null
+            }
+            recordingGeneration++
+            pendingLiveSessionId = null
+            if (!settings.recordingEnabled) {
+                val ptrRes = persistActiveLivePointerLocked(null)
+                publish(lastError = ptrRes.exceptionOrNull()?.message)
+                return null
+            }
+            pendingLiveSessionId = "sess-${UUID.randomUUID()}"
+            val ptrRes = persistActiveLivePointerLocked(null)
+            publish(lastError = ptrRes.exceptionOrNull()?.message)
+            null
+        }
+    }
+
+    /**
+     * Persists a new live session immediately and checks BOTH session file write AND
+     * `activeLiveSessionId` settings persistence so callers (e.g. first-time metadata dialog)
+     * NEVER falsely dismiss on storage failure or drop user inputs.
+     */
+    fun startNewLiveSessionDetailed(
+        company: String = "",
+        position: String = "",
+        round: String = "",
+        language: String = "zh-CN",
+        resumeName: String = "",
+        jdExcerpt: String = "",
+        persistImmediately: Boolean = true,
+    ): Result<InterviewHistorySession> = synchronized(lock) {
         if (isRestoreBlockedLocked()) {
-            publish(lastError = "存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
-            return null
+            val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
+        if (!settings.recordingEnabled) {
+            val err = IllegalStateException("本机历史记录已关闭，请先开启后再保存场次信息")
+            publish(lastError = err.message)
+            return Result.failure(err)
         }
         recordingGeneration++
         pendingLiveSessionId = null
-        if (!settings.recordingEnabled) {
-            settings = settings.copy(activeLiveSessionId = null)
-            store.saveSettings(settings)
-            publish()
-            return null
-        }
         val now = nowProvider()
         val id = "sess-${UUID.randomUUID()}"
         val session = InterviewHistorySession(
@@ -444,25 +557,28 @@ internal class InterviewHistoryController(
             resumeName = HistoryLimits.sanitizeMeta(resumeName),
             jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
         )
-        if (persistImmediately || company.isNotBlank() || position.isNotBlank() || round.isNotBlank()) {
-            val saved = store.saveSession(session)
-            if (saved.isFailure) {
-                publish(lastError = saved.exceptionOrNull()?.message ?: "保存面试场次失败")
-                return null
-            }
-            upsertInMemory(session)
-            storeStateVersion++
-            settings = settings.copy(activeLiveSessionId = id)
-            val settingsSaved = store.saveSettings(settings)
-            publish(lastError = settingsSaved.exceptionOrNull()?.message)
-            session
-        } else {
+        if (!persistImmediately && company.isBlank() && position.isBlank() && round.isBlank()) {
             pendingLiveSessionId = id
-            settings = settings.copy(activeLiveSessionId = null)
-            store.saveSettings(settings)
-            publish()
-            null
+            val ptrRes = persistActiveLivePointerLocked(null)
+            publish(lastError = ptrRes.exceptionOrNull()?.message)
+            return Result.success(session)
         }
+        val saved = store.saveSession(session)
+        if (saved.isFailure) {
+            val err = saved.exceptionOrNull() ?: IllegalStateException("保存面试场次失败")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
+        upsertInMemory(session)
+        storeStateVersion++
+        val ptrRes = persistActiveLivePointerLocked(id)
+        if (ptrRes.isFailure) {
+            val err = ptrRes.exceptionOrNull() ?: IllegalStateException("场次已创建，但活跃场次指针保存失败，请点击重试")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
+        publish(lastError = null)
+        Result.success(session)
     }
 
     /**
@@ -534,6 +650,24 @@ internal class InterviewHistoryController(
 
         val now = nowProvider()
         val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
+        val alreadyPersistedSameTurn = existing != null && existing.turns.any { it.id == sanitizedTurn.id && it == sanitizedTurn }
+        if (alreadyPersistedSameTurn) {
+            val existingSession = existing!!
+            if (settings.activeLiveSessionId != existingSession.id || activeLivePointerPersistPending) {
+                val ptrRes = persistActiveLivePointerLocked(existingSession.id)
+                if (ptrRes.isFailure) {
+                    val msg = "面试记录正文已写入，但活跃场次指针保存失败，请重试：${ptrRes.exceptionOrNull()?.message ?: "存储写入失败"}"
+                    publish(lastError = msg)
+                    return LiveTurnRecordResult(
+                        status = LiveTurnRecordStatus.STORAGE_FAILED,
+                        errorMessage = msg,
+                        sessionId = existingSession.id,
+                    )
+                }
+            }
+            publish(lastError = null)
+            return LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = existingSession.id)
+        }
         val updated = if (existing == null) {
             InterviewHistorySession(
                 id = effectiveToken.sessionId,
@@ -580,15 +714,19 @@ internal class InterviewHistoryController(
         upsertInMemory(updated)
         storeStateVersion++
         pendingLiveSessionId = null
-        var settingsError: String? = null
-        if (settings.activeLiveSessionId != updated.id) {
-            settings = settings.copy(activeLiveSessionId = updated.id)
-            val savedSettings = store.saveSettings(settings)
-            if (savedSettings.isFailure) {
-                settingsError = savedSettings.exceptionOrNull()?.message
+        if (settings.activeLiveSessionId != updated.id || activeLivePointerPersistPending) {
+            val ptrRes = persistActiveLivePointerLocked(updated.id)
+            if (ptrRes.isFailure) {
+                val msg = "面试记录正文已写入，但活跃场次指针保存失败，请重试：${ptrRes.exceptionOrNull()?.message ?: "存储写入失败"}"
+                publish(lastError = msg)
+                return LiveTurnRecordResult(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    errorMessage = msg,
+                    sessionId = updated.id,
+                )
             }
         }
-        publish(lastError = settingsError)
+        publish(lastError = null)
         LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = updated.id)
     }
 
@@ -652,7 +790,21 @@ internal class InterviewHistoryController(
         val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
         val existingMatch = existing?.transcriptTimeline?.firstOrNull { it.id == entry.id }
         if (existingMatch != null && existingMatch == entry) {
-            return LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = existing.id)
+            val existingSession = existing!!
+            if (settings.activeLiveSessionId != existingSession.id || activeLivePointerPersistPending) {
+                val ptrRes = persistActiveLivePointerLocked(existingSession.id)
+                if (ptrRes.isFailure) {
+                    val msg = "转写时间线正文已写入，但活跃场次指针保存失败，请重试：${ptrRes.exceptionOrNull()?.message ?: "存储写入失败"}"
+                    publish(lastError = msg)
+                    return LiveTurnRecordResult(
+                        status = LiveTurnRecordStatus.STORAGE_FAILED,
+                        errorMessage = msg,
+                        sessionId = existingSession.id,
+                    )
+                }
+            }
+            publish(lastError = null)
+            return LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = existingSession.id)
         }
 
         val updated = if (existing == null) {
@@ -700,15 +852,19 @@ internal class InterviewHistoryController(
         upsertInMemory(updated)
         storeStateVersion++
         pendingLiveSessionId = null
-        var settingsError: String? = null
-        if (settings.activeLiveSessionId != updated.id) {
-            settings = settings.copy(activeLiveSessionId = updated.id)
-            val savedSettings = store.saveSettings(settings)
-            if (savedSettings.isFailure) {
-                settingsError = savedSettings.exceptionOrNull()?.message
+        if (settings.activeLiveSessionId != updated.id || activeLivePointerPersistPending) {
+            val ptrRes = persistActiveLivePointerLocked(updated.id)
+            if (ptrRes.isFailure) {
+                val msg = "转写时间线正文已写入，但活跃场次指针保存失败，请重试：${ptrRes.exceptionOrNull()?.message ?: "存储写入失败"}"
+                publish(lastError = msg)
+                return LiveTurnRecordResult(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    errorMessage = msg,
+                    sessionId = updated.id,
+                )
             }
         }
-        publish(lastError = settingsError)
+        publish(lastError = null)
         LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = updated.id)
     }
 
@@ -946,6 +1102,14 @@ internal class InterviewHistoryController(
             }
             upsertInMemory(updated)
             storeStateVersion++
+            if (settings.activeLiveSessionId == updated.id && activeLivePointerPersistPending) {
+                val ptrRes = persistActiveLivePointerLocked(updated.id)
+                if (ptrRes.isFailure) {
+                    val err = ptrRes.exceptionOrNull() ?: IllegalStateException("活跃场次指针保存失败，请重试")
+                    publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
+                    return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
+                }
+            }
             publish(reviewingSessionId = activeReviewSessionId, lastError = null)
             Result.success(updated) to cancelReview
         }
@@ -1027,6 +1191,14 @@ internal class InterviewHistoryController(
             }
             upsertInMemory(updated)
             storeStateVersion++
+            if (settings.activeLiveSessionId == updated.id && activeLivePointerPersistPending) {
+                val ptrRes = persistActiveLivePointerLocked(updated.id)
+                if (ptrRes.isFailure) {
+                    val err = ptrRes.exceptionOrNull() ?: IllegalStateException("活跃场次指针保存失败，请重试")
+                    publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
+                    return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
+                }
+            }
             publish(reviewingSessionId = activeReviewSessionId, lastError = null)
             Result.success(updated) to cancelReview
         }
@@ -2094,6 +2266,7 @@ internal class InterviewHistoryController(
         pendingCleanupCount = pendingCleanup.pendingDeleteSessionIds.size +
             (if (pendingCleanup.pendingRetentionPolicy != null) 1 else 0),
         hasPendingPrivacySettingsSync = recordingOffPersistPending || timelineOffPersistPending,
+        hasPendingActiveSessionSync = activeLivePointerPersistPending,
         reviewingSessionId = reviewingSessionId,
         reviewErrorBySessionId = reviewErrors,
         lastNotice = lastNotice,
@@ -2119,6 +2292,8 @@ internal class InterviewHistoryController(
         private const val KEY_LOCKDOWN_RECORDING_OFF = "lockdown_recording_off"
         private const val KEY_LOCKDOWN_TIMELINE_OFF = "lockdown_timeline_off"
         private const val KEY_PENDING_CLEANUP_JSON = "pending_cleanup_v1"
+        private const val KEY_PENDING_ACTIVE_LIVE_POINTER = "pending_active_live_pointer_v1"
+        internal const val ACTIVE_LIVE_POINTER_NONE = "__NONE__"
 
         fun mockSessionHistoryId(mockId: String): String {
             val clean = mockId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(64).ifBlank { "default" }
@@ -2199,6 +2374,15 @@ internal class InterviewHistoryController(
                         val editor = lockdownPrefs.edit()
                         if (state.isEmpty) editor.remove(KEY_PENDING_CLEANUP_JSON)
                         else editor.putString(KEY_PENDING_CLEANUP_JSON, encodePendingCleanup(state))
+                        editor.commit()
+                    }.getOrDefault(false)
+                },
+                readActiveLivePointerFallback = { lockdownPrefs.getString(KEY_PENDING_ACTIVE_LIVE_POINTER, null) },
+                writeActiveLivePointerFallback = { value ->
+                    runCatching {
+                        val editor = lockdownPrefs.edit()
+                        if (value == null) editor.remove(KEY_PENDING_ACTIVE_LIVE_POINTER)
+                        else editor.putString(KEY_PENDING_ACTIVE_LIVE_POINTER, value)
                         editor.commit()
                     }.getOrDefault(false)
                 },

@@ -46,14 +46,51 @@ internal enum class AssistPipelineStage(val label: String) {
     ANSWER_ERROR("回答生成失败"),
 }
 
+internal data class FinalizedTranscriptEvent(
+    val sequence: Long,
+    val timestampEpochMs: Long,
+    val source: TranscriptEntrySource,
+    val speaker: SpeakerIdentity,
+    val rawText: String,
+    val historyToken: HistoryWriteToken?,
+) {
+    val entryId: String get() = "tr-$sequence-$timestampEpochMs"
+}
+
 internal object TranscriptStore {
+    private const val MAX_QUEUED_TIMELINE_EVENTS = 10_000
     private val transcript = MutableStateFlow(TranscriptState())
     val state = transcript.asStateFlow()
+    private val timelineQueue = ArrayDeque<FinalizedTranscriptEvent>()
     private var generation = 0L
     private var historyTokenProvider: (() -> HistoryWriteToken?)? = null
 
     @Synchronized fun setHistoryTokenProvider(provider: (() -> HistoryWriteToken?)?) {
         historyTokenProvider = provider
+    }
+
+    @Synchronized fun drainTimelineEvents(): List<FinalizedTranscriptEvent> {
+        if (timelineQueue.isEmpty()) return emptyList()
+        val drained = ArrayList<FinalizedTranscriptEvent>(timelineQueue.size)
+        while (timelineQueue.isNotEmpty()) {
+            drained.add(timelineQueue.removeFirst())
+        }
+        return drained
+    }
+
+    @Synchronized fun readTimelineEventsAfter(afterSequence: Long): List<FinalizedTranscriptEvent> {
+        if (timelineQueue.isEmpty()) return emptyList()
+        return timelineQueue.filter { it.sequence > afterSequence }
+    }
+
+    @Synchronized fun latestTimelineSequence(): Long =
+        maxOf(transcript.value.finalizedCount, timelineQueue.lastOrNull()?.sequence ?: 0L)
+
+    @Synchronized private fun enqueueTimelineEventLocked(event: FinalizedTranscriptEvent) {
+        if (timelineQueue.size >= MAX_QUEUED_TIMELINE_EVENTS) {
+            timelineQueue.removeFirst()
+        }
+        timelineQueue.addLast(event)
     }
 
     @Synchronized fun begin(): Long {
@@ -72,6 +109,74 @@ internal object TranscriptStore {
         generation++
     }
 
+    /**
+     * Atomically appends an arbitrarily large burst of finalized utterances (including >60 items
+     * in a single frame or rapid consecutive bursts) to the lossless timeline event queue BEFORE
+     * updating the bounded UI [TranscriptState] snapshot.
+     */
+    @Synchronized fun appendFinalized(
+        id: Long,
+        confirmed: List<String>,
+        speaker: SpeakerIdentity,
+        source: TranscriptEntrySource,
+        partial: String,
+        stage: AssistPipelineStage,
+        status: String? = null,
+        timestampEpochMs: Long = System.currentTimeMillis(),
+        maxUiItems: Int = 60,
+    ) {
+        if (id != generation) return
+        val previous = transcript.value
+        val cleaned = confirmed.map(String::trim).filter(String::isNotEmpty)
+        val newTokens = ArrayList<HistoryWriteToken?>(cleaned.size)
+        for (idx in cleaned.indices) {
+            val seq = previous.finalizedCount + idx + 1L
+            val token = historyTokenProvider?.invoke()
+            newTokens.add(token)
+            enqueueTimelineEventLocked(
+                FinalizedTranscriptEvent(
+                    sequence = seq,
+                    timestampEpochMs = timestampEpochMs,
+                    source = source,
+                    speaker = speaker,
+                    rawText = cleaned[idx],
+                    historyToken = token,
+                ),
+            )
+        }
+        val alignedSpeakers = if (previous.finalizedSpeakers.size == previous.finalized.size) {
+            previous.finalizedSpeakers
+        } else {
+            List(previous.finalized.size) { SpeakerIdentity.UNCERTAIN }
+        }
+        val alignedTimestamps = if (previous.finalizedTimestamps.size == previous.finalized.size) {
+            previous.finalizedTimestamps
+        } else {
+            List(previous.finalized.size) { timestampEpochMs }
+        }
+        val alignedTokens = if (previous.finalizedHistoryTokens.size == previous.finalized.size) {
+            previous.finalizedHistoryTokens
+        } else {
+            emptyList()
+        }
+        val nextFinalized = (previous.finalized + cleaned).takeLast(maxUiItems)
+        val nextSpeakers = if (cleaned.isNotEmpty()) (alignedSpeakers + List(cleaned.size) { speaker }).takeLast(maxUiItems) else previous.finalizedSpeakers
+        val nextTimestamps = if (cleaned.isNotEmpty()) (alignedTimestamps + List(cleaned.size) { timestampEpochMs }).takeLast(maxUiItems) else previous.finalizedTimestamps
+        val nextTokens = if (cleaned.isNotEmpty()) (alignedTokens + newTokens).takeLast(nextFinalized.size) else previous.finalizedHistoryTokens
+        transcript.value = previous.copy(
+            finalized = nextFinalized,
+            finalizedSpeakers = nextSpeakers,
+            finalizedTimestamps = nextTimestamps,
+            finalizedHistoryTokens = nextTokens,
+            source = source,
+            lastSpeaker = if (cleaned.isNotEmpty()) speaker else previous.lastSpeaker,
+            partial = partial,
+            finalizedCount = previous.finalizedCount + cleaned.size,
+            status = status ?: previous.status,
+            stage = stage,
+        )
+    }
+
     @Synchronized fun update(id: Long, transform: (TranscriptState) -> TranscriptState) {
         if (id == generation) {
             val previous = transcript.value
@@ -79,7 +184,30 @@ internal object TranscriptStore {
             if (updated.finalizedCount > previous.finalizedCount) {
                 val delta = (updated.finalizedCount - previous.finalizedCount).toInt().coerceAtMost(updated.finalized.size)
                 val base = if (previous.finalizedHistoryTokens.size == previous.finalized.size) previous.finalizedHistoryTokens else emptyList()
-                val added = List(delta) { historyTokenProvider?.invoke() }
+                val added = ArrayList<HistoryWriteToken?>(delta)
+                val startIdx = (updated.finalized.size - delta).coerceAtLeast(0)
+                val nowFallback = System.currentTimeMillis()
+                for (offset in 0 until delta) {
+                    val idx = startIdx + offset
+                    val token = historyTokenProvider?.invoke()
+                    added.add(token)
+                    val rawLine = updated.finalized.getOrNull(idx)?.trim().orEmpty()
+                    if (rawLine.isNotBlank()) {
+                        val seq = updated.finalizedCount - (delta - 1 - offset)
+                        val speaker = updated.finalizedSpeakers.getOrNull(idx) ?: updated.lastSpeaker
+                        val ts = updated.finalizedTimestamps.getOrNull(idx) ?: nowFallback
+                        enqueueTimelineEventLocked(
+                            FinalizedTranscriptEvent(
+                                sequence = seq,
+                                timestampEpochMs = ts,
+                                source = updated.source,
+                                speaker = speaker,
+                                rawText = rawLine,
+                                historyToken = token,
+                            ),
+                        )
+                    }
+                }
                 transcript.value = updated.copy(finalizedHistoryTokens = (base + added).takeLast(updated.finalized.size))
             } else {
                 transcript.value = updated
@@ -88,6 +216,7 @@ internal object TranscriptStore {
     }
 
     @Synchronized fun clear() {
+        timelineQueue.clear()
         val current = transcript.value
         transcript.value = current.copy(
             finalized = emptyList(),
@@ -270,38 +399,23 @@ internal class DoubaoSession(
             partial = ""
         }
         val speaker = if (confirmed.isNotEmpty()) classifyRecentRollingAudio() else SpeakerIdentity.UNCERTAIN
-        TranscriptStore.update(generation) {
-            val stage = when {
-                confirmed.isNotEmpty() -> AssistPipelineStage.TRANSCRIPT_FINALIZED
-                partial.isNotBlank() -> AssistPipelineStage.ASR_IN_FLIGHT
-                final -> AssistPipelineStage.ASR_NO_TEXT
-                else -> it.stage
-            }
-            val updatedSpeakers = if (confirmed.isNotEmpty()) {
-                val alignedBase = if (it.finalizedSpeakers.size == it.finalized.size) it.finalizedSpeakers
-                else List(it.finalized.size) { SpeakerIdentity.UNCERTAIN }
-                (alignedBase + List(confirmed.size) { speaker }).takeLast(60)
-            } else {
-                it.finalizedSpeakers
-            }
-            val now = System.currentTimeMillis()
-            val updatedTimestamps = if (confirmed.isNotEmpty()) {
-                val alignedTs = if (it.finalizedTimestamps.size == it.finalized.size) it.finalizedTimestamps
-                else List(it.finalized.size) { now }
-                (alignedTs + List(confirmed.size) { now }).takeLast(60)
-            } else {
-                it.finalizedTimestamps
-            }
-            it.copy(finalized = (it.finalized + confirmed).takeLast(60),
-                finalizedSpeakers = updatedSpeakers,
-                finalizedTimestamps = updatedTimestamps,
-                source = TranscriptEntrySource.DOUBAO_ASR,
-                lastSpeaker = if (confirmed.isNotEmpty()) speaker else it.lastSpeaker,
-                partial = partial,
-                finalizedCount = it.finalizedCount + confirmed.size,
-                status = if (stage == AssistPipelineStage.ASR_NO_TEXT) "本段没有识别出文字" else it.status,
-                stage = stage)
+        val stage = when {
+            confirmed.isNotEmpty() -> AssistPipelineStage.TRANSCRIPT_FINALIZED
+            partial.isNotBlank() -> AssistPipelineStage.ASR_IN_FLIGHT
+            final -> AssistPipelineStage.ASR_NO_TEXT
+            else -> TranscriptStore.state.value.stage
         }
+        TranscriptStore.appendFinalized(
+            id = generation,
+            confirmed = confirmed,
+            speaker = speaker,
+            source = TranscriptEntrySource.DOUBAO_ASR,
+            partial = partial,
+            stage = stage,
+            status = if (stage == AssistPipelineStage.ASR_NO_TEXT) "本段没有识别出文字" else null,
+            timestampEpochMs = System.currentTimeMillis(),
+            maxUiItems = 60,
+        )
     }
 
     private fun fail(message: String) {

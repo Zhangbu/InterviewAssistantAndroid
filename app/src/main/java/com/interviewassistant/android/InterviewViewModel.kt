@@ -258,8 +258,8 @@ internal class LiveHistorySaveCoordinator {
                             errorDetail = detail,
                         ),
                     )
-                    if (pendingTranscripts.size > 120) {
-                        val dropCount = pendingTranscripts.size - 120
+                    if (pendingTranscripts.size > HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION) {
+                        val dropCount = pendingTranscripts.size - HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION
                         repeat(dropCount) { pendingTranscripts.removeAt(0) }
                     }
                     applyPendingSnapshotLocked(currentState)
@@ -595,6 +595,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     })
     private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
     private var recordedTimelineCount = TranscriptStore.state.value.finalizedCount
+    private var lastProcessedTimelineSeq = TranscriptStore.state.value.finalizedCount
+    private val timelineProcessLock = Any()
     private var jdOcrJob: kotlinx.coroutines.Job? = null
     private var jdOcrRequestId = 0L
     private var jdAiCall: Call? = null
@@ -602,6 +604,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private val liveHistorySaveCoordinator = LiveHistorySaveCoordinator()
     private var historyControllerOverrideForTest: InterviewHistoryController? = null
     internal var answerRequesterForTest: LiveAnswerRequester? = null
+    @Volatile
+    private var boundLiveSessionId: String? = null
 
     init {
         TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
@@ -610,6 +614,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         // HIS-01: restore active live session turns across app restarts.
         runCatching {
             val activeSession = historyController().activeLiveSession()
+            boundLiveSessionId = activeSession?.id
             if (activeSession != null && activeSession.turns.isNotEmpty()) {
                 mutable.value = mutable.value.copy(
                     history = activeSession.turns.takeLast(30).map { turn ->
@@ -846,7 +851,27 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
         historyControllerOverrideForTest = controller
-        mutable.update { liveHistorySaveCoordinator.clearAll(it) }
+        val activeSession = runCatching { historyController().activeLiveSession() }.getOrNull()
+        boundLiveSessionId = activeSession?.id
+        synchronized(timelineProcessLock) {
+            val baselineSeq = TranscriptStore.latestTimelineSequence()
+            recordedTimelineCount = baselineSeq
+            lastProcessedTimelineSeq = baselineSeq
+        }
+        mutable.update { current ->
+            liveHistorySaveCoordinator.clearAll(
+                current.copy(
+                    history = activeSession?.turns.orEmpty().takeLast(30).map { turn ->
+                        InterviewTurn(
+                            question = turn.question,
+                            answer = turn.aiSuggestedAnswer,
+                            rawQuestion = turn.rawQuestion,
+                            questionTranslation = turn.questionTranslation,
+                        )
+                    },
+                ),
+            )
+        }
         observeHistoryController()
     }
 
@@ -854,10 +879,84 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         historyObserverJob?.cancel()
         val controller = runCatching { historyController() }.getOrNull() ?: return
         historyObserverJob = viewModelScope.launch {
-            controller.state.collect {
-                mutable.update { current -> liveHistorySaveCoordinator.reconcile(controller, current) }
+            controller.state.collect { historyState ->
+                syncWithHistoryState(historyState, controller)
             }
         }
+    }
+
+    internal fun syncWithHistoryState(
+        historyState: InterviewHistoryUiState = historyController().state.value,
+        controller: InterviewHistoryController = historyController(),
+    ) {
+        val currentBoundId = boundLiveSessionId
+        val wasDeleted = currentBoundId != null && currentBoundId in historyState.deletedSessionTombstones
+        val switchedToDifferentActive = currentBoundId != null &&
+            historyState.activeLiveSessionId != null &&
+            historyState.activeLiveSessionId != currentBoundId
+
+        if (wasDeleted || switchedToDifferentActive) {
+            answerRequests.invalidate()
+            activeAnswerDedupKey = null
+            retrievalJob?.cancel()
+            retrievalJob = null
+            request?.cancel()
+            request = null
+            val replacementSession = historyState.activeLiveSession
+            boundLiveSessionId = replacementSession?.id
+            val replacementTurns = replacementSession?.turns.orEmpty().takeLast(30).map { turn ->
+                InterviewTurn(
+                    question = turn.question,
+                    answer = turn.aiSuggestedAnswer,
+                    rawQuestion = turn.rawQuestion,
+                    questionTranslation = turn.questionTranslation,
+                )
+            }
+            mutable.update { current ->
+                liveHistorySaveCoordinator.reconcile(
+                    controller,
+                    current.copy(
+                        generating = false,
+                        answer = "",
+                        answerError = "",
+                        activeQuestion = "",
+                        activeQuestionRaw = "",
+                        activeQuestionCorrections = emptyList(),
+                        activeQuestionIsFollowUp = false,
+                        activeQuestionTranslation = "",
+                        showingOfflinePreview = false,
+                        history = replacementTurns,
+                        pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (currentBoundId == null && historyState.activeLiveSessionId != null) {
+            boundLiveSessionId = historyState.activeLiveSessionId
+            val activeTurns = historyState.activeLiveSession?.turns.orEmpty()
+            if (activeTurns.isNotEmpty() && mutable.value.history.isEmpty()) {
+                mutable.update { current ->
+                    liveHistorySaveCoordinator.reconcile(
+                        controller,
+                        current.copy(
+                            history = activeTurns.takeLast(30).map { turn ->
+                                InterviewTurn(
+                                    question = turn.question,
+                                    answer = turn.aiSuggestedAnswer,
+                                    rawQuestion = turn.rawQuestion,
+                                    questionTranslation = turn.questionTranslation,
+                                )
+                            },
+                        ),
+                    )
+                }
+                return
+            }
+        }
+
+        mutable.update { current -> liveHistorySaveCoordinator.reconcile(controller, current) }
     }
 
     internal fun retryUnsavedHistorySaves(): Boolean {
@@ -875,63 +974,98 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         return succeeded
     }
 
-    internal fun processTranscriptTimelineDelta(transcript: TranscriptState) {
-        if (transcript.finalizedCount > recordedTimelineCount) {
-            val delta = (transcript.finalizedCount - recordedTimelineCount).toInt()
+    internal fun processTranscriptTimelineDelta(transcript: TranscriptState = TranscriptStore.state.value) = synchronized(timelineProcessLock) {
+        val queuedEvents = TranscriptStore.readTimelineEventsAfter(lastProcessedTimelineSeq)
+        val hints = normalizationHints()
+        val recent = recentConversationContext()
+        val entries = technicalVocabulary().state.value.entries
+        val resumeTitle = mutable.value.resumes.firstOrNull { it.id == mutable.value.selectedResumeId }?.name.orEmpty()
+
+        fun persistOneEvent(ev: FinalizedTranscriptEvent) {
+            val rawLine = ev.rawText.trim()
+            if (rawLine.isBlank()) return
+            val correctedLine = AsrContextCorrector.correct(rawLine, hints, recent, entries).correctedText.trim()
+            val entry = HistoryTranscriptEntry(
+                id = ev.entryId,
+                timestampEpochMs = ev.timestampEpochMs,
+                source = ev.source,
+                speaker = ev.speaker,
+                rawText = rawLine,
+                correctedText = correctedLine.ifBlank { rawLine },
+            )
+            val snapshot = mutable.value
+            val updated = liveHistorySaveCoordinator.recordTranscriptEntry(
+                currentState = snapshot,
+                token = ev.historyToken,
+                entry = entry,
+                language = snapshot.language,
+                resumeName = resumeTitle,
+                jdExcerpt = snapshot.jd,
+                recordEntry = { tok, item, lang, resName, jdText ->
+                    historyController().recordTranscriptEntryDetailed(
+                        token = tok,
+                        entry = item,
+                        language = lang,
+                        resumeName = resName,
+                        jdExcerpt = jdText,
+                    )
+                },
+            )
+            if (ev.historyToken != null && boundLiveSessionId == null &&
+                ev.historyToken.sessionId == historyController().state.value.activeLiveSessionId
+            ) {
+                boundLiveSessionId = ev.historyToken.sessionId
+            }
+            mutable.update { current ->
+                current.copy(
+                    liveHistorySaveStatus = updated.liveHistorySaveStatus,
+                    liveHistorySaveError = updated.liveHistorySaveError,
+                    unsavedHistoryTurnCount = updated.unsavedHistoryTurnCount,
+                    unsavedTranscriptEntryCount = updated.unsavedTranscriptEntryCount,
+                    unsavedHistoryCanRetrySave = updated.unsavedHistoryCanRetrySave,
+                )
+            }
+        }
+
+        if (queuedEvents.isNotEmpty()) {
+            for (ev in queuedEvents) {
+                if (ev.sequence <= lastProcessedTimelineSeq) continue
+                lastProcessedTimelineSeq = ev.sequence
+                recordedTimelineCount = maxOf(recordedTimelineCount, ev.sequence)
+                persistOneEvent(ev)
+            }
+        }
+
+        // Fallback for direct synthetic TranscriptState calls that bypassed TranscriptStore.update/appendFinalized.
+        if (transcript.finalizedCount > lastProcessedTimelineSeq) {
+            val delta = (transcript.finalizedCount - lastProcessedTimelineSeq).toInt()
                 .coerceIn(0, transcript.finalized.size)
+            val baseSeq = transcript.finalizedCount - delta
+            lastProcessedTimelineSeq = transcript.finalizedCount
             recordedTimelineCount = transcript.finalizedCount
             if (delta > 0) {
                 val startIdx = (transcript.finalized.size - delta).coerceAtLeast(0)
-                val hints = normalizationHints()
-                val recent = recentConversationContext()
-                val entries = technicalVocabulary().state.value.entries
-                val resumeTitle = mutable.value.resumes.firstOrNull { it.id == mutable.value.selectedResumeId }?.name.orEmpty()
-                for (i in startIdx until transcript.finalized.size) {
-                    val rawLine = transcript.finalized[i].trim()
+                for (offset in 0 until delta) {
+                    val i = startIdx + offset
+                    val rawLine = transcript.finalized.getOrNull(i)?.trim().orEmpty()
                     if (rawLine.isBlank()) continue
-                    val correctedLine = AsrContextCorrector.correct(rawLine, hints, recent, entries).correctedText.trim()
+                    val seq = baseSeq + offset + 1L
                     val speaker = transcript.finalizedSpeakers.getOrNull(i) ?: SpeakerIdentity.UNCERTAIN
                     val ts = transcript.finalizedTimestamps.getOrNull(i) ?: System.currentTimeMillis()
-                    val entryId = "tr-${transcript.finalizedCount - (transcript.finalized.size - 1 - i)}-$ts"
-                    val entry = HistoryTranscriptEntry(
-                        id = entryId,
-                        timestampEpochMs = ts,
-                        source = transcript.source,
-                        speaker = speaker,
-                        rawText = rawLine,
-                        correctedText = correctedLine.ifBlank { rawLine },
+                    persistOneEvent(
+                        FinalizedTranscriptEvent(
+                            sequence = seq,
+                            timestampEpochMs = ts,
+                            source = transcript.source,
+                            speaker = speaker,
+                            rawText = rawLine,
+                            historyToken = transcript.finalizedHistoryTokens.getOrNull(i),
+                        ),
                     )
-                    val token = transcript.finalizedHistoryTokens.getOrNull(i)
-                    val snapshot = mutable.value
-                    val updated = liveHistorySaveCoordinator.recordTranscriptEntry(
-                        currentState = snapshot,
-                        token = token,
-                        entry = entry,
-                        language = snapshot.language,
-                        resumeName = resumeTitle,
-                        jdExcerpt = snapshot.jd,
-                        recordEntry = { tok, item, lang, resName, jdText ->
-                            historyController().recordTranscriptEntryDetailed(
-                                token = tok,
-                                entry = item,
-                                language = lang,
-                                resumeName = resName,
-                                jdExcerpt = jdText,
-                            )
-                        },
-                    )
-                    mutable.update { current ->
-                        current.copy(
-                            liveHistorySaveStatus = updated.liveHistorySaveStatus,
-                            liveHistorySaveError = updated.liveHistorySaveError,
-                            unsavedHistoryTurnCount = updated.unsavedHistoryTurnCount,
-                            unsavedTranscriptEntryCount = updated.unsavedTranscriptEntryCount,
-                            unsavedHistoryCanRetrySave = updated.unsavedHistoryCanRetrySave,
-                        )
-                    }
                 }
             }
-        } else if (transcript.finalizedCount < recordedTimelineCount) {
+        } else if (transcript.finalizedCount < lastProcessedTimelineSeq && queuedEvents.isEmpty()) {
+            lastProcessedTimelineSeq = transcript.finalizedCount
             recordedTimelineCount = transcript.finalizedCount
         }
     }
@@ -1404,11 +1538,17 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         preservePartial: Boolean = false,
         dispatchedDedupKey: String? = transcriptQuestionDispatcher.currentDispatchedDedupKey(),
     ) {
+        // P1: Synchronously reconcile against any permanently deleted or switched live session BEFORE
+        // building prompt context so deleted Q&A turns can NEVER enter subsequent LLM requests.
+        runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
         val current = mutable.value
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
         val historyWriteToken = runCatching { historyController().captureLiveWriteToken() }.getOrNull()
+        if (boundLiveSessionId == null && historyWriteToken != null) {
+            boundLiveSessionId = historyWriteToken.sessionId
+        }
         val turnStartedAt = System.currentTimeMillis()
         val selectedResumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
         activeAnswerDedupKey = dispatchedDedupKey
@@ -1463,11 +1603,26 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
                 InterviewNetwork.requestAnswer(creds, prompt, q, onToken = onTok, onDone = onDone)
             }
+            // Defense in depth: abort if the bound session was permanently deleted while retrieval suspended.
+            val currentTombstones = runCatching { historyController().state.value.deletedSessionTombstones }.getOrDefault(emptySet())
+            if ((historyWriteToken != null && historyWriteToken.sessionId in currentTombstones) || !answerRequests.isCurrent(id)) {
+                return@launch
+            }
+            val liveStateBeforeRequest = mutable.value
+            val safeHistoryForPrompt = if (boundLiveSessionId != null && boundLiveSessionId in currentTombstones) {
+                emptyList()
+            } else {
+                liveStateBeforeRequest.history
+            }
+            val safeLastTurn = safeHistoryForPrompt.lastOrNull()
+            val safeFollowUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, safeLastTurn)
             request = runCatching {
-            requester(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
-                current.history, projectContext, remoteContext, followUpNote, requestChineseTranslation), question,
+            requester(requestCredentials, interviewPrompt(liveStateBeforeRequest.resume, liveStateBeforeRequest.jd, liveStateBeforeRequest.language,
+                safeHistoryForPrompt, projectContext, remoteContext, safeFollowUpNote, requestChineseTranslation), question,
                 { token -> main.post {
-                    if (answerRequests.isCurrent(id)) {
+                    val tombstonesOnTok = runCatching { historyController().state.value.deletedSessionTombstones }.getOrDefault(emptySet())
+                    val deletedWhileStreaming = historyWriteToken != null && historyWriteToken.sessionId in tombstonesOnTok
+                    if (answerRequests.isCurrent(id) && !deletedWhileStreaming) {
                         output += token
                         val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
                         if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
@@ -1479,8 +1634,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                 } }, { error -> main.post {
+                    val tombstonesOnDone = runCatching { historyController().state.value.deletedSessionTombstones }.getOrDefault(emptySet())
+                    val deletedBeforeDone = historyWriteToken != null && historyWriteToken.sessionId in tombstonesOnDone
                     if (answerRequests.isCurrent(id)) {
                         request = null
+                        if (deletedBeforeDone) {
+                            runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
+                            return@post
+                        }
                         val completed = mutable.value
                         if (error == null) {
                             mutable.value = liveHistorySaveCoordinator.completeAnswerDelivery(
@@ -1502,6 +1663,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     )
                                 },
                             )
+                            val postActiveId = runCatching { historyController().state.value.activeLiveSessionId }.getOrNull()
+                            if (postActiveId != null) {
+                                boundLiveSessionId = postActiveId
+                            }
                             drain()
                         } else {
                             transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
@@ -1585,7 +1750,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         cancel()
         fragmentFlushJob?.cancel()
         fragmentFlushJob = null
+        boundLiveSessionId = null
         TranscriptStore.clear()
+        synchronized(timelineProcessLock) {
+            recordedTimelineCount = TranscriptStore.state.value.finalizedCount
+            lastProcessedTimelineSeq = TranscriptStore.state.value.finalizedCount
+        }
         val current = mutable.value
         val resumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
         runCatching {

@@ -65,6 +65,7 @@ internal fun HistoryTabContent(
     var query by rememberSaveable { mutableStateOf("") }
     var kindFilterKey by rememberSaveable { mutableStateOf("all") }
     var editingActiveMeta by rememberSaveable { mutableStateOf(false) }
+    var activeMetaDialogError by rememberSaveable { mutableStateOf<String?>(null) }
 
     val kindFilter = when (kindFilterKey) {
         "live" -> InterviewSessionKind.LIVE
@@ -81,19 +82,29 @@ internal fun HistoryTabContent(
             initialCompany = active?.company.orEmpty(),
             initialPosition = active?.position.orEmpty(),
             initialRound = active?.round.orEmpty(),
-            errorMessage = historyState.lastError,
-            onDismiss = { editingActiveMeta = false },
+            errorMessage = activeMetaDialogError ?: historyState.lastError,
+            onDismiss = {
+                activeMetaDialogError = null
+                editingActiveMeta = false
+            },
             onSave = { company, position, round ->
-                if (active != null) {
-                    if (historyController.updateSessionMetadata(active.id, company, position, round).isFailure) return@SessionMetadataEditDialog
+                val result = if (active != null) {
+                    historyController.updateSessionMetadata(active.id, company, position, round)
                 } else {
-                    historyController.startNewLiveSession(
+                    historyController.startNewLiveSessionDetailed(
                         company = company,
                         position = position,
                         round = round,
                         persistImmediately = true,
                     )
                 }
+                if (result.isFailure) {
+                    activeMetaDialogError = result.exceptionOrNull()?.message
+                        ?: historyController.state.value.lastError
+                        ?: "保存场次信息失败，请检查存储后重试"
+                    return@SessionMetadataEditDialog
+                }
+                activeMetaDialogError = null
                 editingActiveMeta = false
             },
         )
@@ -493,14 +504,26 @@ internal fun HistorySessionDetailScreen(
     )
 
     if (showEditMeta) {
+        var detailMetaError by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
         SessionMetadataEditDialog(
             initialCompany = session.company,
             initialPosition = session.position,
             initialRound = session.round,
-            errorMessage = historyState.lastError,
-            onDismiss = { showEditMeta = false },
+            errorMessage = detailMetaError ?: historyState.lastError,
+            onDismiss = {
+                detailMetaError = null
+                showEditMeta = false
+            },
             onSave = { company, position, round ->
-                if (historyController.updateSessionMetadata(session.id, company, position, round).isSuccess) showEditMeta = false
+                val result = historyController.updateSessionMetadata(session.id, company, position, round)
+                if (result.isSuccess) {
+                    detailMetaError = null
+                    showEditMeta = false
+                } else {
+                    detailMetaError = result.exceptionOrNull()?.message
+                        ?: historyController.state.value.lastError
+                        ?: "场次信息保存失败，请重试"
+                }
             },
         )
     }

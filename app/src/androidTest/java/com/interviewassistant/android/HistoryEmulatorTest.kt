@@ -1891,6 +1891,290 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun audit8DeletedLiveSessionContextIsolationBurstTranscriptAndMetadataDialogOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit8-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_795_500_000_000L
+
+            // 1. P1: Permanent deletion of current live session purges in-memory Q&A, blocks late async callbacks,
+            //    excludes deleted Q&A from actual constructed LLM prompt payload, handles session switch & restart,
+            //    and leaves other sessions completely untouched!
+            val dirDel = File(dir, "del-live-isolation").apply { mkdirs() }
+            val delCtrl = InterviewHistoryController(InterviewHistoryStore(dirDel), nowProvider = { now })
+
+            // Create another live session (sessOther) and a third session (sessKeep) first so we verify non-interference.
+            val otherSess = delCtrl.startNewLiveSessionDetailed(company = "其他场次-BETA", persistImmediately = true).getOrThrow()
+            val otherTok = delCtrl.captureLiveWriteToken()!!
+            assertTrue(delCtrl.recordLiveTurn(otherTok, HistoryTurnRecord(id = "ot1", question = "其他场次题", aiSuggestedAnswer = "其他场次答")))
+
+            val keepSess = delCtrl.startNewLiveSessionDetailed(company = "保留场次-GAMMA", persistImmediately = true).getOrThrow()
+            val keepTok = delCtrl.captureLiveWriteToken()!!
+            assertTrue(delCtrl.recordLiveTurn(keepTok, HistoryTurnRecord(id = "kt1", question = "保留题", aiSuggestedAnswer = "保留答")))
+
+            // Now create current active live session sessA with secret Q&A.
+            val activeSess = delCtrl.startNewLiveSessionDetailed(company = "待删除场次-ALPHA", persistImmediately = true).getOrThrow()
+            val activeTok = delCtrl.captureLiveWriteToken()!!
+            assertTrue(
+                delCtrl.recordLiveTurn(
+                    activeTok,
+                    HistoryTurnRecord(
+                        id = "at1",
+                        question = "机密架构问题-ALPHA",
+                        aiSuggestedAnswer = "机密答案-ALPHA",
+                    ),
+                ),
+            )
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(delCtrl)
+            assertEquals(1, ivm.state.value.history.size)
+            assertEquals("机密架构问题-ALPHA", ivm.state.value.history.single().question)
+
+            // Deleting a DIFFERENT session (otherSess) MUST NOT clear or affect current active live session!
+            assertTrue(delCtrl.deleteSession(otherSess.id))
+            ivm.syncWithHistoryState(delCtrl.state.value, delCtrl)
+            assertEquals(1, ivm.state.value.history.size)
+            assertEquals("机密架构问题-ALPHA", ivm.state.value.history.single().question)
+
+            // Start an in-flight async answer on activeSess, hold its callbacks, then permanently delete activeSess!
+            val firstReqStarted = CountDownLatch(1)
+            val heldOnToken = AtomicReference<((String) -> Unit)?>(null)
+            val heldOnDone = AtomicReference<((String?) -> Unit)?>(null)
+            val capturedPrompts = java.util.Collections.synchronizedList(ArrayList<String>())
+            val secondReqDone = CountDownLatch(1)
+            val requestIndex = AtomicInteger(0)
+            ivm.answerRequesterForTest = { _, prompt, _, onToken, onDone ->
+                capturedPrompts.add(prompt)
+                val idx = requestIndex.incrementAndGet()
+                if (idx == 1) {
+                    heldOnToken.set(onToken)
+                    heldOnDone.set(onDone)
+                    firstReqStarted.countDown()
+                } else {
+                    onToken("新场次安全回答")
+                    onDone(null)
+                    secondReqDone.countDown()
+                }
+                null
+            }
+            ivm.enqueueQuestionForTest("为什么这样设计？")
+            assertTrue("First in-flight request must start", firstReqStarted.await(5, TimeUnit.SECONDS))
+            assertTrue("First request before deletion saw ALPHA context", capturedPrompts[0].contains("机密架构问题-ALPHA"))
+
+            // Permanently delete activeSess while request 1 is in flight!
+            assertTrue(delCtrl.deleteSession(activeSess.id))
+            ivm.syncWithHistoryState(delCtrl.state.value, delCtrl)
+            assertTrue("In-memory history MUST be purged immediately after deleting active session", ivm.state.value.history.isEmpty())
+            assertEquals("", ivm.state.value.activeQuestion)
+            assertEquals("", ivm.state.value.answer)
+
+            // Fire late async callbacks from request 1 -> MUST be discarded!
+            heldOnToken.get()?.invoke("晚到泄漏内容-LATE")
+            heldOnDone.get()?.invoke(null)
+            SystemClock.sleep(150)
+            assertTrue("Late async callback for deleted session MUST NOT repopulate history", ivm.state.value.history.isEmpty())
+            assertNull("Deleted session MUST NOT be resurrected on disk", delCtrl.sessionById(activeSess.id))
+
+            // Submit a brand-new question -> inspect ACTUAL constructed prompt payload!
+            ivm.enqueueQuestionForTest("请介绍一下你最近的项目")
+            assertTrue("Second request must complete", secondReqDone.await(5, TimeUnit.SECONDS))
+            assertTrue("Expected at least 2 captured prompts", capturedPrompts.size >= 2)
+            val postDeletePrompt = capturedPrompts[1]
+            assertFalse("Deleted question MUST NOT appear in subsequent LLM prompt payload", postDeletePrompt.contains("机密架构问题-ALPHA"))
+            assertFalse("Deleted answer MUST NOT appear in subsequent LLM prompt payload", postDeletePrompt.contains("机密答案-ALPHA"))
+            assertFalse("Late async text MUST NOT appear in subsequent LLM prompt payload", postDeletePrompt.contains("晚到泄漏内容-LATE"))
+            assertNotNull("Other surviving session keepSess MUST remain intact", delCtrl.sessionById(keepSess.id))
+
+            // Session switch: switching to a fresh live session clears previous turns and isolates subsequent prompt payload!
+            val switchedSess = delCtrl.startNewLiveSessionDetailed(company = "切换新公司", persistImmediately = true).getOrThrow()
+            ivm.syncWithHistoryState(delCtrl.state.value, delCtrl)
+            assertTrue("Switching to empty new live session MUST clear previous turns", ivm.state.value.history.isEmpty())
+            assertEquals(switchedSess.id, delCtrl.activeLiveSession()?.id)
+
+            // Restart recovery: a fresh InterviewViewModel after deleting activeSess never restores deleted ALPHA Q&A!
+            assertTrue(delCtrl.deleteSession(switchedSess.id))
+            val restartedCtrl = InterviewHistoryController(InterviewHistoryStore(dirDel), nowProvider = { now + 5_000L })
+            val restartedIvm = InterviewViewModel(app)
+            restartedIvm.setHistoryControllerForTest(restartedCtrl)
+            assertTrue("Restarted ViewModel MUST NOT restore deleted active session", restartedIvm.state.value.history.isEmpty())
+            assertNotNull("Surviving keepSess still exists after restart", restartedCtrl.sessionById(keepSess.id))
+
+            // 2. P2: >60 burst transcript through TranscriptStore.appendFinalized + slow InterviewViewModel consumer on device!
+            val dirBurst = File(dir, "burst-transcript").apply { mkdirs() }
+            val failBurstWrite = AtomicBoolean(true)
+            val burstCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirBurst,
+                    atomicFileWriter = { file, bytes ->
+                        if (failBurstWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("emu burst disk full")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            assertTrue(burstCtrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            TranscriptStore.clear()
+            val burstIvm = InterviewViewModel(app)
+            burstIvm.setHistoryControllerForTest(burstCtrl)
+            TranscriptStore.setHistoryTokenProvider { burstCtrl.captureTranscriptWriteToken() }
+            val gen = TranscriptStore.begin()
+            TranscriptStore.appendFinalized(
+                id = gen,
+                confirmed = (1..72).map { idx -> "设备突发语音-$idx" },
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 1_000L,
+                maxUiItems = 60,
+            )
+            assertEquals(60, TranscriptStore.state.value.finalized.size)
+            burstIvm.processTranscriptTimelineDelta(TranscriptStore.state.value)
+            assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, burstIvm.state.value.liveHistorySaveStatus)
+            assertEquals(72, burstIvm.state.value.unsavedTranscriptEntryCount)
+
+            failBurstWrite.set(false)
+            assertTrue(burstIvm.retryUnsavedHistorySaves())
+            assertEquals(0, burstIvm.state.value.unsavedTranscriptEntryCount)
+            assertEquals("All 72 burst transcripts MUST persist without silent drops", 72, burstCtrl.activeLiveSession()!!.transcriptTimeline.size)
+            assertTrue(burstIvm.retryUnsavedHistorySaves())
+            assertEquals("Repeated retry MUST NOT duplicate burst transcripts", 72, burstCtrl.activeLiveSession()!!.transcriptTimeline.size)
+            TranscriptStore.clear()
+
+            // 3. P2: Real HistoryHubScreen first-time metadata save failure keeps dialog open with inputs & retry!
+            val dirMeta = File(dir, "meta-dialog").apply { mkdirs() }
+            val failMetaSave = AtomicBoolean(true)
+            val metaCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirMeta,
+                    atomicFileWriter = { file, bytes ->
+                        if (failMetaSave.get()) {
+                            throw IOException("emu metadata write blocked")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            assertNull(metaCtrl.activeLiveSession())
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var editMetaBtn: String
+                lateinit var saveMetaBtn: String
+                lateinit var companyLabel: String
+                scenario.onActivity { activity ->
+                    editMetaBtn = activity.getString(R.string.history_action_edit_meta)
+                    saveMetaBtn = activity.getString(R.string.history_meta_save)
+                    companyLabel = activity.getString(R.string.history_meta_company_label)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistoryTabContent(
+                                    historyController = metaCtrl,
+                                    liveSessionBusy = false,
+                                    onStartNewLiveSession = {},
+                                    onOpenSession = {},
+                                    onOpenSettings = {},
+                                    noticeText = "",
+                                )
+                            }
+                        }
+                    }
+                }
+                assertTrue("Open first-time metadata dialog", clickNodeByExactText(editMetaBtn))
+                assertNotNull("Metadata dialog Save button must appear", waitForNodeByExactText(saveMetaBtn))
+
+                // Set company input text via accessibility ACTION_SET_TEXT on first EditText inside dialog.
+                val companyField = waitForEditableNodeByHintOrFirst(companyLabel)
+                assertNotNull("Expected company EditText in metadata dialog", companyField)
+                val args = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "字节跳动-失败保留")
+                }
+                assertTrue(companyField!!.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+                assertNotNull("Typed company input must be visible", waitForNodeByExactText("字节跳动-失败保留"))
+
+                // Tap Save while storage fails -> dialog MUST STAY OPEN with error & user's typed text preserved!
+                assertTrue(clickNodeByExactText(saveMetaBtn))
+                assertNotNull("Error message must appear inside open dialog", waitForNodeContainingText("emu metadata write blocked"))
+                assertNotNull("Dialog Save button MUST remain open after first-time metadata save failure", waitForNodeByExactText(saveMetaBtn))
+                assertNotNull("Typed company text MUST be preserved after failure", waitForNodeByExactText("字节跳动-失败保留"))
+
+                // Clear storage fault and tap Save to retry -> dialog closes and session persists with zero duplicates!
+                failMetaSave.set(false)
+                assertTrue(clickNodeByExactText(saveMetaBtn))
+                waitUntil(5_000L) {
+                    metaCtrl.activeLiveSession()?.company == "字节跳动-失败保留" &&
+                        metaCtrl.state.value.sessions.size == 1 &&
+                        !metaCtrl.state.value.hasPendingActiveSessionSync
+                }
+                waitUntil(5_000L) {
+                    val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow
+                    root == null || findNodeByExactText(root, saveMetaBtn) == null
+                }
+            }
+        } finally {
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun waitForNodeContainingText(substring: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
+        val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = uiAutomation.rootInActiveWindow
+            if (root != null) {
+                val match = findNodeContainingText(root, substring)
+                if (match != null) return match
+            }
+            SystemClock.sleep(100)
+        }
+        return null
+    }
+
+    private fun findNodeContainingText(node: AccessibilityNodeInfo, substring: String): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()
+        val desc = node.contentDescription?.toString()
+        if ((nodeText != null && nodeText.contains(substring)) || (desc != null && desc.contains(substring))) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findNodeContainingText(child, substring)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun waitForEditableNodeByHintOrFirst(hint: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
+        val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = uiAutomation.rootInActiveWindow
+            if (root != null) {
+                val editables = ArrayList<AccessibilityNodeInfo>()
+                collectEditableNodes(root, editables)
+                val byHint = editables.firstOrNull { node ->
+                    node.hintText?.toString()?.contains(hint) == true ||
+                        node.text?.toString()?.contains(hint) == true
+                }
+                if (byHint != null) return byHint
+                if (editables.isNotEmpty()) return editables.first()
+            }
+            SystemClock.sleep(100)
+        }
+        return null
+    }
+
+    private fun collectEditableNodes(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        if (node.isEditable) out.add(node)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            collectEditableNodes(child, out)
+        }
+    }
+
     private fun waitForNodeByExactText(text: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs
