@@ -177,4 +177,7 @@
     <string name="history_live_transcript_save_failed_title">转写时间线写入失败（%1$d 条未落盘）</string>
     <string name="history_live_transcript_overflow_title">已丢失 %1$d 条较早转写（不可恢复）</string>
     <string name="history_live_transcript_overflow_body">转写缓冲或待重试队列已达容量上限，较早的已授权转写已溢出丢弃且无法通过重试恢复；当前及后续语音将继续正常保存。</string>
+    <string name="history_live_transcript_overflow_detail_upstream">转写事件缓冲达到上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
+    <string name="history_live_transcript_overflow_detail_retry_queue">待重试转写队列已达上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
+    <string name="history_live_transcript_overflow_detail_mixed">转写事件缓冲（上限 %1$d 条）与待重试转写队列（上限 %2$d 条）均发生溢出：缓冲丢失 %3$d 条、待重试队列丢失 %4$d 条（共 %5$d 条已丢失且不可恢复）。</string>
 </resources>

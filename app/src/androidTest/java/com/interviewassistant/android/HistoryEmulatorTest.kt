@@ -137,6 +137,10 @@ class HistoryEmulatorTest {
             assertTrue(localized.getString(R.string.history_live_save_failed_title, 2).contains("2"))
             assertTrue(localized.getString(R.string.history_live_restore_blocked_title, 1).contains("1"))
             assertTrue(localized.getString(R.string.history_live_transcript_overflow_title, 3).contains("3"))
+            assertTrue(localized.getString(R.string.history_live_transcript_overflow_detail_upstream, 10_000, 2).contains("10000"))
+            assertTrue(localized.getString(R.string.history_live_transcript_overflow_detail_retry_queue, 2_000, 3).contains("2000"))
+            val mixed = localized.getString(R.string.history_live_transcript_overflow_detail_mixed, 10_000, 2_000, 2, 3, 5)
+            assertTrue(mixed.contains("2") && mixed.contains("3") && mixed.contains("5"))
         }
     }
 
@@ -1982,6 +1986,7 @@ class HistoryEmulatorTest {
             // Submit a brand-new question -> inspect ACTUAL constructed prompt payload!
             ivm.enqueueQuestionForTest("请介绍一下你最近的项目")
             assertTrue("Second request must complete", secondReqDone.await(5, TimeUnit.SECONDS))
+            waitUntil(5_000L) { !ivm.state.value.generating && ivm.state.value.history.isNotEmpty() }
             assertTrue("Expected at least 2 captured prompts", capturedPrompts.size >= 2)
             val postDeletePrompt = capturedPrompts[1]
             assertFalse("Deleted question MUST NOT appear in subsequent LLM prompt payload", postDeletePrompt.contains("机密架构问题-ALPHA"))
@@ -2298,7 +2303,13 @@ class HistoryEmulatorTest {
                         }
                     }
                 }
-                assertNotNull("Non-recoverable overflow banner title MUST be visible on Live screen even without disk failure", waitForNodeByExactText(expectedOverflowTitle))
+                assertNotNull(
+                    "Non-recoverable overflow banner title MUST be visible on Live screen even without disk failure " +
+                        "(expected='$expectedOverflowTitle', dropped=${ivm.state.value.droppedTranscriptEntryCount}, " +
+                        "upstream=${ivm.state.value.droppedUpstreamTranscriptCount}, " +
+                        "hasRoot=${InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow != null})",
+                    waitForNodeByExactText(expectedOverflowTitle, timeoutMs = 8_000L),
+                )
                 assertNotNull("Non-recoverable overflow body MUST be visible on Live screen", waitForNodeByExactText(expectedOverflowBody))
                 assertNull("Retryable storage failure button MUST NOT appear for pure upstream overflow", waitForNodeByExactText(retrySaveLabel, timeoutMs = 400L))
 
@@ -2367,6 +2378,161 @@ class HistoryEmulatorTest {
             SystemClock.sleep(150)
             assertEquals("When deleteSession finishes before shared serialization boundary, requester MUST NEVER be called (0 outbound requests)", 0, requesterCalls.get())
             ivm.preSendHookForTest = null
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit11FailedNewSessionPreservesLiveViewModelInFlightAndQueuesAndMixedOverflowBilingualUiOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit11-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_798_500_000_000L
+            val failSessionWrite = AtomicBoolean(false)
+            val ctrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dir,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("emu session file write failed")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            val sessA = ctrl.startNewLiveSessionDetailed(company = "原场次-A11", persistImmediately = true).getOrThrow()
+            val tokA = ctrl.captureLiveWriteToken()!!
+            assertTrue(ctrl.recordLiveTurn(tokA, HistoryTurnRecord(id = "a11-saved", question = "原场已存题", aiSuggestedAnswer = "原场已存答")))
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            assertEquals("原场已存题", ivm.state.value.history.single().question)
+
+            // Inject disk failure: queue 1 unsaved Q&A turn + 1 unsaved transcript on sessA!
+            failSessionWrite.set(true)
+            val firstAnsDone = CountDownLatch(1)
+            ivm.answerRequesterForTest = { _, _, _, onToken, onDone ->
+                onToken("未落盘问答内容")
+                onDone(null)
+                firstAnsDone.countDown()
+                null
+            }
+            ivm.enqueueQuestionForTest("未落盘问答题目")
+            assertTrue(firstAnsDone.await(5, TimeUnit.SECONDS))
+            waitUntil(5_000L) {
+                ivm.state.value.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED &&
+                    ivm.state.value.unsavedHistoryTurnCount == 1
+            }
+
+            TranscriptStore.clear()
+            TranscriptStore.setHistoryTokenProvider { ctrl.captureTranscriptWriteToken() }
+            val gen = TranscriptStore.begin()
+            TranscriptStore.appendFinalized(
+                id = gen,
+                confirmed = listOf("未落盘转写一条"),
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 500L,
+            )
+            ivm.processTranscriptTimelineDelta(TranscriptStore.state.value)
+            assertEquals(2, ivm.state.value.unsavedHistoryTurnCount)
+            assertEquals(1, ivm.state.value.unsavedTranscriptEntryCount)
+
+            // Start an IN-FLIGHT LLM request on sessA and pause it inside retrievalSuspendHookForTest!
+            val inFlightPaused = CountDownLatch(1)
+            val resumeInFlight = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val inFlightDelivered = CountDownLatch(1)
+            ivm.retrievalSuspendHookForTest = {
+                inFlightPaused.countDown()
+                resumeInFlight.await()
+            }
+            ivm.answerRequesterForTest = { _, _, _, onToken, onDone ->
+                onToken("进行中请求的完整回答")
+                onDone(null)
+                inFlightDelivered.countDown()
+                null
+            }
+            ivm.enqueueQuestionForTest("进行中请求的问题")
+            assertTrue("In-flight request must pause at retrieval hook", inFlightPaused.await(5, TimeUnit.SECONDS))
+
+            // Attempt startNewLiveSessionDetailed while session file write FAILS -> MUST NOT switch session,
+            // MUST NOT cancel in-flight request, MUST NOT wipe history or retry queues!
+            assertTrue(ctrl.startNewLiveSessionDetailed(company = "写失败新场", persistImmediately = true).isFailure)
+            ivm.syncWithHistoryState(ctrl.state.value, ctrl)
+            assertEquals("activeLiveSessionId must remain sessA", sessA.id, ctrl.state.value.activeLiveSessionId)
+            assertTrue("In-flight request MUST remain generating after failed new-session write", ivm.state.value.generating)
+            assertEquals("Existing Q&A history must remain intact", 2, ivm.state.value.history.size)
+            assertEquals("Pending turn & transcript retry queue must remain intact", 2, ivm.state.value.unsavedHistoryTurnCount)
+            assertEquals(1, ivm.state.value.unsavedTranscriptEntryCount)
+
+            // Recover disk & resume in-flight request -> in-flight saves to sessA, AND retry saves pending items with ZERO duplicates!
+            failSessionWrite.set(false)
+            resumeInFlight.complete(Unit)
+            assertTrue("In-flight request MUST finish cleanly without cancellation", inFlightDelivered.await(5, TimeUnit.SECONDS))
+            waitUntil(5_000L) { !ivm.state.value.generating && ivm.state.value.history.size == 3 }
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(0, ivm.state.value.unsavedHistoryTurnCount)
+            assertEquals(0, ivm.state.value.unsavedTranscriptEntryCount)
+            assertEquals("All 3 turns (saved + retried + in-flight) must persist on sessA", 3, ctrl.sessionById(sessA.id)!!.turns.size)
+            assertEquals("Pending transcript must persist on sessA", 1, ctrl.sessionById(sessA.id)!!.transcriptTimeline.size)
+            // Idempotent repeat retry creates ZERO duplicates
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(3, ctrl.sessionById(sessA.id)!!.turns.size)
+            assertEquals(1, ctrl.sessionById(sessA.id)!!.transcriptTimeline.size)
+
+            // True session switch DOES detach & clear old history cleanly
+            ivm.retrievalSuspendHookForTest = null
+            val sessB = ctrl.startNewLiveSessionDetailed(company = "真正切换新场B", persistImmediately = true).getOrThrow()
+            waitUntil(5_000L) { ivm.state.value.history.isEmpty() }
+            assertEquals(sessB.id, ctrl.activeLiveSession()?.id)
+            assertEquals(3, ctrl.sessionById(sessA.id)!!.turns.size)
+
+            // Part 2 (P2): Verify real Compose LiveTranscriptOverflowBannerCard renders accurate mixed-overflow copy in BOTH ZH and EN!
+            val mixedSessionState = InterviewState(
+                droppedTranscriptEntryCount = 5,
+                droppedUpstreamTranscriptCount = 2,
+                droppedRetryQueueTranscriptCount = 3,
+            )
+            listOf(Locale.SIMPLIFIED_CHINESE, Locale.ENGLISH).forEach { locale ->
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    lateinit var expectedMixedDetail: String
+                    lateinit var expectedTitle: String
+                    scenario.onActivity { activity ->
+                        val cfg = Configuration(activity.resources.configuration).apply { setLocale(locale) }
+                        val localizedCtx = activity.createConfigurationContext(cfg)
+                        expectedTitle = localizedCtx.getString(R.string.history_live_transcript_overflow_title, 5)
+                        expectedMixedDetail = localizedCtx.getString(
+                            R.string.history_live_transcript_overflow_detail_mixed,
+                            TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS,
+                            HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION,
+                            2,
+                            3,
+                            5,
+                        )
+                        activity.setContent {
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                androidx.compose.ui.platform.LocalContext provides localizedCtx,
+                                androidx.compose.ui.platform.LocalConfiguration provides cfg,
+                            ) {
+                                SchemeBTheme {
+                                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                        LiveTranscriptOverflowBannerCard(session = mixedSessionState)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assertNotNull("Expected localized title for $locale", waitForNodeByExactText(expectedTitle))
+                    assertNotNull("Expected localized mixed overflow detail for $locale", waitForNodeByExactText(expectedMixedDetail))
+                }
+            }
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()

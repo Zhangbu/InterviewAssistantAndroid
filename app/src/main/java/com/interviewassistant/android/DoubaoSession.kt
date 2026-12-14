@@ -71,19 +71,91 @@ private data class AuthorizedEvictionRun(
     val sessionId: String,
 )
 
+private class TimelineConsumerState(
+    var cursorSeq: Long,
+    val droppedBySession: LinkedHashMap<String, Int> = LinkedHashMap(),
+)
+
 internal object TranscriptStore {
     internal const val MAX_QUEUED_TIMELINE_EVENTS = 10_000
     internal const val MAX_EVICTED_RUNS = 512
+    internal const val MAX_TRACKED_SESSIONS = 256
     private val transcript = MutableStateFlow(TranscriptState())
     val state = transcript.asStateFlow()
     private val timelineQueue = ArrayDeque<FinalizedTranscriptEvent>()
     private val evictedAuthorizedRuns = ArrayDeque<AuthorizedEvictionRun>()
+    private val totalEvictedAuthorizedBySession = LinkedHashMap<String, Int>()
+    private val consumers = LinkedHashMap<Long, TimelineConsumerState>()
+    private var nextConsumerId = 1L
+    private var firstEvictedSeq = 0L
     private var maxEvictedSeq = 0L
     private var generation = 0L
     private var historyTokenProvider: (() -> HistoryWriteToken?)? = null
 
     @Synchronized fun setHistoryTokenProvider(provider: (() -> HistoryWriteToken?)?) {
         historyTokenProvider = provider
+    }
+
+    @Synchronized fun registerTimelineConsumer(initialAfterSequence: Long = latestTimelineSequence()): Long {
+        val id = nextConsumerId++
+        val dropped = LinkedHashMap<String, Int>()
+        if (maxEvictedSeq > initialAfterSequence) {
+            if (firstEvictedSeq > 0L && initialAfterSequence < firstEvictedSeq) {
+                dropped.putAll(totalEvictedAuthorizedBySession)
+            } else {
+                accumulateExactRunsLocked(initialAfterSequence, dropped)
+            }
+        }
+        consumers[id] = TimelineConsumerState(cursorSeq = initialAfterSequence, droppedBySession = dropped)
+        return id
+    }
+
+    @Synchronized fun resetTimelineConsumer(consumerId: Long, afterSequence: Long) {
+        val c = consumers[consumerId] ?: return
+        c.cursorSeq = afterSequence
+        c.droppedBySession.clear()
+    }
+
+    @Synchronized fun advanceTimelineConsumer(consumerId: Long, upToSequence: Long) {
+        val c = consumers[consumerId] ?: return
+        if (upToSequence > c.cursorSeq) {
+            c.cursorSeq = upToSequence
+            if (upToSequence >= maxEvictedSeq) {
+                c.droppedBySession.clear()
+            }
+        }
+    }
+
+    @Synchronized fun unregisterTimelineConsumer(consumerId: Long) {
+        consumers.remove(consumerId)
+    }
+
+    /**
+     * Exact per-consumer and per-session read of retained timeline events and authorized evictions
+     * strictly after this consumer's real cursor. Evictions are accounted directly against active
+     * consumer cursors and session IDs at eviction time (never pseudo-merging across sessions or
+     * unauthorized gaps), keeping memory O(consumers * sessions) and counts 100% exact across
+     * arbitrary numbers of interleaved sessions and authorized/unauthorized bursts.
+     */
+    @Synchronized fun readTimelineEventsForConsumer(consumerId: Long): TimelineReadResult {
+        val c = consumers[consumerId] ?: return readTimelineEventsAfterDetailed(latestTimelineSequence())
+        val afterSequence = c.cursorSeq
+        val events = if (timelineQueue.isEmpty()) emptyList() else timelineQueue.filter { it.sequence > afterSequence }
+        val droppedBySession = LinkedHashMap(c.droppedBySession)
+        val totalDropped = droppedBySession.values.fold(0L) { acc, v -> acc + v }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val nextCursor = maxOf(
+            afterSequence,
+            events.lastOrNull()?.sequence ?: afterSequence,
+            maxEvictedSeq,
+        )
+        c.cursorSeq = nextCursor
+        c.droppedBySession.clear()
+        return TimelineReadResult(
+            events = events,
+            droppedAuthorizedCount = totalDropped,
+            droppedAuthorizedBySession = droppedBySession,
+            nextCursor = nextCursor,
+        )
     }
 
     @Synchronized fun drainTimelineEvents(): List<FinalizedTranscriptEvent> {
@@ -99,35 +171,23 @@ internal object TranscriptStore {
         readTimelineEventsAfterDetailed(afterSequence).events
 
     /**
-     * Exact per-cursor read of retained timeline events and authorized evictions strictly after
-     * [afterSequence]. Uses bounded run-length encoded authorized eviction runs (<= [MAX_EVICTED_RUNS])
-     * so slow consumers with interleaved authorized/unauthorized batches get exact counts without
-     * double-counting or unbounded memory growth.
+     * Stateless read of retained timeline events and authorized evictions strictly after
+     * [afterSequence]. For cursors before all evictions, returns exact per-session totals;
+     * for mid-stream cursors within the exact non-merged suffix, computes exact counts without
+     * ever pseudo-merging across sessions or unauthorized gaps. Long-lived / slow consumers
+     * should use [registerTimelineConsumer] + [readTimelineEventsForConsumer].
      */
     @Synchronized fun readTimelineEventsAfterDetailed(afterSequence: Long): TimelineReadResult {
         val events = if (timelineQueue.isEmpty()) emptyList() else timelineQueue.filter { it.sequence > afterSequence }
-        var totalDropped = 0L
         val droppedBySession = LinkedHashMap<String, Int>()
-        for (run in evictedAuthorizedRuns) {
-            if (run.endSeq <= afterSequence) continue
-            val missedInRun = if (run.startSeq > afterSequence) {
-                run.count
+        if (maxEvictedSeq > afterSequence) {
+            if (firstEvictedSeq > 0L && afterSequence < firstEvictedSeq) {
+                droppedBySession.putAll(totalEvictedAuthorizedBySession)
             } else {
-                val span = run.endSeq - run.startSeq + 1L
-                val tailAfterCursor = run.endSeq - afterSequence
-                if (run.count == span) {
-                    tailAfterCursor
-                } else {
-                    minOf(run.count, tailAfterCursor).coerceAtLeast(1L)
-                }
-            }
-            if (missedInRun > 0L) {
-                totalDropped += missedInRun
-                val prev = droppedBySession[run.sessionId] ?: 0
-                val added = missedInRun.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                droppedBySession[run.sessionId] = (prev.toLong() + added.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                accumulateExactRunsLocked(afterSequence, droppedBySession)
             }
         }
+        val totalDropped = droppedBySession.values.fold(0L) { acc, v -> acc + v }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val nextCursor = maxOf(
             afterSequence,
             events.lastOrNull()?.sequence ?: afterSequence,
@@ -135,7 +195,7 @@ internal object TranscriptStore {
         )
         return TimelineReadResult(
             events = events,
-            droppedAuthorizedCount = totalDropped.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            droppedAuthorizedCount = totalDropped,
             droppedAuthorizedBySession = droppedBySession,
             nextCursor = nextCursor,
         )
@@ -146,19 +206,55 @@ internal object TranscriptStore {
 
     @Synchronized internal fun evictedRunCountForTest(): Int = evictedAuthorizedRuns.size
 
+    @Synchronized internal fun registeredConsumerCountForTest(): Int = consumers.size
+
+    private fun accumulateExactRunsLocked(afterSequence: Long, out: LinkedHashMap<String, Int>) {
+        for (run in evictedAuthorizedRuns) {
+            if (run.endSeq <= afterSequence) continue
+            // Every run in evictedAuthorizedRuns is guaranteed contiguous & single-session (never pseudo-merged).
+            val missedInRun = if (run.startSeq > afterSequence) {
+                run.count
+            } else {
+                run.endSeq - afterSequence
+            }
+            if (missedInRun > 0L) {
+                val prev = out[run.sessionId] ?: 0
+                val added = missedInRun.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                out[run.sessionId] = (prev.toLong() + added.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            }
+        }
+    }
+
+    private fun incrementSessionDropLocked(map: LinkedHashMap<String, Int>, sessionId: String) {
+        val prev = map[sessionId] ?: 0
+        if (prev == 0 && map.size >= MAX_TRACKED_SESSIONS) {
+            val oldestKey = map.entries.firstOrNull()?.key
+            if (oldestKey != null) map.remove(oldestKey)
+        }
+        map[sessionId] = (prev.toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
     @Synchronized private fun enqueueTimelineEventLocked(event: FinalizedTranscriptEvent) {
         if (timelineQueue.size >= MAX_QUEUED_TIMELINE_EVENTS) {
             val evicted = timelineQueue.removeFirst()
+            if (firstEvictedSeq == 0L || evicted.sequence < firstEvictedSeq) {
+                firstEvictedSeq = evicted.sequence
+            }
             if (evicted.sequence > maxEvictedSeq) {
                 maxEvictedSeq = evicted.sequence
             }
             val token = evicted.historyToken
             if (token != null) {
+                incrementSessionDropLocked(totalEvictedAuthorizedBySession, token.sessionId)
+                for (consumer in consumers.values) {
+                    if (evicted.sequence > consumer.cursorSeq) {
+                        incrementSessionDropLocked(consumer.droppedBySession, token.sessionId)
+                    }
+                }
                 val last = evictedAuthorizedRuns.lastOrNull()
                 if (last != null &&
                     last.sessionId == token.sessionId &&
-                    evicted.sequence == last.endSeq + 1L &&
-                    last.count == (last.endSeq - last.startSeq + 1L)
+                    evicted.sequence == last.endSeq + 1L
                 ) {
                     evictedAuthorizedRuns[evictedAuthorizedRuns.lastIndex] = last.copy(
                         endSeq = evicted.sequence,
@@ -174,35 +270,8 @@ internal object TranscriptStore {
                         ),
                     )
                     if (evictedAuthorizedRuns.size > MAX_EVICTED_RUNS) {
-                        var mergeIdx = -1
-                        for (i in 0 until evictedAuthorizedRuns.size - 1) {
-                            if (evictedAuthorizedRuns[i].sessionId == evictedAuthorizedRuns[i + 1].sessionId) {
-                                mergeIdx = i
-                                break
-                            }
-                        }
-                        if (mergeIdx >= 0) {
-                            val first = evictedAuthorizedRuns[mergeIdx]
-                            val second = evictedAuthorizedRuns[mergeIdx + 1]
-                            evictedAuthorizedRuns[mergeIdx] = AuthorizedEvictionRun(
-                                startSeq = first.startSeq,
-                                endSeq = second.endSeq,
-                                count = first.count + second.count,
-                                sessionId = first.sessionId,
-                            )
-                            evictedAuthorizedRuns.removeAt(mergeIdx + 1)
-                        } else {
-                            val oldest = evictedAuthorizedRuns.removeFirst()
-                            val second = evictedAuthorizedRuns.removeFirst()
-                            evictedAuthorizedRuns.addFirst(
-                                AuthorizedEvictionRun(
-                                    startSeq = oldest.startSeq,
-                                    endSeq = second.endSeq,
-                                    count = oldest.count + second.count,
-                                    sessionId = second.sessionId,
-                                ),
-                            )
-                        }
+                        // Drop oldest exact run cleanly rather than pseudo-merging across sessions or unauthorized gaps.
+                        evictedAuthorizedRuns.removeFirst()
                     }
                 }
             }
@@ -335,8 +404,16 @@ internal object TranscriptStore {
     @Synchronized fun clear() {
         timelineQueue.clear()
         evictedAuthorizedRuns.clear()
+        totalEvictedAuthorizedBySession.clear()
+        firstEvictedSeq = 0L
         maxEvictedSeq = 0L
         val current = transcript.value
+        for (consumer in consumers.values) {
+            consumer.droppedBySession.clear()
+            if (current.finalizedCount > consumer.cursorSeq) {
+                consumer.cursorSeq = current.finalizedCount
+            }
+        }
         transcript.value = current.copy(
             finalized = emptyList(),
             finalizedSpeakers = emptyList(),

@@ -593,9 +593,6 @@ internal class InterviewHistoryController(
             publish(lastError = err.message)
             return Result.failure(err)
         }
-        recordingGeneration++
-        liveSessionEpoch++
-        pendingLiveSessionId = null
         val now = nowProvider()
         val sessionStart = monotonicLiveSessionStartEpochMsLocked(now)
         val id = "sess-${UUID.randomUUID()}"
@@ -613,17 +610,25 @@ internal class InterviewHistoryController(
             jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
         )
         if (!persistImmediately && company.isBlank() && position.isBlank() && round.isBlank()) {
+            recordingGeneration++
+            liveSessionEpoch++
             pendingLiveSessionId = id
             val ptrRes = persistActiveLivePointerLocked(null)
             publish(lastError = ptrRes.exceptionOrNull()?.message)
             return Result.success(session)
         }
+        // Persist session file FIRST; if writing the new session fails, keep recordingGeneration,
+        // liveSessionEpoch, and pendingLiveSessionId completely intact so the current live session,
+        // in-flight requests, and pending retry queues are never disrupted or erroneously switched.
         val saved = store.saveSession(session)
         if (saved.isFailure) {
             val err = saved.exceptionOrNull() ?: IllegalStateException("保存面试场次失败")
             publish(lastError = err.message)
             return Result.failure(err)
         }
+        recordingGeneration++
+        liveSessionEpoch++
+        pendingLiveSessionId = null
         upsertInMemory(session)
         storeStateVersion++
         val ptrRes = persistActiveLivePointerLocked(id)

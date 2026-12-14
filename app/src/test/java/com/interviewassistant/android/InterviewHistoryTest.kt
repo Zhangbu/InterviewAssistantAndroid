@@ -1410,7 +1410,7 @@ class InterviewHistoryTest {
             },
         )
         val controller = InterviewHistoryController(store = store, nowProvider = { 1_750_000_000_000L })
-        val coordinator = LiveHistorySaveCoordinator()
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
 
         // 1. Normal save path: answer delivered AND history saved.
         val token1 = controller.captureLiveWriteToken()!!
@@ -3249,7 +3249,7 @@ class InterviewHistoryTest {
             ),
             nowProvider = { now },
         )
-        val coordinator = LiveHistorySaveCoordinator()
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
         var uiState = InterviewState(language = "zh-CN", jd = "Android")
 
         // 1. Unauthorized (timeline OFF by default): returns PRIVACY_REJECTED, NO fake disk error, NO queued retry.
@@ -3594,7 +3594,7 @@ class InterviewHistoryTest {
             nowProvider = { now },
         )
         assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
-        val coordinator = LiveHistorySaveCoordinator()
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
         var uiState = InterviewState(language = "zh-CN", jd = "Android")
 
         TranscriptStore.clear()
@@ -3845,7 +3845,7 @@ class InterviewHistoryTest {
             nowProvider = { now },
         )
         assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
-        val coordinator = LiveHistorySaveCoordinator()
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
         var uiState = InterviewState(language = "zh-CN", jd = "Android")
         val tok = ctrl.captureTranscriptWriteToken()!!
 
@@ -3927,7 +3927,7 @@ class InterviewHistoryTest {
             assertEquals("Upstream buffer must preserve 10000 capacity cap", TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS, authRead.events.size)
             assertEquals("10001st authorized event must report 1 dropped authorized event", 1, authRead.droppedAuthorizedCount)
 
-            val freshCoord = LiveHistorySaveCoordinator()
+            val freshCoord = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
             var overflowState = freshCoord.recordTranscriptOverflow(
                 currentState = InterviewState(),
                 droppedCount = authRead.droppedAuthorizedCount,
@@ -4235,7 +4235,7 @@ class InterviewHistoryTest {
         val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
         assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
         val sessA = ctrl.startNewLiveSessionDetailed(company = "溢出场次A", persistImmediately = true).getOrThrow()
-        val coordinator = LiveHistorySaveCoordinator()
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
 
         // 1. Upstream overflow WITHOUT any disk failure -> IDLE status, empty liveHistorySaveError, non-recoverable warning visible!
         var state = coordinator.recordTranscriptOverflow(
@@ -4353,5 +4353,299 @@ class InterviewHistoryTest {
             "should-not-run"
         })
         assertFalse(secondEnqueueCalled.get())
+    }
+
+    @Test
+    fun audit11TranscriptStore513InterleavedABAndMidStreamConsumersNeverPseudoMergeAndStayBounded() = withTempDir { dir ->
+        val now = 1_798_000_000_000L
+        val tokA = HistoryWriteToken(sessionId = "sess-a11-A", recordingGeneration = 1L, timelineGeneration = 1L)
+        val tokB = HistoryWriteToken(sessionId = "sess-a11-B", recordingGeneration = 2L, timelineGeneration = 1L)
+        TranscriptStore.clear()
+        val consumersToCleanup = ArrayList<Long>()
+        try {
+            // 1. 513 alternating A/B authorized events (> MAX_EVICTED_RUNS=512!) + 10,000 unauthorized events ->
+            //    EXACT A=257, B=256 (ZERO pseudo-merging across sessions!), bounded memory!
+            val genAB = TranscriptStore.begin()
+            val baseSeqAB = TranscriptStore.latestTimelineSequence()
+            val consumerAB = TranscriptStore.registerTimelineConsumer(baseSeqAB).also(consumersToCleanup::add)
+            for (i in 0 until 513) {
+                TranscriptStore.setHistoryTokenProvider { if (i % 2 == 0) tokA else tokB }
+                TranscriptStore.appendFinalized(
+                    id = genAB,
+                    confirmed = listOf("ab-$i"),
+                    speaker = SpeakerIdentity.OTHER,
+                    source = TranscriptEntrySource.DOUBAO_ASR,
+                    partial = "",
+                    stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                    timestampEpochMs = now + i,
+                )
+            }
+            TranscriptStore.setHistoryTokenProvider { null }
+            TranscriptStore.appendFinalized(
+                id = genAB,
+                confirmed = (1..10_000).map { "unauth-$it" },
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 2_000L,
+            )
+
+            assertTrue(
+                "Evicted run buffer must stay bounded <= MAX_EVICTED_RUNS (${TranscriptStore.MAX_EVICTED_RUNS})",
+                TranscriptStore.evictedRunCountForTest() <= TranscriptStore.MAX_EVICTED_RUNS,
+            )
+            val consumerReadAB = TranscriptStore.readTimelineEventsForConsumer(consumerAB)
+            assertEquals("Total evicted authorized must be exact 513", 513, consumerReadAB.droppedAuthorizedCount)
+            assertEquals("Exact per-session counts A=257, B=256", mapOf("sess-a11-A" to 257, "sess-a11-B" to 256), consumerReadAB.droppedAuthorizedBySession)
+            assertEquals("Re-read must NOT double-count", 0, TranscriptStore.readTimelineEventsForConsumer(consumerAB).droppedAuthorizedCount)
+
+            val statelessReadAB = TranscriptStore.readTimelineEventsAfterDetailed(baseSeqAB)
+            assertEquals("Stateless read from baseSeq must also report exact A=257, B=256", mapOf("sess-a11-A" to 257, "sess-a11-B" to 256), statelessReadAB.droppedAuthorizedBySession)
+            assertEquals(513, statelessReadAB.droppedAuthorizedCount)
+            assertEquals(0, TranscriptStore.readTimelineEventsAfterDetailed(statelessReadAB.nextCursor).droppedAuthorizedCount)
+
+            // 2. Interleaved authorized/unauthorized (> 512 runs) + mid-stream consumer cursors + multi-batch + revocation!
+            TranscriptStore.clear()
+            val genMix = TranscriptStore.begin()
+            val baseSeqMix = TranscriptStore.latestTimelineSequence()
+            val consumerStart = TranscriptStore.registerTimelineConsumer(baseSeqMix).also(consumersToCleanup::add)
+            val consumerMid600 = TranscriptStore.registerTimelineConsumer(baseSeqMix).also(consumersToCleanup::add)
+            val consumerMid900 = TranscriptStore.registerTimelineConsumer(baseSeqMix).also(consumersToCleanup::add)
+
+            // Batch 1: 300 alternating (auth A, unauth) = 600 events (300 auth)
+            for (i in 1..300) {
+                TranscriptStore.setHistoryTokenProvider { tokA }
+                TranscriptStore.appendFinalized(genMix, listOf("b1-a-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + i)
+                TranscriptStore.setHistoryTokenProvider { null }
+                TranscriptStore.appendFinalized(genMix, listOf("b1-u-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + i)
+            }
+            // consumerMid600 and consumerMid900 read Batch 1 (cursor advances to baseSeqMix + 600, 0 dropped)
+            assertEquals(600, TranscriptStore.readTimelineEventsForConsumer(consumerMid600).events.size)
+            assertEquals(600, TranscriptStore.readTimelineEventsForConsumer(consumerMid900).events.size)
+
+            // Batch 2: 150 alternating (auth A, unauth) = 300 events (150 auth)
+            for (i in 1..150) {
+                TranscriptStore.setHistoryTokenProvider { tokA }
+                TranscriptStore.appendFinalized(genMix, listOf("b2-a-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 1_000L + i)
+                TranscriptStore.setHistoryTokenProvider { null }
+                TranscriptStore.appendFinalized(genMix, listOf("b2-u-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 1_000L + i)
+            }
+            // Only consumerMid900 catches up through Batch 2 (cursor = baseSeqMix + 900); consumerMid600 stays at 600!
+            assertEquals(300, TranscriptStore.readTimelineEventsForConsumer(consumerMid900).events.size)
+
+            // Batch 3: 150 alternating (auth A, unauth) = 300 events (150 auth) -> total 600 alternating runs (> 512!)
+            for (i in 1..150) {
+                TranscriptStore.setHistoryTokenProvider { tokA }
+                TranscriptStore.appendFinalized(genMix, listOf("b3-a-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 2_000L + i)
+                TranscriptStore.setHistoryTokenProvider { null }
+                TranscriptStore.appendFinalized(genMix, listOf("b3-u-$i"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 2_000L + i)
+            }
+            // Push 10,000 unauthorized events so ALL 1,200 events (600 auth runs + 600 unauth gaps) are evicted!
+            TranscriptStore.setHistoryTokenProvider { null }
+            TranscriptStore.appendFinalized(genMix, (1..10_000).map { "pad2-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 3_000L)
+
+            assertTrue(TranscriptStore.evictedRunCountForTest() <= TranscriptStore.MAX_EVICTED_RUNS)
+            val rStart = TranscriptStore.readTimelineEventsForConsumer(consumerStart)
+            val rMid600 = TranscriptStore.readTimelineEventsForConsumer(consumerMid600)
+            val rMid900 = TranscriptStore.readTimelineEventsForConsumer(consumerMid900)
+            assertEquals("Start consumer must see exact 600 authorized evictions", 600, rStart.droppedAuthorizedCount)
+            assertEquals("Mid-600 consumer must see exact 300 authorized evictions (not counting 1..600 or unauth gaps)", 300, rMid600.droppedAuthorizedCount)
+            assertEquals("Mid-900 consumer must see exact 150 authorized evictions", 150, rMid900.droppedAuthorizedCount)
+
+            // Multi-batch follow-up: 50 more authorized + 10,000 unauthorized -> all caught-up consumers see exact 50, then 0!
+            TranscriptStore.setHistoryTokenProvider { tokB }
+            TranscriptStore.appendFinalized(genMix, (1..50).map { "b4-b-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 4_000L)
+            TranscriptStore.setHistoryTokenProvider { null }
+            TranscriptStore.appendFinalized(genMix, (1..10_000).map { "pad3-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 5_000L)
+            assertEquals(mapOf("sess-a11-B" to 50), TranscriptStore.readTimelineEventsForConsumer(consumerStart).droppedAuthorizedBySession)
+            assertEquals(mapOf("sess-a11-B" to 50), TranscriptStore.readTimelineEventsForConsumer(consumerMid600).droppedAuthorizedBySession)
+            assertEquals(mapOf("sess-a11-B" to 50), TranscriptStore.readTimelineEventsForConsumer(consumerMid900).droppedAuthorizedBySession)
+            assertEquals(0, TranscriptStore.readTimelineEventsForConsumer(consumerMid600).droppedAuthorizedCount)
+
+            // Revocation check: revoking timeline auth immediately suppresses/clears overflow in coordinator!
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            val coord = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+            val ovfState = coord.recordTranscriptOverflow(InterviewState(), 50, isUpstreamBuffer = true, sessionId = "sess-a11-B")
+            assertEquals(50, ovfState.droppedTranscriptEntryCount)
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+            val afterRevoke = coord.reconcile(ctrl, ovfState, boundSessionId = "sess-a11-B")
+            assertEquals(0, afterRevoke.droppedTranscriptEntryCount)
+            assertEquals("", afterRevoke.transcriptOverflowWarning)
+        } finally {
+            consumersToCleanup.forEach { TranscriptStore.unregisterTimelineConsumer(it) }
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+        }
+    }
+
+    @Test
+    fun audit11NewSessionFileWriteFailurePreservesGenerationEpochPendingSessionAndRetryQueuesDistinctFromPointerFailureAndSwitch() = withTempDir { dir ->
+        var clock = 1_798_100_000_000L
+        val failSessionWrite = AtomicBoolean(false)
+        val failSettingsWrite = AtomicBoolean(false)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Simulated session file write failure")
+                    }
+                    if (failSettingsWrite.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Simulated settings pointer write failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { clock },
+        )
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+
+        // Subcase 0: Unpersisted pendingLiveSessionId MUST NOT be cleared when startNewLiveSessionDetailed fails to write new session file!
+        val pendingTokBefore = ctrl.captureLiveWriteToken()!!
+        val epochBeforePending = ctrl.currentLiveSessionEpoch()
+        failSessionWrite.set(true)
+        assertTrue(ctrl.startNewLiveSessionDetailed(company = "失败新场0", persistImmediately = true).isFailure)
+        assertEquals("Epoch must NOT advance on session file write failure", epochBeforePending, ctrl.currentLiveSessionEpoch())
+        assertTrue("Old pending live write token must remain valid after failed new-session creation", ctrl.isLiveWriteTokenValid(pendingTokBefore))
+        assertEquals("Old pendingLiveSessionId must NOT be cleared on failed new-session write", pendingTokBefore.sessionId, ctrl.captureLiveWriteToken()!!.sessionId)
+        failSessionWrite.set(false)
+
+        // 1. Create active sessA with 1 saved turn, then inject disk failure so sessA holds unsaved Q&A + unsaved transcript + in-flight boundary token!
+        val sessA = ctrl.startNewLiveSessionDetailed(company = "原场次A", persistImmediately = true).getOrThrow()
+        val epochA = ctrl.currentLiveSessionEpoch()
+        val tokA = ctrl.captureLiveWriteToken()!!
+        val trTokA = ctrl.captureTranscriptWriteToken()!!
+        assertTrue(ctrl.recordLiveTurn(tokA, HistoryTurnRecord(id = "a-saved", question = "已保存题", aiSuggestedAnswer = "已保存答")))
+
+        failSessionWrite.set(true)
+        var uiState = InterviewState(
+            language = "zh-CN",
+            history = listOf(InterviewTurn("已保存题", "已保存答")),
+        )
+        // Unsaved Q&A turn queued in coordinator
+        uiState = coordinator.completeAnswerDelivery(
+            completed = uiState,
+            rawOutput = "未落盘新答案",
+            question = "未落盘新问题",
+            displayQuestion = "未落盘新问题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokA,
+            turnStartedAt = clock + 1_000L,
+            selectedResumeName = "林晓",
+            recordTurn = ctrl::recordLiveTurnDetailed,
+        )
+        // Unsaved transcript queued in coordinator
+        uiState = coordinator.recordTranscriptEntry(
+            currentState = uiState,
+            token = trTokA,
+            entry = HistoryTranscriptEntry(
+                id = "a-tr-pending",
+                timestampEpochMs = clock + 1_500L,
+                source = TranscriptEntrySource.LOCAL_ASR,
+                speaker = SpeakerIdentity.OTHER,
+                rawText = "未落盘转写",
+                correctedText = "未落盘转写",
+            ),
+            language = uiState.language,
+            resumeName = "林晓",
+            jdExcerpt = "",
+            recordEntry = ctrl::recordTranscriptEntryDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertEquals(2, uiState.unsavedHistoryTurnCount)
+        assertEquals(1, uiState.unsavedTranscriptEntryCount)
+
+        // 2. Attempt startNewLiveSessionDetailed while session file write FAILS:
+        //    MUST NOT advance recordingGeneration/liveSessionEpoch, MUST NOT invalidate tokA/trTokA,
+        //    MUST NOT break in-flight runIfLiveSessionNotDeletedOrSwitched(sessA.id, epochA), and reconcile MUST preserve retry queues!
+        clock += 2_000L
+        val failedCreate = ctrl.startNewLiveSessionDetailed(company = "写失败新场", persistImmediately = true)
+        assertTrue(failedCreate.isFailure)
+        assertEquals("liveSessionEpoch must NOT advance when session file write fails", epochA, ctrl.currentLiveSessionEpoch())
+        assertEquals("activeLiveSessionId must remain sessA", sessA.id, ctrl.state.value.activeLiveSessionId)
+        assertTrue("tokA must remain valid after failed new session creation", ctrl.isLiveWriteTokenValid(tokA))
+        assertTrue("trTokA must remain valid after failed new session creation", ctrl.isTranscriptWriteTokenValid(trTokA))
+        val inFlightAllowed = AtomicBoolean(false)
+        ctrl.runIfLiveSessionNotDeletedOrSwitched(sessA.id, epochA) { inFlightAllowed.set(true) }
+        assertTrue("In-flight request on sessA MUST still be allowed after failed new-session write", inFlightAllowed.get())
+        uiState = coordinator.reconcile(ctrl, uiState, boundSessionId = sessA.id)
+        assertEquals("Reconcile must preserve both pending turn and pending transcript", 2, uiState.unsavedHistoryTurnCount)
+        assertEquals(1, uiState.unsavedTranscriptEntryCount)
+
+        // 3. Storage recovers -> retry saves BOTH pending turn and pending transcript to sessA with ZERO duplicates!
+        failSessionWrite.set(false)
+        val (retryOk, afterRetry) = coordinator.retryPendingSaves(ctrl, uiState)
+        assertTrue(retryOk)
+        assertEquals(0, afterRetry.unsavedHistoryTurnCount)
+        assertEquals(2, ctrl.sessionById(sessA.id)!!.turns.size)
+        assertEquals(1, ctrl.sessionById(sessA.id)!!.transcriptTimeline.size)
+        // Repeated retry creates zero duplicates
+        assertTrue(coordinator.retryPendingSaves(ctrl, afterRetry).first)
+        assertEquals(2, ctrl.sessionById(sessA.id)!!.turns.size)
+        assertEquals(1, ctrl.sessionById(sessA.id)!!.transcriptTimeline.size)
+
+        // 4. Distinguish: Session file SUCCEEDS but settings pointer FAILS -> switch DID commit (epoch & generation advanced, pendingActiveSessionSync = true)!
+        clock += 2_000L
+        failSettingsWrite.set(true)
+        val ptrFailRes = ctrl.startNewLiveSessionDetailed(company = "文件成功指针失败场", persistImmediately = true)
+        assertTrue(ptrFailRes.isFailure)
+        assertTrue("liveSessionEpoch MUST advance once new session file is durably written", ctrl.currentLiveSessionEpoch() > epochA)
+        assertFalse("Old tokA MUST be invalidated after new session file commits", ctrl.isLiveWriteTokenValid(tokA))
+        assertTrue(ctrl.state.value.hasPendingActiveSessionSync)
+        assertEquals("文件成功指针失败场", ctrl.activeLiveSession()?.company)
+        failSettingsWrite.set(false)
+        assertTrue(ctrl.retryPendingActiveSessionSync().isSuccess)
+        assertFalse(ctrl.state.value.hasPendingActiveSessionSync)
+
+        // 5. Distinguish: True clean switch -> epoch advances again, old session untouched!
+        val epochPtr = ctrl.currentLiveSessionEpoch()
+        clock += 2_000L
+        val cleanNew = ctrl.startNewLiveSessionDetailed(company = "真正切场C", persistImmediately = true).getOrThrow()
+        assertTrue(ctrl.currentLiveSessionEpoch() > epochPtr)
+        assertEquals(cleanNew.id, ctrl.activeLiveSession()?.id)
+        assertEquals(2, ctrl.sessionById(sessA.id)!!.turns.size)
+    }
+
+    @Test
+    fun audit11MixedOverflowWarningDistinguishesSourcesAndLocalizesInZhAndEn() {
+        // Chinese UI locale
+        val zhCoord = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+        var zhState = zhCoord.recordTranscriptOverflow(InterviewState(), droppedCount = 2, isUpstreamBuffer = true, sessionId = "sess-mix")
+        assertEquals(2, zhState.droppedTranscriptEntryCount)
+        assertEquals(2, zhState.droppedUpstreamTranscriptCount)
+        assertEquals(0, zhState.droppedRetryQueueTranscriptCount)
+        assertTrue(zhState.transcriptOverflowWarning.contains("转写事件缓冲") && zhState.transcriptOverflowWarning.contains("2 条") && zhState.transcriptOverflowWarning.contains("不可恢复"))
+
+        zhState = zhCoord.recordTranscriptOverflow(zhState, droppedCount = 3, isUpstreamBuffer = false, sessionId = "sess-mix")
+        assertEquals(5, zhState.droppedTranscriptEntryCount)
+        assertEquals(2, zhState.droppedUpstreamTranscriptCount)
+        assertEquals(3, zhState.droppedRetryQueueTranscriptCount)
+        assertTrue(
+            "ZH mixed overflow must report BOTH upstream (2) and retry queue (3) and total (5)",
+            zhState.transcriptOverflowWarning.contains("缓冲丢失 2 条") &&
+                zhState.transcriptOverflowWarning.contains("待重试队列丢失 3 条") &&
+                zhState.transcriptOverflowWarning.contains("共 5 条") &&
+                zhState.transcriptOverflowWarning.contains("不可恢复"),
+        )
+
+        // English UI locale
+        val enCoord = LiveHistorySaveCoordinator(isEnglishUiProvider = { true })
+        var enState = enCoord.recordTranscriptOverflow(InterviewState(language = "en-US"), droppedCount = 2, isUpstreamBuffer = true, sessionId = "sess-mix-en")
+        assertTrue(enState.transcriptOverflowWarning.contains("Transcript event buffer") && enState.transcriptOverflowWarning.contains("2") && enState.transcriptOverflowWarning.contains("cannot be recovered"))
+
+        enState = enCoord.recordTranscriptOverflow(enState, droppedCount = 3, isUpstreamBuffer = false, sessionId = "sess-mix-en")
+        assertEquals(5, enState.droppedTranscriptEntryCount)
+        assertEquals(2, enState.droppedUpstreamTranscriptCount)
+        assertEquals(3, enState.droppedRetryQueueTranscriptCount)
+        assertTrue(
+            "EN mixed overflow must report BOTH buffer (2) and retry queue (3) and total (5) in English",
+            enState.transcriptOverflowWarning.contains("2 lost in buffer") &&
+                enState.transcriptOverflowWarning.contains("3 lost in retry queue") &&
+                enState.transcriptOverflowWarning.contains("5 total") &&
+                enState.transcriptOverflowWarning.contains("non-recoverable"),
+        )
     }
 }

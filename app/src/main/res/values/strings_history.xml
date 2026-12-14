@@ -177,4 +177,7 @@
     <string name="history_live_transcript_save_failed_title">Transcript timeline write failed (%1$d unsaved)</string>
     <string name="history_live_transcript_overflow_title">%1$d earlier transcript(s) lost (non-recoverable)</string>
     <string name="history_live_transcript_overflow_body">The transcript buffer or retry queue reached capacity, so earlier authorized entries were dropped and cannot be recovered by retry. Current and subsequent speech will continue saving normally.</string>
+    <string name="history_live_transcript_overflow_detail_upstream">Transcript event buffer reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
+    <string name="history_live_transcript_overflow_detail_retry_queue">Pending transcript retry queue reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
+    <string name="history_live_transcript_overflow_detail_mixed">Both the transcript buffer (%1$d cap) and retry queue (%2$d cap) overflowed: %3$d lost in buffer and %4$d lost in retry queue (%5$d total, permanently lost and non-recoverable).</string>
 </resources>

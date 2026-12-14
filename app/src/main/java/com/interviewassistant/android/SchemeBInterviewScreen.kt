@@ -1635,6 +1635,29 @@ internal fun LiveTranscriptOverflowBannerCard(
 ) {
     val palette = schemeBColors()
     val dropped = session.droppedTranscriptEntryCount.coerceAtLeast(1)
+    val upstream = session.droppedUpstreamTranscriptCount
+    val retryQueue = session.droppedRetryQueueTranscriptCount
+    val localizedDetail = when {
+        upstream > 0 && retryQueue > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_mixed,
+            TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS,
+            HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION,
+            upstream,
+            retryQueue,
+            dropped,
+        )
+        upstream > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_upstream,
+            TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS,
+            upstream,
+        )
+        retryQueue > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_retry_queue,
+            HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION,
+            retryQueue,
+        )
+        else -> session.transcriptOverflowWarning
+    }
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -1658,9 +1681,9 @@ internal fun LiveTranscriptOverflowBannerCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.semanticDangerInk,
             )
-            if (session.transcriptOverflowWarning.isNotBlank()) {
+            if (localizedDetail.isNotBlank()) {
                 Text(
-                    text = session.transcriptOverflowWarning,
+                    text = localizedDetail,
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.semanticDangerInk,
                 )
