@@ -72,8 +72,23 @@ internal fun sessionAfterGenerateCancelled(session: MockInterviewSession): MockI
     if (session.stage == MockInterviewStage.GENERATING) session.retryAt(MockInterviewStage.SETUP)
     else session
 
+internal fun extractJsonObjectPayload(raw: String): String {
+    val trimmed = raw.trim().removePrefix("\uFEFF").trim()
+    if (trimmed.isEmpty()) return trimmed
+    val fenced = Regex("```(?:json)?\\s*\\r?\\n([\\s\\S]*?)\\r?\\n?```", RegexOption.IGNORE_CASE)
+        .find(trimmed)
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.trim()
+    val candidate = if (!fenced.isNullOrEmpty()) fenced else trimmed
+    if (candidate.startsWith('{') && candidate.endsWith('}')) return candidate
+    val start = candidate.indexOf('{')
+    val end = candidate.lastIndexOf('}')
+    return if (start in 0 until end) candidate.substring(start, end + 1).trim() else candidate
+}
+
 internal fun parseMockInterviewQuestions(body: String, expectedCount: Int): List<MockInterviewQuestion> {
-    val root = JSONObject(body)
+    val root = JSONObject(extractJsonObjectPayload(body))
     require(root.length() == 1 && root.has("questions")) { "题目响应结构无效" }
     val array = root.getJSONArray("questions")
     require(array.length() == expectedCount) { "生成题目数量不符合设置" }
@@ -91,7 +106,7 @@ internal fun parseMockInterviewQuestions(body: String, expectedCount: Int): List
 }
 
 internal fun parseMockInterviewReport(body: String, questions: List<MockInterviewQuestion>): MockInterviewReport {
-    val root = JSONObject(body)
+    val root = JSONObject(extractJsonObjectPayload(body))
     require(root.keys().asSequence().toSet() == setOf("overallScore", "summary", "strengths", "improvements", "answers")) {
         "评分报告字段无效"
     }

@@ -98,4 +98,51 @@ class OverlayWindowManagerTest {
         assertEquals(550, OverlayCustomization.automaticHeightLimit(1_000))
         assertEquals(440, OverlayCustomization.automaticHeightLimit(800))
     }
+
+    @Test
+    fun fontSize_isClampedAndDerivesQuestionSize() {
+        assertEquals(15f, OverlayCustomization.clampFontSizeSp(15f))
+        assertEquals(12f, OverlayCustomization.clampFontSizeSp(8f))
+        assertEquals(22f, OverlayCustomization.clampFontSizeSp(30f))
+        assertEquals(14f, OverlayCustomization.questionFontSizeSp(15f))
+        assertEquals(11f, OverlayCustomization.questionFontSizeSp(12f))
+    }
+
+    @Test
+    fun windowFlags_togglesSecureFlagWithoutClearingBaseFlags() {
+        val base = 0x00000008
+        val secure = 0x00002000
+        val enabled = OverlayCustomization.windowFlags(base, securePrivacy = true, secureFlag = secure)
+        assertEquals(base or secure, enabled)
+        val disabled = OverlayCustomization.windowFlags(enabled, securePrivacy = false, secureFlag = secure)
+        assertEquals(base, disabled)
+    }
+
+    @Test
+    fun historyNavigation_stepsAcrossTurnsAndReturnsToLive() {
+        assertNull(OverlayCustomization.stepHistoryPrevious(null, historySize = 0))
+        assertEquals(2, OverlayCustomization.stepHistoryPrevious(null, historySize = 3, currentMatchesLastTurn = false))
+        assertEquals(1, OverlayCustomization.stepHistoryPrevious(null, historySize = 3, currentMatchesLastTurn = true))
+        assertEquals(0, OverlayCustomization.stepHistoryPrevious(1, historySize = 3))
+        assertEquals(0, OverlayCustomization.stepHistoryPrevious(0, historySize = 3))
+
+        assertEquals(1, OverlayCustomization.stepHistoryNext(0, historySize = 3))
+        assertEquals(2, OverlayCustomization.stepHistoryNext(1, historySize = 3))
+        assertNull(OverlayCustomization.stepHistoryNext(2, historySize = 3))
+        assertNull(OverlayCustomization.stepHistoryNext(null, historySize = 3))
+        assertNull(OverlayCustomization.clampHistoryCursor(2, historySize = 0))
+        assertEquals(1, OverlayCustomization.clampHistoryCursor(5, historySize = 2))
+    }
+
+    @Test
+    fun overlayMarkdown_parsesHeadingsBoldInlineCodeAndFencedBlocks() {
+        val raw = "### Approach\nUse **BM25** with `Redis` cache.\n```kotlin\nval x = 1\n```"
+        val parsed = OverlayMarkdown.parse(raw)
+
+        assertEquals("Approach\nUse BM25 with Redis cache.\nval x = 1", parsed.text)
+        assertTrue(parsed.spans.any { it.kind == OverlayTextSpanKind.BOLD && parsed.text.substring(it.start, it.end) == "Approach" })
+        assertTrue(parsed.spans.any { it.kind == OverlayTextSpanKind.BOLD && parsed.text.substring(it.start, it.end) == "BM25" })
+        assertTrue(parsed.spans.any { it.kind == OverlayTextSpanKind.INLINE_CODE && parsed.text.substring(it.start, it.end) == "Redis" })
+        assertTrue(parsed.spans.any { it.kind == OverlayTextSpanKind.CODE_BLOCK && parsed.text.substring(it.start, it.end) == "val x = 1" })
+    }
 }

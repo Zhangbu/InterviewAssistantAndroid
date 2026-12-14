@@ -30,6 +30,7 @@ class OverlayService : Service() {
     private var latestState: InterviewState? = null
     private var renderedState: InterviewState? = null
     private var renderedContentKey: String? = null
+    private var historyCursor: Int? = null
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
@@ -66,6 +67,9 @@ class OverlayService : Service() {
                 onCloseCallback = { stopOverlay() }
                 onPauseCallback = ::toggleAnswerUpdates
                 onStopGenerationCallback = ::stopAnswerGeneration
+                onHistoryPreviousCallback = ::showPreviousHistoryTurn
+                onHistoryNextCallback = ::showNextHistoryTurn
+                onHistoryLatestCallback = ::showLiveTurn
             }
             window.show()
             overlayWindow = window
@@ -79,6 +83,13 @@ class OverlayService : Service() {
 
     private fun updateContent(state: InterviewState, status: String = state.answerStatus) {
         latestState = state
+        historyCursor = OverlayCustomization.clampHistoryCursor(historyCursor, state.history.size)
+        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
+        if (historyCursor != null) {
+            renderHistoryTurn(state, historyCursor!!)
+            publishOverlayState()
+            return
+        }
         val key = contentKey(state.activeQuestion, state.activeQuestionTranslation, state.answer, state.generating, status, state.showingOfflinePreview)
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
@@ -99,15 +110,67 @@ class OverlayService : Service() {
         publishOverlayState()
     }
 
+    private fun renderHistoryTurn(state: InterviewState, index: Int) {
+        val turn = state.history.getOrNull(index) ?: return
+        overlayWindow?.updateContent(
+            question = turn.question,
+            answer = turn.answer,
+            generating = false,
+            status = "",
+            offlinePreview = false,
+            questionTranslation = turn.questionTranslation,
+        )
+    }
+
+    private fun showPreviousHistoryTurn() {
+        val state = latestState ?: interviewSession.state.value
+        val lastTurn = state.history.lastOrNull()
+        val matchesLast = lastTurn != null && !state.generating &&
+            state.activeQuestion == lastTurn.question && state.answer == lastTurn.answer
+        val nextCursor = OverlayCustomization.stepHistoryPrevious(historyCursor, state.history.size, matchesLast)
+            ?: return
+        historyCursor = nextCursor
+        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
+        renderHistoryTurn(state, nextCursor)
+    }
+
+    private fun showNextHistoryTurn() {
+        val state = latestState ?: interviewSession.state.value
+        historyCursor = OverlayCustomization.stepHistoryNext(historyCursor, state.history.size)
+        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
+        val cursor = historyCursor
+        if (cursor != null) {
+            renderHistoryTurn(state, cursor)
+        } else {
+            updateContent(state)
+        }
+    }
+
+    private fun showLiveTurn() {
+        if (historyCursor == null) return
+        historyCursor = null
+        val state = latestState ?: interviewSession.state.value
+        updateContent(state)
+    }
+
     private fun refreshLocale() {
         val window = overlayWindow ?: return
         val state = if (answerUpdatesPaused) renderedState ?: interviewSession.state.value
             else interviewSession.state.value
         runCatching {
-            window.refreshLocale(
-                AppLocale.wrap(applicationContext), state.activeQuestion, state.answer, state.generating,
-                state.answerStatus, state.showingOfflinePreview, state.activeQuestionTranslation,
-            )
+            val activeHistoryTurn = historyCursor?.let { state.history.getOrNull(it) }
+            if (activeHistoryTurn != null) {
+                window.refreshLocale(
+                    AppLocale.wrap(applicationContext), activeHistoryTurn.question, activeHistoryTurn.answer,
+                    false, "", false, activeHistoryTurn.questionTranslation,
+                )
+            } else {
+                window.refreshLocale(
+                    AppLocale.wrap(applicationContext), state.activeQuestion, state.answer, state.generating,
+                    state.answerStatus, state.showingOfflinePreview, state.activeQuestionTranslation,
+                )
+            }
+            window.updateHistoryNavigation(historyCursor, state.history.size)
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
             stopOverlay(getString(R.string.overlay_error_show_failed))
@@ -129,6 +192,7 @@ class OverlayService : Service() {
         latestState = null
         renderedState = null
         renderedContentKey = null
+        historyCursor = null
         overlayState.value = OverlayState(error = error)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -195,6 +259,7 @@ class OverlayService : Service() {
         latestState = null
         renderedState = null
         renderedContentKey = null
+        historyCursor = null
         overlayState.value = overlayState.value.copy(
             enabled = false,
             answerUpdatesPaused = false,

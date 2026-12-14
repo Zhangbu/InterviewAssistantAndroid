@@ -336,4 +336,60 @@ class InterviewPromptTest {
             assertFalse(error.message.orEmpty().contains("Synthetic private provider detail"))
         }
     }
+
+    @Test
+    fun openAiReasoningModelsAndMockJsonModeUseExpectedParameters() {
+        val o3Profile = ProviderProfile(
+            id = OPENAI_PRESET_ID,
+            name = "OpenAI",
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "synthetic-key",
+            models = listOf("o3-mini"),
+            selectedModel = "o3-mini",
+        )
+        val o3Credentials = Credentials(
+            providers = listOf(o3Profile),
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = OPENAI_PRESET_ID,
+        )
+        val o3Request = InterviewNetwork.buildRequest(o3Credentials, "sys", "q", AnswerPurpose.MOCK_INTERVIEW)
+        val o3Body = JSONObject(Buffer().also { o3Request.body!!.writeTo(it) }.readUtf8())
+        assertEquals("low", o3Body.getString("reasoning_effort"))
+        assertEquals("json_object", o3Body.getJSONObject("response_format").getString("type"))
+
+        assertEquals("minimal", openAiReasoningEffortFor("gpt-5"))
+        assertEquals("minimal", openAiReasoningEffortFor("gpt-5-mini"))
+        assertEquals("low", openAiReasoningEffortFor("o4-mini"))
+        assertEquals(null, openAiReasoningEffortFor("gpt-4o"))
+    }
+
+    @Test
+    fun geminiConfiguresZeroThinkingForFlashLiveAnswersAndJsonMimeForMockInterview() {
+        val geminiProfile = ProviderProfile(
+            id = GEMINI_PRESET_ID,
+            name = "Google · Gemini",
+            baseUrl = GEMINI_DEFAULT_BASE_URL,
+            apiKey = "synthetic-key",
+            models = listOf("gemini-2.5-flash"),
+            selectedModel = "gemini-2.5-flash",
+            protocol = ProviderProtocol.GEMINI_GENERATE_CONTENT,
+        )
+        val credentials = Credentials(
+            providers = listOf(geminiProfile),
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = GEMINI_PRESET_ID,
+        )
+
+        val liveRequest = InterviewNetwork.buildRequest(credentials, "sys", "q", AnswerPurpose.INTERVIEW)
+        val liveConfig = JSONObject(Buffer().also { liveRequest.body!!.writeTo(it) }.readUtf8())
+            .getJSONObject("generationConfig")
+        assertEquals(0, liveConfig.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+        assertFalse(liveConfig.has("responseMimeType"))
+
+        val mockRequest = InterviewNetwork.buildRequest(credentials, "sys", "q", AnswerPurpose.MOCK_INTERVIEW)
+        val mockConfig = JSONObject(Buffer().also { mockRequest.body!!.writeTo(it) }.readUtf8())
+            .getJSONObject("generationConfig")
+        assertEquals("application/json", mockConfig.getString("responseMimeType"))
+        assertFalse(mockConfig.has("thinkingConfig"))
+    }
 }

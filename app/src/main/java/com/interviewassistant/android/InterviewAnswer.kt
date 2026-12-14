@@ -47,6 +47,22 @@ private fun answerFinishFailure(reason: String?, provider: String, sawReasoning:
     return AnswerFailure("$provider $message")
 }
 
+internal fun openAiReasoningEffortFor(model: String): String? {
+    val normalized = model.trim().lowercase()
+    return when {
+        normalized == "gpt-5" || normalized.startsWith("gpt-5-") -> "minimal"
+        normalized == "o1" || normalized.startsWith("o1-") ||
+            normalized == "o3" || normalized.startsWith("o3-") ||
+            normalized == "o4" || normalized.startsWith("o4-") -> "low"
+        else -> null
+    }
+}
+
+internal fun supportsGeminiZeroThinkingBudget(model: String): Boolean {
+    val normalized = model.trim().lowercase()
+    return normalized == "gemini-2.5-flash" || normalized.startsWith("gemini-2.5-flash-")
+}
+
 internal enum class AnswerResponseFormat { SERVER_SENT_EVENTS, JSON, UNSUPPORTED }
 
 internal fun answerResponseFormat(contentType: okhttp3.MediaType?): AnswerResponseFormat = when {
@@ -303,8 +319,11 @@ internal object InterviewNetwork {
                     .put("stream", true)
                     .put(if (credentials.activeCustomProviderId == OPENAI_PRESET_ID) "max_completion_tokens" else "max_tokens", purpose.maxTokens)
                     .apply {
-                        if (credentials.activeCustomProviderId == OPENAI_PRESET_ID && provider.model == "gpt-5-mini") {
-                            put("reasoning_effort", "minimal")
+                        if (credentials.activeCustomProviderId == OPENAI_PRESET_ID) {
+                            openAiReasoningEffortFor(provider.model)?.let { put("reasoning_effort", it) }
+                            if (purpose == AnswerPurpose.MOCK_INTERVIEW) {
+                                put("response_format", JSONObject().put("type", "json_object"))
+                            }
                         }
                         if (credentials.activeProviderId == DEEPSEEK_PROVIDER_ID) {
                             put("thinking", JSONObject().put("type", "disabled"))
@@ -323,9 +342,17 @@ internal object InterviewNetwork {
                 builder.url(normalizeGeminiGenerateContentUrl(provider.baseUrl, provider.model, streaming = true))
                     .header("x-goog-api-key", provider.apiKey)
                 val parts = JSONArray().put(JSONObject().put("text", question))
+                val generationConfig = JSONObject().put("maxOutputTokens", purpose.maxTokens).apply {
+                    if (purpose == AnswerPurpose.INTERVIEW && supportsGeminiZeroThinkingBudget(provider.model)) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
+                    if (purpose == AnswerPurpose.MOCK_INTERVIEW) {
+                        put("responseMimeType", "application/json")
+                    }
+                }
                 JSONObject().put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
                     .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-                    .put("generationConfig", JSONObject().put("maxOutputTokens", purpose.maxTokens))
+                    .put("generationConfig", generationConfig)
             }
             ProviderProtocol.UNKNOWN -> throw IllegalArgumentException("不支持此文本服务协议")
         }
