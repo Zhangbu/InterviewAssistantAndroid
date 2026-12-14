@@ -1,0 +1,231 @@
+package com.interviewassistant.android
+
+import java.util.UUID
+
+internal object HistoryLimits {
+    const val SCHEMA_VERSION: Int = 1
+    const val SESSION_EXPORT_FORMAT: String = "interview_assistant_session_export"
+    const val BACKUP_BUNDLE_FORMAT: String = "interview_assistant_history_backup"
+    const val MAX_SESSIONS: Int = 500
+    const val MAX_TURNS_PER_SESSION: Int = 200
+    const val MAX_TIMELINE_ENTRIES_PER_SESSION: Int = 2_000
+    const val MAX_BACKUP_BYTES: Int = 16 * 1024 * 1024 // 16 MiB hard cap
+    const val MAX_SINGLE_SESSION_BYTES: Int = 4 * 1024 * 1024 // 4 MiB hard cap
+    const val MAX_META_LENGTH: Int = 120
+    const val MAX_TEXT_FIELD_LENGTH: Int = 16_000
+    const val MAX_JD_EXCERPT_LENGTH: Int = 4_000
+    const val MAX_TOMBSTONES: Int = 2_000
+    val SAFE_ID_REGEX: Regex = Regex("^[A-Za-z0-9_-]{1,80}$")
+
+    fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
+
+    fun sanitizeMeta(value: String): String = value
+        .replace('\r', ' ')
+        .replace('\n', ' ')
+        .trim()
+        .take(MAX_META_LENGTH)
+
+    fun sanitizeBody(value: String, maxLength: Int = MAX_TEXT_FIELD_LENGTH): String = value
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .trim()
+        .take(maxLength)
+}
+
+internal enum class InterviewSessionKind(val wireValue: String) {
+    LIVE("live"),
+    MOCK("mock");
+
+    companion object {
+        fun fromWire(value: String?): InterviewSessionKind =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: LIVE
+    }
+}
+
+internal enum class TranscriptEntrySource(val wireValue: String) {
+    LOCAL_ASR("local_asr"),
+    DOUBAO_ASR("doubao_asr"),
+    DEEPSEEK_ASR("deepseek_asr"),
+    MANUAL_INPUT("manual_input"),
+    MOCK_MIC("mock_mic");
+
+    companion object {
+        fun fromWire(value: String?): TranscriptEntrySource =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: LOCAL_ASR
+
+        fun fromSpeechProviderId(providerId: String?): TranscriptEntrySource = when (providerId) {
+            LOCAL_ASR_ID -> LOCAL_ASR
+            DOUBAO_ASR_ID -> DOUBAO_ASR
+            else -> DEEPSEEK_ASR
+        }
+    }
+}
+
+internal enum class CandidateAnswerSource(val wireValue: String) {
+    NONE("none"),
+    MANUAL_SUPPLEMENT("manual_supplement"),
+    MOCK_USER_ANSWER("mock_user_answer"),
+    VERIFIED_SELF_TRANSCRIPT("verified_self_transcript");
+
+    companion object {
+        fun fromWire(value: String?): CandidateAnswerSource =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: NONE
+    }
+}
+
+internal enum class AnswerEvidenceStatus(val wireValue: String) {
+    RECORDED("recorded"),
+    NO_EVIDENCE("no_evidence");
+
+    companion object {
+        fun fromWire(value: String?): AnswerEvidenceStatus =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: NO_EVIDENCE
+    }
+}
+
+internal enum class HistoryRetentionPolicy(val wireValue: String, val days: Int) {
+    DAYS_7("7d", 7),
+    DAYS_30("30d", 30),
+    DAYS_90("90d", 90),
+    FOREVER("forever", 0);
+
+    fun cutoffEpochMs(nowEpochMs: Long): Long? =
+        if (days <= 0) null else nowEpochMs - days.toLong() * MILLIS_PER_DAY
+
+    companion object {
+        const val MILLIS_PER_DAY: Long = 86_400_000L
+
+        fun fromWire(value: String?): HistoryRetentionPolicy =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: FOREVER
+    }
+}
+
+/**
+ * A single interview Q&A turn.
+ * Strictly separates [aiSuggestedAnswer] (assistant recommendation) from
+ * [candidateActualAnswer] (what the user actually answered or explicitly supplemented).
+ */
+internal data class HistoryTurnRecord(
+    val id: String = "turn-${UUID.randomUUID()}",
+    val timestampEpochMs: Long = System.currentTimeMillis(),
+    val question: String,
+    val rawQuestion: String = "",
+    val questionTranslation: String = "",
+    val aiSuggestedAnswer: String = "",
+    val candidateActualAnswer: String = "",
+    val candidateAnswerSource: CandidateAnswerSource = CandidateAnswerSource.NONE,
+    val candidateAnswerUpdatedAtEpochMs: Long? = null,
+) {
+    val hasCandidateAnswerEvidence: Boolean
+        get() = candidateActualAnswer.isNotBlank() && candidateAnswerSource != CandidateAnswerSource.NONE
+}
+
+/**
+ * One finalized transcript utterance stored ONLY when the user explicitly authorized
+ * transcript timeline persistence (HIS-03).
+ */
+internal data class HistoryTranscriptEntry(
+    val id: String = "tr-${UUID.randomUUID()}",
+    val timestampEpochMs: Long = System.currentTimeMillis(),
+    val source: TranscriptEntrySource = TranscriptEntrySource.LOCAL_ASR,
+    val speaker: SpeakerIdentity = SpeakerIdentity.UNCERTAIN,
+    val rawText: String,
+    val correctedText: String = rawText,
+)
+
+internal data class QuestionReviewItem(
+    val turnId: String,
+    val evidenceStatus: AnswerEvidenceStatus,
+    val assessment: String,
+    val improvementSuggestions: List<String> = emptyList(),
+    val followUpRecommendations: List<String> = emptyList(),
+)
+
+internal data class SessionAiReview(
+    val generatedAtEpochMs: Long,
+    val providerLabel: String,
+    val overallSummary: String,
+    val evidenceNotice: String,
+    val strengths: List<String> = emptyList(),
+    val gapsAndRisks: List<String> = emptyList(),
+    val actionItems: List<String> = emptyList(),
+    val questionReviews: List<QuestionReviewItem> = emptyList(),
+)
+
+internal data class InterviewHistorySession(
+    val id: String = "sess-${UUID.randomUUID()}",
+    val kind: InterviewSessionKind = InterviewSessionKind.LIVE,
+    val company: String = "",
+    val position: String = "",
+    val round: String = "",
+    val language: String = "zh-CN",
+    val startedAtEpochMs: Long = System.currentTimeMillis(),
+    val updatedAtEpochMs: Long = startedAtEpochMs,
+    val transcriptAuthorized: Boolean = false,
+    val resumeName: String = "",
+    val jdExcerpt: String = "",
+    val turns: List<HistoryTurnRecord> = emptyList(),
+    val transcriptTimeline: List<HistoryTranscriptEntry> = emptyList(),
+    val aiReview: SessionAiReview? = null,
+) {
+    val recordedCandidateAnswerCount: Int
+        get() = turns.count { it.hasCandidateAnswerEvidence }
+
+    fun displayTitle(defaultLiveTitle: String, defaultMockTitle: String): String {
+        val parts = listOf(company, position, round).map(String::trim).filter(String::isNotBlank)
+        if (parts.isNotEmpty()) return parts.joinToString(" · ")
+        return if (kind == InterviewSessionKind.MOCK) defaultMockTitle else defaultLiveTitle
+    }
+}
+
+internal data class HistorySettings(
+    val recordingEnabled: Boolean = true,
+    val transcriptTimelineAuthorized: Boolean = false,
+    val retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
+    val activeLiveSessionId: String? = null,
+    val deletedSessionTombstones: Set<String> = emptySet(),
+)
+
+internal enum class HistorySearchField {
+    METADATA,
+    QUESTION,
+    AI_SUGGESTION,
+    CANDIDATE_ANSWER,
+    TRANSCRIPT,
+    AI_REVIEW,
+}
+
+internal data class HistorySearchMatch(
+    val session: InterviewHistorySession,
+    val matchCount: Int,
+    val matchedFields: Set<HistorySearchField>,
+    val snippet: String,
+)
+
+internal data class HistoryBackupPreview(
+    val sourceAppVersion: String,
+    val exportedAtEpochMs: Long,
+    val incomingCount: Int,
+    val addedCount: Int,
+    val mergedCount: Int,
+    val unchangedCount: Int,
+    val warnings: List<String>,
+    val mergedSessions: List<InterviewHistorySession>,
+    val restoredSessionIds: Set<String>,
+)
+
+internal data class HistoryRestoreOutcome(
+    val addedCount: Int,
+    val mergedCount: Int,
+    val unchangedCount: Int,
+    val totalSessions: Int,
+)
+
+/**
+ * Snapshot token captured before launching an async operation (live answer, transcript, or AI review)
+ * so stale or deleted/disabled sessions can NEVER be revived when callbacks finish late (HIS-10).
+ */
+internal data class HistoryWriteToken(
+    val sessionId: String,
+    val recordingGeneration: Long,
+)

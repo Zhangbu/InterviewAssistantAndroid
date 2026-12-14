@@ -1,0 +1,798 @@
+package com.interviewassistant.android
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+/**
+ * JSON codec for individual [InterviewHistorySession] records and [HistorySettings].
+ */
+internal object InterviewHistoryCodec {
+    fun encodeSession(session: InterviewHistorySession): JSONObject = JSONObject().apply {
+        put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
+        put("id", session.id)
+        put("kind", session.kind.wireValue)
+        put("company", session.company)
+        put("position", session.position)
+        put("round", session.round)
+        put("language", session.language)
+        put("startedAtEpochMs", session.startedAtEpochMs)
+        put("updatedAtEpochMs", session.updatedAtEpochMs)
+        put("transcriptAuthorized", session.transcriptAuthorized)
+        put("resumeName", session.resumeName)
+        put("jdExcerpt", session.jdExcerpt)
+        put("turns", JSONArray().apply {
+            session.turns.take(HistoryLimits.MAX_TURNS_PER_SESSION).forEach { turn ->
+                put(encodeTurn(turn))
+            }
+        })
+        put("transcriptTimeline", JSONArray().apply {
+            session.transcriptTimeline.take(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION).forEach { entry ->
+                put(encodeTranscript(entry))
+            }
+        })
+        session.aiReview?.let { put("aiReview", encodeReview(it)) }
+    }
+
+    fun decodeSession(root: JSONObject): InterviewHistorySession {
+        val version = root.optInt("schemaVersion", -1)
+        require(version == HistoryLimits.SCHEMA_VERSION) {
+            "Unsupported interview history schemaVersion: $version"
+        }
+        val id = root.optString("id", "").trim()
+        require(HistoryLimits.isSafeId(id)) { "Invalid session id" }
+
+        val startedAt = root.optLong("startedAtEpochMs", 0L).coerceAtLeast(0L)
+        val updatedAt = root.optLong("updatedAtEpochMs", startedAt).coerceAtLeast(startedAt)
+
+        val turnsArray = root.optJSONArray("turns") ?: JSONArray()
+        require(turnsArray.length() <= HistoryLimits.MAX_TURNS_PER_SESSION) {
+            "Session turns exceed maximum limit (${HistoryLimits.MAX_TURNS_PER_SESSION})"
+        }
+        val turns = ArrayList<HistoryTurnRecord>(turnsArray.length())
+        val seenTurnIds = HashSet<String>()
+        for (i in 0 until turnsArray.length()) {
+            val item = turnsArray.optJSONObject(i)
+                ?: throw IllegalArgumentException("Turn entry at index $i is not a JSON object")
+            val turn = decodeTurn(item)
+            if (seenTurnIds.add(turn.id)) {
+                turns.add(turn)
+            }
+        }
+
+        val timelineArray = root.optJSONArray("transcriptTimeline") ?: JSONArray()
+        require(timelineArray.length() <= HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION) {
+            "Transcript timeline exceeds maximum limit (${HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION})"
+        }
+        val timeline = ArrayList<HistoryTranscriptEntry>(timelineArray.length())
+        val seenTimelineIds = HashSet<String>()
+        for (i in 0 until timelineArray.length()) {
+            val item = timelineArray.optJSONObject(i)
+                ?: throw IllegalArgumentException("Transcript entry at index $i is not a JSON object")
+            val entry = decodeTranscript(item)
+            if (seenTimelineIds.add(entry.id)) {
+                timeline.add(entry)
+            }
+        }
+
+        val aiReview = root.optJSONObject("aiReview")?.let(::decodeReview)
+        val rawLanguage = root.optString("language", "zh-CN").trim()
+        val language = if (rawLanguage.isBlank()) "zh-CN" else rawLanguage.take(16)
+
+        return InterviewHistorySession(
+            id = id,
+            kind = InterviewSessionKind.fromWire(root.optString("kind", "live")),
+            company = HistoryLimits.sanitizeMeta(root.optString("company", "")),
+            position = HistoryLimits.sanitizeMeta(root.optString("position", "")),
+            round = HistoryLimits.sanitizeMeta(root.optString("round", "")),
+            language = language,
+            startedAtEpochMs = startedAt,
+            updatedAtEpochMs = updatedAt,
+            transcriptAuthorized = root.optBoolean("transcriptAuthorized", false),
+            resumeName = HistoryLimits.sanitizeMeta(root.optString("resumeName", "")),
+            jdExcerpt = HistoryLimits.sanitizeBody(root.optString("jdExcerpt", ""), HistoryLimits.MAX_JD_EXCERPT_LENGTH),
+            turns = turns,
+            transcriptTimeline = timeline.sortedBy { it.timestampEpochMs },
+            aiReview = aiReview,
+        )
+    }
+
+    private fun encodeTurn(turn: HistoryTurnRecord): JSONObject = JSONObject().apply {
+        put("id", turn.id)
+        put("timestampEpochMs", turn.timestampEpochMs)
+        put("question", turn.question)
+        put("rawQuestion", turn.rawQuestion)
+        put("questionTranslation", turn.questionTranslation)
+        put("aiSuggestedAnswer", turn.aiSuggestedAnswer)
+        put("candidateActualAnswer", turn.candidateActualAnswer)
+        put("candidateAnswerSource", turn.candidateAnswerSource.wireValue)
+        turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
+    }
+
+    private fun decodeTurn(obj: JSONObject): HistoryTurnRecord {
+        val id = obj.optString("id", "").trim()
+        require(HistoryLimits.isSafeId(id)) { "Invalid turn id" }
+        val question = HistoryLimits.sanitizeBody(obj.optString("question", ""))
+        require(question.isNotBlank()) { "Turn question cannot be blank" }
+        val candidateAnswer = HistoryLimits.sanitizeBody(obj.optString("candidateActualAnswer", ""))
+        val rawSource = CandidateAnswerSource.fromWire(obj.optString("candidateAnswerSource", "none"))
+        val effectiveSource = if (candidateAnswer.isBlank()) {
+            CandidateAnswerSource.NONE
+        } else if (rawSource == CandidateAnswerSource.NONE) {
+            CandidateAnswerSource.MANUAL_SUPPLEMENT
+        } else {
+            rawSource
+        }
+        val updatedAt = if (obj.has("candidateAnswerUpdatedAtEpochMs") && !obj.isNull("candidateAnswerUpdatedAtEpochMs")) {
+            obj.optLong("candidateAnswerUpdatedAtEpochMs", 0L).takeIf { it > 0L }
+        } else {
+            null
+        }
+        return HistoryTurnRecord(
+            id = id,
+            timestampEpochMs = obj.optLong("timestampEpochMs", 0L).coerceAtLeast(0L),
+            question = question,
+            rawQuestion = HistoryLimits.sanitizeBody(obj.optString("rawQuestion", "")),
+            questionTranslation = HistoryLimits.sanitizeBody(obj.optString("questionTranslation", ""), 4_000),
+            aiSuggestedAnswer = HistoryLimits.sanitizeBody(obj.optString("aiSuggestedAnswer", "")),
+            candidateActualAnswer = candidateAnswer,
+            candidateAnswerSource = effectiveSource,
+            candidateAnswerUpdatedAtEpochMs = updatedAt,
+        )
+    }
+
+    private fun encodeTranscript(entry: HistoryTranscriptEntry): JSONObject = JSONObject().apply {
+        put("id", entry.id)
+        put("timestampEpochMs", entry.timestampEpochMs)
+        put("source", entry.source.wireValue)
+        put("speaker", entry.speaker.key)
+        put("rawText", entry.rawText)
+        put("correctedText", entry.correctedText)
+    }
+
+    private fun decodeTranscript(obj: JSONObject): HistoryTranscriptEntry {
+        val id = obj.optString("id", "").trim()
+        require(HistoryLimits.isSafeId(id)) { "Invalid transcript entry id" }
+        val rawText = HistoryLimits.sanitizeBody(obj.optString("rawText", ""), 4_000)
+        require(rawText.isNotBlank()) { "Transcript rawText cannot be blank" }
+        val corrected = HistoryLimits.sanitizeBody(obj.optString("correctedText", rawText), 4_000).ifBlank { rawText }
+        val speakerKey = obj.optString("speaker", SpeakerIdentity.UNCERTAIN.key)
+        val speaker = SpeakerIdentity.entries.firstOrNull { it.key.equals(speakerKey, ignoreCase = true) }
+            ?: SpeakerIdentity.UNCERTAIN
+        return HistoryTranscriptEntry(
+            id = id,
+            timestampEpochMs = obj.optLong("timestampEpochMs", 0L).coerceAtLeast(0L),
+            source = TranscriptEntrySource.fromWire(obj.optString("source", "local_asr")),
+            speaker = speaker,
+            rawText = rawText,
+            correctedText = corrected,
+        )
+    }
+
+    private fun encodeReview(review: SessionAiReview): JSONObject = JSONObject().apply {
+        put("generatedAtEpochMs", review.generatedAtEpochMs)
+        put("providerLabel", review.providerLabel)
+        put("overallSummary", review.overallSummary)
+        put("evidenceNotice", review.evidenceNotice)
+        put("strengths", JSONArray(review.strengths))
+        put("gapsAndRisks", JSONArray(review.gapsAndRisks))
+        put("actionItems", JSONArray(review.actionItems))
+        put("questionReviews", JSONArray().apply {
+            review.questionReviews.forEach { item ->
+                put(JSONObject().apply {
+                    put("turnId", item.turnId)
+                    put("evidenceStatus", item.evidenceStatus.wireValue)
+                    put("assessment", item.assessment)
+                    put("improvementSuggestions", JSONArray(item.improvementSuggestions))
+                    put("followUpRecommendations", JSONArray(item.followUpRecommendations))
+                })
+            }
+        })
+    }
+
+    private fun decodeReview(obj: JSONObject): SessionAiReview {
+        val questionReviewsArray = obj.optJSONArray("questionReviews") ?: JSONArray()
+        val questionReviews = (0 until minOf(questionReviewsArray.length(), HistoryLimits.MAX_TURNS_PER_SESSION)).mapNotNull { idx ->
+            val item = questionReviewsArray.optJSONObject(idx) ?: return@mapNotNull null
+            val turnId = item.optString("turnId", "").trim()
+            if (!HistoryLimits.isSafeId(turnId)) return@mapNotNull null
+            QuestionReviewItem(
+                turnId = turnId,
+                evidenceStatus = AnswerEvidenceStatus.fromWire(item.optString("evidenceStatus", "no_evidence")),
+                assessment = HistoryLimits.sanitizeBody(item.optString("assessment", ""), 4_000),
+                improvementSuggestions = decodeStringList(item.optJSONArray("improvementSuggestions")),
+                followUpRecommendations = decodeStringList(item.optJSONArray("followUpRecommendations")),
+            )
+        }
+        return SessionAiReview(
+            generatedAtEpochMs = obj.optLong("generatedAtEpochMs", 0L).coerceAtLeast(0L),
+            providerLabel = HistoryLimits.sanitizeMeta(obj.optString("providerLabel", "")),
+            overallSummary = HistoryLimits.sanitizeBody(obj.optString("overallSummary", ""), 6_000),
+            evidenceNotice = HistoryLimits.sanitizeBody(obj.optString("evidenceNotice", ""), 2_000),
+            strengths = decodeStringList(obj.optJSONArray("strengths")),
+            gapsAndRisks = decodeStringList(obj.optJSONArray("gapsAndRisks")),
+            actionItems = decodeStringList(obj.optJSONArray("actionItems")),
+            questionReviews = questionReviews,
+        )
+    }
+
+    private fun decodeStringList(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        return (0 until minOf(array.length(), 40)).mapNotNull { idx ->
+            array.optString(idx, "").trim().take(1_000).takeIf(String::isNotBlank)
+        }
+    }
+
+    fun encodeSettings(settings: HistorySettings): String = JSONObject().apply {
+        put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
+        put("recordingEnabled", settings.recordingEnabled)
+        put("transcriptTimelineAuthorized", settings.transcriptTimelineAuthorized)
+        put("retentionPolicy", settings.retentionPolicy.wireValue)
+        if (settings.activeLiveSessionId != null) {
+            put("activeLiveSessionId", settings.activeLiveSessionId)
+        }
+        put("deletedSessionTombstones", JSONArray(settings.deletedSessionTombstones.take(HistoryLimits.MAX_TOMBSTONES)))
+    }.toString(2)
+
+    fun decodeSettings(raw: String): HistorySettings {
+        val root = JSONObject(raw)
+        val version = root.optInt("schemaVersion", -1)
+        require(version == HistoryLimits.SCHEMA_VERSION) { "Unsupported history settings schemaVersion: $version" }
+        val activeId = root.optString("activeLiveSessionId", "").trim().takeIf { HistoryLimits.isSafeId(it) }
+        val tombstonesArray = root.optJSONArray("deletedSessionTombstones")
+        val tombstones = LinkedHashSet<String>()
+        if (tombstonesArray != null) {
+            for (i in 0 until minOf(tombstonesArray.length(), HistoryLimits.MAX_TOMBSTONES)) {
+                val id = tombstonesArray.optString(i, "").trim()
+                if (HistoryLimits.isSafeId(id)) tombstones.add(id)
+            }
+        }
+        return HistorySettings(
+            recordingEnabled = root.optBoolean("recordingEnabled", true),
+            transcriptTimelineAuthorized = root.optBoolean("transcriptTimelineAuthorized", false),
+            retentionPolicy = HistoryRetentionPolicy.fromWire(root.optString("retentionPolicy", "forever")),
+            activeLiveSessionId = activeId,
+            deletedSessionTombstones = tombstones,
+        )
+    }
+}
+
+/**
+ * App-private per-session atomic local store under `context.noBackupFilesDir/interview_history/`.
+ * Never touches Android cloud backup, credentials, ADB keys, or voiceprints.
+ */
+internal class InterviewHistoryStore(
+    private val storageDir: File,
+    private val atomicFileWriter: (File, ByteArray) -> Unit = ::defaultAtomicWrite,
+    private val deleteFile: (File) -> Boolean = { it.delete() },
+) {
+    constructor(context: Context) : this(File(context.noBackupFilesDir, STORAGE_DIR))
+
+    private val sessionsDir: File get() = File(storageDir, SESSIONS_SUBDIR)
+    private val settingsFile: File get() = File(storageDir, SETTINGS_FILE)
+
+    fun sessionFileFor(sessionId: String): File {
+        require(HistoryLimits.isSafeId(sessionId)) { "Unsafe session id: $sessionId" }
+        return File(sessionsDir, "$sessionId.json")
+    }
+
+    fun hasSessionFile(sessionId: String): Boolean =
+        HistoryLimits.isSafeId(sessionId) && sessionFileFor(sessionId).isFile
+
+    fun loadSettings(): HistorySettings {
+        if (!settingsFile.isFile) return HistorySettings()
+        return runCatching {
+            InterviewHistoryCodec.decodeSettings(settingsFile.readText(StandardCharsets.UTF_8))
+        }.getOrElse { HistorySettings() }
+    }
+
+    fun saveSettings(settings: HistorySettings): Result<Unit> = runCatching {
+        ensureDirectories()
+        val bytes = InterviewHistoryCodec.encodeSettings(settings).toByteArray(StandardCharsets.UTF_8)
+        atomicFileWriter(settingsFile, bytes)
+    }
+
+    fun loadAllSessions(): List<InterviewHistorySession> {
+        if (!sessionsDir.isDirectory) return emptyList()
+        val files = sessionsDir.listFiles { file ->
+            file.isFile && file.name.endsWith(".json")
+        } ?: return emptyList()
+
+        val loaded = ArrayList<InterviewHistorySession>(files.size)
+        for (file in files) {
+            if (file.length() <= 0L || file.length() > HistoryLimits.MAX_SINGLE_SESSION_BYTES) continue
+            runCatching {
+                val json = JSONObject(file.readText(StandardCharsets.UTF_8))
+                InterviewHistoryCodec.decodeSession(json)
+            }.onSuccess { session ->
+                loaded.add(session)
+            }
+        }
+        return loaded.sortedByDescending { it.updatedAtEpochMs }
+    }
+
+    fun saveSession(session: InterviewHistorySession): Result<Unit> = runCatching {
+        require(HistoryLimits.isSafeId(session.id)) { "Unsafe session id" }
+        ensureDirectories()
+        val bytes = InterviewHistoryCodec.encodeSession(session).toString(2).toByteArray(StandardCharsets.UTF_8)
+        require(bytes.size <= HistoryLimits.MAX_SINGLE_SESSION_BYTES) {
+            "Session payload exceeds limit (${HistoryLimits.MAX_SINGLE_SESSION_BYTES} bytes)"
+        }
+        atomicFileWriter(sessionFileFor(session.id), bytes)
+    }
+
+    fun deleteSession(sessionId: String): Boolean {
+        if (!HistoryLimits.isSafeId(sessionId)) return false
+        val target = sessionFileFor(sessionId)
+        val tmp = File(sessionsDir, "$sessionId.json.tmp")
+        val tmpRemoved = !tmp.exists() || (runCatching { deleteFile(tmp) }.getOrDefault(false) && !tmp.exists())
+        val mainRemoved = !target.exists() || (runCatching { deleteFile(target) }.getOrDefault(false) && !target.exists())
+        return tmpRemoved && mainRemoved
+    }
+
+    /**
+     * Failure-safe multi-session commit for backup restore (HIS-09).
+     * Stages and validates all payloads first; if any write fails, restores previously existing
+     * session bytes and cleans newly written files so old data is NEVER corrupted.
+     */
+    fun commitMergedSessionsSafely(sessionsToWrite: List<InterviewHistorySession>): Result<Unit> {
+        val encoded = LinkedHashMap<String, ByteArray>(sessionsToWrite.size)
+        for (session in sessionsToWrite) {
+            if (!HistoryLimits.isSafeId(session.id)) {
+                return Result.failure(IllegalArgumentException("Invalid session id in backup: ${session.id}"))
+            }
+            val bytes = runCatching {
+                InterviewHistoryCodec.encodeSession(session).toString(2).toByteArray(StandardCharsets.UTF_8)
+            }.getOrElse { return Result.failure(it) }
+            if (bytes.size > HistoryLimits.MAX_SINGLE_SESSION_BYTES) {
+                return Result.failure(IllegalArgumentException("Session ${session.id} exceeds size limit"))
+            }
+            encoded[session.id] = bytes
+        }
+
+        val rollbackSnapshots = LinkedHashMap<File, ByteArray?>()
+        return runCatching {
+            ensureDirectories()
+            for ((sessionId, bytes) in encoded) {
+                val target = sessionFileFor(sessionId)
+                rollbackSnapshots[target] = if (target.isFile) target.readBytes() else null
+                atomicFileWriter(target, bytes)
+            }
+        }.onFailure {
+            // Roll back every file touched during this restore so pre-existing data stays untouched.
+            for ((file, previousBytes) in rollbackSnapshots) {
+                runCatching {
+                    if (previousBytes == null) {
+                        if (file.exists()) deleteFile(file)
+                    } else {
+                        defaultAtomicWrite(file, previousBytes)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureDirectories() {
+        if (!storageDir.exists() && !storageDir.mkdirs()) {
+            throw IOException("Unable to create interview history storage directory")
+        }
+        if (!sessionsDir.exists() && !sessionsDir.mkdirs()) {
+            throw IOException("Unable to create interview history sessions directory")
+        }
+    }
+
+    companion object {
+        const val STORAGE_DIR: String = "interview_history"
+        const val SESSIONS_SUBDIR: String = "sessions"
+        const val SETTINGS_FILE: String = "settings_v1.json"
+
+        fun defaultAtomicWrite(target: File, bytes: ByteArray) {
+            val parent = target.parentFile ?: throw IOException("Target has no parent directory")
+            if (!parent.exists() && !parent.mkdirs()) {
+                throw IOException("Unable to create directory ${parent.absolutePath}")
+            }
+            val temp = File(parent, "${target.name}.tmp")
+            try {
+                FileOutputStream(temp).use { output ->
+                    output.write(bytes)
+                    output.flush()
+                    output.fd.sync()
+                }
+                try {
+                    Files.move(
+                        temp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: Exception) {
+                    Files.move(
+                        temp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            } catch (error: Exception) {
+                runCatching { if (temp.exists()) temp.delete() }
+                throw error
+            }
+        }
+    }
+}
+
+/**
+ * Full-text search across interview history sessions (HIS-07).
+ * Supports multi-term case-insensitive queries across metadata, questions, AI suggestions,
+ * candidate actual answers, authorized transcript timeline, and AI reviews.
+ */
+internal object InterviewHistorySearch {
+    fun search(
+        sessions: List<InterviewHistorySession>,
+        query: String,
+        kindFilter: InterviewSessionKind? = null,
+    ): List<HistorySearchMatch> {
+        val filtered = if (kindFilter == null) sessions else sessions.filter { it.kind == kindFilter }
+        val tokens = query.trim()
+            .split(Regex("\\s+"))
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .distinct()
+
+        if (tokens.isEmpty()) {
+            return filtered.map { HistorySearchMatch(it, matchCount = 0, matchedFields = emptySet(), snippet = "") }
+        }
+
+        val matches = ArrayList<HistorySearchMatch>()
+        for (session in filtered) {
+            val fieldTexts = collectSearchableSegments(session)
+            val combinedLower = fieldTexts.joinToString("\n") { it.second }.lowercase()
+            if (!tokens.all { token -> combinedLower.contains(token.lowercase()) }) {
+                continue
+            }
+
+            val matchedFields = LinkedHashSet<HistorySearchField>()
+            var totalHits = 0
+            var firstSnippet = ""
+
+            for ((field, text) in fieldTexts) {
+                if (text.isBlank()) continue
+                val lower = text.lowercase()
+                var fieldMatched = false
+                for (token in tokens) {
+                    val tokenLower = token.lowercase()
+                    var idx = lower.indexOf(tokenLower)
+                    while (idx >= 0) {
+                        fieldMatched = true
+                        totalHits++
+                        if (firstSnippet.isEmpty()) {
+                            firstSnippet = buildSnippet(text, idx, token.length)
+                        }
+                        idx = lower.indexOf(tokenLower, idx + tokenLower.length.coerceAtLeast(1))
+                    }
+                }
+                if (fieldMatched) matchedFields.add(field)
+            }
+
+            matches.add(
+                HistorySearchMatch(
+                    session = session,
+                    matchCount = totalHits.coerceAtLeast(1),
+                    matchedFields = matchedFields,
+                    snippet = firstSnippet,
+                ),
+            )
+        }
+        return matches.sortedWith(
+            compareByDescending<HistorySearchMatch> { it.matchCount }
+                .thenByDescending { it.session.updatedAtEpochMs },
+        )
+    }
+
+    private fun collectSearchableSegments(session: InterviewHistorySession): List<Pair<HistorySearchField, String>> = buildList {
+        listOf(session.company, session.position, session.round, session.resumeName, session.jdExcerpt)
+            .filter(String::isNotBlank)
+            .forEach { add(HistorySearchField.METADATA to it) }
+
+        session.turns.forEach { turn ->
+            if (turn.question.isNotBlank()) add(HistorySearchField.QUESTION to turn.question)
+            if (turn.rawQuestion.isNotBlank()) add(HistorySearchField.QUESTION to turn.rawQuestion)
+            if (turn.questionTranslation.isNotBlank()) add(HistorySearchField.QUESTION to turn.questionTranslation)
+            if (turn.aiSuggestedAnswer.isNotBlank()) add(HistorySearchField.AI_SUGGESTION to turn.aiSuggestedAnswer)
+            if (turn.candidateActualAnswer.isNotBlank()) add(HistorySearchField.CANDIDATE_ANSWER to turn.candidateActualAnswer)
+        }
+
+        session.transcriptTimeline.forEach { entry ->
+            if (entry.correctedText.isNotBlank()) add(HistorySearchField.TRANSCRIPT to entry.correctedText)
+            if (entry.rawText.isNotBlank() && entry.rawText != entry.correctedText) {
+                add(HistorySearchField.TRANSCRIPT to entry.rawText)
+            }
+        }
+
+        session.aiReview?.let { review ->
+            if (review.overallSummary.isNotBlank()) add(HistorySearchField.AI_REVIEW to review.overallSummary)
+            if (review.evidenceNotice.isNotBlank()) add(HistorySearchField.AI_REVIEW to review.evidenceNotice)
+            review.strengths.forEach { add(HistorySearchField.AI_REVIEW to it) }
+            review.gapsAndRisks.forEach { add(HistorySearchField.AI_REVIEW to it) }
+            review.actionItems.forEach { add(HistorySearchField.AI_REVIEW to it) }
+            review.questionReviews.forEach { item ->
+                if (item.assessment.isNotBlank()) add(HistorySearchField.AI_REVIEW to item.assessment)
+                item.improvementSuggestions.forEach { add(HistorySearchField.AI_REVIEW to it) }
+                item.followUpRecommendations.forEach { add(HistorySearchField.AI_REVIEW to it) }
+            }
+        }
+    }
+
+    private fun buildSnippet(text: String, matchIndex: Int, matchLength: Int): String {
+        val clean = text.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+        if (clean.length <= 120) return clean
+        val safeIdx = matchIndex.coerceIn(0, (clean.length - 1).coerceAtLeast(0))
+        val start = (safeIdx - 32).coerceAtLeast(0)
+        val end = (safeIdx + matchLength + 64).coerceAtMost(clean.length)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < clean.length) "…" else ""
+        return "$prefix${clean.substring(start, end)}$suffix"
+    }
+}
+
+/**
+ * Cross-device restorable backup codec with bounded size checks, schema & SHA-256 verification,
+ * explicit plaintext privacy disclosure, and deterministic idempotent merge (HIS-09).
+ */
+internal object InterviewHistoryBackupCodec {
+    private const val PRIVACY_NOTICE_TEXT =
+        "Plaintext interview history backup. Contains questions, AI suggestions, candidate answers, " +
+            "AI reviews, and authorized transcripts. Does NOT include API keys, ADB keys, or voiceprints."
+
+    fun readBoundedBytes(input: InputStream, maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES): Result<ByteArray> = runCatching {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            require(total <= maxBytes) {
+                "Backup file exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MB)"
+            }
+            out.write(buffer, 0, read)
+        }
+        val bytes = out.toByteArray()
+        require(bytes.isNotEmpty()) { "Backup file is empty" }
+        bytes
+    }
+
+    fun exportBackupJson(
+        sessions: List<InterviewHistorySession>,
+        appVersion: String = BuildConfig.VERSION_NAME,
+        exportedAtEpochMs: Long = System.currentTimeMillis(),
+    ): String {
+        val sorted = sessions.sortedByDescending { it.updatedAtEpochMs }.take(HistoryLimits.MAX_SESSIONS)
+        val sessionsArray = JSONArray().apply {
+            sorted.forEach { put(InterviewHistoryCodec.encodeSession(it)) }
+        }
+        val checksum = sha256Hex(sessionsArray.toString())
+        return JSONObject().apply {
+            put("format", HistoryLimits.BACKUP_BUNDLE_FORMAT)
+            put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
+            put("appVersion", appVersion)
+            put("exportedAtEpochMs", exportedAtEpochMs)
+            put("includesCredentials", false)
+            put("privacyNotice", PRIVACY_NOTICE_TEXT)
+            put("sessionCount", sorted.size)
+            put("sha256", checksum)
+            put("sessions", sessionsArray)
+        }.toString(2)
+    }
+
+    fun previewRestore(
+        rawBytes: ByteArray,
+        existingSessions: List<InterviewHistorySession>,
+    ): Result<HistoryBackupPreview> {
+        if (rawBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Backup file is empty"))
+        }
+        if (rawBytes.size > HistoryLimits.MAX_BACKUP_BYTES) {
+            return Result.failure(
+                IllegalArgumentException("Backup file exceeds maximum allowed size (${HistoryLimits.MAX_BACKUP_BYTES / (1024 * 1024)} MB)"),
+            )
+        }
+
+        val rawText = try {
+            String(rawBytes, StandardCharsets.UTF_8)
+        } catch (e: Exception) {
+            return Result.failure(IllegalArgumentException("Backup file is not valid UTF-8 text"))
+        }
+
+        val root = try {
+            JSONObject(rawText)
+        } catch (e: JSONException) {
+            return Result.failure(IllegalArgumentException("Invalid backup JSON format"))
+        }
+
+        val format = root.optString("format", "")
+        if (format != HistoryLimits.BACKUP_BUNDLE_FORMAT) {
+            return Result.failure(IllegalArgumentException("Unsupported backup format: ${format.ifBlank { "missing" }}"))
+        }
+
+        val schemaVersion = root.optInt("schemaVersion", -1)
+        if (schemaVersion != HistoryLimits.SCHEMA_VERSION) {
+            return Result.failure(IllegalArgumentException("Unsupported backup schemaVersion: $schemaVersion"))
+        }
+
+        val sessionsArray = root.optJSONArray("sessions")
+            ?: return Result.failure(IllegalArgumentException("Backup file is missing 'sessions' array"))
+        if (sessionsArray.length() > HistoryLimits.MAX_SESSIONS) {
+            return Result.failure(IllegalArgumentException("Backup contains too many sessions (max ${HistoryLimits.MAX_SESSIONS})"))
+        }
+
+        val expectedSha = root.optString("sha256", "").trim()
+        if (expectedSha.isNotEmpty()) {
+            val actualSha = sha256Hex(sessionsArray.toString())
+            if (!expectedSha.equals(actualSha, ignoreCase = true)) {
+                return Result.failure(IllegalArgumentException("Backup integrity check failed (checksum mismatch)"))
+            }
+        }
+
+        val incoming = ArrayList<InterviewHistorySession>(sessionsArray.length())
+        val seenIds = HashSet<String>()
+        val warnings = ArrayList<String>()
+        for (i in 0 until sessionsArray.length()) {
+            val item = sessionsArray.optJSONObject(i)
+                ?: return Result.failure(IllegalArgumentException("Backup session at index $i is malformed"))
+            val decoded = runCatching { InterviewHistoryCodec.decodeSession(item) }
+                .getOrElse { error ->
+                    return Result.failure(IllegalArgumentException("Invalid session at index $i: ${error.message}"))
+                }
+            if (!seenIds.add(decoded.id)) {
+                warnings.add("Duplicate session id '${decoded.id}' in backup was deduplicated.")
+                continue
+            }
+            incoming.add(decoded)
+        }
+
+        val existingById = existingSessions.associateBy { it.id }
+        val resultById = existingById.toMutableMap()
+        val restoredIds = LinkedHashSet<String>()
+        var addedCount = 0
+        var mergedCount = 0
+        var unchangedCount = 0
+
+        for (candidate in incoming) {
+            val existing = existingById[candidate.id]
+            if (existing == null) {
+                if (resultById.size >= HistoryLimits.MAX_SESSIONS) {
+                    warnings.add("Session limit (${HistoryLimits.MAX_SESSIONS}) reached; skipped '${candidate.id}'.")
+                    continue
+                }
+                resultById[candidate.id] = candidate
+                restoredIds.add(candidate.id)
+                addedCount++
+            } else {
+                val merged = mergeSessionIdempotently(existing, candidate)
+                if (merged == existing) {
+                    unchangedCount++
+                } else {
+                    resultById[candidate.id] = merged
+                    restoredIds.add(candidate.id)
+                    mergedCount++
+                }
+            }
+        }
+
+        return Result.success(
+            HistoryBackupPreview(
+                sourceAppVersion = root.optString("appVersion", "").trim().ifBlank { "unknown" },
+                exportedAtEpochMs = root.optLong("exportedAtEpochMs", 0L).coerceAtLeast(0L),
+                incomingCount = incoming.size,
+                addedCount = addedCount,
+                mergedCount = mergedCount,
+                unchangedCount = unchangedCount,
+                warnings = warnings,
+                mergedSessions = resultById.values.sortedByDescending { it.updatedAtEpochMs },
+                restoredSessionIds = restoredIds,
+            ),
+        )
+    }
+
+    /**
+     * Deterministic, idempotent merge of two snapshots of the same session id.
+     * Calling merge(merge(a, b), b) == merge(a, b).
+     */
+    internal fun mergeSessionIdempotently(
+        existing: InterviewHistorySession,
+        incoming: InterviewHistorySession,
+    ): InterviewHistorySession {
+        val preferIncomingMeta = incoming.updatedAtEpochMs > existing.updatedAtEpochMs
+        val company = pickText(existing.company, incoming.company, preferIncomingMeta)
+        val position = pickText(existing.position, incoming.position, preferIncomingMeta)
+        val round = pickText(existing.round, incoming.round, preferIncomingMeta)
+        val resumeName = pickText(existing.resumeName, incoming.resumeName, preferIncomingMeta)
+        val jdExcerpt = pickText(existing.jdExcerpt, incoming.jdExcerpt, preferIncomingMeta)
+
+        // Merge turns idempotently by turn.id preserving recorded candidate actual answers.
+        val turnsById = LinkedHashMap<String, HistoryTurnRecord>()
+        existing.turns.forEach { turnsById[it.id] = it }
+        incoming.turns.forEach { inc ->
+            val cur = turnsById[inc.id]
+            turnsById[inc.id] = if (cur == null) inc else mergeTurn(cur, inc)
+        }
+        val mergedTurns = turnsById.values
+            .sortedBy { it.timestampEpochMs }
+            .take(HistoryLimits.MAX_TURNS_PER_SESSION)
+
+        // Merge transcript timeline idempotently by entry.id.
+        val timelineById = LinkedHashMap<String, HistoryTranscriptEntry>()
+        existing.transcriptTimeline.forEach { timelineById[it.id] = it }
+        incoming.transcriptTimeline.forEach { inc ->
+            timelineById.putIfAbsent(inc.id, inc)
+        }
+        val mergedTimeline = timelineById.values
+            .sortedBy { it.timestampEpochMs }
+            .take(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION)
+
+        val mergedReview = when {
+            existing.aiReview == null -> incoming.aiReview
+            incoming.aiReview == null -> existing.aiReview
+            incoming.aiReview.generatedAtEpochMs > existing.aiReview.generatedAtEpochMs -> incoming.aiReview
+            else -> existing.aiReview
+        }
+
+        return existing.copy(
+            company = company,
+            position = position,
+            round = round,
+            language = if (preferIncomingMeta && incoming.language.isNotBlank()) incoming.language else existing.language,
+            startedAtEpochMs = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs),
+            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+            transcriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized,
+            resumeName = resumeName,
+            jdExcerpt = jdExcerpt,
+            turns = mergedTurns,
+            transcriptTimeline = mergedTimeline,
+            aiReview = mergedReview,
+        )
+    }
+
+    private fun mergeTurn(existing: HistoryTurnRecord, incoming: HistoryTurnRecord): HistoryTurnRecord {
+        val (candidateAnswer, answerSource, answerUpdatedAt) = when {
+            !existing.hasCandidateAnswerEvidence && incoming.hasCandidateAnswerEvidence ->
+                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
+            existing.hasCandidateAnswerEvidence && !incoming.hasCandidateAnswerEvidence ->
+                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
+            (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
+                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
+            else ->
+                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
+        }
+        return existing.copy(
+            rawQuestion = existing.rawQuestion.ifBlank { incoming.rawQuestion },
+            questionTranslation = existing.questionTranslation.ifBlank { incoming.questionTranslation },
+            aiSuggestedAnswer = existing.aiSuggestedAnswer.ifBlank { incoming.aiSuggestedAnswer },
+            candidateActualAnswer = candidateAnswer,
+            candidateAnswerSource = answerSource,
+            candidateAnswerUpdatedAtEpochMs = answerUpdatedAt,
+        )
+    }
+
+    private fun pickText(existing: String, incoming: String, preferIncoming: Boolean): String = when {
+        existing.isBlank() -> incoming
+        incoming.isBlank() -> existing
+        preferIncoming -> incoming
+        else -> existing
+    }
+
+    internal fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}

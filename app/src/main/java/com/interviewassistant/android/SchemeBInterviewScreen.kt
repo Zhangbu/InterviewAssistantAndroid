@@ -118,6 +118,14 @@ internal fun InterviewScreen(
     openNotificationSettings: () -> Unit = {},
     openOverlaySettings: () -> Unit = {},
     vocabularyController: TechnicalVocabularyController? = null,
+    historyController: InterviewHistoryController? = null,
+    pendingRestorePreview: HistoryBackupPreview? = null,
+    historyBackupFeedback: String? = null,
+    onExportHistorySession: (InterviewHistorySession, HistoryExportFormat) -> Unit = { _, _ -> },
+    onRequestHistoryBackupExport: () -> Unit = {},
+    onRequestHistoryBackupImport: () -> Unit = {},
+    onConfirmHistoryBackupRestore: () -> Unit = {},
+    onDismissHistoryBackupRestore: () -> Unit = {},
 ) {
     val palette = schemeBColors()
     var previewResumeId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -194,6 +202,8 @@ internal fun InterviewScreen(
 
     var page by rememberSaveable { mutableStateOf("prepare") }
     var prepareSubPage by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedHistorySessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showHistorySettings by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(page) {
         if (page != "prepare") {
             interview.cancelJdOcr(preserveDraft = true)
@@ -204,7 +214,6 @@ internal fun InterviewScreen(
     var mediaSelected by rememberSaveable { mutableStateOf(false) }
     val audioSource = if (mediaSelected) "MEDIA" else phoneSource
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
-    var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
 
     SchemeBJdOcrDialogs(
@@ -217,31 +226,6 @@ internal fun InterviewScreen(
             showSettings = true
         },
     )
-
-    if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text(stringResource(R.string.dialog_clear_history_title)) },
-            text = { Text(stringResource(R.string.dialog_clear_history_text), style = MaterialTheme.typography.bodyMedium) },
-            confirmButton = {
-                TextButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    onClick = {
-                        interview.setAutoAssist(false)
-                        interview.resetInterview()
-                        confirmClear = false
-                    },
-                ) {
-                    Text(stringResource(R.string.action_confirm_clear_history), color = palette.semanticDangerInk)
-                }
-            },
-            dismissButton = {
-                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = { confirmClear = false }) {
-                    Text(stringResource(R.string.action_keep))
-                }
-            },
-        )
-    }
 
     if (startNotices.isNotEmpty()) {
         AlertDialog(
@@ -287,6 +271,34 @@ internal fun InterviewScreen(
                 openUpdates()
             },
             onDismiss = { showSettings = false },
+        )
+        return
+    }
+
+    // Full-screen History Privacy & Cross-Device Backup Settings
+    if (showHistorySettings && historyController != null) {
+        HistorySettingsScreen(
+            historyController = historyController,
+            pendingRestorePreview = pendingRestorePreview,
+            backupFeedback = historyBackupFeedback,
+            onRequestBackupExport = onRequestHistoryBackupExport,
+            onRequestBackupImport = onRequestHistoryBackupImport,
+            onConfirmBackupRestore = onConfirmHistoryBackupRestore,
+            onDismissBackupRestore = onDismissHistoryBackupRestore,
+            onBack = { showHistorySettings = false },
+        )
+        return
+    }
+
+    // Full-screen History Session Detail & Review
+    if (selectedHistorySessionId != null && historyController != null) {
+        HistorySessionDetailScreen(
+            sessionId = selectedHistorySessionId!!,
+            historyController = historyController,
+            credentials = interview.credentials(),
+            onExportSession = onExportHistorySession,
+            onOpenPrivacySettings = { showHistorySettings = true },
+            onBack = { selectedHistorySessionId = null },
         )
         return
     }
@@ -700,74 +712,38 @@ internal fun InterviewScreen(
             }
 
             else -> {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    SchemeBCard(
-                        title = stringResource(R.string.section_history_title),
-                        subtitle = stringResource(R.string.section_history_subtitle),
+                if (historyController != null) {
+                    HistoryTabContent(
+                        historyController = historyController,
+                        liveSessionBusy = session.generating || session.autoAssist,
+                        onStartNewLiveSession = {
+                            interview.setAutoAssist(false)
+                            interview.resetInterview()
+                        },
+                        onOpenSession = { selectedHistorySessionId = it },
+                        onOpenSettings = { showHistorySettings = true },
+                        noticeText = session.notice,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        if (session.history.isEmpty()) {
+                        SchemeBCard(
+                            title = stringResource(R.string.section_history_title),
+                            subtitle = stringResource(R.string.section_history_subtitle),
+                        ) {
                             Text(
                                 text = stringResource(R.string.placeholder_no_history),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.inkSecondary,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
-                        }
-                        session.history.asReversed().forEachIndexed { index, turn ->
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.surfaceSubtle,
-                                border = BorderStroke(1.dp, palette.borderHairline),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = "${session.history.size - index}. ${turn.question}",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.inkPrimary,
-                                    )
-                                    if (turn.questionTranslation.isNotBlank()) {
-                                        Text(
-                                            text = stringResource(R.string.asr_bilingual_translation_inline, turn.questionTranslation),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.accentIris,
-                                        )
-                                    }
-                                    if (turn.rawQuestion.isNotBlank() && turn.rawQuestion != turn.question.substringAfterLast("\nQuestion: ").trim()) {
-                                        Text(
-                                            text = stringResource(R.string.asr_raw_transcript_inline, turn.rawQuestion),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.inkMuted,
-                                        )
-                                    }
-                                    SchemeBFormattedAnswer(text = turn.answer)
-                                }
-                            }
-                        }
-                        if (session.history.isNotEmpty()) {
-                            SchemeBDangerButton(
-                                text = stringResource(R.string.action_clear_history),
-                                enabled = !session.generating && !session.autoAssist,
-                                onClick = { confirmClear = true },
-                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
-
-                    if (session.notice.isNotBlank()) {
-                        NoticeSurface(runtimeMessage(session.notice))
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
         }

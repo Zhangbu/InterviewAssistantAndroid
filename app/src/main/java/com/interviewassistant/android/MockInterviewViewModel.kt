@@ -418,12 +418,27 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             config.remoteQuestionBaseUrl, providerId, provider?.model, provider?.baseUrl, provider?.protocol)
     }
     private fun savedSession(id: String) = runCatching { store.load().firstOrNull { it.id == id } }.getOrNull()
-    private fun deleteSession(id: String) { runCatching { store.delete(id) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "删除失败")) }; publish(history = runCatching { store.load() }.getOrDefault(emptyList())) }
-    private fun save() { runCatching { store.save(session) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败")) } }
+    private fun deleteSession(id: String) {
+        runCatching { store.delete(id) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "删除失败")) }
+        runCatching {
+            (getApplication<Application>() as? InterviewApplication)?.historyController
+                ?.deleteSession(InterviewHistoryController.mockSessionHistoryId(id))
+        }
+        publish(history = runCatching { store.load() }.getOrDefault(emptyList()))
+    }
+    private fun save() {
+        runCatching { store.save(session) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败")) }
+        runCatching {
+            (getApplication<Application>() as? InterviewApplication)?.historyController?.syncMockSession(session)
+        }
+    }
 
     private fun saveSession(value: MockInterviewSession) {
         runCatching { store.save(value) }.onFailure {
             publish(error = MockInterviewUiError(it.message ?: "历史保存失败"))
+        }
+        runCatching {
+            (getApplication<Application>() as? InterviewApplication)?.historyController?.syncMockSession(value)
         }
     }
 

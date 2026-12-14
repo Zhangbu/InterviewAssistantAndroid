@@ -93,14 +93,71 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (BuildConfig.DEBUG) android.util.Log.d("InterviewAutoQuestion", event.toLogLine())
     })
     private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+    private var recordedTimelineCount = TranscriptStore.state.value.finalizedCount
     private var jdOcrJob: kotlinx.coroutines.Job? = null
     private var jdOcrRequestId = 0L
     private var jdAiCall: Call? = null
 
     init {
         syncDynamicHotwords()
+        // HIS-01: restore active live session turns across app restarts.
+        runCatching {
+            val activeSession = historyController().activeLiveSession()
+            if (activeSession != null && activeSession.turns.isNotEmpty()) {
+                mutable.value = mutable.value.copy(
+                    history = activeSession.turns.takeLast(30).map { turn ->
+                        InterviewTurn(
+                            question = turn.question,
+                            answer = turn.aiSuggestedAnswer,
+                            rawQuestion = turn.rawQuestion,
+                            questionTranslation = turn.questionTranslation,
+                        )
+                    },
+                )
+            }
+        }
         viewModelScope.launch {
             TranscriptStore.state.collect { transcript ->
+                // HIS-03: persist timestamped & source-attributed transcript timeline ONLY when explicitly authorized.
+                if (transcript.finalizedCount > recordedTimelineCount) {
+                    val delta = (transcript.finalizedCount - recordedTimelineCount).toInt()
+                        .coerceIn(0, transcript.finalized.size)
+                    recordedTimelineCount = transcript.finalizedCount
+                    if (delta > 0 && historyController().isRecordingEnabled() && historyController().isTranscriptTimelineAuthorized()) {
+                        val token = historyController().captureLiveWriteToken()
+                        val startIdx = (transcript.finalized.size - delta).coerceAtLeast(0)
+                        val hints = normalizationHints()
+                        val recent = recentConversationContext()
+                        val entries = technicalVocabulary().state.value.entries
+                        val currentState = mutable.value
+                        val resumeTitle = currentState.resumes.firstOrNull { it.id == currentState.selectedResumeId }?.name.orEmpty()
+                        for (i in startIdx until transcript.finalized.size) {
+                            val rawLine = transcript.finalized[i].trim()
+                            if (rawLine.isBlank()) continue
+                            val correctedLine = AsrContextCorrector.correct(rawLine, hints, recent, entries).correctedText.trim()
+                            val speaker = transcript.finalizedSpeakers.getOrNull(i) ?: SpeakerIdentity.UNCERTAIN
+                            val ts = transcript.finalizedTimestamps.getOrNull(i) ?: System.currentTimeMillis()
+                            val entryId = "tr-${transcript.finalizedCount - (transcript.finalized.size - 1 - i)}-$ts"
+                            historyController().recordTranscriptEntry(
+                                token = token,
+                                entry = HistoryTranscriptEntry(
+                                    id = entryId,
+                                    timestampEpochMs = ts,
+                                    source = transcript.source,
+                                    speaker = speaker,
+                                    rawText = rawLine,
+                                    correctedText = correctedLine.ifBlank { rawLine },
+                                ),
+                                language = currentState.language,
+                                resumeName = resumeTitle,
+                                jdExcerpt = currentState.jd,
+                            )
+                        }
+                    }
+                } else if (transcript.finalizedCount < recordedTimelineCount) {
+                    recordedTimelineCount = transcript.finalizedCount
+                }
+
                 if (mutable.value.autoAssist) {
                     if (!transcript.active) {
                         android.util.Log.i("InterviewLifecycle", "transcription_inactive")
@@ -312,6 +369,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun voiceprint(): VoiceprintController =
         getApplication<InterviewApplication>().voiceprintController
+
+    internal fun historyController(): InterviewHistoryController =
+        getApplication<InterviewApplication>().historyController
 
     internal fun syncDynamicHotwords(projectDocuments: List<ProjectDocument> = loadProjectDocuments()) {
         val current = mutable.value
@@ -778,6 +838,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
+        val historyWriteToken = runCatching { historyController().captureLiveWriteToken() }.getOrNull()
+        val turnStartedAt = System.currentTimeMillis()
+        val selectedResumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
         activeAnswerDedupKey = dispatchedDedupKey
         var output = ""
         retrievalJob?.cancel()
@@ -845,16 +908,34 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         if (error == null) {
                             val finalAnswer = parsed.answerBody.ifBlank { output }
                             val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
+                            val completedTurn = InterviewTurn(
+                                question = question,
+                                answer = finalAnswer,
+                                rawQuestion = completed.activeQuestionRaw,
+                                questionTranslation = finalTranslation,
+                            )
+                            runCatching {
+                                historyController().recordLiveTurn(
+                                    token = historyWriteToken,
+                                    turn = HistoryTurnRecord(
+                                        timestampEpochMs = turnStartedAt,
+                                        question = question,
+                                        rawQuestion = completed.activeQuestionRaw,
+                                        questionTranslation = finalTranslation,
+                                        aiSuggestedAnswer = finalAnswer,
+                                        candidateActualAnswer = "",
+                                        candidateAnswerSource = CandidateAnswerSource.NONE,
+                                    ),
+                                    language = completed.language,
+                                    resumeName = selectedResumeName,
+                                    jdExcerpt = completed.jd,
+                                )
+                            }
                             mutable.value = completed.copy(generating = false, notice = "",
                                 answer = finalAnswer,
                                 activeQuestionTranslation = finalTranslation,
                                 pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
-                                history = (completed.history + InterviewTurn(
-                                    question = question,
-                                    answer = finalAnswer,
-                                    rawQuestion = completed.activeQuestionRaw,
-                                    questionTranslation = finalTranslation,
-                                )).takeLast(30),
+                                history = (completed.history + completedTurn).takeLast(30),
                                 question = if (completed.question == question) "" else completed.question)
                             drain()
                         } else {
@@ -940,6 +1021,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         fragmentFlushJob?.cancel()
         fragmentFlushJob = null
         TranscriptStore.clear()
+        val current = mutable.value
+        val resumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
+        runCatching {
+            historyController().startNewLiveSession(
+                language = current.language,
+                resumeName = resumeName,
+                jdExcerpt = current.jd,
+            )
+        }
         mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
             activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
             activeQuestionIsFollowUp = false, activeQuestionTranslation = "",

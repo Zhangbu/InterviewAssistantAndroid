@@ -1,0 +1,625 @@
+package com.interviewassistant.android
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * On-emulator end-to-end verification suite for Release 0.0.8 (versionCode 37)
+ * covering HIS-01 through HIS-10, bilingual strings, real Compose UI interactions,
+ * multi-page Chinese PDF rendering via Android PdfDocument + PdfRenderer,
+ * cross-device backup validation & failure safety, and async anti-revival guards.
+ * Never performs paid API requests or touches real devices.
+ */
+@RunWith(AndroidJUnit4::class)
+class HistoryEmulatorTest {
+    private val context: Context
+        get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun testCredentials(): Credentials = Credentials(
+        activeProviderId = DEEPSEEK_PROVIDER_ID,
+        deepSeekKey = "sk-emulator-test-offline",
+        model = DEFAULT_DEEPSEEK_MODEL,
+    )
+
+    @Test
+    fun version008Code37AndBilingualHistoryResourcesResolveOnDevice() {
+        val pkg = context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+        assertEquals("0.0.8", pkg.versionName)
+        assertEquals(37L, pkg.longVersionCode)
+
+        val keys = listOf(
+            R.string.history_hub_title,
+            R.string.history_hub_subtitle,
+            R.string.history_status_recording_on,
+            R.string.history_status_recording_off,
+            R.string.history_status_timeline_on,
+            R.string.history_status_timeline_off,
+            R.string.history_action_settings_backup,
+            R.string.history_action_new_session,
+            R.string.history_action_edit_meta,
+            R.string.history_search_label,
+            R.string.history_meta_dialog_title,
+            R.string.history_detail_tab_questions,
+            R.string.history_detail_tab_review,
+            R.string.history_detail_tab_timeline,
+            R.string.history_ai_suggestion_heading,
+            R.string.history_ai_suggestion_badge,
+            R.string.history_candidate_answer_heading,
+            R.string.history_candidate_badge_recorded,
+            R.string.history_candidate_badge_missing,
+            R.string.history_action_add_candidate_answer,
+            R.string.history_action_edit_candidate_answer,
+            R.string.history_review_card_title,
+            R.string.history_review_action_generate,
+            R.string.history_timeline_unauthorized_notice,
+            R.string.history_export_dialog_title,
+            R.string.history_export_markdown,
+            R.string.history_export_pdf,
+            R.string.history_export_json,
+            R.string.history_delete_dialog_title,
+            R.string.history_delete_confirm,
+            R.string.history_settings_title,
+            R.string.history_settings_recording_title,
+            R.string.history_settings_timeline_title,
+            R.string.history_settings_retention_title,
+            R.string.history_backup_card_title,
+            R.string.history_backup_privacy_warning,
+            R.string.history_backup_action_export,
+            R.string.history_backup_action_import,
+        )
+        listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
+            val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
+            val localized = context.createConfigurationContext(cfg)
+            keys.forEach { resId ->
+                val value = localized.getString(resId)
+                assertTrue("Blank string for resId=$resId locale=$locale", value.isNotBlank())
+            }
+            assertTrue(localized.getString(R.string.history_session_counts, 5, 2).contains("5"))
+            assertTrue(localized.getString(R.string.history_q_progress, 2, 5).contains("2"))
+            assertTrue(localized.getString(R.string.history_review_no_evidence_warning, 3, 5).contains("3"))
+            assertTrue(localized.getString(R.string.history_export_pdf_success, 3).contains("3"))
+            assertTrue(localized.getString(R.string.history_backup_import_preview_body, "0.0.8", 4, 2, 1, 1).contains("0.0.8"))
+            assertTrue(localized.getString(R.string.history_retention_purged_notice, 2).contains("2"))
+        }
+    }
+
+    @Test
+    fun his01To03RestartPersistenceEditableMetadataAndOptInTimelineOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-his01-03-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = System.currentTimeMillis()
+            val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+
+            // HIS-03: timeline opt-in is OFF by default; unauthorized utterances must NOT persist
+            assertFalse(controller.isTranscriptTimelineAuthorized())
+            val tok = controller.captureLiveWriteToken()!!
+            assertFalse(
+                controller.recordTranscriptEntry(
+                    tok,
+                    HistoryTranscriptEntry(
+                        id = "tr-blocked",
+                        timestampEpochMs = now,
+                        source = TranscriptEntrySource.LOCAL_ASR,
+                        speaker = SpeakerIdentity.OTHER,
+                        rawText = "未授权语音不应落盘",
+                    ),
+                ),
+            )
+            assertTrue(controller.state.value.sessions.isEmpty())
+
+            // HIS-01: record live Q&A turn and edit company/position/round (HIS-02)
+            assertTrue(
+                controller.recordLiveTurn(
+                    tok,
+                    HistoryTurnRecord(
+                        id = "turn-1",
+                        timestampEpochMs = now,
+                        question = "Android Handler Looper 的阻塞与唤醒机制是什么？",
+                        aiSuggestedAnswer = "底层通过 Linux epoll 的 nativePollOnce 休眠，有新消息时通过 pipe/eventfd 唤醒。",
+                    ),
+                    language = "zh-CN",
+                ),
+            )
+            val liveId = controller.activeLiveSession()!!.id
+            assertTrue(controller.updateSessionMetadata(liveId, "华为", "Android 系统研发", "技术二面").isSuccess)
+
+            // HIS-03: enable explicit authorization -> subsequent timeline entries persist with timestamp & source
+            controller.setTranscriptTimelineAuthorized(true)
+            assertTrue(
+                controller.recordTranscriptEntry(
+                    tok,
+                    HistoryTranscriptEntry(
+                        id = "tr-allowed",
+                        timestampEpochMs = now + 1_500L,
+                        source = TranscriptEntrySource.LOCAL_ASR,
+                        speaker = SpeakerIdentity.OTHER,
+                        rawText = "请讲讲 nativePollOnce 和 epoll 唤醒",
+                        correctedText = "请讲讲 nativePollOnce 和 epoll 唤醒",
+                    ),
+                ),
+            )
+
+            // Also verify Application singleton exists on real MainActivity launch
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val app = activity.application as InterviewApplication
+                    assertNotNull(app.historyController)
+                }
+            }
+
+            // Simulate process restart on same noBackupFilesDir
+            val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 5_000L })
+            val reloaded = restarted.sessionById(liveId)
+            assertNotNull(reloaded)
+            assertEquals("华为", reloaded!!.company)
+            assertEquals("Android 系统研发", reloaded.position)
+            assertEquals("技术二面", reloaded.round)
+            assertEquals(1, reloaded.turns.size)
+            assertEquals(1, reloaded.transcriptTimeline.size)
+            assertEquals(TranscriptEntrySource.LOCAL_ASR, reloaded.transcriptTimeline.single().source)
+            assertEquals(now + 1_500L, reloaded.transcriptTimeline.single().timestampEpochMs)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun his04To06QuestionByQuestionUiSupplementAndStrictNoEvidenceAiReviewOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-his04-06-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = System.currentTimeMillis()
+            val fakeReviewJson = JSONObject().apply {
+                put("overallSummary", "覆盖了 Kotlin 协程与内存泄漏排查两个核心主题。")
+                put("evidenceNotice", "")
+                put("strengths", JSONArray(listOf("能结合结构化并发说明取消传播")))
+                put("gapsAndRisks", JSONArray(listOf("可补充线上 OOM 排查工具链")))
+                put("actionItems", JSONArray(listOf("复习 LeakCanary ReferenceQueue 原理")))
+                put(
+                    "questionReviews",
+                    JSONArray().apply {
+                        put(
+                            JSONObject()
+                                .put("turnId", "q-1")
+                                .put("evidenceStatus", "recorded")
+                                .put("assessment", "本人回答准确覆盖了 SupervisorJob 与结构化并发。")
+                                .put("improvementSuggestions", JSONArray(listOf("可补充异常处理器示例")))
+                                .put("followUpRecommendations", JSONArray(listOf("CoroutineExceptionHandler 传播边界"))),
+                        )
+                        put(
+                            JSONObject()
+                                .put("turnId", "q-2")
+                                .put("evidenceStatus", "recorded") // deliberately wrong to verify code guardrail!
+                                .put("assessment", "建议准备 Handler 与静态 Context 泄漏案例。")
+                                .put("improvementSuggestions", JSONArray(listOf("准备 MAT/Profiler 截图分析")))
+                                .put("followUpRecommendations", JSONArray(listOf("WeakReference 回收时机"))),
+                        )
+                    },
+                )
+            }.toString()
+
+            val controller = InterviewHistoryController(
+                store = InterviewHistoryStore(dir),
+                nowProvider = { now },
+                reviewRunner = { _, _, _, onResult ->
+                    onResult(Result.success(fakeReviewJson))
+                    object : SessionReviewRequestHandle {
+                        override fun cancel() = Unit
+                    }
+                },
+            )
+            val tok = controller.captureLiveWriteToken()!!
+            controller.recordLiveTurn(
+                tok,
+                HistoryTurnRecord(
+                    id = "q-1",
+                    timestampEpochMs = now,
+                    question = "Kotlin 协程结构化并发的核心优势？",
+                    aiSuggestedAnswer = "父子协程生命周期绑定，取消与异常自动传播，避免协程泄漏。",
+                ),
+            )
+            controller.recordLiveTurn(
+                tok,
+                HistoryTurnRecord(
+                    id = "q-2",
+                    timestampEpochMs = now + 1_000L,
+                    question = "Android 常见内存泄漏场景怎么定位？",
+                    aiSuggestedAnswer = "排查非静态内部类、未反注册广播及 LeakCanary/Profiler 引用链。",
+                ),
+            )
+            val sessionId = controller.activeLiveSession()!!.id
+            controller.updateSessionMetadata(sessionId, "小红书", "Android 架构师", "一面")
+
+            // Supplement Q1 via controller (leaving Q2 without candidate answer evidence)
+            assertTrue(
+                controller.updateCandidateActualAnswer(
+                    sessionId,
+                    "q-1",
+                    "我回答了 SupervisorJob 防止子协程互相影响，以及 viewModelScope 自动取消。",
+                ).isSuccess,
+            )
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var nextQuestionLabel: String
+                lateinit var aiSuggestionBadge: String
+                lateinit var recordedBadge: String
+                lateinit var missingBadge: String
+                lateinit var reviewTabLabel: String
+                lateinit var generateReviewLabel: String
+
+                scenario.onActivity { activity ->
+                    nextQuestionLabel = activity.getString(R.string.history_q_next)
+                    aiSuggestionBadge = activity.getString(R.string.history_ai_suggestion_badge)
+                    recordedBadge = activity.getString(R.string.history_candidate_badge_recorded)
+                    missingBadge = activity.getString(R.string.history_candidate_badge_missing)
+                    reviewTabLabel = activity.getString(R.string.history_detail_tab_review)
+                    generateReviewLabel = activity.getString(R.string.history_review_action_generate)
+
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistorySessionDetailScreen(
+                                    sessionId = sessionId,
+                                    historyController = controller,
+                                    credentials = testCredentials(),
+                                    onExportSession = { _, _ -> },
+                                    onOpenPrivacySettings = {},
+                                    onBack = {},
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Q1 displays separated AI Suggestion badge + Recorded Candidate Answer badge
+                assertNotNull(waitForNodeByExactText(aiSuggestionBadge))
+                assertNotNull(waitForNodeByExactText(recordedBadge))
+
+                // Navigate to Q2 via real UI click -> displays No Answer Recorded badge
+                assertTrue(clickNodeByExactText(nextQuestionLabel))
+                assertNotNull(waitForNodeByExactText(missingBadge))
+
+                // Switch to AI Review tab & explicitly tap Generate AI Review (never auto-triggered!)
+                assertNull(controller.sessionById(sessionId)!!.aiReview)
+                assertTrue(clickNodeByExactText(reviewTabLabel))
+                assertTrue(clickNodeByExactText(generateReviewLabel))
+
+                waitUntil { controller.sessionById(sessionId)?.aiReview != null }
+                val review = controller.sessionById(sessionId)!!.aiReview!!
+                assertEquals(AnswerEvidenceStatus.RECORDED, review.questionReviews[0].evidenceStatus)
+                assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, review.questionReviews[1].evidenceStatus)
+                assertTrue(review.questionReviews[1].assessment.contains("无本人作答证据"))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun his07SearchAndHis08RealMultiPageChinesePdfMarkdownJsonExportOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-his07-08-${System.nanoTime()}").apply { mkdirs() }
+        val pdfFile = File(context.cacheDir, "test-export-${System.nanoTime()}.pdf")
+        try {
+            val now = System.currentTimeMillis()
+            val turns = (1..10).map { i ->
+                HistoryTurnRecord(
+                    id = "turn-$i",
+                    timestampEpochMs = now + i * 1_000L,
+                    question = "第 $i 题：分布式事务与高可用缓存架构在电商大促场景下如何落地方案？",
+                    aiSuggestedAnswer = "结合本地消息表与 TCC 保证最终一致性，缓存层通过逻辑过期与互斥锁防止缓存击穿，并配置多级降级开关保障核心下单链路可用性。".repeat(3),
+                    candidateActualAnswer = if (i == 1) "我结合秒杀扣库存项目讲了 Redis Lua 预扣减加 RocketMQ 事务消息。" else "",
+                    candidateAnswerSource = if (i == 1) CandidateAnswerSource.MANUAL_SUPPLEMENT else CandidateAnswerSource.NONE,
+                )
+            }
+            val session = InterviewHistorySession(
+                id = "sess-pdf-1",
+                kind = InterviewSessionKind.LIVE,
+                company = "拼多多",
+                position = "服务端高级工程师",
+                round = "终面",
+                language = "zh-CN",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now + 15_000L,
+                transcriptAuthorized = true,
+                turns = turns,
+                transcriptTimeline = listOf(
+                    HistoryTranscriptEntry(
+                        id = "tr-pdf-1",
+                        timestampEpochMs = now + 500L,
+                        source = TranscriptEntrySource.DOUBAO_ASR,
+                        speaker = SpeakerIdentity.OTHER,
+                        rawText = "请讲一下秒杀库存防超卖",
+                        correctedText = "请讲一下秒杀库存防超卖",
+                    ),
+                ),
+            )
+
+            // HIS-07 full-text search across company, candidate answer, and transcript
+            val searchHits = InterviewHistorySearch.search(listOf(session), "拼多多 RocketMQ 防超卖")
+            assertEquals(1, searchHits.size)
+            assertTrue(HistorySearchField.METADATA in searchHits.single().matchedFields)
+            assertTrue(HistorySearchField.CANDIDATE_ANSWER in searchHits.single().matchedFields)
+            assertTrue(HistorySearchField.TRANSCRIPT in searchHits.single().matchedFields)
+
+            // HIS-08 Markdown & JSON export
+            val markdown = InterviewHistoryExporter.exportMarkdown(session, useChinese = true)
+            assertTrue(markdown.contains("拼多多 · 服务端高级工程师 · 终面"))
+            assertTrue(markdown.contains("RocketMQ 事务消息"))
+            assertTrue(markdown.contains("豆包转写"))
+
+            val jsonText = InterviewHistoryExporter.exportSessionJson(session, appVersion = "0.0.8")
+            assertEquals(HistoryLimits.SESSION_EXPORT_FORMAT, JSONObject(jsonText).getString("format"))
+
+            // HIS-08 Real Android PdfDocument multi-page Chinese PDF generation + PdfRenderer verification
+            val pageCount = FileOutputStream(pdfFile).use { out ->
+                HistoryPdfExporter.writePdf(session, out, useChinese = true)
+            }
+            assertTrue("Expected multi-page PDF (>= 2 pages), got $pageCount", pageCount >= 2)
+            assertTrue("PDF file must be non-empty", pdfFile.length() > 1_000L)
+            val header = pdfFile.inputStream().use { ByteArray(5).apply { it.read(this) } }
+            assertEquals("%PDF-", String(header, StandardCharsets.US_ASCII))
+
+            // Open with Android PdfRenderer and verify actual pages render visible content
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    assertEquals(pageCount, renderer.pageCount)
+                    for (pageIdx in 0 until minOf(renderer.pageCount, 2)) {
+                        renderer.openPage(pageIdx).use { page ->
+                            val bitmap = Bitmap.createBitmap(page.width, page.height, Bitmap.Config.ARGB_8888)
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            var darkPixels = 0
+                            for (y in 0 until bitmap.height step 4) {
+                                for (x in 0 until bitmap.width step 4) {
+                                    if (bitmap.getPixel(x, y) != Color.WHITE) darkPixels++
+                                }
+                            }
+                            bitmap.recycle()
+                            assertTrue("Rendered PDF page $pageIdx must contain visible text pixels", darkPixels > 50)
+                        }
+                    }
+                }
+            }
+        } finally {
+            pdfFile.delete()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun his09CrossDeviceBackupIdempotentMergeAndFailureSafetyOnDevice() {
+        val root = File(context.noBackupFilesDir, "test-his09-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = System.currentTimeMillis()
+            val dirA = File(root, "devA").apply { mkdirs() }
+            val dirB = File(root, "devB").apply { mkdirs() }
+
+            val devA = InterviewHistoryController(InterviewHistoryStore(dirA), nowProvider = { now })
+            val tokA = devA.captureLiveWriteToken()!!
+            devA.recordLiveTurn(tokA, HistoryTurnRecord(id = "ta1", question = "跨设备迁移测试题", aiSuggestedAnswer = "建议回答A"))
+            val idA = devA.activeLiveSession()!!.id
+            devA.updateSessionMetadata(idA, "网易", "客户端开发", "一面")
+
+            val backupBytes = devA.exportBackupJson("0.0.8").toByteArray(StandardCharsets.UTF_8)
+
+            val devB = InterviewHistoryController(InterviewHistoryStore(dirB), nowProvider = { now })
+            val tokB = devB.captureLiveWriteToken()!!
+            devB.recordLiveTurn(tokB, HistoryTurnRecord(id = "tb1", question = "设备B原有题", aiSuggestedAnswer = "建议回答B"))
+            val idB = devB.activeLiveSession()!!.id
+
+            // Invalid/tampered backup rejected without harming devB
+            assertTrue(devB.previewBackupRestore("corrupt".toByteArray()).isFailure)
+            assertEquals(1, devB.state.value.sessions.size)
+
+            // Valid backup restores cleanly and idempotently
+            val preview1 = devB.previewBackupRestore(backupBytes).getOrThrow()
+            assertEquals(1, preview1.addedCount)
+            assertEquals(1, devB.applyBackupRestore(preview1).getOrThrow().addedCount)
+            assertEquals(2, devB.state.value.sessions.size)
+
+            val preview2 = devB.previewBackupRestore(backupBytes).getOrThrow()
+            assertEquals(0, preview2.addedCount)
+            assertEquals(0, preview2.mergedCount)
+            assertEquals(1, preview2.unchangedCount)
+
+            // Simulated disk failure during restore leaves existing files intact
+            val failingStore = InterviewHistoryStore(
+                storageDir = dirB,
+                atomicFileWriter = { _, _ -> throw IOException("Simulated I/O failure") },
+            )
+            val flakyDevB = InterviewHistoryController(failingStore, nowProvider = { now })
+            val newBackup = InterviewHistoryBackupCodec.exportBackupJson(
+                listOf(InterviewHistorySession(id = "sess-rollback-check", turns = listOf(HistoryTurnRecord(id = "r1", question = "回滚题")))),
+            ).toByteArray()
+            val failPreview = flakyDevB.previewBackupRestore(newBackup).getOrThrow()
+            assertTrue(flakyDevB.applyBackupRestore(failPreview).isFailure)
+
+            val afterRollback = InterviewHistoryController(InterviewHistoryStore(dirB), nowProvider = { now })
+            assertEquals(2, afterRollback.state.value.sessions.size)
+            assertNotNull(afterRollback.sessionById(idA))
+            assertNotNull(afterRollback.sessionById(idB))
+            assertNull(afterRollback.sessionById("sess-rollback-check"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun his10ConfirmedDeleteRetentionDisableRecordingAndAsyncNoRevivalOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-his10-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = System.currentTimeMillis()
+            val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+            val store = InterviewHistoryStore(dir)
+            store.saveSession(
+                InterviewHistorySession(
+                    id = "sess-expired-15d",
+                    startedAtEpochMs = now - 15 * dayMs,
+                    updatedAtEpochMs = now - 15 * dayMs,
+                    turns = listOf(HistoryTurnRecord(id = "exp1", question = "15天前旧记录")),
+                ),
+            )
+            store.saveSession(
+                InterviewHistorySession(
+                    id = "sess-keep-1d",
+                    startedAtEpochMs = now - dayMs,
+                    updatedAtEpochMs = now - dayMs,
+                    turns = listOf(HistoryTurnRecord(id = "keep1", question = "昨日记录")),
+                ),
+            )
+
+            var lateReviewCallback: ((Result<String>) -> Unit)? = null
+            val reviewCancelled = AtomicBoolean(false)
+            val controller = InterviewHistoryController(
+                store = store,
+                nowProvider = { now },
+                reviewRunner = { _, _, _, onResult ->
+                    lateReviewCallback = onResult
+                    object : SessionReviewRequestHandle {
+                        override fun cancel() {
+                            reviewCancelled.set(true)
+                        }
+                    }
+                },
+            )
+            assertEquals(2, controller.state.value.sessions.size)
+
+            // Apply 7-day retention -> purges 15-day-old session immediately
+            assertEquals(1, controller.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7))
+            assertFalse(store.hasSessionFile("sess-expired-15d"))
+            assertTrue(store.hasSessionFile("sess-keep-1d"))
+
+            // Start an in-flight review on sess-keep-1d, then confirm delete via real UI dialog!
+            assertTrue(controller.triggerAiReview("sess-keep-1d", testCredentials()))
+            val backedOut = mutableStateOf(false)
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var deleteBtnLabel: String
+                lateinit var deleteConfirmLabel: String
+
+                scenario.onActivity { activity ->
+                    deleteBtnLabel = activity.getString(R.string.history_action_delete_session)
+                    deleteConfirmLabel = activity.getString(R.string.history_delete_confirm)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                if (!backedOut.value) {
+                                    HistorySessionDetailScreen(
+                                        sessionId = "sess-keep-1d",
+                                        historyController = controller,
+                                        credentials = testCredentials(),
+                                        onExportSession = { _, _ -> },
+                                        onOpenPrivacySettings = {},
+                                        onBack = { backedOut.value = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                assertTrue(clickNodeByExactText(deleteBtnLabel))
+                assertNotNull(waitForNodeByExactText(deleteConfirmLabel))
+                assertTrue(clickNodeByExactText(deleteConfirmLabel))
+                waitUntil { backedOut.value && !store.hasSessionFile("sess-keep-1d") }
+            }
+
+            assertTrue(reviewCancelled.get())
+            // Fire stale review callback after deletion -> must NOT revive!
+            lateReviewCallback?.invoke(
+                Result.success(
+                    """{"overallSummary":"Stale","evidenceNotice":"","strengths":[],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"keep1","evidenceStatus":"no_evidence","assessment":"stale"}]}""",
+                ),
+            )
+            assertFalse(store.hasSessionFile("sess-keep-1d"))
+            assertNull(controller.sessionById("sess-keep-1d"))
+
+            // Disable recording -> stops all disk writes and blocks pre-captured write tokens
+            val preDisableToken = controller.captureLiveWriteToken()!!
+            controller.setRecordingEnabled(false)
+            assertFalse(controller.recordLiveTurn(preDisableToken, HistoryTurnRecord(id = "late-turn", question = "不应落盘")))
+            assertTrue(controller.state.value.sessions.isEmpty())
+            assertEquals(0, store.loadAllSessions().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun waitForNodeByExactText(text: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
+        val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = uiAutomation.rootInActiveWindow
+            if (root != null) {
+                val match = findNodeByExactText(root, text)
+                if (match != null) return match
+            }
+            SystemClock.sleep(100)
+        }
+        return null
+    }
+
+    private fun clickNodeByExactText(text: String, timeoutMs: Long = 5_000L): Boolean {
+        val node = waitForNodeByExactText(text, timeoutMs) ?: return false
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+        }
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun findNodeByExactText(node: AccessibilityNodeInfo, target: String): AccessibilityNodeInfo? {
+        val nodeText = node.text?.toString()
+        val desc = node.contentDescription?.toString()
+        if (nodeText == target || desc == target) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findNodeByExactText(child, target)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun waitUntil(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (predicate()) return
+            SystemClock.sleep(80)
+        }
+        assertTrue("Condition timed out after ${timeoutMs}ms", predicate())
+    }
+}

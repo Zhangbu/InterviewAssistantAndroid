@@ -55,8 +55,8 @@ class AsrV2EmulatorTest {
     @Test
     fun appVersionAndBilingualUiResourcesAreValidOnDevice() {
         val pkg = context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-        assertEquals("0.0.7", pkg.versionName)
-        assertEquals(36L, pkg.longVersionCode)
+        assertEquals("0.0.8", pkg.versionName)
+        assertEquals(37L, pkg.longVersionCode)
 
         // Verify both English and Simplified Chinese strings for ASR-01..09 resolve non-blank
         val keys = listOf(

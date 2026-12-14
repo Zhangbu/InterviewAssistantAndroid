@@ -23,6 +23,8 @@ internal data class TranscriptState(
     val active: Boolean = false,
     val finalized: List<String> = emptyList(),
     val finalizedSpeakers: List<SpeakerIdentity> = emptyList(),
+    val finalizedTimestamps: List<Long> = emptyList(),
+    val source: TranscriptEntrySource = TranscriptEntrySource.LOCAL_ASR,
     val lastSpeaker: SpeakerIdentity = SpeakerIdentity.UNCERTAIN,
     val partial: String = "",
     val finalizedCount: Long = 0,
@@ -73,6 +75,7 @@ internal object TranscriptStore {
         transcript.value = current.copy(
             finalized = emptyList(),
             finalizedSpeakers = emptyList(),
+            finalizedTimestamps = emptyList(),
             lastSpeaker = SpeakerIdentity.UNCERTAIN,
             partial = "",
         )
@@ -263,8 +266,18 @@ internal class DoubaoSession(
             } else {
                 it.finalizedSpeakers
             }
+            val now = System.currentTimeMillis()
+            val updatedTimestamps = if (confirmed.isNotEmpty()) {
+                val alignedTs = if (it.finalizedTimestamps.size == it.finalized.size) it.finalizedTimestamps
+                else List(it.finalized.size) { now }
+                (alignedTs + List(confirmed.size) { now }).takeLast(60)
+            } else {
+                it.finalizedTimestamps
+            }
             it.copy(finalized = (it.finalized + confirmed).takeLast(60),
                 finalizedSpeakers = updatedSpeakers,
+                finalizedTimestamps = updatedTimestamps,
+                source = TranscriptEntrySource.DOUBAO_ASR,
                 lastSpeaker = if (confirmed.isNotEmpty()) speaker else it.lastSpeaker,
                 partial = partial,
                 finalizedCount = it.finalizedCount + confirmed.size,

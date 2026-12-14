@@ -1,0 +1,600 @@
+package com.interviewassistant.android
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
+
+class InterviewHistoryTest {
+    private fun withTempDir(block: (File) -> Unit) {
+        val dir = Files.createTempDirectory("history-test-").toFile()
+        try {
+            block(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun testCredentials(): Credentials = Credentials(
+        activeProviderId = DEEPSEEK_PROVIDER_ID,
+        deepSeekKey = "sk-test-offline-only",
+        model = DEFAULT_DEEPSEEK_MODEL,
+    )
+
+    @Test
+    fun his01And02PerSessionPersistenceSurvivesRestartAndSupportsMetadataEdit() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+
+        val token = controller.captureLiveWriteToken()
+        assertNotNull(token)
+        assertTrue(
+            controller.recordLiveTurn(
+                token = token,
+                turn = HistoryTurnRecord(
+                    id = "turn-1",
+                    timestampEpochMs = now,
+                    question = "Redis 缓存穿透如何解决？",
+                    aiSuggestedAnswer = "使用布隆过滤器与空值缓存。",
+                ),
+                language = "zh-CN",
+                resumeName = "backend_resume.pdf",
+                jdExcerpt = "负责高并发后端架构",
+            ),
+        )
+
+        val sessionId = controller.activeLiveSession()!!.id
+        now += 1_000L
+        val edited = controller.updateSessionMetadata(sessionId, "字节跳动", "Android 高级工程师", "技术一面")
+        assertTrue(edited.isSuccess)
+
+        // Also verify Mock Interview sync persists alongside Live sessions
+        val mockSession = MockInterviewSession(
+            id = "mock-abc-1",
+            settings = MockInterviewSettings(role = "Kotlin 架构师", questionCount = 5, language = "zh-CN"),
+            stage = MockInterviewStage.ANSWERING,
+            questions = listOf(MockInterviewQuestion("q1", "请介绍协程调度原理", "technical")),
+            answers = mapOf("q1" to "我使用 Dispatchers.IO 和结构化并发管理任务生命周期。"),
+            updatedAt = now + 2_000L,
+        )
+        assertTrue(controller.syncMockSession(mockSession))
+
+        // Simulate full app process restart by creating a new controller on the same directory
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 5_000L })
+        assertEquals(2, restarted.state.value.sessions.size)
+        val restoredLive = restarted.sessionById(sessionId)!!
+        assertEquals("字节跳动", restoredLive.company)
+        assertEquals("Android 高级工程师", restoredLive.position)
+        assertEquals("技术一面", restoredLive.round)
+        assertEquals(1, restoredLive.turns.size)
+        assertEquals("Redis 缓存穿透如何解决？", restoredLive.turns.single().question)
+        assertEquals(sessionId, restarted.state.value.activeLiveSessionId)
+
+        val restoredMock = restarted.sessionById(InterviewHistoryController.mockSessionHistoryId("mock-abc-1"))!!
+        assertEquals(InterviewSessionKind.MOCK, restoredMock.kind)
+        assertEquals("Kotlin 架构师", restoredMock.position)
+        assertEquals(CandidateAnswerSource.MOCK_USER_ANSWER, restoredMock.turns.single().candidateAnswerSource)
+        assertTrue(restoredMock.turns.single().hasCandidateAnswerEvidence)
+    }
+
+    @Test
+    fun his03TranscriptTimelineRequiresExplicitAuthorizationBeforePersisting() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+
+        // Default must be FALSE (opt-in only)
+        assertFalse(controller.isTranscriptTimelineAuthorized())
+
+        val token = controller.captureLiveWriteToken()
+        assertFalse(
+            controller.recordTranscriptEntry(
+                token = token,
+                entry = HistoryTranscriptEntry(
+                    id = "tr-unauth-1",
+                    timestampEpochMs = now,
+                    source = TranscriptEntrySource.LOCAL_ASR,
+                    speaker = SpeakerIdentity.OTHER,
+                    rawText = "未授权期间的语音转写",
+                    correctedText = "未授权期间的语音转写",
+                ),
+            ),
+        )
+        assertTrue(controller.state.value.sessions.isEmpty())
+
+        // Explicitly authorize transcript timeline storage
+        controller.setTranscriptTimelineAuthorized(true)
+        assertTrue(controller.isTranscriptTimelineAuthorized())
+
+        assertTrue(
+            controller.recordTranscriptEntry(
+                token = token,
+                entry = HistoryTranscriptEntry(
+                    id = "tr-auth-1",
+                    timestampEpochMs = now + 500L,
+                    source = TranscriptEntrySource.DOUBAO_ASR,
+                    speaker = SpeakerIdentity.OTHER,
+                    rawText = "请介绍一下瑞迪斯集群",
+                    correctedText = "请介绍一下 Redis 集群",
+                ),
+            ),
+        )
+
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 1_000L })
+        assertTrue(restarted.isTranscriptTimelineAuthorized())
+        val savedSession = restarted.state.value.sessions.single()
+        assertTrue(savedSession.transcriptAuthorized)
+        assertEquals(1, savedSession.transcriptTimeline.size)
+        val entry = savedSession.transcriptTimeline.single()
+        assertEquals(now + 500L, entry.timestampEpochMs)
+        assertEquals(TranscriptEntrySource.DOUBAO_ASR, entry.source)
+        assertEquals(SpeakerIdentity.OTHER, entry.speaker)
+        assertEquals("请介绍一下瑞迪斯集群", entry.rawText)
+        assertEquals("请介绍一下 Redis 集群", entry.correctedText)
+    }
+
+    @Test
+    fun his04To06ManualAiReviewStrictlySeparatesAiSuggestionsAndForbidsInferenceWithoutEvidence() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val token = controller.captureLiveWriteToken()
+
+        controller.recordLiveTurn(
+            token,
+            HistoryTurnRecord(
+                id = "t1",
+                timestampEpochMs = now,
+                question = "JVM 垃圾回收有哪些常见算法？",
+                aiSuggestedAnswer = "常见算法包括标记清除、复制、标记整理和分代收集。",
+            ),
+        )
+        controller.recordLiveTurn(
+            token,
+            HistoryTurnRecord(
+                id = "t2",
+                timestampEpochMs = now + 1_000L,
+                question = "MySQL 聚簇索引与二级索引区别？",
+                aiSuggestedAnswer = "InnoDB 主键索引叶子节点存整行，二级索引存主键值需回表。",
+            ),
+        )
+        val sessionId = controller.activeLiveSession()!!.id
+
+        // Verify prompt strictly separates AI suggestion from candidate actual answer
+        val promptBeforeSupplement = buildSessionReviewPrompt(controller.sessionById(sessionId)!!, "zh-CN")
+        assertTrue(promptBeforeSupplement.contains("<ai_suggested_answer"))
+        assertTrue(promptBeforeSupplement.contains("<candidate_actual_answer"))
+        assertTrue(promptBeforeSupplement.contains(NO_CANDIDATE_ANSWER_SENTINEL))
+
+        // Even if an LLM erroneously claims "recorded" and fabricates strengths when 0 answers exist,
+        // code-level guardrails MUST enforce NO_EVIDENCE and strip fabricated strengths!
+        val fakeMisbehavingModelJson = JSONObject().apply {
+            put("overallSummary", "本场考察了 JVM 与 MySQL 基础。")
+            put("evidenceNotice", "")
+            put("strengths", JSONArray(listOf("回答流利准确")))
+            put("gapsAndRisks", JSONArray(listOf("需要补充实战调优案例")))
+            put("actionItems", JSONArray(listOf("整理线上 GC 调优数据")))
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(
+                        JSONObject()
+                            .put("turnId", "t1")
+                            .put("evidenceStatus", "recorded") // intentionally wrong from model
+                            .put("assessment", "建议覆盖 G1 与 ZGC 停顿差异。")
+                            .put("improvementSuggestions", JSONArray(listOf("补充 GC 日志分析")))
+                            .put("followUpRecommendations", JSONArray(listOf("SafePoint 原理"))),
+                    )
+                    put(
+                        JSONObject()
+                            .put("turnId", "t2")
+                            .put("evidenceStatus", "recorded") // intentionally wrong from model
+                            .put("assessment", "建议结合覆盖索引说明避免回表。")
+                            .put("improvementSuggestions", JSONArray(listOf("举例说明联合索引最左前缀")))
+                            .put("followUpRecommendations", JSONArray(listOf("索引下推 ICP"))),
+                    )
+                },
+            )
+        }.toString()
+
+        val triggered = controller.triggerAiReview(
+            sessionId = sessionId,
+            credentials = testCredentials(),
+            runnerOverride = { _, _, _, onResult ->
+                onResult(Result.success(fakeMisbehavingModelJson))
+                object : SessionReviewRequestHandle {
+                    override fun cancel() = Unit
+                }
+            },
+        )
+        assertTrue(triggered)
+
+        val reviewNoEvidence = controller.sessionById(sessionId)!!.aiReview!!
+        assertTrue("Strengths must be stripped when zero candidate answers are recorded", reviewNoEvidence.strengths.isEmpty())
+        assertTrue(reviewNoEvidence.questionReviews.all { it.evidenceStatus == AnswerEvidenceStatus.NO_EVIDENCE })
+        assertTrue(reviewNoEvidence.questionReviews.all { it.assessment.contains("无本人作答证据") })
+        assertTrue(reviewNoEvidence.evidenceNotice.contains("未记录本人实际回答"))
+
+        // Now candidate manually supplements actual answer for t1 only (HIS-06)
+        now += 5_000L
+        assertTrue(
+            controller.updateCandidateActualAnswer(
+                sessionId = sessionId,
+                turnId = "t1",
+                actualAnswer = "我当时重点讲了 G1 的 Region 划分和 Mixed GC，忘记讲 ZGC 染色指针。",
+            ).isSuccess,
+        )
+
+        val afterSupplement = controller.sessionById(sessionId)!!
+        assertEquals("常见算法包括标记清除、复制、标记整理和分代收集。", afterSupplement.turns[0].aiSuggestedAnswer)
+        assertEquals("我当时重点讲了 G1 的 Region 划分和 Mixed GC，忘记讲 ZGC 染色指针。", afterSupplement.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, afterSupplement.turns[0].candidateAnswerSource)
+        assertFalse(afterSupplement.turns[1].hasCandidateAnswerEvidence)
+
+        // Re-run review -> t1 becomes RECORDED while t2 stays NO_EVIDENCE
+        controller.triggerAiReview(
+            sessionId = sessionId,
+            credentials = testCredentials(),
+            runnerOverride = { _, _, _, onResult ->
+                onResult(Result.success(fakeMisbehavingModelJson))
+                object : SessionReviewRequestHandle {
+                    override fun cancel() = Unit
+                }
+            },
+        )
+        val reviewPartial = controller.sessionById(sessionId)!!.aiReview!!
+        assertEquals(AnswerEvidenceStatus.RECORDED, reviewPartial.questionReviews[0].evidenceStatus)
+        assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, reviewPartial.questionReviews[1].evidenceStatus)
+        assertEquals(listOf("回答流利准确"), reviewPartial.strengths)
+    }
+
+    @Test
+    fun his07FullTextSearchMatchesAllFieldsAndFiltersByKind() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        controller.setTranscriptTimelineAuthorized(true)
+
+        val token = controller.captureLiveWriteToken()
+        controller.recordLiveTurn(
+            token,
+            HistoryTurnRecord(
+                id = "t1",
+                timestampEpochMs = now,
+                question = "Kafka 如何避免消息重复消费？",
+                aiSuggestedAnswer = "使用幂等键与数据库唯一约束去重。",
+                candidateActualAnswer = "我在支付服务中用 Redis Lua 做了幂等校验。",
+                candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+            ),
+        )
+        controller.recordTranscriptEntry(
+            token,
+            HistoryTranscriptEntry(
+                id = "tr1",
+                timestampEpochMs = now + 100,
+                source = TranscriptEntrySource.LOCAL_ASR,
+                speaker = SpeakerIdentity.OTHER,
+                rawText = "线上高峰 QPS 是多少",
+                correctedText = "线上高峰 QPS 是多少",
+            ),
+        )
+        val liveId = controller.activeLiveSession()!!.id
+        controller.updateSessionMetadata(liveId, "美团", "Java 后端", "二面")
+
+        controller.syncMockSession(
+            MockInterviewSession(
+                id = "m1",
+                settings = MockInterviewSettings(role = "Android 开发", questionCount = 5, language = "zh-CN"),
+                questions = listOf(MockInterviewQuestion("q1", "Compose 重组优化方案", "technical")),
+                answers = mapOf("q1" to "使用 Immutable 注解和 remember 稳定状态。"),
+                updatedAt = now + 500,
+            ),
+        )
+
+        val liveMatch = controller.search("美团 Redis Lua")
+        assertEquals(1, liveMatch.size)
+        assertEquals(liveId, liveMatch.single().session.id)
+        assertTrue(HistorySearchField.METADATA in liveMatch.single().matchedFields)
+        assertTrue(HistorySearchField.CANDIDATE_ANSWER in liveMatch.single().matchedFields)
+        assertTrue(liveMatch.single().snippet.isNotBlank())
+
+        val transcriptMatch = controller.search("高峰 QPS")
+        assertEquals(1, transcriptMatch.size)
+        assertTrue(HistorySearchField.TRANSCRIPT in transcriptMatch.single().matchedFields)
+
+        val mockOnly = controller.search("Compose", kindFilter = InterviewSessionKind.MOCK)
+        assertEquals(1, mockOnly.size)
+        assertEquals(InterviewSessionKind.MOCK, mockOnly.single().session.kind)
+        assertTrue(controller.search("Compose", kindFilter = InterviewSessionKind.LIVE).isEmpty())
+    }
+
+    @Test
+    fun his08MarkdownJsonAndMultiPageChinesePdfPlanningAreComplete() {
+        val now = 1_700_000_000_000L
+        val turns = (1..12).map { i ->
+            HistoryTurnRecord(
+                id = "t-$i",
+                timestampEpochMs = now + i * 1_000L,
+                question = "第 $i 题：在高并发微服务场景下如何设计限流、熔断与降级策略？",
+                aiSuggestedAnswer = "建议采用令牌桶结合滑动窗口限流，并配置多级熔断与本地兜底缓存。".repeat(3),
+                candidateActualAnswer = if (i % 2 == 0) "我在订单链路中采用 Sentinel 实现了热点参数限流。" else "",
+                candidateAnswerSource = if (i % 2 == 0) CandidateAnswerSource.MANUAL_SUPPLEMENT else CandidateAnswerSource.NONE,
+            )
+        }
+        val session = InterviewHistorySession(
+            id = "sess-export-1",
+            kind = InterviewSessionKind.LIVE,
+            company = "腾讯",
+            position = "后台开发工程师",
+            round = "三面",
+            language = "zh-CN",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 20_000L,
+            transcriptAuthorized = true,
+            turns = turns,
+            transcriptTimeline = listOf(
+                HistoryTranscriptEntry(
+                    id = "tr-1",
+                    timestampEpochMs = now + 500L,
+                    source = TranscriptEntrySource.LOCAL_ASR,
+                    speaker = SpeakerIdentity.OTHER,
+                    rawText = "请介绍高并发限流方案",
+                    correctedText = "请介绍高并发限流方案",
+                ),
+            ),
+        )
+
+        val md = InterviewHistoryExporter.exportMarkdown(session, useChinese = true, timeZone = TimeZone.getTimeZone("Asia/Shanghai"))
+        assertTrue(md.contains("# 腾讯 · 后台开发工程师 · 三面"))
+        assertTrue(md.contains("AI 建议回答（非本人实际作答）"))
+        assertTrue(md.contains("未记录本人实际回答"))
+        assertTrue(md.contains("我在订单链路中采用 Sentinel"))
+        assertTrue(md.contains("本地 SenseVoice"))
+
+        val json = InterviewHistoryExporter.exportSessionJson(session, appVersion = "0.0.8")
+        val parsed = JSONObject(json)
+        assertEquals(HistoryLimits.SESSION_EXPORT_FORMAT, parsed.getString("format"))
+        assertFalse(parsed.getBoolean("includesCredentials"))
+        assertEquals(12, parsed.getJSONObject("session").getJSONArray("turns").length())
+
+        val blocks = InterviewHistoryExporter.buildPdfBlocks(session, useChinese = true)
+        val pages = InterviewHistoryExporter.planPages(
+            blocks = blocks,
+            maxHeightPerPage = 700,
+            measureBlockHeight = { block -> 20 + (block.text.length / 28) * 16 },
+        )
+        assertTrue("Long Chinese session must paginate across >= 2 pages", pages.size >= 2)
+        assertEquals(pages.size, pages.first().totalPages)
+        assertEquals(pages.size, pages.last().pageNumber)
+    }
+
+    @Test
+    fun his09CrossDeviceBackupValidatesRejectsCorruptMergesIdempotentlyAndPreservesOldDataOnFailure() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val sourceDir = File(dir, "deviceA").apply { mkdirs() }
+        val targetDir = File(dir, "deviceB").apply { mkdirs() }
+
+        val deviceA = InterviewHistoryController(InterviewHistoryStore(sourceDir), nowProvider = { now })
+        val tokA = deviceA.captureLiveWriteToken()
+        deviceA.recordLiveTurn(
+            tokA,
+            HistoryTurnRecord(
+                id = "turn-shared",
+                timestampEpochMs = now,
+                question = "TCP 四次挥手为什么需要 TIME_WAIT？",
+                aiSuggestedAnswer = "确保最后一个 ACK 到达并防止旧连接报文干扰。",
+                candidateActualAnswer = "我解释了 2MSL 等待时间和旧报文消逝。",
+                candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                candidateAnswerUpdatedAtEpochMs = now + 500L,
+            ),
+        )
+        val sharedId = deviceA.activeLiveSession()!!.id
+        deviceA.updateSessionMetadata(sharedId, "阿里", "网络研发", "一面")
+
+        val backupJson = deviceA.exportBackupJson(appVersion = "0.0.8")
+        val backupObj = JSONObject(backupJson)
+        assertEquals(HistoryLimits.BACKUP_BUNDLE_FORMAT, backupObj.getString("format"))
+        assertFalse(backupObj.getBoolean("includesCredentials"))
+        assertTrue(backupObj.getString("privacyNotice").contains("Plaintext"))
+        assertTrue(backupObj.getString("sha256").length == 64)
+
+        // Device B starts with an existing local session
+        val deviceB = InterviewHistoryController(InterviewHistoryStore(targetDir), nowProvider = { now })
+        val tokB = deviceB.captureLiveWriteToken()
+        deviceB.recordLiveTurn(
+            tokB,
+            HistoryTurnRecord(
+                id = "turn-local",
+                timestampEpochMs = now,
+                question = "Android Binder 机制原理？",
+                aiSuggestedAnswer = "基于 mmap 一次拷贝实现跨进程通信。",
+            ),
+        )
+        val localId = deviceB.activeLiveSession()!!.id
+
+        // 1. Validation rejections (empty, malformed, wrong format, tampered sha256, oversized, path traversal)
+        assertTrue(deviceB.previewBackupRestore(ByteArray(0)).isFailure)
+        assertTrue(deviceB.previewBackupRestore("not-json".toByteArray()).isFailure)
+        assertTrue(deviceB.previewBackupRestore("""{"format":"wrong","schemaVersion":1,"sessions":[]}""".toByteArray()).isFailure)
+        assertTrue(deviceB.previewBackupRestore(backupJson.replace("TIME_WAIT", "TAMPERED").toByteArray()).isFailure)
+        assertTrue(
+            InterviewHistoryBackupCodec.readBoundedBytes(
+                ByteArrayInputStream(ByteArray(1024)),
+                maxBytes = 128,
+            ).isFailure,
+        )
+        val badIdBackup = JSONObject().apply {
+            put("format", HistoryLimits.BACKUP_BUNDLE_FORMAT)
+            put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
+            put(
+                "sessions",
+                JSONArray().put(
+                    JSONObject()
+                        .put("schemaVersion", 1)
+                        .put("id", "../escape")
+                        .put("turns", JSONArray()),
+                ),
+            )
+        }.toString()
+        assertTrue(deviceB.previewBackupRestore(badIdBackup.toByteArray()).isFailure)
+
+        // Existing Device B data must be completely untouched after failed validations
+        assertEquals(1, deviceB.state.value.sessions.size)
+        assertEquals(localId, deviceB.state.value.sessions.single().id)
+
+        // 2. Successful restore + idempotent re-restore
+        val preview1 = deviceB.previewBackupRestore(backupJson.toByteArray(StandardCharsets.UTF_8)).getOrThrow()
+        assertEquals(1, preview1.addedCount)
+        assertEquals(0, preview1.mergedCount)
+        val outcome1 = deviceB.applyBackupRestore(preview1).getOrThrow()
+        assertEquals(1, outcome1.addedCount)
+        assertEquals(2, deviceB.state.value.sessions.size)
+
+        // Re-importing the exact same backup must be 100% idempotent (0 added, 0 merged, 1 unchanged)
+        val preview2 = deviceB.previewBackupRestore(backupJson.toByteArray(StandardCharsets.UTF_8)).getOrThrow()
+        assertEquals(0, preview2.addedCount)
+        assertEquals(0, preview2.mergedCount)
+        assertEquals(1, preview2.unchangedCount)
+        val outcome2 = deviceB.applyBackupRestore(preview2).getOrThrow()
+        assertEquals(0, outcome2.addedCount)
+        assertEquals(2, deviceB.state.value.sessions.size)
+
+        // 3. Failure-safe rollback when storage write throws mid-restore
+        val failOnSecondWrite = AtomicInteger(0)
+        val flakyStore = InterviewHistoryStore(
+            storageDir = targetDir,
+            atomicFileWriter = { file, bytes ->
+                if (failOnSecondWrite.incrementAndGet() >= 1) {
+                    throw IOException("Simulated disk full during restore")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val flakyController = InterviewHistoryController(flakyStore, nowProvider = { now })
+        val anotherSession = InterviewHistorySession(
+            id = "sess-new-fail",
+            turns = listOf(HistoryTurnRecord(id = "tf1", question = "新题")),
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+        )
+        val failingBackup = InterviewHistoryBackupCodec.exportBackupJson(listOf(anotherSession))
+        val failPreview = flakyController.previewBackupRestore(failingBackup.toByteArray()).getOrThrow()
+        assertTrue(flakyController.applyBackupRestore(failPreview).isFailure)
+
+        // Verify original 2 sessions on disk remain intact and readable
+        val reloadedClean = InterviewHistoryController(InterviewHistoryStore(targetDir), nowProvider = { now })
+        assertEquals(2, reloadedClean.state.value.sessions.size)
+        assertNotNull(reloadedClean.sessionById(localId))
+        assertNotNull(reloadedClean.sessionById(sharedId))
+        assertNull(reloadedClean.sessionById("sess-new-fail"))
+    }
+
+    @Test
+    fun his10DeleteRetentionDisableRecordingAndAsyncCallbacksNeverRevive() = withTempDir { dir ->
+        val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+        var now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+
+        // Create an old session (40 days ago) and a recent session (2 days ago)
+        val oldSession = InterviewHistorySession(
+            id = "sess-old-40d",
+            startedAtEpochMs = now - 40 * dayMs,
+            updatedAtEpochMs = now - 40 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "old-t1", question = "旧题")),
+        )
+        val recentSession = InterviewHistorySession(
+            id = "sess-recent-2d",
+            startedAtEpochMs = now - 2 * dayMs,
+            updatedAtEpochMs = now - 2 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "rec-t1", question = "新题")),
+        )
+        assertTrue(store.saveSession(oldSession).isSuccess)
+        assertTrue(store.saveSession(recentSession).isSuccess)
+
+        val reloaded = InterviewHistoryController(store, nowProvider = { now })
+        assertEquals(2, reloaded.state.value.sessions.size)
+
+        // 1. Retention policy 30 days purges 40-day-old session immediately
+        val purged = reloaded.setRetentionPolicy(HistoryRetentionPolicy.DAYS_30)
+        assertEquals(1, purged)
+        assertEquals(1, reloaded.state.value.sessions.size)
+        assertFalse(store.hasSessionFile("sess-old-40d"))
+        assertTrue(store.hasSessionFile("sess-recent-2d"))
+
+        // 2. Async AI review callback arriving AFTER confirmed delete MUST NOT revive deleted session
+        var delayedReviewCallback: ((Result<String>) -> Unit)? = null
+        var cancelCalled = false
+        assertTrue(
+            reloaded.triggerAiReview(
+                sessionId = "sess-recent-2d",
+                credentials = testCredentials(),
+                runnerOverride = { _, _, _, onResult ->
+                    delayedReviewCallback = onResult
+                    object : SessionReviewRequestHandle {
+                        override fun cancel() {
+                            cancelCalled = true
+                        }
+                    }
+                },
+            ),
+        )
+        assertTrue(reloaded.deleteSession("sess-recent-2d"))
+        assertTrue("Deleting session must cancel active review handle", cancelCalled)
+        assertFalse(store.hasSessionFile("sess-recent-2d"))
+
+        // Now fire the late async callback anyway
+        delayedReviewCallback?.invoke(
+            Result.success(
+                """{"overallSummary":"Late","evidenceNotice":"","strengths":[],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"rec-t1","evidenceStatus":"no_evidence","assessment":"late"}]}""",
+            ),
+        )
+        assertFalse("Late review callback must NOT revive deleted session file", store.hasSessionFile("sess-recent-2d"))
+        assertNull(reloaded.sessionById("sess-recent-2d"))
+
+        // 3. Async live turn callback arriving AFTER delete MUST NOT revive deleted session
+        val liveToken = reloaded.captureLiveWriteToken()!!
+        reloaded.recordLiveTurn(liveToken, HistoryTurnRecord(id = "live-1", question = "首题", aiSuggestedAnswer = "建议"))
+        val liveId = reloaded.activeLiveSession()!!.id
+        val inFlightToken = reloaded.captureLiveWriteToken()!!
+        assertTrue(reloaded.deleteSession(liveId))
+        assertFalse(
+            reloaded.recordLiveTurn(
+                inFlightToken,
+                HistoryTurnRecord(id = "live-2", question = "迟到回调题", aiSuggestedAnswer = "迟到建议"),
+            ),
+        )
+        assertFalse(store.hasSessionFile(liveId))
+        assertNull(reloaded.sessionById(liveId))
+
+        // 4. Disabling recording immediately stops disk writes & blocks in-flight callbacks
+        val tokenBeforeDisable = reloaded.captureLiveWriteToken()!!
+        reloaded.setRecordingEnabled(false)
+        assertFalse(reloaded.isRecordingEnabled())
+        assertNull(reloaded.captureLiveWriteToken())
+        assertFalse(
+            reloaded.recordLiveTurn(
+                tokenBeforeDisable,
+                HistoryTurnRecord(id = "live-off", question = "关闭记录后不应落盘"),
+            ),
+        )
+        assertFalse(
+            reloaded.syncMockSession(
+                MockInterviewSession(
+                    id = "mock-off",
+                    questions = listOf(MockInterviewQuestion("q1", "不应同步", "general")),
+                ),
+            ),
+        )
+        assertTrue(reloaded.state.value.sessions.isEmpty())
+    }
+}
