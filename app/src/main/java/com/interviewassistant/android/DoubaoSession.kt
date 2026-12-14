@@ -57,11 +57,18 @@ internal data class FinalizedTranscriptEvent(
     val entryId: String get() = "tr-$sequence-$timestampEpochMs"
 }
 
+internal data class TimelineReadResult(
+    val events: List<FinalizedTranscriptEvent>,
+    val droppedAuthorizedCount: Int = 0,
+)
+
 internal object TranscriptStore {
-    private const val MAX_QUEUED_TIMELINE_EVENTS = 10_000
+    internal const val MAX_QUEUED_TIMELINE_EVENTS = 10_000
     private val transcript = MutableStateFlow(TranscriptState())
     val state = transcript.asStateFlow()
     private val timelineQueue = ArrayDeque<FinalizedTranscriptEvent>()
+    private var evictedAuthorizedCount = 0L
+    private var lastEvictedAuthorizedSeq = 0L
     private var generation = 0L
     private var historyTokenProvider: (() -> HistoryWriteToken?)? = null
 
@@ -78,9 +85,25 @@ internal object TranscriptStore {
         return drained
     }
 
-    @Synchronized fun readTimelineEventsAfter(afterSequence: Long): List<FinalizedTranscriptEvent> {
-        if (timelineQueue.isEmpty()) return emptyList()
-        return timelineQueue.filter { it.sequence > afterSequence }
+    @Synchronized fun readTimelineEventsAfter(afterSequence: Long): List<FinalizedTranscriptEvent> =
+        readTimelineEventsAfterDetailed(afterSequence).events
+
+    @Synchronized fun readTimelineEventsAfterDetailed(afterSequence: Long): TimelineReadResult {
+        val events = if (timelineQueue.isEmpty()) emptyList() else timelineQueue.filter { it.sequence > afterSequence }
+        val firstReturnedSeq = events.firstOrNull()?.sequence
+        val droppedAuthorized = if (
+            evictedAuthorizedCount > 0L &&
+            lastEvictedAuthorizedSeq > afterSequence &&
+            (firstReturnedSeq == null || firstReturnedSeq > afterSequence + 1L)
+        ) {
+            minOf(evictedAuthorizedCount, lastEvictedAuthorizedSeq - afterSequence)
+                .coerceAtLeast(1L)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+        } else {
+            0
+        }
+        return TimelineReadResult(events = events, droppedAuthorizedCount = droppedAuthorized)
     }
 
     @Synchronized fun latestTimelineSequence(): Long =
@@ -88,7 +111,13 @@ internal object TranscriptStore {
 
     @Synchronized private fun enqueueTimelineEventLocked(event: FinalizedTranscriptEvent) {
         if (timelineQueue.size >= MAX_QUEUED_TIMELINE_EVENTS) {
-            timelineQueue.removeFirst()
+            val evicted = timelineQueue.removeFirst()
+            if (evicted.historyToken != null) {
+                evictedAuthorizedCount++
+                if (evicted.sequence > lastEvictedAuthorizedSeq) {
+                    lastEvictedAuthorizedSeq = evicted.sequence
+                }
+            }
         }
         timelineQueue.addLast(event)
     }
@@ -217,6 +246,8 @@ internal object TranscriptStore {
 
     @Synchronized fun clear() {
         timelineQueue.clear()
+        evictedAuthorizedCount = 0L
+        lastEvictedAuthorizedSeq = 0L
         val current = transcript.value
         transcript.value = current.copy(
             finalized = emptyList(),

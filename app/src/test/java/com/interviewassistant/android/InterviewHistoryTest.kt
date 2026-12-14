@@ -3827,4 +3827,325 @@ class InterviewHistoryTest {
         assertFalse(restartedNoFallback.state.value.hasPendingActiveSessionSync)
         assertEquals("首次元数据公司", restartedNoFallback.activeLiveSession()?.company)
     }
+
+    @Test
+    fun audit9OverflowAt2001PendingAnd10001UpstreamSurfacesNonSilentNoticeRespectsPrivacyAndRetriesRetained() = withTempDir { dir ->
+        val now = 1_796_000_000_000L
+        val failSessionWrite = AtomicBoolean(true)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Disk full on overflow test")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+        )
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val coordinator = LiveHistorySaveCoordinator()
+        var uiState = InterviewState(language = "zh-CN", jd = "Android")
+        val tok = ctrl.captureTranscriptWriteToken()!!
+
+        // 1. Push 2,001 failed transcript entries into pending retry queue (cap = 2,000):
+        //    MUST retain 2,000 capacity limit AND surface explicit non-silent overflow count & warning!
+        for (i in 1..2_001) {
+            uiState = coordinator.recordTranscriptEntry(
+                currentState = uiState,
+                token = tok,
+                entry = HistoryTranscriptEntry(
+                    id = "tr-ovf-$i",
+                    timestampEpochMs = now + i,
+                    source = TranscriptEntrySource.LOCAL_ASR,
+                    speaker = SpeakerIdentity.OTHER,
+                    rawText = "溢出测试语句-$i",
+                    correctedText = "溢出测试语句-$i",
+                ),
+                language = uiState.language,
+                resumeName = "林晓",
+                jdExcerpt = uiState.jd,
+                recordEntry = ctrl::recordTranscriptEntryDetailed,
+            )
+        }
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertEquals("Pending retry queue must preserve 2000 capacity cap", HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION, uiState.unsavedTranscriptEntryCount)
+        assertEquals("2001st failed entry must report 1 dropped entry (never silent)", 1, uiState.droppedTranscriptEntryCount)
+        assertTrue("Overflow warning must be surfaced in liveHistorySaveError", uiState.liveHistorySaveError.contains("1 条"))
+
+        // Recover storage -> retry persists all 2,000 retained entries with zero duplicates AND preserves non-silent overflow warning!
+        failSessionWrite.set(false)
+        val (retryOk, afterRetry) = coordinator.retryPendingSaves(ctrl, uiState)
+        assertTrue(retryOk)
+        assertEquals(LiveHistorySaveStatus.SAVED, afterRetry.liveHistorySaveStatus)
+        assertEquals(0, afterRetry.unsavedTranscriptEntryCount)
+        assertEquals(1, afterRetry.droppedTranscriptEntryCount)
+        assertTrue("Post-retry warning must remain non-silent about dropped entries", afterRetry.liveHistorySaveError.contains("1 条"))
+        assertEquals(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+        assertEquals("tr-ovf-2", ctrl.activeLiveSession()!!.transcriptTimeline.first().id)
+        assertEquals("tr-ovf-2001", ctrl.activeLiveSession()!!.transcriptTimeline.last().id)
+
+        // 2. Upstream 10,001 overflow in TranscriptStore:
+        //    (a) Unauthorized (token == null): evicting 1 unauthorized event MUST report droppedAuthorizedCount == 0 (privacy!).
+        TranscriptStore.clear()
+        TranscriptStore.setHistoryTokenProvider { null }
+        try {
+            val genUnauth = TranscriptStore.begin()
+            TranscriptStore.appendFinalized(
+                id = genUnauth,
+                confirmed = (1..10_001).map { "未授权-$it" },
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now,
+                maxUiItems = 60,
+            )
+            val unauthRead = TranscriptStore.readTimelineEventsAfterDetailed(0L)
+            assertEquals(TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS, unauthRead.events.size)
+            assertEquals("Unauthorized eviction must NOT report dropped authorized count", 0, unauthRead.droppedAuthorizedCount)
+
+            // (b) Authorized (token != null): 10,001 events retain 10,000 cap AND report droppedAuthorizedCount == 1!
+            TranscriptStore.clear()
+            TranscriptStore.setHistoryTokenProvider { ctrl.captureTranscriptWriteToken() }
+            val genAuth = TranscriptStore.begin()
+            val baseSeq = TranscriptStore.latestTimelineSequence()
+            TranscriptStore.appendFinalized(
+                id = genAuth,
+                confirmed = (1..10_001).map { "已授权-$it" },
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 5_000L,
+                maxUiItems = 60,
+            )
+            val authRead = TranscriptStore.readTimelineEventsAfterDetailed(baseSeq)
+            assertEquals("Upstream buffer must preserve 10000 capacity cap", TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS, authRead.events.size)
+            assertEquals("10001st authorized event must report 1 dropped authorized event", 1, authRead.droppedAuthorizedCount)
+
+            val freshCoord = LiveHistorySaveCoordinator()
+            var overflowState = freshCoord.recordTranscriptOverflow(InterviewState(), authRead.droppedAuthorizedCount, isUpstreamBuffer = true)
+            assertEquals(1, overflowState.droppedTranscriptEntryCount)
+            assertTrue(overflowState.liveHistorySaveError.contains("10000"))
+
+            // Revoking timeline auth clears overflow state on reconcile (respecting privacy).
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+            overflowState = freshCoord.reconcile(ctrl, overflowState)
+            assertEquals(0, overflowState.droppedTranscriptEntryCount)
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+        }
+    }
+
+    @Test
+    fun audit9SameMillisecondLiveSessionsWithFailedSettingsWriteNeverReattachOldSessionOnRestart() = withTempDir { dir ->
+        val fixedNow = 1_796_100_000_000L
+        val failSettings = AtomicBoolean(false)
+        fun makeCtrl() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettings.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("settings write failed at same ms")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { fixedNow }, // Constant same-millisecond clock!
+        )
+
+        val ctrl = makeCtrl()
+        val oldTok = ctrl.captureLiveWriteToken()!!
+        assertEquals(LiveTurnRecordStatus.SAVED, ctrl.recordLiveTurnDetailed(oldTok, HistoryTurnRecord(id = "old-1", question = "旧场同毫秒题")).status)
+        val oldId = ctrl.activeLiveSession()!!.id
+
+        // Exact same millisecond (fixedNow unchanged!), settings_v1.json write fails, no SharedPreferences fallback!
+        failSettings.set(true)
+        ctrl.startNewLiveSession(persistImmediately = false)
+        val newTok = ctrl.captureLiveWriteToken()!!
+        assertFalse(newTok.sessionId == oldId)
+        val newRes = ctrl.recordLiveTurnDetailed(newTok, HistoryTurnRecord(id = "new-1", question = "新场同毫秒题"))
+        assertEquals(LiveTurnRecordStatus.STORAGE_FAILED, newRes.status)
+        assertTrue(ctrl.sessionById(newTok.sessionId)!!.startedAtEpochMs > ctrl.sessionById(oldId)!!.startedAtEpochMs)
+
+        // Cold restart WITHOUT SharedPreferences fallback -> MUST point to newTok.sessionId, NEVER oldId!
+        failSettings.set(false)
+        val restarted = makeCtrl()
+        assertEquals("Same-ms new session MUST NOT re-attach back to old session on restart", newTok.sessionId, restarted.activeLiveSession()?.id)
+        val postTok = restarted.captureLiveWriteToken()!!
+        assertEquals(newTok.sessionId, postTok.sessionId)
+        assertEquals(LiveTurnRecordStatus.SAVED, restarted.recordLiveTurnDetailed(postTok, HistoryTurnRecord(id = "new-2", question = "重启后题")).status)
+        assertEquals(1, restarted.sessionById(oldId)?.turns?.size)
+        assertEquals(2, restarted.sessionById(newTok.sessionId)?.turns?.size)
+    }
+
+    @Test
+    fun audit9ReviewSaveFailureNeverCancelsInFlightReviewAndNeverCancelsCrossSessionReview() = withTempDir { dir ->
+        var clock = 1_796_200_000_000L
+        val failSessionWrite = AtomicBoolean(false)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Simulated session I/O failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { clock },
+        )
+
+        val sessA = ctrl.startNewLiveSessionDetailed(company = "公司A", position = "后端", round = "一面", persistImmediately = true).getOrThrow()
+        val tokA = ctrl.captureLiveWriteToken()!!
+        assertTrue(ctrl.recordLiveTurn(tokA, HistoryTurnRecord(id = "ta1", question = "A题", aiSuggestedAnswer = "A建议")))
+
+        clock += 1_000L
+        val sessB = ctrl.startNewLiveSessionDetailed(company = "公司B", position = "前端", round = "二面", persistImmediately = true).getOrThrow()
+        val tokB = ctrl.captureLiveWriteToken()!!
+        assertTrue(ctrl.recordLiveTurn(tokB, HistoryTurnRecord(id = "tb1", question = "B题", aiSuggestedAnswer = "B建议")))
+
+        // Start in-flight AI review on sessA and hold its handle & callback.
+        val reviewACancelled = AtomicBoolean(false)
+        val heldReviewACallback = AtomicReference<((Result<String>) -> Unit)?>(null)
+        assertTrue(
+            ctrl.triggerAiReview(sessA.id, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                heldReviewACallback.set(onResult)
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        reviewACancelled.set(true)
+                    }
+                }
+            }),
+        )
+        assertEquals(sessA.id, ctrl.state.value.reviewingSessionId)
+
+        // 1. Cross-session edits on sessB (both candidate answer AND metadata) MUST NOT cancel sessA's in-flight review!
+        assertTrue(ctrl.updateCandidateActualAnswer(sessB.id, "tb1", "B的实际回答").isSuccess)
+        assertTrue(ctrl.updateSessionMetadata(sessB.id, "公司B-改", "前端", "终面").isSuccess)
+        assertFalse("Editing sessB answer/metadata MUST NEVER cancel sessA review", reviewACancelled.get())
+        assertEquals(sessA.id, ctrl.state.value.reviewingSessionId)
+
+        // 2. Failed I/O edits on sessA (both metadata AND candidate answer) MUST NOT prematurely cancel sessA's review!
+        failSessionWrite.set(true)
+        assertTrue(ctrl.updateSessionMetadata(sessA.id, "公司A-写失败", "后端", "一面").isFailure)
+        assertTrue(ctrl.updateCandidateActualAnswer(sessA.id, "ta1", "写失败的本人回答").isFailure)
+        assertFalse("Failed save on sessA MUST NOT prematurely cancel sessA review", reviewACancelled.get())
+        assertEquals(sessA.id, ctrl.state.value.reviewingSessionId)
+
+        // 3. Deliver sessA's in-flight review after failed saves -> MUST still complete & save!
+        failSessionWrite.set(false)
+        val validReviewJson = JSONObject().apply {
+            put("overallSummary", "复盘完成。")
+            put("evidenceNotice", "")
+            put("strengths", JSONArray())
+            put("gapsAndRisks", JSONArray(listOf("暂无作答")))
+            put("actionItems", JSONArray(listOf("补录回答")))
+            put(
+                "questionReviews",
+                JSONArray().put(
+                    JSONObject().put("turnId", "ta1").put("evidenceStatus", "no_evidence").put("assessment", "无作答。"),
+                ),
+            )
+        }.toString()
+        heldReviewACallback.get()!!.invoke(Result.success(validReviewJson))
+        assertNotNull("In-flight review on sessA must complete after unrelated/failed edits", ctrl.sessionById(sessA.id)?.aiReview)
+        assertNull(ctrl.state.value.reviewingSessionId)
+
+        // 4. Successful edit on sessA DOES cancel a new in-flight review on sessA!
+        val reviewACancelled2 = AtomicBoolean(false)
+        assertTrue(
+            ctrl.triggerAiReview(sessA.id, testCredentials(), runnerOverride = { _, _, _, _ ->
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        reviewACancelled2.set(true)
+                    }
+                }
+            }),
+        )
+        assertTrue(ctrl.updateCandidateActualAnswer(sessA.id, "ta1", "成功落盘的新回答").isSuccess)
+        assertTrue("Successful answer edit on sessA MUST cancel sessA's active review", reviewACancelled2.get())
+        assertNull(ctrl.state.value.reviewingSessionId)
+        assertNull(ctrl.sessionById(sessA.id)?.aiReview)
+    }
+
+    @Test
+    fun audit9BackupMergeInvalidatesStaleReviewOnAnyReviewPromptInputConflict() {
+        val now = 1_796_300_000_000L
+        val baseTurn = HistoryTurnRecord(
+            id = "t1",
+            timestampEpochMs = now,
+            question = "Redis 持久化机制？",
+            aiSuggestedAnswer = "对比 RDB 和 AOF。",
+            candidateActualAnswer = "方案A：AOF everysec。",
+            candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+            candidateAnswerUpdatedAtEpochMs = now + 500L,
+        )
+        val baseReview = SessionAiReview(
+            generatedAtEpochMs = now + 1_000L,
+            providerLabel = "DeepSeek",
+            overallSummary = "基于方案A与旧JD的复盘。",
+            evidenceNotice = "已记录 1/1 题。",
+            questionReviews = listOf(
+                QuestionReviewItem(turnId = "t1", evidenceStatus = AnswerEvidenceStatus.RECORDED, assessment = "方案A清晰。"),
+            ),
+        )
+        val baseSession = InterviewHistorySession(
+            id = "sess-a9-merge",
+            company = "公司X",
+            position = "后端",
+            round = "一面",
+            language = "zh-CN",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 1_000L,
+            transcriptAuthorized = true,
+            resumeName = "",
+            jdExcerpt = "旧JD：关注 Redis 缓存。",
+            turns = listOf(baseTurn),
+            transcriptTimeline = listOf(
+                HistoryTranscriptEntry("tr-1", now, TranscriptEntrySource.LOCAL_ASR, SpeakerIdentity.OTHER, "旧语音", "旧语音"),
+            ),
+            aiReview = baseReview,
+        )
+
+        // 1. jdExcerpt changed in newer incoming backup (aiReview = null) -> stale aiReview MUST be invalidated!
+        val jdConflict = baseSession.copy(updatedAtEpochMs = now + 2_000L, jdExcerpt = "新JD：关注分布式存储与内核。", aiReview = null)
+        assertNull("jdExcerpt conflict must invalidate stale aiReview", InterviewHistoryBackupCodec.mergeSessionIdempotently(baseSession, jdConflict).aiReview)
+
+        // 2. language changed in newer incoming backup -> stale aiReview MUST be invalidated!
+        val langConflict = baseSession.copy(updatedAtEpochMs = now + 2_000L, language = "en-US", aiReview = null)
+        assertNull("language conflict must invalidate stale aiReview", InterviewHistoryBackupCodec.mergeSessionIdempotently(baseSession, langConflict).aiReview)
+
+        // 3. Same-timestamp candidateActualAnswer content conflict where incoming holds newer aiReview for "方案B" while existing "方案A" wins merge -> MUST NOT reuse incoming's review for "方案B"!
+        val existingA = baseSession.copy(aiReview = null)
+        val incomingB = baseSession.copy(
+            turns = listOf(baseTurn.copy(candidateActualAnswer = "方案B：全量 RDB 快照。")),
+            aiReview = baseReview.copy(generatedAtEpochMs = now + 2_000L, overallSummary = "基于方案B的复盘。"),
+        )
+        assertNull(
+            "Same-timestamp answer content conflict must invalidate reviewSource's mismatched aiReview",
+            InterviewHistoryBackupCodec.mergeSessionIdempotently(existingA, incomingB).aiReview,
+        )
+
+        // 4. Authorized transcript timeline gained a new entry -> prompt input changed -> MUST invalidate stale aiReview!
+        val timelineConflict = baseSession.copy(
+            updatedAtEpochMs = now + 2_000L,
+            transcriptTimeline = baseSession.transcriptTimeline + HistoryTranscriptEntry("tr-2", now + 1_500L, TranscriptEntrySource.LOCAL_ASR, SpeakerIdentity.SELF, "新增语音", "新增语音"),
+            aiReview = null,
+        )
+        assertNull(
+            "New authorized transcript entry must invalidate stale aiReview",
+            InterviewHistoryBackupCodec.mergeSessionIdempotently(baseSession, timelineConflict).aiReview,
+        )
+
+        // 5. Non-review field only (resumeName filled, identical review inputs) -> valid aiReview PRESERVED!
+        val nonReviewOnly = baseSession.copy(updatedAtEpochMs = now + 2_000L, resumeName = "林晓-简历.pdf", aiReview = null)
+        assertEquals(
+            baseReview,
+            InterviewHistoryBackupCodec.mergeSessionIdempotently(baseSession, nonReviewOnly).aiReview,
+        )
+    }
 }

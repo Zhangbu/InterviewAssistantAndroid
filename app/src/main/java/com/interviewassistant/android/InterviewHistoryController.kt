@@ -224,16 +224,20 @@ internal class InterviewHistoryController(
             ?.takeIf { id -> id !in tombstones }
             ?.let { id -> loadedSessions.firstOrNull { it.id == id && it.kind == InterviewSessionKind.LIVE } }
         // If settings_v1.json failed to update activeLiveSessionId after a newer LIVE session was written,
-        // NEVER re-attach back to an older LIVE session on restart!
+        // NEVER re-attach back to an older LIVE session on restart (including same-millisecond creation via monotonic startedAtEpochMs / updatedAtEpochMs)!
         val newerLiveOnDisk = if (!restoreRecoveryPending && fallbackActivePointer == null && existingCandidateSession != null) {
             loadedSessions
                 .filter {
                     it.kind == InterviewSessionKind.LIVE &&
                         it.id !in tombstones &&
                         it.id != existingCandidateSession.id &&
-                        it.startedAtEpochMs > existingCandidateSession.startedAtEpochMs
+                        (
+                            it.startedAtEpochMs > existingCandidateSession.startedAtEpochMs ||
+                                (it.startedAtEpochMs == existingCandidateSession.startedAtEpochMs &&
+                                    it.updatedAtEpochMs > existingCandidateSession.updatedAtEpochMs)
+                            )
                 }
-                .maxByOrNull { it.startedAtEpochMs }
+                .maxWithOrNull(compareBy<InterviewHistorySession> { it.startedAtEpochMs }.thenBy { it.updatedAtEpochMs })
         } else {
             null
         }
@@ -437,6 +441,15 @@ internal class InterviewHistoryController(
         Result.success(true)
     }
 
+    private fun monotonicLiveSessionStartEpochMsLocked(now: Long): Long {
+        val maxExistingLiveStart = sessions
+            .asSequence()
+            .filter { it.kind == InterviewSessionKind.LIVE }
+            .maxOfOrNull { it.startedAtEpochMs }
+            ?: 0L
+        return if (now > maxExistingLiveStart) now else maxExistingLiveStart + 1L
+    }
+
     private fun persistActiveLivePointerLocked(targetActiveId: String?): Result<Unit> {
         settings = settings.copy(activeLiveSessionId = targetActiveId)
         val savedSettings = store.saveSettings(settings)
@@ -543,6 +556,7 @@ internal class InterviewHistoryController(
         recordingGeneration++
         pendingLiveSessionId = null
         val now = nowProvider()
+        val sessionStart = monotonicLiveSessionStartEpochMsLocked(now)
         val id = "sess-${UUID.randomUUID()}"
         val session = InterviewHistorySession(
             id = id,
@@ -551,8 +565,8 @@ internal class InterviewHistoryController(
             position = HistoryLimits.sanitizeMeta(position),
             round = HistoryLimits.sanitizeMeta(round),
             language = language.ifBlank { "zh-CN" },
-            startedAtEpochMs = now,
-            updatedAtEpochMs = now,
+            startedAtEpochMs = sessionStart,
+            updatedAtEpochMs = maxOf(now, sessionStart),
             transcriptAuthorized = settings.transcriptTimelineAuthorized,
             resumeName = HistoryLimits.sanitizeMeta(resumeName),
             jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
@@ -669,12 +683,13 @@ internal class InterviewHistoryController(
             return LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = existingSession.id)
         }
         val updated = if (existing == null) {
+            val sessionStart = monotonicLiveSessionStartEpochMsLocked(now)
             InterviewHistorySession(
                 id = effectiveToken.sessionId,
                 kind = InterviewSessionKind.LIVE,
                 language = language.ifBlank { "zh-CN" },
-                startedAtEpochMs = now,
-                updatedAtEpochMs = now,
+                startedAtEpochMs = sessionStart,
+                updatedAtEpochMs = maxOf(now, sessionStart),
                 transcriptAuthorized = settings.transcriptTimelineAuthorized,
                 resumeName = HistoryLimits.sanitizeMeta(resumeName),
                 jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
@@ -685,20 +700,12 @@ internal class InterviewHistoryController(
                 .takeLast(HistoryLimits.MAX_TURNS_PER_SESSION)
             existing.copy(
                 language = language.ifBlank { existing.language },
-                updatedAtEpochMs = now,
+                updatedAtEpochMs = maxOf(now, existing.updatedAtEpochMs),
                 resumeName = existing.resumeName.ifBlank { HistoryLimits.sanitizeMeta(resumeName) },
                 jdExcerpt = existing.jdExcerpt.ifBlank { HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH) },
                 turns = nextTurns,
                 aiReview = if (existing.turns != nextTurns) null else existing.aiReview,
             )
-        }
-
-        if (existing != null && turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(updated.turns) && activeReviewSessionId == existing.id) {
-            activeReviewHandle?.cancel()
-            activeReviewHandle = null
-            activeReviewSessionId = null
-            activeReviewTurnsDigest = emptyList()
-            activeReviewGeneration++
         }
 
         val saveResult = store.saveSession(updated)
@@ -710,6 +717,13 @@ internal class InterviewHistoryController(
                 errorMessage = msg,
                 sessionId = effectiveToken.sessionId,
             )
+        }
+        if (existing != null && turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(updated.turns) && activeReviewSessionId == existing.id) {
+            activeReviewHandle?.cancel()
+            activeReviewHandle = null
+            activeReviewSessionId = null
+            activeReviewTurnsDigest = emptyList()
+            activeReviewGeneration++
         }
         upsertInMemory(updated)
         storeStateVersion++
@@ -808,12 +822,13 @@ internal class InterviewHistoryController(
         }
 
         val updated = if (existing == null) {
+            val sessionStart = monotonicLiveSessionStartEpochMsLocked(now)
             InterviewHistorySession(
                 id = effectiveToken.sessionId,
                 kind = InterviewSessionKind.LIVE,
                 language = language.ifBlank { "zh-CN" },
-                startedAtEpochMs = now,
-                updatedAtEpochMs = now,
+                startedAtEpochMs = sessionStart,
+                updatedAtEpochMs = maxOf(now, sessionStart),
                 transcriptAuthorized = true,
                 resumeName = HistoryLimits.sanitizeMeta(resumeName),
                 jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
@@ -824,19 +839,11 @@ internal class InterviewHistoryController(
                 .sortedBy { it.timestampEpochMs }
                 .takeLast(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION)
             existing.copy(
-                updatedAtEpochMs = now,
+                updatedAtEpochMs = maxOf(now, existing.updatedAtEpochMs),
                 transcriptAuthorized = true,
                 transcriptTimeline = nextTimeline,
                 aiReview = if (existing.transcriptTimeline != nextTimeline) null else existing.aiReview,
             )
-        }
-
-        if (existing != null && existing.transcriptTimeline != updated.transcriptTimeline && activeReviewSessionId == existing.id) {
-            activeReviewHandle?.cancel()
-            activeReviewHandle = null
-            activeReviewSessionId = null
-            activeReviewTurnsDigest = emptyList()
-            activeReviewGeneration++
         }
 
         val saveResult = store.saveSession(updated)
@@ -848,6 +855,13 @@ internal class InterviewHistoryController(
                 errorMessage = msg,
                 sessionId = effectiveToken.sessionId,
             )
+        }
+        if (existing != null && existing.transcriptTimeline != updated.transcriptTimeline && activeReviewSessionId == existing.id) {
+            activeReviewHandle?.cancel()
+            activeReviewHandle = null
+            activeReviewSessionId = null
+            activeReviewTurnsDigest = emptyList()
+            activeReviewGeneration++
         }
         upsertInMemory(updated)
         storeStateVersion++
@@ -1078,15 +1092,6 @@ internal class InterviewHistoryController(
                 existing.position != nextPosition ||
                 existing.round != nextRound
 
-            var cancelReview: SessionReviewRequestHandle? = null
-            if (metadataChanged && activeReviewSessionId == sessionId) {
-                cancelReview = activeReviewHandle
-                activeReviewHandle = null
-                activeReviewSessionId = null
-                activeReviewTurnsDigest = emptyList()
-                activeReviewGeneration++
-            }
-
             val updated = existing.copy(
                 company = nextCompany,
                 position = nextPosition,
@@ -1098,7 +1103,16 @@ internal class InterviewHistoryController(
             if (saved.isFailure) {
                 val err = saved.exceptionOrNull() ?: IllegalStateException("场次信息保存失败")
                 publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
-                return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
+                return@synchronized Result.failure<InterviewHistorySession>(err) to null
+            }
+            // Cancel ONLY after persistence succeeds, and ONLY for this exact sessionId (never cross-session!).
+            var cancelReview: SessionReviewRequestHandle? = null
+            if (metadataChanged && activeReviewSessionId == sessionId) {
+                cancelReview = activeReviewHandle
+                activeReviewHandle = null
+                activeReviewSessionId = null
+                activeReviewTurnsDigest = emptyList()
+                activeReviewGeneration++
             }
             upsertInMemory(updated)
             storeStateVersion++
@@ -1161,7 +1175,18 @@ internal class InterviewHistoryController(
             }
             if (!found) return Result.failure(IllegalArgumentException("未找到对应题目"))
 
-            // P2-1: invalidate stale AI review and cancel any in-flight review when candidate answer changes.
+            val updated = existing.copy(
+                turns = nextTurns,
+                aiReview = if (answerChanged) null else existing.aiReview,
+                updatedAtEpochMs = now,
+            )
+            val saved = store.saveSession(updated)
+            if (saved.isFailure) {
+                val err = saved.exceptionOrNull() ?: IllegalStateException("本人回答保存失败")
+                publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
+                return@synchronized Result.failure<InterviewHistorySession>(err) to null
+            }
+            // Cancel ONLY after persistence succeeds, and ONLY for this exact sessionId (never cross-session!).
             var cancelReview: SessionReviewRequestHandle? = null
             if (answerChanged && activeReviewSessionId == sessionId) {
                 cancelReview = activeReviewHandle
@@ -1169,25 +1194,6 @@ internal class InterviewHistoryController(
                 activeReviewSessionId = null
                 activeReviewTurnsDigest = emptyList()
                 activeReviewGeneration++
-            }
-
-            val updated = existing.copy(
-                turns = nextTurns,
-                aiReview = if (answerChanged) null else existing.aiReview,
-                updatedAtEpochMs = now,
-            )
-            if (answerChanged && activeReviewSessionId != null) {
-                activeReviewHandle?.cancel()
-                activeReviewHandle = null
-                activeReviewSessionId = null
-                activeReviewTurnsDigest = emptyList()
-                activeReviewGeneration++
-            }
-            val saved = store.saveSession(updated)
-            if (saved.isFailure) {
-                val err = saved.exceptionOrNull() ?: IllegalStateException("本人回答保存失败")
-                publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
-                return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
             }
             upsertInMemory(updated)
             storeStateVersion++

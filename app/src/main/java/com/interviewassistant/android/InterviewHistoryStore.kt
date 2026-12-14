@@ -1258,6 +1258,24 @@ internal object InterviewHistoryBackupCodec {
             .sortedBy { it.timestampEpochMs }
             .take(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION)
 
+        val mergedLanguage = if (preferIncomingMeta && incoming.language.isNotBlank()) incoming.language else existing.language
+        val mergedTranscriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized
+        val candidateMerged = existing.copy(
+            company = company,
+            position = position,
+            round = round,
+            language = mergedLanguage,
+            startedAtEpochMs = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs),
+            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+            transcriptAuthorized = mergedTranscriptAuthorized,
+            resumeName = resumeName,
+            jdExcerpt = jdExcerpt,
+            sourceMockSessionId = existing.sourceMockSessionId.ifBlank { incoming.sourceMockSessionId },
+            turns = mergedTurns,
+            transcriptTimeline = mergedTimeline,
+            aiReview = null,
+        )
+
         val newestAnswerEditAt = mergedTurns.mapNotNull { it.candidateAnswerUpdatedAtEpochMs }.maxOrNull() ?: 0L
         val reviewSource = when {
             existing.aiReview == null && incoming.aiReview == null -> null
@@ -1266,12 +1284,8 @@ internal object InterviewHistoryBackupCodec {
             incoming.aiReview.generatedAtEpochMs > existing.aiReview.generatedAtEpochMs -> incoming
             else -> existing
         }
-        val metadataMatchesReviewSource = reviewSource != null &&
-            reviewSource.company == company &&
-            reviewSource.position == position &&
-            reviewSource.round == round
         val mergedReview = reviewSource?.aiReview?.takeIf { review ->
-            metadataMatchesReviewSource &&
+            reviewInputsMatchSource(reviewSource, candidateMerged) &&
                 review.generatedAtEpochMs >= newestAnswerEditAt &&
                 review.questionReviews.map { it.turnId }.toSet() == mergedTurns.map { it.id }.toSet() &&
                 review.questionReviews.all { item ->
@@ -1280,21 +1294,49 @@ internal object InterviewHistoryBackupCodec {
                 }
         }
 
-        return existing.copy(
-            company = company,
-            position = position,
-            round = round,
-            language = if (preferIncomingMeta && incoming.language.isNotBlank()) incoming.language else existing.language,
-            startedAtEpochMs = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs),
-            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
-            transcriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized,
-            resumeName = resumeName,
-            jdExcerpt = jdExcerpt,
-            sourceMockSessionId = existing.sourceMockSessionId.ifBlank { incoming.sourceMockSessionId },
-            turns = mergedTurns,
-            transcriptTimeline = mergedTimeline,
-            aiReview = mergedReview,
-        )
+        return candidateMerged.copy(aiReview = mergedReview)
+    }
+
+    /**
+     * Verifies that EVERY field entering [buildSessionReviewPrompt] in [merged] exactly matches
+     * [source] (kind, company, position, round, language, jdExcerpt, per-turn id/question/aiSuggestedAnswer/
+     * candidateActualAnswer/candidateAnswerSource, and authorized transcript timeline prompt slice)
+     * so content conflicts NEVER reuse a stale [SessionAiReview].
+     */
+    private fun reviewInputsMatchSource(
+        source: InterviewHistorySession,
+        merged: InterviewHistorySession,
+    ): Boolean {
+        if (source.kind != merged.kind) return false
+        if (source.company != merged.company) return false
+        if (source.position != merged.position) return false
+        if (source.round != merged.round) return false
+        if (source.language != merged.language) return false
+        if (source.jdExcerpt != merged.jdExcerpt) return false
+        if (source.turns.size != merged.turns.size) return false
+        for (i in source.turns.indices) {
+            val a = source.turns[i]
+            val b = merged.turns[i]
+            if (a.id != b.id ||
+                a.question != b.question ||
+                a.aiSuggestedAnswer != b.aiSuggestedAnswer ||
+                a.candidateActualAnswer != b.candidateActualAnswer ||
+                a.candidateAnswerSource != b.candidateAnswerSource
+            ) {
+                return false
+            }
+        }
+        val sourceTimelineInput = if (source.transcriptAuthorized) {
+            source.transcriptTimeline.takeLast(60).map { Triple(it.source, it.speaker, it.correctedText.take(300)) }
+        } else {
+            emptyList()
+        }
+        val mergedTimelineInput = if (merged.transcriptAuthorized) {
+            merged.transcriptTimeline.takeLast(60).map { Triple(it.source, it.speaker, it.correctedText.take(300)) }
+        } else {
+            emptyList()
+        }
+        return sourceTimelineInput == mergedTimelineInput
     }
 
     private fun mergeTurn(existing: HistoryTurnRecord, incoming: HistoryTurnRecord): HistoryTurnRecord {

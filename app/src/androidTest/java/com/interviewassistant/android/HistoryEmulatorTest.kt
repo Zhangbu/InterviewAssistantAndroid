@@ -2121,6 +2121,95 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun audit9DeterministicDeleteDuringRetrievalSuspendAndRecordingOffRevocationOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit9-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_796_500_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+
+            // Scenario A: Permanent deletion interleaved deterministically while retrievalJob is suspended BEFORE requester()!
+            val sessA = ctrl.startNewLiveSessionDetailed(company = "交错删除A", persistImmediately = true).getOrThrow()
+            val tokA = ctrl.captureLiveWriteToken()!!
+            assertTrue(ctrl.recordLiveTurn(tokA, HistoryTurnRecord(id = "a1", question = "机密交错题-X1", aiSuggestedAnswer = "机密交错答-X1")))
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            assertEquals("机密交错题-X1", ivm.state.value.history.single().question)
+
+            val retrievalEntered = CountDownLatch(1)
+            val resumeRetrieval = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val requesterCalls = AtomicInteger(0)
+            val capturedPrompts = java.util.Collections.synchronizedList(ArrayList<String>())
+            ivm.retrievalSuspendHookForTest = {
+                retrievalEntered.countDown()
+                resumeRetrieval.await()
+            }
+            ivm.answerRequesterForTest = { _, prompt, _, onToken, onDone ->
+                requesterCalls.incrementAndGet()
+                capturedPrompts.add(prompt)
+                onToken("安全回答")
+                onDone(null)
+                null
+            }
+
+            ivm.enqueueQuestionForTest("继续追问一下细节")
+            assertTrue("retrievalJob must pause deterministically at hook", retrievalEntered.await(5, TimeUnit.SECONDS))
+            // Delete sessA while retrievalJob is suspended!
+            assertTrue(ctrl.deleteSession(sessA.id))
+            resumeRetrieval.complete(Unit)
+            waitUntil(5_000L) { ivm.state.value.history.isEmpty() && !ivm.state.value.generating }
+            SystemClock.sleep(150)
+            assertEquals("Deleted session during retrieval suspend MUST abort before calling requester()", 0, requesterCalls.get())
+
+            // Scenario B: Recording OFF (historyWriteToken == null) + delete bound session during retrieval suspend ->
+            //             still aborts cleanly AND subsequent question payload has ZERO deleted context!
+            val sessB = ctrl.startNewLiveSessionDetailed(company = "关录删除B", persistImmediately = true).getOrThrow()
+            val tokB = ctrl.captureLiveWriteToken()!!
+            assertTrue(ctrl.recordLiveTurn(tokB, HistoryTurnRecord(id = "b1", question = "关录机密题-Y1", aiSuggestedAnswer = "关录机密答-Y1")))
+            ivm.setHistoryControllerForTest(ctrl)
+            assertEquals("关录机密题-Y1", ivm.state.value.history.single().question)
+
+            // Turn recording OFF (captureLiveWriteToken now returns null) while sessB is still bound in memory!
+            assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+            val retrievalEnteredB = CountDownLatch(1)
+            val resumeRetrievalB = kotlinx.coroutines.CompletableDeferred<Unit>()
+            ivm.retrievalSuspendHookForTest = {
+                retrievalEnteredB.countDown()
+                resumeRetrievalB.await()
+            }
+            ivm.enqueueQuestionForTest("关录时发起的追问")
+            assertTrue(retrievalEnteredB.await(5, TimeUnit.SECONDS))
+            assertTrue(ctrl.deleteSession(sessB.id))
+            resumeRetrievalB.complete(Unit)
+            waitUntil(5_000L) { ivm.state.value.history.isEmpty() && !ivm.state.value.generating }
+            SystemClock.sleep(150)
+            assertEquals("Deleting bound session while recording is OFF must still abort pre-send", 0, requesterCalls.get())
+
+            // Subsequent question after deletion -> inspect actual constructed prompt payload!
+            ivm.retrievalSuspendHookForTest = null
+            val postDeleteDone = CountDownLatch(1)
+            ivm.answerRequesterForTest = { _, prompt, _, onToken, onDone ->
+                requesterCalls.incrementAndGet()
+                capturedPrompts.add(prompt)
+                onToken("全新干净回答")
+                onDone(null)
+                postDeleteDone.countDown()
+                null
+            }
+            ivm.enqueueQuestionForTest("请介绍一下你的系统设计经验")
+            assertTrue(postDeleteDone.await(5, TimeUnit.SECONDS))
+            assertEquals(1, capturedPrompts.size)
+            assertFalse("Deleted X1 must never enter prompt", capturedPrompts[0].contains("机密交错题-X1"))
+            assertFalse("Deleted Y1 must never enter prompt", capturedPrompts[0].contains("关录机密题-Y1"))
+            assertFalse("Deleted Y1 answer must never enter prompt", capturedPrompts[0].contains("关录机密答-Y1"))
+        } finally {
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun waitForNodeContainingText(substring: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs
