@@ -779,11 +779,19 @@ internal object InterviewHistoryBackupCodec {
             .sortedBy { it.timestampEpochMs }
             .take(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION)
 
+        val newestAnswerEditAt = mergedTurns.mapNotNull { it.candidateAnswerUpdatedAtEpochMs }.maxOrNull() ?: 0L
         val mergedReview = when {
             existing.aiReview == null -> incoming.aiReview
             incoming.aiReview == null -> existing.aiReview
             incoming.aiReview.generatedAtEpochMs > existing.aiReview.generatedAtEpochMs -> incoming.aiReview
             else -> existing.aiReview
+        }?.takeIf { review ->
+            review.generatedAtEpochMs >= newestAnswerEditAt &&
+                review.questionReviews.map { it.turnId }.toSet() == mergedTurns.map { it.id }.toSet() &&
+                review.questionReviews.all { item ->
+                    val turn = mergedTurns.firstOrNull { it.id == item.turnId }
+                    turn != null && (item.evidenceStatus == AnswerEvidenceStatus.RECORDED) == turn.hasCandidateAnswerEvidence
+                }
         }
 
         return existing.copy(
@@ -805,12 +813,14 @@ internal object InterviewHistoryBackupCodec {
 
     private fun mergeTurn(existing: HistoryTurnRecord, incoming: HistoryTurnRecord): HistoryTurnRecord {
         val (candidateAnswer, answerSource, answerUpdatedAt) = when {
+            (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
+                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
+            (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) > (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
+                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
             !existing.hasCandidateAnswerEvidence && incoming.hasCandidateAnswerEvidence ->
                 Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
             existing.hasCandidateAnswerEvidence && !incoming.hasCandidateAnswerEvidence ->
                 Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
-            (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
-                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
             else ->
                 Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
         }

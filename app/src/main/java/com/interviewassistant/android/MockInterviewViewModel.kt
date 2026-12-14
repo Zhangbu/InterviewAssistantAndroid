@@ -18,6 +18,7 @@ import okhttp3.Call
 internal class MockInterviewViewModel(application: Application) : AndroidViewModel(application) {
     private val store = MockInterviewSessionStore(application)
     internal var historyControllerOverride: InterviewHistoryController? = null
+    internal var persistLegacyMockSession: (MockInterviewSession) -> Unit = store::save
     private fun historyController(): InterviewHistoryController? =
         historyControllerOverride ?: (getApplication<Application>() as? InterviewApplication)?.historyController
     private val saved = runCatching { loadVisibleMockSessions() }.getOrDefault(emptyList())
@@ -489,12 +490,20 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         if (hc != null && !hc.canPersistMockWrite(value.id, writeToken)) {
             return false
         }
-        val legacySaved = runCatching { store.save(value) }
+        val legacySaved = runCatching { persistLegacyMockSession(value) }
             .onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败")) }
             .isSuccess
         if (!legacySaved) return false
         if (hc != null) {
-            runCatching { hc.syncMockSession(value, writeToken) }
+            val unifiedSync = runCatching { hc.syncMockSession(value, writeToken) }
+            if (unifiedSync.isFailure) {
+                publish(error = MockInterviewUiError(unifiedSync.exceptionOrNull()?.message ?: "统一面试历史同步失败"))
+                return false
+            }
+            if (unifiedSync.getOrDefault(false).not() && hc.canPersistMockWrite(value.id, writeToken) && value.questions.isNotEmpty()) {
+                publish(error = MockInterviewUiError(hc.state.value.lastError ?: "统一面试历史同步失败"))
+                return false
+            }
         }
         return true
     }

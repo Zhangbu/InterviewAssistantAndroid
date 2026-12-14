@@ -265,7 +265,7 @@ internal class InterviewHistoryController(
         jdExcerpt: String = "",
     ): Boolean = synchronized(lock) {
         if (!settings.recordingEnabled) return false
-        val effectiveToken = token ?: captureLiveWriteToken() ?: return false
+        val effectiveToken = token ?: return false
         if (effectiveToken.recordingGeneration != recordingGeneration) return false
         if (effectiveToken.sessionId in settings.deletedSessionTombstones) return false
 
@@ -330,7 +330,7 @@ internal class InterviewHistoryController(
         jdExcerpt: String = "",
     ): Boolean = synchronized(lock) {
         if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return false
-        val effectiveToken = token ?: captureLiveWriteToken() ?: return false
+        val effectiveToken = token ?: return false
         if (effectiveToken.recordingGeneration != recordingGeneration) return false
         if (effectiveToken.sessionId in settings.deletedSessionTombstones) return false
         if (entry.rawText.isBlank() && entry.correctedText.isBlank()) return false
@@ -472,10 +472,13 @@ internal class InterviewHistoryController(
 
         if (existing == updated) return true
         val saved = store.saveSession(updated)
-        if (saved.isFailure) return false
+        if (saved.isFailure) {
+            publish(lastError = saved.exceptionOrNull()?.message ?: "模拟面试同步历史失败")
+            return false
+        }
         upsertInMemory(updated)
         storeStateVersion++
-        publish()
+        publish(lastError = null)
         true
     }
 
@@ -544,7 +547,7 @@ internal class InterviewHistoryController(
                     turn.copy(
                         candidateActualAnswer = cleaned,
                         candidateAnswerSource = nextSource,
-                        candidateAnswerUpdatedAtEpochMs = if (cleaned.isBlank()) null else now,
+                        candidateAnswerUpdatedAtEpochMs = now,
                     )
                 }
             }

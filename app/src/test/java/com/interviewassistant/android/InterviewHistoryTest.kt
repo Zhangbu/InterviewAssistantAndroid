@@ -635,6 +635,68 @@ class InterviewHistoryTest {
     }
 
     @Test
+    fun liveWriteRequiresTokenCapturedBeforeRecordingToggleAndRejectsDeletedSession() = withTempDir { dir ->
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir))
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(controller.setRecordingEnabled(false).isSuccess)
+        assertTrue(controller.setRecordingEnabled(true).isSuccess)
+        assertFalse(controller.recordLiveTurn(token, HistoryTurnRecord(id = "late", question = "迟到回答")))
+        assertFalse(controller.recordLiveTurn(null, HistoryTurnRecord(id = "missing-token", question = "无令牌")))
+
+        val freshToken = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(freshToken, HistoryTurnRecord(id = "saved", question = "正常保存")))
+        val sessionId = controller.activeLiveSession()!!.id
+        val deletedToken = controller.captureLiveWriteToken()!!
+        assertTrue(controller.deleteSession(sessionId))
+        assertFalse(controller.recordLiveTurn(deletedToken, HistoryTurnRecord(id = "revived", question = "删除后迟到")))
+        assertNull(controller.sessionById(sessionId))
+    }
+
+    @Test
+    fun clearedAnswerSurvivesOldBackupReimportRestartAndDropsStaleReview() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val source = InterviewHistorySession(
+            id = "sess-backup-clear",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(HistoryTurnRecord(
+                id = "turn-clear",
+                question = "旧问题",
+                candidateActualAnswer = "旧回答",
+                candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                candidateAnswerUpdatedAtEpochMs = now,
+            )),
+            aiReview = SessionAiReview(
+                generatedAtEpochMs = now,
+                providerLabel = "test",
+                overallSummary = "旧复盘",
+                evidenceNotice = "记录本人回答",
+                questionReviews = listOf(QuestionReviewItem("turn-clear", AnswerEvidenceStatus.RECORDED, "旧评价")),
+            ),
+        )
+        val backup = InterviewHistoryBackupCodec.exportBackupJson(listOf(source), exportedAtEpochMs = now)
+        store.saveSession(source).getOrThrow()
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+        now += 1_000
+        assertTrue(controller.updateCandidateActualAnswer("sess-backup-clear", "turn-clear", "").isSuccess)
+
+        repeat(2) {
+            val preview = controller.previewBackupRestore(backup.toByteArray()).getOrThrow()
+            controller.applyBackupRestore(preview).getOrThrow()
+            val currentTurn = controller.sessionById("sess-backup-clear")!!.turns.single()
+            assertEquals("", currentTurn.candidateActualAnswer)
+            assertEquals(CandidateAnswerSource.NONE, currentTurn.candidateAnswerSource)
+            assertEquals(now, currentTurn.candidateAnswerUpdatedAtEpochMs)
+            assertNull(controller.sessionById("sess-backup-clear")!!.aiReview)
+        }
+
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertEquals("", restarted.sessionById("sess-backup-clear")!!.turns.single().candidateActualAnswer)
+        assertNull(restarted.sessionById("sess-backup-clear")!!.aiReview)
+    }
+
+    @Test
     fun p1DeleteAndRetentionSyncLegacyMockStoreAndReportFailures() = withTempDir { dir ->
         val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
         val now = 1_700_000_000_000L

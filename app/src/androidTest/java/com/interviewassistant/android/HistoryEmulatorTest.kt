@@ -617,6 +617,17 @@ class HistoryEmulatorTest {
             val mockHistoryId = InterviewHistoryController.mockSessionHistoryId(testMockId)
             assertNotNull(controller.sessionById(mockHistoryId))
 
+            val failedSyncSession = session1.copy(id = "mock-sync-failure", updatedAt = now + 250L)
+            // A valid legacy store write followed by unified history failure must surface an error.
+            val syncFailingController = InterviewHistoryController(
+                store = InterviewHistoryStore(dir, atomicFileWriter = { _, _ -> throw IOException("injected unified history failure") }),
+                nowProvider = { now },
+            )
+            mockVm.historyControllerOverride = syncFailingController
+            assertFalse(mockVm.persistMockSessionForTest(failedSyncSession))
+            assertTrue(mockVm.state.value.error?.message?.contains("injected unified history failure") == true)
+            mockVm.historyControllerOverride = controller
+
             // Capture token before disabling recording, then toggle OFF -> ON
             val staleMockToken = controller.captureMockWriteToken(testMockId2)!!
             assertTrue(controller.setRecordingEnabled(false).isSuccess)
