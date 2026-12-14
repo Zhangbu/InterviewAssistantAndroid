@@ -525,8 +525,10 @@ class InterviewHistoryTest {
         assertEquals(2, reloaded.state.value.sessions.size)
 
         // 1. Retention policy 30 days purges 40-day-old session immediately
-        val purged = reloaded.setRetentionPolicy(HistoryRetentionPolicy.DAYS_30)
-        assertEquals(1, purged)
+        val retentionResult = reloaded.setRetentionPolicy(HistoryRetentionPolicy.DAYS_30)
+        assertTrue(retentionResult.isCompleteSuccess)
+        assertEquals(1, retentionResult.purgedCount)
+        assertEquals(0, retentionResult.failedDeleteCount)
         assertEquals(1, reloaded.state.value.sessions.size)
         assertFalse(store.hasSessionFile("sess-old-40d"))
         assertTrue(store.hasSessionFile("sess-recent-2d"))
@@ -596,5 +598,302 @@ class InterviewHistoryTest {
             ),
         )
         assertTrue(reloaded.state.value.sessions.isEmpty())
+    }
+
+    @Test
+    fun p1MockWriteTokensBlockedWhenRecordingDisabledAndStaleAfterReEnable() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val mockSession = MockInterviewSession(
+            id = "mock-async-1",
+            settings = MockInterviewSettings(role = "Android 工程师", questionCount = 5, language = "zh-CN"),
+            questions = listOf(MockInterviewQuestion("q1", "Binder 原理？", "technical")),
+            updatedAt = now,
+        )
+
+        // Capture token while recording is ON, then toggle OFF -> ON before late async callback finishes
+        val tokenBeforeToggle = controller.captureMockWriteToken(mockSession.id)
+        assertNotNull(tokenBeforeToggle)
+        assertTrue(controller.setRecordingEnabled(false).isSuccess)
+        assertFalse(controller.canPersistMockWrite(mockSession.id, tokenBeforeToggle))
+        assertFalse(controller.canPersistMockWrite(mockSession.id, null))
+        assertFalse(controller.syncMockSession(mockSession, tokenBeforeToggle))
+        assertFalse(controller.syncMockSession(mockSession, null))
+
+        // Even after re-enabling recording, the old token from before disable MUST remain rejected!
+        assertTrue(controller.setRecordingEnabled(true).isSuccess)
+        assertFalse(controller.canPersistMockWrite(mockSession.id, tokenBeforeToggle))
+        assertFalse(controller.syncMockSession(mockSession, tokenBeforeToggle))
+        assertTrue(controller.state.value.sessions.isEmpty())
+
+        // Fresh token captured AFTER re-enable succeeds cleanly
+        val freshToken = controller.captureMockWriteToken(mockSession.id)
+        assertNotNull(freshToken)
+        assertTrue(controller.canPersistMockWrite(mockSession.id, freshToken))
+        assertTrue(controller.syncMockSession(mockSession, freshToken))
+        assertEquals(1, controller.state.value.sessions.size)
+    }
+
+    @Test
+    fun p1DeleteAndRetentionSyncLegacyMockStoreAndReportFailures() = withTempDir { dir ->
+        val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+        val now = 1_700_000_000_000L
+        val legacyDeletedIds = mutableListOf<Pair<String?, String>>()
+        var allowLegacyDelete = true
+
+        val controller = InterviewHistoryController(
+            store = InterviewHistoryStore(dir),
+            nowProvider = { now },
+            deleteLegacyMockSession = { exactMockId, historyId ->
+                if (!allowLegacyDelete) return@InterviewHistoryController false
+                legacyDeletedIds += exactMockId to historyId
+                true
+            },
+        )
+        val oldMock = MockInterviewSession(
+            id = "orig-mock-old",
+            settings = MockInterviewSettings(role = "后端", questionCount = 5, language = "zh-CN"),
+            questions = listOf(MockInterviewQuestion("q1", "旧模拟题", "technical")),
+            updatedAt = now - 20 * dayMs,
+        )
+        val recentMock = MockInterviewSession(
+            id = "orig-mock-recent",
+            settings = MockInterviewSettings(role = "前端", questionCount = 5, language = "zh-CN"),
+            questions = listOf(MockInterviewQuestion("q1", "新模拟题", "technical")),
+            updatedAt = now - dayMs,
+        )
+        assertTrue(controller.syncMockSession(oldMock))
+        assertTrue(controller.syncMockSession(recentMock))
+
+        // Retention purge deletes oldMock in BOTH unified store and legacy mock store (using exact sourceMockSessionId)
+        val retention = controller.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7)
+        assertTrue(retention.isCompleteSuccess)
+        assertEquals(1, retention.purgedCount)
+        assertEquals(listOf("orig-mock-old" to InterviewHistoryController.mockSessionHistoryId("orig-mock-old")), legacyDeletedIds)
+
+        // Late sync for purged mock session must be rejected (no resurrection)
+        assertFalse(controller.syncMockSession(oldMock))
+
+        // Legacy mock delete failure on manual delete must return false and surface explicit error
+        allowLegacyDelete = false
+        val recentHistoryId = InterviewHistoryController.mockSessionHistoryId("orig-mock-recent")
+        assertFalse(controller.deleteSession(recentHistoryId))
+        assertNotNull(controller.state.value.lastError)
+        assertTrue(controller.state.value.lastError!!.contains("模拟"))
+        assertNull(controller.sessionById(recentHistoryId))
+    }
+
+    @Test
+    fun p1StaleBackupPreviewRejectedWhenSessionsMutateBetweenPreviewAndConfirm() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+
+        // Create two local sessions: sessKeep (will be edited) and sessToDelete (will be deleted after preview)
+        val tok1 = controller.captureLiveWriteToken()!!
+        controller.recordLiveTurn(tok1, HistoryTurnRecord(id = "t1", question = "保留题", aiSuggestedAnswer = "建议1"))
+        val keepId = controller.activeLiveSession()!!.id
+        controller.updateSessionMetadata(keepId, "旧公司", "Android", "一面")
+
+        controller.startNewLiveSession(persistImmediately = true)
+        val tok2 = controller.captureLiveWriteToken()!!
+        controller.recordLiveTurn(tok2, HistoryTurnRecord(id = "t2", question = "待删题", aiSuggestedAnswer = "建议2"))
+        val deleteId = controller.activeLiveSession()!!.id
+
+        // External backup contains one unrelated session
+        val backupSession = InterviewHistorySession(
+            id = "sess-from-other-device",
+            company = "外部公司",
+            turns = listOf(HistoryTurnRecord(id = "tb1", question = "跨设备题")),
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(listOf(backupSession)).toByteArray(StandardCharsets.UTF_8)
+
+        // T0: User generates restore preview
+        val stalePreview = controller.previewBackupRestore(backupBytes).getOrThrow()
+
+        // Between T0 and T1: edit keepId AND delete deleteId!
+        assertTrue(controller.updateSessionMetadata(keepId, "新公司-不可覆盖", "Android", "二面").isSuccess)
+        assertTrue(controller.deleteSession(deleteId))
+
+        // T1: Applying stale preview MUST FAIL — never overwrite edit, never resurrect deleteId!
+        val staleOutcome = controller.applyBackupRestore(stalePreview)
+        assertTrue(staleOutcome.isFailure)
+        assertEquals("新公司-不可覆盖", controller.sessionById(keepId)!!.company)
+        assertNull(controller.sessionById(deleteId))
+        assertNull(controller.sessionById("sess-from-other-device"))
+
+        // Verify restarted disk matches memory 100%
+        val restartedAfterReject = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertEquals(1, restartedAfterReject.state.value.sessions.size)
+        assertEquals("新公司-不可覆盖", restartedAfterReject.sessionById(keepId)!!.company)
+        assertNull(restartedAfterReject.sessionById(deleteId))
+
+        // Re-previewing after mutation succeeds cleanly and preserves both edit and deletion
+        val freshPreview = controller.previewBackupRestore(backupBytes).getOrThrow()
+        assertTrue(controller.applyBackupRestore(freshPreview).isSuccess)
+        val restartedAfterFresh = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertEquals(2, restartedAfterFresh.state.value.sessions.size)
+        assertEquals("新公司-不可覆盖", restartedAfterFresh.sessionById(keepId)!!.company)
+        assertNull(restartedAfterFresh.sessionById(deleteId))
+        assertNotNull(restartedAfterFresh.sessionById("sess-from-other-device"))
+    }
+
+    @Test
+    fun p1CorruptedSettingsAndWriteFailureEnforceFailClosedPrivacyOnRestart() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+
+        // Case A: Corrupted settings_v1.json on disk -> fail-closed on restart (recording OFF, timeline OFF, explicit error)
+        File(dir, InterviewHistoryStore.SETTINGS_FILE).writeText("{corrupted json", StandardCharsets.UTF_8)
+        val afterCorrupt = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertFalse(afterCorrupt.isRecordingEnabled())
+        assertFalse(afterCorrupt.isTranscriptTimelineAuthorized())
+        assertNotNull(afterCorrupt.state.value.lastError)
+        assertNull(afterCorrupt.captureLiveWriteToken())
+
+        // Case B: Settings file write failure when disabling recording -> immediately stops in memory,
+        // reports explicit error, writes lockdown flag, and stays OFF after restart!
+        val dirB = File(dir, "caseB").apply { mkdirs() }
+        var failSettingsWrites = false
+        var lockdownRecOff = false
+        var lockdownTimelineOff = false
+        fun makeController() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dirB,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettingsWrites && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Simulated settings write failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+            readLockdownRecordingOff = { lockdownRecOff },
+            writeLockdownRecordingOff = { lockdownRecOff = it; true },
+            readLockdownTimelineOff = { lockdownTimelineOff },
+            writeLockdownTimelineOff = { lockdownTimelineOff = it; true },
+        )
+
+        val ctrlB = makeController()
+        assertTrue(ctrlB.isRecordingEnabled())
+        assertTrue(ctrlB.setTranscriptTimelineAuthorized(true).isSuccess)
+        assertTrue(ctrlB.isTranscriptTimelineAuthorized())
+
+        // Now fail settings writes when disabling recording & timeline
+        failSettingsWrites = true
+        val disableRec = ctrlB.setRecordingEnabled(false)
+        assertTrue(disableRec.isFailure)
+        assertFalse(ctrlB.isRecordingEnabled())
+        assertNotNull(ctrlB.state.value.lastError)
+
+        val disableTimeline = ctrlB.setTranscriptTimelineAuthorized(false)
+        assertTrue(disableTimeline.isFailure)
+        assertFalse(ctrlB.isTranscriptTimelineAuthorized())
+
+        // Restarting MUST stay fail-closed (recording OFF, timeline OFF) rather than restoring old settings_v1.json!
+        val restartedB = makeController()
+        assertFalse(restartedB.isRecordingEnabled())
+        assertFalse(restartedB.isTranscriptTimelineAuthorized())
+
+        // Enabling while settings write still fails MUST fail and keep it OFF in memory
+        assertTrue(restartedB.setRecordingEnabled(true).isFailure)
+        assertFalse(restartedB.isRecordingEnabled())
+    }
+
+    @Test
+    fun p2EditingOrClearingCandidateAnswerInvalidatesStaleReviewAndCancelsInFlightReview() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val tok = controller.captureLiveWriteToken()!!
+        controller.recordLiveTurn(tok, HistoryTurnRecord(id = "t1", question = "GC 调优思路？", aiSuggestedAnswer = "减少短命对象。"))
+        val sessionId = controller.activeLiveSession()!!.id
+        assertTrue(controller.updateCandidateActualAnswer(sessionId, "t1", "我讲了 G1 调优").isSuccess)
+
+        val validReviewJson = """{"overallSummary":"ok","evidenceNotice":"ok","strengths":["好"],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"t1","evidenceStatus":"recorded","assessment":"不错"}]}"""
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                onResult(Result.success(validReviewJson))
+                object : SessionReviewRequestHandle {
+                    override fun cancel() = Unit
+                }
+            }),
+        )
+        assertNotNull(controller.sessionById(sessionId)!!.aiReview)
+
+        // Clearing candidate answer MUST invalidate stale aiReview on both memory and disk!
+        assertTrue(controller.updateCandidateActualAnswer(sessionId, "t1", "").isSuccess)
+        assertNull(controller.sessionById(sessionId)!!.aiReview)
+        val reloaded = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertNull(reloaded.sessionById(sessionId)!!.aiReview)
+
+        // In-flight review cancelled & late callback discarded when candidate answer is edited before completion
+        var lateCallback: ((Result<String>) -> Unit)? = null
+        var cancelled = false
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                lateCallback = onResult
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        cancelled = true
+                    }
+                }
+            }),
+        )
+        assertTrue(controller.updateCandidateActualAnswer(sessionId, "t1", "补录的新回答").isSuccess)
+        assertTrue(cancelled)
+        lateCallback?.invoke(Result.success(validReviewJson))
+        assertNull("Stale in-flight review must be discarded after answer edit", controller.sessionById(sessionId)!!.aiReview)
+    }
+
+    @Test
+    fun p2SpokenBackgroundStrippedBeforePersistingLiveQuestion() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertFalse(controller.isTranscriptTimelineAuthorized())
+
+        val contextualPrompt = "<spoken_background>\n这是面试官前面的未授权背景闲聊内容\n</spoken_background>\nQuestion: Redis RDB 和 AOF 有什么区别？"
+        val tok = controller.captureLiveWriteToken()!!
+        assertTrue(
+            controller.recordLiveTurn(
+                tok,
+                HistoryTurnRecord(
+                    id = "t-bg-1",
+                    timestampEpochMs = now,
+                    question = contextualPrompt,
+                    rawQuestion = contextualPrompt,
+                    aiSuggestedAnswer = "RDB 是快照，AOF 是追加写日志。",
+                ),
+            ),
+        )
+        val saved = controller.activeLiveSession()!!.turns.single()
+        assertEquals("Redis RDB 和 AOF 有什么区别？", saved.question)
+        assertFalse(saved.question.contains("spoken_background"))
+        assertFalse(saved.question.contains("未授权背景闲聊内容"))
+        assertFalse(saved.rawQuestion.contains("spoken_background"))
+    }
+
+    @Test
+    fun p2RetentionPurgeFailureDoesNotCountAsPurgedOrReportSuccess() = withTempDir { dir ->
+        val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+        val now = 1_700_000_000_000L
+        val seedStore = InterviewHistoryStore(dir)
+        seedStore.saveSession(
+            InterviewHistorySession(
+                id = "sess-stuck-old",
+                startedAtEpochMs = now - 30 * dayMs,
+                updatedAtEpochMs = now - 30 * dayMs,
+                turns = listOf(HistoryTurnRecord(id = "t1", question = "无法删除的旧题")),
+            ),
+        )
+
+        val failingDeleteStore = InterviewHistoryStore(dir, deleteFile = { false })
+        val controller = InterviewHistoryController(failingDeleteStore, nowProvider = { now })
+        val result = controller.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7)
+        assertFalse(result.isCompleteSuccess)
+        assertEquals(0, result.purgedCount)
+        assertEquals(1, result.failedDeleteCount)
+        assertNotNull(result.errorMessage)
+        assertNotNull(controller.state.value.lastError)
     }
 }

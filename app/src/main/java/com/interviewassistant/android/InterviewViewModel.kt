@@ -848,7 +848,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         healthCheckJob = null
         request?.cancel()
         request = null
-        val displayQuestion = question.substringAfterLast("\nQuestion: ").trim()
+        val displayQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(question)
         val matchedRaw = resolveRawQuestionAndCorrections(displayQuestion)
         val lastTurn = current.history.lastOrNull()
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
@@ -909,9 +909,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             val finalAnswer = parsed.answerBody.ifBlank { output }
                             val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
                             val completedTurn = InterviewTurn(
-                                question = question,
+                                question = displayQuestion,
                                 answer = finalAnswer,
-                                rawQuestion = completed.activeQuestionRaw,
+                                rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw),
                                 questionTranslation = finalTranslation,
                             )
                             runCatching {
@@ -919,8 +919,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     token = historyWriteToken,
                                     turn = HistoryTurnRecord(
                                         timestampEpochMs = turnStartedAt,
-                                        question = question,
-                                        rawQuestion = completed.activeQuestionRaw,
+                                        question = displayQuestion,
+                                        rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw),
                                         questionTranslation = finalTranslation,
                                         aiSuggestedAnswer = finalAnswer,
                                         candidateActualAnswer = "",

@@ -31,6 +31,9 @@ internal object InterviewHistoryCodec {
         put("transcriptAuthorized", session.transcriptAuthorized)
         put("resumeName", session.resumeName)
         put("jdExcerpt", session.jdExcerpt)
+        if (session.sourceMockSessionId.isNotBlank()) {
+            put("sourceMockSessionId", session.sourceMockSessionId)
+        }
         put("turns", JSONArray().apply {
             session.turns.take(HistoryLimits.MAX_TURNS_PER_SESSION).forEach { turn ->
                 put(encodeTurn(turn))
@@ -101,6 +104,7 @@ internal object InterviewHistoryCodec {
             transcriptAuthorized = root.optBoolean("transcriptAuthorized", false),
             resumeName = HistoryLimits.sanitizeMeta(root.optString("resumeName", "")),
             jdExcerpt = HistoryLimits.sanitizeBody(root.optString("jdExcerpt", ""), HistoryLimits.MAX_JD_EXCERPT_LENGTH),
+            sourceMockSessionId = HistoryLimits.sanitizeMeta(root.optString("sourceMockSessionId", "")),
             turns = turns,
             transcriptTimeline = timeline.sortedBy { it.timestampEpochMs },
             aiReview = aiReview,
@@ -289,11 +293,46 @@ internal class InterviewHistoryStore(
     fun hasSessionFile(sessionId: String): Boolean =
         HistoryLimits.isSafeId(sessionId) && sessionFileFor(sessionId).isFile
 
-    fun loadSettings(): HistorySettings {
-        if (!settingsFile.isFile) return HistorySettings()
+    fun loadSettings(): HistorySettings = loadSettingsResult().settings
+
+    /**
+     * Fail-closed settings loader (P1-4):
+     * - Fresh install (file absent): recordingEnabled = true (unless lockdown flag forces OFF), timelineAuthorized = false.
+     * - Corrupted / unreadable settings file: NEVER falls back to recordingEnabled = true or timelineAuthorized = true;
+     *   forces BOTH to false and reports an explicit error so privacy is protected across restarts.
+     */
+    fun loadSettingsResult(
+        lockdownRecordingOff: Boolean = false,
+        lockdownTimelineOff: Boolean = false,
+    ): HistorySettingsLoadResult {
+        if (!settingsFile.exists()) {
+            return HistorySettingsLoadResult(
+                settings = HistorySettings(
+                    recordingEnabled = !lockdownRecordingOff,
+                    transcriptTimelineAuthorized = false,
+                ),
+            )
+        }
         return runCatching {
-            InterviewHistoryCodec.decodeSettings(settingsFile.readText(StandardCharsets.UTF_8))
-        }.getOrElse { HistorySettings() }
+            val decoded = InterviewHistoryCodec.decodeSettings(settingsFile.readText(StandardCharsets.UTF_8))
+            HistorySettingsLoadResult(
+                settings = decoded.copy(
+                    recordingEnabled = if (lockdownRecordingOff) false else decoded.recordingEnabled,
+                    transcriptTimelineAuthorized = if (lockdownRecordingOff || lockdownTimelineOff) false else decoded.transcriptTimelineAuthorized,
+                ),
+            )
+        }.getOrElse { error ->
+            HistorySettingsLoadResult(
+                settings = HistorySettings(
+                    recordingEnabled = false,
+                    transcriptTimelineAuthorized = false,
+                    retentionPolicy = HistoryRetentionPolicy.FOREVER,
+                    activeLiveSessionId = null,
+                ),
+                corrupted = true,
+                errorMessage = "历史隐私设置文件损坏或无法读取（${error.message ?: "格式错误"}）；为保护隐私已自动关闭记录与转写时间线授权，请重新确认设置。",
+            )
+        }
     }
 
     fun saveSettings(settings: HistorySettings): Result<Unit> = runCatching {
@@ -757,6 +796,7 @@ internal object InterviewHistoryBackupCodec {
             transcriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized,
             resumeName = resumeName,
             jdExcerpt = jdExcerpt,
+            sourceMockSessionId = existing.sourceMockSessionId.ifBlank { incoming.sourceMockSessionId },
             turns = mergedTurns,
             transcriptTimeline = mergedTimeline,
             aiReview = mergedReview,

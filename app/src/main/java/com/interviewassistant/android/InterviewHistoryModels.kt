@@ -30,6 +30,30 @@ internal object HistoryLimits {
         .replace('\r', '\n')
         .trim()
         .take(maxLength)
+
+    private val spokenBackgroundTagRegex = Regex(
+        "<spoken_background>[\\s\\S]*?</spoken_background>\\s*",
+        setOf(RegexOption.IGNORE_CASE),
+    )
+
+    /**
+     * Strips any `<spoken_background>...</spoken_background>` prefix attached by [QuestionQueue]
+     * so unauthorized ambient transcript snippets NEVER leak into persisted Q&A history (P2-2).
+     */
+    fun stripSpokenBackgroundFromQuestion(rawPrompt: String): String {
+        val normalized = rawPrompt.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (normalized.isEmpty()) return ""
+        val afterQuestionMarker = if (normalized.contains("<spoken_background>", ignoreCase = true) &&
+            normalized.contains("\nQuestion: ")
+        ) {
+            normalized.substringAfterLast("\nQuestion: ").trim()
+        } else {
+            normalized
+        }
+        return spokenBackgroundTagRegex.replace(afterQuestionMarker, "")
+            .removePrefix("Question:")
+            .trim()
+    }
 }
 
 internal enum class InterviewSessionKind(val wireValue: String) {
@@ -164,6 +188,7 @@ internal data class InterviewHistorySession(
     val transcriptAuthorized: Boolean = false,
     val resumeName: String = "",
     val jdExcerpt: String = "",
+    val sourceMockSessionId: String = "",
     val turns: List<HistoryTurnRecord> = emptyList(),
     val transcriptTimeline: List<HistoryTranscriptEntry> = emptyList(),
     val aiReview: SessionAiReview? = null,
@@ -185,6 +210,23 @@ internal data class HistorySettings(
     val activeLiveSessionId: String? = null,
     val deletedSessionTombstones: Set<String> = emptySet(),
 )
+
+internal data class HistorySettingsLoadResult(
+    val settings: HistorySettings,
+    val corrupted: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+internal data class HistoryRetentionUpdateResult(
+    val policy: HistoryRetentionPolicy,
+    val purgedCount: Int,
+    val failedDeleteCount: Int,
+    val settingsSaved: Boolean,
+    val errorMessage: String? = null,
+) {
+    val isCompleteSuccess: Boolean
+        get() = failedDeleteCount == 0 && settingsSaved
+}
 
 internal enum class HistorySearchField {
     METADATA,
@@ -212,6 +254,7 @@ internal data class HistoryBackupPreview(
     val warnings: List<String>,
     val mergedSessions: List<InterviewHistorySession>,
     val restoredSessionIds: Set<String>,
+    val baseStateVersion: Long = 0L,
 )
 
 internal data class HistoryRestoreOutcome(

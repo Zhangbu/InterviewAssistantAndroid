@@ -250,4 +250,24 @@ internal class MockInterviewSessionStore(context: Context) {
             "模拟面试历史删除失败"
         }
     }
+
+    /**
+     * Safe deletion synchronized from InterviewHistoryController (P1-2):
+     * Uses exact [exactMockId] when available; otherwise deletes ONLY when [historyId] maps
+     * uniquely to a single legacy mock session so collisions never accidentally delete other sessions.
+     */
+    @android.annotation.SuppressLint("UseKtx")
+    fun deleteByExactOrMappedId(exactMockId: String?, historyId: String): Boolean = runCatching {
+        val existing = load()
+        val exact = exactMockId?.trim().orEmpty()
+        val toRemoveIds: Set<String> = if (exact.isNotEmpty()) {
+            existing.filter { it.id == exact }.map { it.id }.toSet()
+        } else {
+            val mapped = existing.filter { InterviewHistoryController.mockSessionHistoryId(it.id) == historyId }
+            if (mapped.size == 1) setOf(mapped.single().id) else emptySet()
+        }
+        if (toRemoveIds.isEmpty()) return@runCatching true
+        val remaining = existing.filterNot { it.id in toRemoveIds }
+        preferences.edit().putString("sessions", MockInterviewSessionCodec.encodeAll(remaining)).commit()
+    }.getOrDefault(false)
 }

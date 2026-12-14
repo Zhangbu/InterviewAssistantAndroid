@@ -516,7 +516,10 @@ class HistoryEmulatorTest {
             assertEquals(2, controller.state.value.sessions.size)
 
             // Apply 7-day retention -> purges 15-day-old session immediately
-            assertEquals(1, controller.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7))
+            val retentionOutcome = controller.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7)
+            assertTrue(retentionOutcome.isCompleteSuccess)
+            assertEquals(1, retentionOutcome.purgedCount)
+            assertEquals(0, retentionOutcome.failedDeleteCount)
             assertFalse(store.hasSessionFile("sess-expired-15d"))
             assertTrue(store.hasSessionFile("sess-keep-1d"))
 
@@ -567,11 +570,125 @@ class HistoryEmulatorTest {
 
             // Disable recording -> stops all disk writes and blocks pre-captured write tokens
             val preDisableToken = controller.captureLiveWriteToken()!!
-            controller.setRecordingEnabled(false)
+            assertTrue(controller.setRecordingEnabled(false).isSuccess)
             assertFalse(controller.recordLiveTurn(preDisableToken, HistoryTurnRecord(id = "late-turn", question = "不应落盘")))
             assertTrue(controller.state.value.sessions.isEmpty())
             assertEquals(0, store.loadAllSessions().size)
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun auditP1AndP2EndToEndMockPersistenceDeleteSyncStaleBackupFailClosedAndAnswerInvalidationOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-audit-p1-p2-${System.nanoTime()}").apply { mkdirs() }
+        val mockStore = MockInterviewSessionStore(context)
+        val testMockId = "emu-mock-${System.nanoTime()}"
+        val testMockId2 = "emu-mock-off-${System.nanoTime()}"
+        var lockdownRecOff = false
+        var lockdownTimelineOff = false
+        try {
+            val now = System.currentTimeMillis()
+            val controller = InterviewHistoryController(
+                store = InterviewHistoryStore(dir),
+                nowProvider = { now },
+                deleteLegacyMockSession = { exactMockId, historyId ->
+                    mockStore.deleteByExactOrMappedId(exactMockId, historyId)
+                },
+                readLockdownRecordingOff = { lockdownRecOff },
+                writeLockdownRecordingOff = { lockdownRecOff = it; true },
+                readLockdownTimelineOff = { lockdownTimelineOff },
+                writeLockdownTimelineOff = { lockdownTimelineOff = it; true },
+            )
+
+            // P1-1 & P1-2: Real MockInterviewViewModel + MockInterviewSessionStore respects recordingEnabled=false,
+            // blocks stale tokens even after OFF->ON, and syncs deletion from HistoryController to legacy SharedPreferences!
+            val app = context.applicationContext as android.app.Application
+            val mockVm = MockInterviewViewModel(app).apply { historyControllerOverride = controller }
+            val session1 = MockInterviewSession(
+                id = testMockId,
+                settings = MockInterviewSettings(role = "Android 架构", questionCount = 5, language = "zh-CN"),
+                questions = listOf(MockInterviewQuestion("q1", "Handler 内存泄漏如何避免？", "technical")),
+                answers = mapOf("q1" to "使用静态内部类并在 onDestroy 移除回调。"),
+                updatedAt = now,
+            )
+            assertTrue(mockVm.persistMockSessionForTest(session1))
+            assertTrue(mockStore.load().any { it.id == testMockId })
+            val mockHistoryId = InterviewHistoryController.mockSessionHistoryId(testMockId)
+            assertNotNull(controller.sessionById(mockHistoryId))
+
+            // Capture token before disabling recording, then toggle OFF -> ON
+            val staleMockToken = controller.captureMockWriteToken(testMockId2)!!
+            assertTrue(controller.setRecordingEnabled(false).isSuccess)
+            val sessionOff = session1.copy(id = testMockId2, updatedAt = now + 500L)
+            assertFalse(mockVm.persistMockSessionForTest(sessionOff))
+            assertFalse(mockStore.load().any { it.id == testMockId2 })
+
+            assertTrue(controller.setRecordingEnabled(true).isSuccess)
+            assertFalse("Stale mock token from before OFF->ON must not persist", mockVm.persistMockSessionForTest(sessionOff, staleMockToken))
+            assertFalse(mockStore.load().any { it.id == testMockId2 })
+
+            // Deleting mock session in HistoryController must remove it from legacy MockInterviewSessionStore AND sync Mock UI!
+            assertTrue(controller.deleteSession(mockHistoryId))
+            assertFalse("Legacy mock_interview_sessions_v1 must remove deleted mock session", mockStore.load().any { it.id == testMockId })
+            mockVm.syncWithHistoryState(controller.state.value)
+            assertFalse(mockVm.state.value.history.any { it.sessionId == testMockId })
+
+            // P2-2: <spoken_background> stripped when recording live turn
+            val liveTok = controller.captureLiveWriteToken()!!
+            assertTrue(
+                controller.recordLiveTurn(
+                    liveTok,
+                    HistoryTurnRecord(
+                        id = "live-q1",
+                        timestampEpochMs = now,
+                        question = "<spoken_background>\n未授权背景内容\n</spoken_background>\nQuestion: Compose 重组如何优化？",
+                        aiSuggestedAnswer = "稳定参数并缩小状态读取范围。",
+                    ),
+                ),
+            )
+            val liveId = controller.activeLiveSession()!!.id
+            assertEquals("Compose 重组如何优化？", controller.sessionById(liveId)!!.turns.single().question)
+
+            // P2-1: Editing candidate answer invalidates prior AI review
+            assertTrue(
+                controller.triggerAiReview(
+                    sessionId = liveId,
+                    credentials = testCredentials(),
+                    runnerOverride = { _, _, _, onResult ->
+                        onResult(
+                            Result.success(
+                                """{"overallSummary":"总结","evidenceNotice":"","strengths":[],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"live-q1","evidenceStatus":"no_evidence","assessment":"无证据"}]}""",
+                            ),
+                        )
+                        object : SessionReviewRequestHandle {
+                            override fun cancel() = Unit
+                        }
+                    },
+                ),
+            )
+            assertNotNull(controller.sessionById(liveId)!!.aiReview)
+            assertTrue(controller.updateCandidateActualAnswer(liveId, "live-q1", "补录实际回答").isSuccess)
+            assertNull("Editing candidate answer must invalidate stale AI review", controller.sessionById(liveId)!!.aiReview)
+
+            // P1-3: Stale backup preview rejected after session mutation
+            val extBackup = InterviewHistoryBackupCodec.exportBackupJson(
+                listOf(InterviewHistorySession(id = "sess-ext-emu", turns = listOf(HistoryTurnRecord(id = "e1", question = "外部题")))),
+            ).toByteArray(StandardCharsets.UTF_8)
+            val stalePreview = controller.previewBackupRestore(extBackup).getOrThrow()
+            assertTrue(controller.updateSessionMetadata(liveId, "新公司Emu", "Android", "终面").isSuccess)
+            assertTrue(controller.applyBackupRestore(stalePreview).isFailure)
+            assertEquals("新公司Emu", controller.sessionById(liveId)!!.company)
+
+            // P1-4: Corrupted settings_v1.json forces fail-closed on restart
+            File(dir, InterviewHistoryStore.SETTINGS_FILE).writeText("{{corrupt", StandardCharsets.UTF_8)
+            val restartedCorrupt = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            assertFalse(restartedCorrupt.isRecordingEnabled())
+            assertFalse(restartedCorrupt.isTranscriptTimelineAuthorized())
+            assertNotNull(restartedCorrupt.state.value.lastError)
+        } finally {
+            runCatching { mockStore.delete(testMockId) }
+            runCatching { mockStore.delete(testMockId2) }
             dir.deleteRecursively()
         }
     }

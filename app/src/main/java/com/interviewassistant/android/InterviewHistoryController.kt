@@ -12,6 +12,8 @@ internal data class InterviewHistoryUiState(
     val recordingEnabled: Boolean = true,
     val transcriptTimelineAuthorized: Boolean = false,
     val retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
+    val deletedSessionTombstones: Set<String> = emptySet(),
+    val stateVersion: Long = 1L,
     val reviewingSessionId: String? = null,
     val reviewErrorBySessionId: Map<String, String> = emptyMap(),
     val lastNotice: String? = null,
@@ -22,45 +24,64 @@ internal data class InterviewHistoryUiState(
 }
 
 /**
- * Thread-safe coordinator for HIS-01..HIS-10:
+ * Thread-safe coordinator for HIS-01..HIS-10 with fail-closed privacy guarantees:
  * - Per-session atomic persistence across app restarts (HIS-01)
  * - Editable company / position / round metadata (HIS-02)
  * - Explicit opt-in authorization for timestamped, source-attributed transcript timeline (HIS-03)
- * - User-triggered whole-session AI review with strict evidence guardrails (HIS-04, HIS-06)
+ * - User-triggered whole-session AI review with strict evidence guardrails & answer-edit invalidation (HIS-04, HIS-06)
  * - Candidate actual answer manual supplement separate from AI suggestion (HIS-05, HIS-06)
  * - Full-text search & SAF export helpers (HIS-07, HIS-08)
- * - Cross-device backup & idempotent failure-safe restore (HIS-09)
- * - Confirmed single-session delete, retention cleanup, disable recording, and async anti-revival (HIS-10)
+ * - Cross-device backup & version-checked idempotent failure-safe restore (HIS-09)
+ * - Confirmed single-session delete (synced with legacy mock store), retention cleanup with checked deletes,
+ *   fail-closed recording/timeline settings, and async anti-revival guards (HIS-10)
  */
 internal class InterviewHistoryController(
     private val store: InterviewHistoryStore,
     private val nowProvider: () -> Long = System::currentTimeMillis,
     private val reviewRunner: SessionReviewNetworkRunner? = null,
+    private val deleteLegacyMockSession: (exactMockId: String?, historyId: String) -> Boolean = { _, _ -> true },
+    private val readLockdownRecordingOff: () -> Boolean = { false },
+    private val writeLockdownRecordingOff: (Boolean) -> Boolean = { true },
+    private val readLockdownTimelineOff: () -> Boolean = { false },
+    private val writeLockdownTimelineOff: (Boolean) -> Boolean = { true },
 ) {
     private val lock = Any()
     private var settings: HistorySettings
     private var sessions: MutableList<InterviewHistorySession>
+    private var storeStateVersion: Long = 1L
     private var recordingGeneration: Long = 1L
     private var pendingLiveSessionId: String? = null
     private var activeReviewGeneration: Long = 0L
     private var activeReviewSessionId: String? = null
+    private var activeReviewTurnsDigest: List<Triple<String, String, CandidateAnswerSource>> = emptyList()
     private var activeReviewHandle: SessionReviewRequestHandle? = null
 
     private val _state: MutableStateFlow<InterviewHistoryUiState>
     val state: StateFlow<InterviewHistoryUiState> get() = _state.asStateFlow()
 
     init {
-        val loadedSettings = store.loadSettings()
+        val lockdownRecording = runCatching { readLockdownRecordingOff() }.getOrDefault(true)
+        val lockdownTimeline = runCatching { readLockdownTimelineOff() }.getOrDefault(true)
+        val loadResult = store.loadSettingsResult(
+            lockdownRecordingOff = lockdownRecording,
+            lockdownTimelineOff = lockdownTimeline,
+        )
+        val loadedSettings = loadResult.settings
         val loadedSessions = store.loadAllSessions().toMutableList()
         val tombstones = loadedSettings.deletedSessionTombstones.toMutableSet()
         var settingsChanged = false
+        val startupErrors = mutableListOf<String>()
+        loadResult.errorMessage?.let(startupErrors::add)
 
-        // Remove any lingering files for tombstoned sessions so deleted items can never reappear.
+        // Remove any lingering files or legacy mock entries for tombstoned sessions.
         val iter = loadedSessions.iterator()
         while (iter.hasNext()) {
             val s = iter.next()
             if (s.id in tombstones) {
                 store.deleteSession(s.id)
+                if (s.kind == InterviewSessionKind.MOCK) {
+                    deleteLegacyMockSession(s.sourceMockSessionId.takeIf(String::isNotBlank), s.id)
+                }
                 iter.remove()
             }
         }
@@ -70,12 +91,24 @@ internal class InterviewHistoryController(
         if (cutoff != null) {
             val expired = loadedSessions.filter { it.updatedAtEpochMs < cutoff }
             if (expired.isNotEmpty()) {
+                var startupFailedDeletes = 0
                 expired.forEach { old ->
-                    store.deleteSession(old.id)
+                    val fileRemoved = store.deleteSession(old.id)
+                    val legacyRemoved = if (old.kind == InterviewSessionKind.MOCK) {
+                        deleteLegacyMockSession(old.sourceMockSessionId.takeIf(String::isNotBlank), old.id)
+                    } else {
+                        true
+                    }
+                    if (!fileRemoved || !legacyRemoved) {
+                        startupFailedDeletes++
+                    }
                     tombstones.add(old.id)
                 }
                 loadedSessions.removeAll { it.updatedAtEpochMs < cutoff }
                 settingsChanged = true
+                if (startupFailedDeletes > 0) {
+                    startupErrors.add("启动清理过期历史时有 $startupFailedDeletes 场未能完全删除文件，已在本次会话屏蔽")
+                }
             }
         }
 
@@ -90,11 +123,20 @@ internal class InterviewHistoryController(
             deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
         )
         sessions = loadedSessions.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
-        if (settingsChanged) {
-            store.saveSettings(settings)
+
+        // Never silently overwrite a corrupted settings file on startup; preserve evidence & keep fail-closed.
+        if (settingsChanged && !loadResult.corrupted) {
+            val saved = store.saveSettings(settings)
+            if (saved.isFailure) {
+                startupErrors.add(saved.exceptionOrNull()?.message ?: "启动同步历史设置失败")
+            }
         }
 
-        _state = MutableStateFlow(snapshotState())
+        _state = MutableStateFlow(
+            snapshotState(
+                lastError = startupErrors.takeIf { it.isNotEmpty() }?.joinToString("；"),
+            ),
+        )
     }
 
     fun isRecordingEnabled(): Boolean = synchronized(lock) { settings.recordingEnabled }
@@ -110,6 +152,11 @@ internal class InterviewHistoryController(
         sessions.firstOrNull { it.id == sessionId }
     }
 
+    fun isMockSessionTombstoned(mockSessionId: String): Boolean = synchronized(lock) {
+        val historyId = mockSessionHistoryId(mockSessionId)
+        historyId in settings.deletedSessionTombstones
+    }
+
     /**
      * Captures a generation-bound write token before an async live operation starts.
      * Returns null when recording is OFF so no disk write will occur.
@@ -120,6 +167,33 @@ internal class InterviewHistoryController(
             ?: pendingLiveSessionId?.takeIf { it !in settings.deletedSessionTombstones }
             ?: "sess-${UUID.randomUUID()}".also { pendingLiveSessionId = it }
         HistoryWriteToken(sessionId = targetId, recordingGeneration = recordingGeneration)
+    }
+
+    /**
+     * Captures a generation-bound write token before a mock interview async operation (P1-1).
+     * Returns null if recording is OFF or the mock session has been deleted/expired.
+     */
+    fun captureMockWriteToken(mockSessionId: String): HistoryWriteToken? = synchronized(lock) {
+        if (!settings.recordingEnabled) return null
+        val historyId = mockSessionHistoryId(mockSessionId)
+        if (historyId in settings.deletedSessionTombstones) return null
+        HistoryWriteToken(sessionId = historyId, recordingGeneration = recordingGeneration)
+    }
+
+    /**
+     * Checks whether a mock interview write (sync or legacy SharedPreferences) is permitted (P1-1 & P1-2).
+     * If [token] was captured before an async call started, turning recording OFF (even if turned back ON later)
+     * or deleting the session invalidates the token and blocks ALL disk persistence.
+     */
+    fun canPersistMockWrite(mockSessionId: String, token: HistoryWriteToken? = null): Boolean = synchronized(lock) {
+        if (!settings.recordingEnabled) return false
+        val historyId = mockSessionHistoryId(mockSessionId)
+        if (historyId in settings.deletedSessionTombstones) return false
+        if (token != null) {
+            if (token.recordingGeneration != recordingGeneration) return false
+            if (token.sessionId != historyId) return false
+        }
+        true
     }
 
     /**
@@ -164,9 +238,10 @@ internal class InterviewHistoryController(
                 return null
             }
             upsertInMemory(session)
+            storeStateVersion++
             settings = settings.copy(activeLiveSessionId = id)
-            store.saveSettings(settings)
-            publish()
+            val settingsSaved = store.saveSettings(settings)
+            publish(lastError = settingsSaved.exceptionOrNull()?.message)
             session
         } else {
             pendingLiveSessionId = id
@@ -179,6 +254,7 @@ internal class InterviewHistoryController(
 
     /**
      * Persists a completed live Q&A turn using a pre-captured [HistoryWriteToken].
+     * Strips any `<spoken_background>` wrapper so unauthorized ambient speech never leaks into history (P2-2).
      * Discards silently if recording was disabled or the session was deleted while in-flight (HIS-10).
      */
     fun recordLiveTurn(
@@ -193,6 +269,13 @@ internal class InterviewHistoryController(
         if (effectiveToken.recordingGeneration != recordingGeneration) return false
         if (effectiveToken.sessionId in settings.deletedSessionTombstones) return false
 
+        val sanitizedQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(turn.question)
+        if (sanitizedQuestion.isBlank()) return false
+        val sanitizedTurn = turn.copy(
+            question = sanitizedQuestion,
+            rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(turn.rawQuestion),
+        )
+
         val now = nowProvider()
         val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
         val updated = if (existing == null) {
@@ -205,10 +288,10 @@ internal class InterviewHistoryController(
                 transcriptAuthorized = settings.transcriptTimelineAuthorized,
                 resumeName = HistoryLimits.sanitizeMeta(resumeName),
                 jdExcerpt = HistoryLimits.sanitizeBody(jdExcerpt, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
-                turns = listOf(turn),
+                turns = listOf(sanitizedTurn),
             )
         } else {
-            val nextTurns = (existing.turns.filterNot { it.id == turn.id } + turn)
+            val nextTurns = (existing.turns.filterNot { it.id == sanitizedTurn.id } + sanitizedTurn)
                 .takeLast(HistoryLimits.MAX_TURNS_PER_SESSION)
             existing.copy(
                 language = language.ifBlank { existing.language },
@@ -225,12 +308,13 @@ internal class InterviewHistoryController(
             return false
         }
         upsertInMemory(updated)
+        storeStateVersion++
         pendingLiveSessionId = null
         if (settings.activeLiveSessionId != updated.id) {
             settings = settings.copy(activeLiveSessionId = updated.id)
             store.saveSettings(settings)
         }
-        publish()
+        publish(lastError = null)
         true
     }
 
@@ -282,23 +366,24 @@ internal class InterviewHistoryController(
             return false
         }
         upsertInMemory(updated)
+        storeStateVersion++
         pendingLiveSessionId = null
         if (settings.activeLiveSessionId != updated.id) {
             settings = settings.copy(activeLiveSessionId = updated.id)
             store.saveSettings(settings)
         }
-        publish()
+        publish(lastError = null)
         true
     }
 
     /**
-     * Mirrors a Mock Interview session into the unified history store (respecting recording toggle & tombstones).
+     * Mirrors a Mock Interview session into the unified history store, strictly honoring
+     * [recordingEnabled], [token] generation, and deletion tombstones (P1-1 & P1-2).
      */
-    fun syncMockSession(mockSession: MockInterviewSession): Boolean = synchronized(lock) {
-        if (!settings.recordingEnabled) return false
+    fun syncMockSession(mockSession: MockInterviewSession, token: HistoryWriteToken? = null): Boolean = synchronized(lock) {
         if (mockSession.questions.isEmpty()) return false
+        if (!canPersistMockWrite(mockSession.id, token)) return false
         val historyId = mockSessionHistoryId(mockSession.id)
-        if (historyId in settings.deletedSessionTombstones) return false
 
         val existing = sessions.firstOrNull { it.id == historyId }
         val existingTurnsById = existing?.turns?.associateBy { it.id }.orEmpty()
@@ -312,12 +397,8 @@ internal class InterviewHistoryController(
             val aiSuggested = reportByQuestionId[q.id]?.suggestedAnswer.orEmpty().ifBlank {
                 existingTurn?.aiSuggestedAnswer.orEmpty()
             }
-            val effectiveActual = userAnswer.ifBlank { existingTurn?.candidateActualAnswer.orEmpty() }
-            val effectiveSource = when {
-                userAnswer.isNotBlank() -> CandidateAnswerSource.MOCK_USER_ANSWER
-                existingTurn?.hasCandidateAnswerEvidence == true -> existingTurn.candidateAnswerSource
-                else -> CandidateAnswerSource.NONE
-            }
+            val effectiveActual = userAnswer
+            val effectiveSource = if (userAnswer.isNotBlank()) CandidateAnswerSource.MOCK_USER_ANSWER else CandidateAnswerSource.NONE
             HistoryTurnRecord(
                 id = turnId,
                 timestampEpochMs = existingTurn?.timestampEpochMs ?: (mockSession.updatedAt + idx),
@@ -329,7 +410,12 @@ internal class InterviewHistoryController(
             )
         }
 
-        val mappedReview = existing?.aiReview ?: mockSession.report?.let { report ->
+        // If candidate answers changed relative to existing review, invalidate old review (P2-1).
+        val answersChanged = existing != null &&
+            existing.turns.map { it.id to it.candidateActualAnswer } != mappedTurns.map { it.id to it.candidateActualAnswer }
+
+        val mappedReview = if (mockSession.report != null) {
+            val report = mockSession.report
             val useChinese = mockSession.settings.language.startsWith("zh", ignoreCase = true)
             val questionReviews = mappedTurns.mapIndexed { idx, turn ->
                 val qId = mockSession.questions[idx].id
@@ -359,6 +445,10 @@ internal class InterviewHistoryController(
                 actionItems = report.improvements,
                 questionReviews = questionReviews,
             )
+        } else if (answersChanged) {
+            null
+        } else {
+            existing?.aiReview
         }
 
         val updated = InterviewHistorySession(
@@ -374,6 +464,7 @@ internal class InterviewHistoryController(
             transcriptAuthorized = existing?.transcriptAuthorized ?: false,
             resumeName = existing?.resumeName.orEmpty(),
             jdExcerpt = HistoryLimits.sanitizeBody(mockSession.settings.jobDescription, HistoryLimits.MAX_JD_EXCERPT_LENGTH),
+            sourceMockSessionId = mockSession.id,
             turns = mappedTurns,
             transcriptTimeline = existing?.transcriptTimeline.orEmpty(),
             aiReview = mappedReview,
@@ -383,6 +474,7 @@ internal class InterviewHistoryController(
         val saved = store.saveSession(updated)
         if (saved.isFailure) return false
         upsertInMemory(updated)
+        storeStateVersion++
         publish()
         true
     }
@@ -414,56 +506,83 @@ internal class InterviewHistoryController(
             return Result.failure(err)
         }
         upsertInMemory(updated)
-        publish()
+        storeStateVersion++
+        publish(lastError = null)
         Result.success(updated)
     }
 
     /**
      * Updates or clears the candidate's actual answer on a specific question (HIS-06).
      * Never alters [HistoryTurnRecord.aiSuggestedAnswer].
+     * When the answer changes or is cleared, invalidates any stale [SessionAiReview]
+     * AND cancels/invalidates any in-flight AI review callback for this session (P2-1).
      */
     fun updateCandidateActualAnswer(
         sessionId: String,
         turnId: String,
         actualAnswer: String,
-    ): Result<InterviewHistorySession> = synchronized(lock) {
-        if (sessionId in settings.deletedSessionTombstones) {
-            return Result.failure(IllegalStateException("该场次已删除"))
-        }
-        val existing = sessions.firstOrNull { it.id == sessionId }
-            ?: return Result.failure(IllegalArgumentException("未找到对应场次"))
-        val cleaned = HistoryLimits.sanitizeBody(actualAnswer)
-        val now = nowProvider()
-        var found = false
-        val nextTurns = existing.turns.map { turn ->
-            if (turn.id != turnId) {
-                turn
-            } else {
-                found = true
-                turn.copy(
-                    candidateActualAnswer = cleaned,
-                    candidateAnswerSource = if (cleaned.isBlank()) CandidateAnswerSource.NONE else CandidateAnswerSource.MANUAL_SUPPLEMENT,
-                    candidateAnswerUpdatedAtEpochMs = if (cleaned.isBlank()) null else now,
-                )
+    ): Result<InterviewHistorySession> {
+        val (result, handleToCancel) = synchronized(lock) {
+            if (sessionId in settings.deletedSessionTombstones) {
+                return Result.failure(IllegalStateException("该场次已删除"))
             }
-        }
-        if (!found) return Result.failure(IllegalArgumentException("未找到对应题目"))
+            val existing = sessions.firstOrNull { it.id == sessionId }
+                ?: return Result.failure(IllegalArgumentException("未找到对应场次"))
+            val cleaned = HistoryLimits.sanitizeBody(actualAnswer)
+            val now = nowProvider()
+            var found = false
+            var answerChanged = false
+            val nextTurns = existing.turns.map { turn ->
+                if (turn.id != turnId) {
+                    turn
+                } else {
+                    found = true
+                    val nextSource = if (cleaned.isBlank()) CandidateAnswerSource.NONE else CandidateAnswerSource.MANUAL_SUPPLEMENT
+                    if (turn.candidateActualAnswer != cleaned || turn.candidateAnswerSource != nextSource) {
+                        answerChanged = true
+                    }
+                    turn.copy(
+                        candidateActualAnswer = cleaned,
+                        candidateAnswerSource = nextSource,
+                        candidateAnswerUpdatedAtEpochMs = if (cleaned.isBlank()) null else now,
+                    )
+                }
+            }
+            if (!found) return Result.failure(IllegalArgumentException("未找到对应题目"))
 
-        val updated = existing.copy(turns = nextTurns, updatedAtEpochMs = now)
-        val saved = store.saveSession(updated)
-        if (saved.isFailure) {
-            val err = saved.exceptionOrNull() ?: IllegalStateException("本人回答保存失败")
-            publish(lastError = err.message)
-            return Result.failure(err)
+            // P2-1: invalidate stale AI review and cancel any in-flight review when candidate answer changes.
+            var cancelReview: SessionReviewRequestHandle? = null
+            if (answerChanged && activeReviewSessionId == sessionId) {
+                cancelReview = activeReviewHandle
+                activeReviewHandle = null
+                activeReviewSessionId = null
+                activeReviewTurnsDigest = emptyList()
+                activeReviewGeneration++
+            }
+
+            val updated = existing.copy(
+                turns = nextTurns,
+                aiReview = if (answerChanged) null else existing.aiReview,
+                updatedAtEpochMs = now,
+            )
+            val saved = store.saveSession(updated)
+            if (saved.isFailure) {
+                val err = saved.exceptionOrNull() ?: IllegalStateException("本人回答保存失败")
+                publish(reviewingSessionId = activeReviewSessionId, lastError = err.message)
+                return@synchronized Result.failure<InterviewHistorySession>(err) to cancelReview
+            }
+            upsertInMemory(updated)
+            storeStateVersion++
+            publish(reviewingSessionId = activeReviewSessionId, lastError = null)
+            Result.success(updated) to cancelReview
         }
-        upsertInMemory(updated)
-        publish()
-        Result.success(updated)
+        runCatching { handleToCancel?.cancel() }
+        return result
     }
 
     /**
      * User-initiated whole-session AI review (HIS-04 & HIS-06).
-     * Cancels cleanly and never revives deleted sessions if callbacks arrive late (HIS-10).
+     * Cancels cleanly, validates answer-evidence snapshot, and never revives deleted sessions (HIS-10, P2-1).
      */
     fun triggerAiReview(
         sessionId: String,
@@ -471,7 +590,7 @@ internal class InterviewHistoryController(
         runnerOverride: SessionReviewNetworkRunner? = null,
         onComplete: ((Result<SessionAiReview>) -> Unit)? = null,
     ): Boolean {
-        val (sessionSnapshot, reviewGen) = synchronized(lock) {
+        val (sessionSnapshot, reviewGen, expectedDigest) = synchronized(lock) {
             if (sessionId in settings.deletedSessionTombstones) return false
             val target = sessions.firstOrNull { it.id == sessionId } ?: return false
             if (target.turns.isEmpty()) {
@@ -485,12 +604,14 @@ internal class InterviewHistoryController(
             activeReviewHandle?.cancel()
             activeReviewHandle = null
             val nextGen = ++activeReviewGeneration
+            val digest = turnsEvidenceDigest(target.turns)
             activeReviewSessionId = sessionId
+            activeReviewTurnsDigest = digest
             publish(
                 reviewingSessionId = sessionId,
                 reviewErrors = _state.value.reviewErrorBySessionId - sessionId,
             )
-            target to nextGen
+            Triple(target, nextGen, digest)
         }
 
         val effectiveRunner = runnerOverride ?: reviewRunner
@@ -502,7 +623,7 @@ internal class InterviewHistoryController(
                     runner = effectiveRunner,
                     nowProvider = nowProvider,
                 ) { result ->
-                    handleAiReviewResult(sessionId, reviewGen, result, onComplete)
+                    handleAiReviewResult(sessionId, reviewGen, expectedDigest, result, onComplete)
                 }
             } else {
                 InterviewReviewAi.requestReview(
@@ -510,7 +631,7 @@ internal class InterviewHistoryController(
                     session = sessionSnapshot,
                     nowProvider = nowProvider,
                 ) { result ->
-                    handleAiReviewResult(sessionId, reviewGen, result, onComplete)
+                    handleAiReviewResult(sessionId, reviewGen, expectedDigest, result, onComplete)
                 }
             }
         }
@@ -532,6 +653,7 @@ internal class InterviewHistoryController(
             synchronized(lock) {
                 if (activeReviewGeneration == reviewGen) {
                     activeReviewSessionId = null
+                    activeReviewTurnsDigest = emptyList()
                     activeReviewHandle = null
                     publish(
                         reviewingSessionId = null,
@@ -548,6 +670,7 @@ internal class InterviewHistoryController(
     private fun handleAiReviewResult(
         sessionId: String,
         expectedReviewGen: Long,
+        expectedDigest: List<Triple<String, String, CandidateAnswerSource>>,
         result: Result<SessionAiReview>,
         onComplete: ((Result<SessionAiReview>) -> Unit)?,
     ) {
@@ -556,6 +679,7 @@ internal class InterviewHistoryController(
                 return
             }
             activeReviewSessionId = null
+            activeReviewTurnsDigest = emptyList()
             activeReviewHandle = null
 
             // HIS-10 anti-revival: if session was deleted while AI review was in flight, discard completely.
@@ -568,12 +692,18 @@ internal class InterviewHistoryController(
                 publish(reviewingSessionId = null)
                 return
             }
+            // P2-1: if candidate answers or turns changed while review was in flight, discard stale review.
+            if (turnsEvidenceDigest(current.turns) != expectedDigest) {
+                publish(reviewingSessionId = null)
+                return
+            }
 
             result.onSuccess { review ->
                 val updated = current.copy(aiReview = review, updatedAtEpochMs = nowProvider())
                 val saved = store.saveSession(updated)
                 if (saved.isSuccess) {
                     upsertInMemory(updated)
+                    storeStateVersion++
                     publish(
                         reviewingSessionId = null,
                         reviewErrors = _state.value.reviewErrorBySessionId - sessionId,
@@ -601,6 +731,7 @@ internal class InterviewHistoryController(
             val h = activeReviewHandle
             activeReviewGeneration++
             activeReviewSessionId = null
+            activeReviewTurnsDigest = emptyList()
             activeReviewHandle = null
             publish(reviewingSessionId = null)
             h
@@ -609,21 +740,28 @@ internal class InterviewHistoryController(
     }
 
     /**
-     * Permanently deletes one session, writes a tombstone, cancels any in-flight review,
-     * and bumps [recordingGeneration] so late callbacks can NEVER revive it (HIS-10).
+     * Permanently deletes one session across BOTH unified history store AND legacy mock store (P1-2),
+     * persists a tombstone, cancels any in-flight review, and bumps generations so late callbacks
+     * can NEVER revive it (HIS-10). Never silently reports success when file, legacy mock, or
+     * tombstone persistence fails.
      */
-    fun deleteSession(sessionId: String): Boolean {
-        val (deleted, reviewHandleToCancel) = synchronized(lock) {
+    fun deleteSession(sessionId: String, exactMockId: String? = null): Boolean {
+        val (deletedCleanly, reviewHandleToCancel) = synchronized(lock) {
+            val targetSession = sessions.firstOrNull { it.id == sessionId }
             var handleToCancel: SessionReviewRequestHandle? = null
             if (activeReviewSessionId == sessionId) {
                 handleToCancel = activeReviewHandle
                 activeReviewHandle = null
                 activeReviewSessionId = null
+                activeReviewTurnsDigest = emptyList()
                 activeReviewGeneration++
             }
             if (settings.activeLiveSessionId == sessionId || pendingLiveSessionId == sessionId) {
                 recordingGeneration++
                 pendingLiveSessionId = null
+            }
+            if (targetSession?.kind == InterviewSessionKind.MOCK || sessionId.startsWith("mock-")) {
+                recordingGeneration++
             }
 
             val nextTombstones = (settings.deletedSessionTombstones + sessionId)
@@ -632,59 +770,158 @@ internal class InterviewHistoryController(
                 activeLiveSessionId = settings.activeLiveSessionId.takeUnless { it == sessionId },
                 deletedSessionTombstones = nextTombstones,
             )
-            store.saveSettings(settings)
-
+            val tombstoneSaved = store.saveSettings(settings).isSuccess
             val fileRemoved = store.deleteSession(sessionId)
+            val resolvedMockId = exactMockId?.takeIf(String::isNotBlank)
+                ?: targetSession?.sourceMockSessionId?.takeIf(String::isNotBlank)
+            val legacyMockRemoved = if (targetSession?.kind == InterviewSessionKind.MOCK ||
+                sessionId.startsWith("mock-") ||
+                resolvedMockId != null
+            ) {
+                deleteLegacyMockSession(resolvedMockId, sessionId)
+            } else {
+                true
+            }
+
             sessions.removeAll { it.id == sessionId }
+            storeStateVersion++
+
+            val allOk = tombstoneSaved && fileRemoved && legacyMockRemoved
+            val errorMsg = when {
+                allOk -> null
+                !fileRemoved && !legacyMockRemoved -> "删除历史文件与关联模拟记录失败，已在本次会话屏蔽该场次，请重试"
+                !fileRemoved -> "删除本机历史文件失败，已在本次会话屏蔽该场次，请重试"
+                !legacyMockRemoved -> "删除关联模拟面试记录失败，已屏蔽该场次，请重试"
+                else -> "保存删除状态失败，已在本次会话屏蔽该场次，请检查存储后重试"
+            }
             publish(
                 reviewingSessionId = activeReviewSessionId,
                 reviewErrors = _state.value.reviewErrorBySessionId - sessionId,
-                lastError = if (fileRemoved) null else "部分历史文件删除失败，已停用并屏蔽该场次",
+                lastError = errorMsg,
             )
-            fileRemoved to handleToCancel
+            allOk to handleToCancel
         }
         runCatching { reviewHandleToCancel?.cancel() }
-        return deleted
+        return deletedCleanly
     }
 
     /**
-     * Enables or disables local history persistence (HIS-10).
-     * Turning OFF immediately stops future disk writes and invalidates in-flight live write tokens.
+     * Enables or disables local history persistence with fail-closed semantics (HIS-10, P1-4):
+     * - Disabling immediately halts all disk writes in memory, writes a fail-closed lockdown marker,
+     *   and surfaces explicit failure if settings file persistence fails.
+     * - Enabling requires checked settings persistence FIRST; on failure, stays OFF and reports error.
      */
-    fun setRecordingEnabled(enabled: Boolean) = synchronized(lock) {
-        if (settings.recordingEnabled == enabled) return
-        recordingGeneration++
-        if (!enabled) {
-            pendingLiveSessionId = null
+    fun setRecordingEnabled(enabled: Boolean): Result<Unit> = synchronized(lock) {
+        if (settings.recordingEnabled == enabled) {
+            return Result.success(Unit)
         }
-        settings = settings.copy(
-            recordingEnabled = enabled,
-            activeLiveSessionId = if (enabled) settings.activeLiveSessionId else null,
-        )
-        store.saveSettings(settings)
-        publish()
+        if (enabled) {
+            val candidate = settings.copy(recordingEnabled = true)
+            val saved = store.saveSettings(candidate)
+            if (saved.isFailure) {
+                val err = saved.exceptionOrNull() ?: IllegalStateException("保存开启历史记录设置失败")
+                publish(lastError = "无法保存历史记录设置，当前保持关闭状态：${err.message ?: "存储写入失败"}")
+                return Result.failure(err)
+            }
+            val clearedLockdown = runCatching { writeLockdownRecordingOff(false) }.getOrDefault(false)
+            if (!clearedLockdown) {
+                val err = IllegalStateException("无法更新隐私保护标记，当前保持关闭记录状态")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
+            recordingGeneration++
+            settings = candidate
+            publish(lastError = null)
+            return Result.success(Unit)
+        } else {
+            // Fail-closed: immediately stop recording & invalidate in-flight tokens in memory.
+            recordingGeneration++
+            pendingLiveSessionId = null
+            val candidate = settings.copy(recordingEnabled = false, activeLiveSessionId = null)
+            settings = candidate
+            val lockdownSaved = runCatching { writeLockdownRecordingOff(true) }.getOrDefault(false)
+            val saved = store.saveSettings(candidate)
+            return if (saved.isSuccess && lockdownSaved) {
+                publish(lastError = null)
+                Result.success(Unit)
+            } else {
+                val err = saved.exceptionOrNull()
+                    ?: IllegalStateException("保存关闭记录隐私标记失败，本次会话已立即停用落盘，请重试")
+                val msg = if (lockdownSaved) {
+                    "历史设置文件写入失败（已启用重启防录制保护，本次会话已立即停止落盘）：${err.message ?: "存储写入失败"}"
+                } else {
+                    "关闭历史记录持久化失败，本次会话已立即停止落盘，请检查存储后重试：${err.message ?: "存储写入失败"}"
+                }
+                publish(lastError = msg)
+                Result.failure(IllegalStateException(msg, err))
+            }
+        }
     }
 
     /**
-     * Explicit opt-in switch for timestamped transcript timeline persistence (HIS-03).
+     * Explicit opt-in switch for timestamped transcript timeline persistence with fail-closed semantics (HIS-03, P1-4).
      */
-    fun setTranscriptTimelineAuthorized(authorized: Boolean) = synchronized(lock) {
-        if (settings.transcriptTimelineAuthorized == authorized) return
-        settings = settings.copy(transcriptTimelineAuthorized = authorized)
-        store.saveSettings(settings)
-        publish()
+    fun setTranscriptTimelineAuthorized(authorized: Boolean): Result<Unit> = synchronized(lock) {
+        if (settings.transcriptTimelineAuthorized == authorized) {
+            return Result.success(Unit)
+        }
+        if (authorized) {
+            if (!settings.recordingEnabled) {
+                val err = IllegalStateException("请先开启本机历史记录，再授权保存转写时间线")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
+            val candidate = settings.copy(transcriptTimelineAuthorized = true)
+            val saved = store.saveSettings(candidate)
+            if (saved.isFailure) {
+                val err = saved.exceptionOrNull() ?: IllegalStateException("保存转写时间线授权失败")
+                publish(lastError = "无法保存转写时间线授权，当前保持关闭：${err.message ?: "存储写入失败"}")
+                return Result.failure(err)
+            }
+            val clearedLockdown = runCatching { writeLockdownTimelineOff(false) }.getOrDefault(false)
+            if (!clearedLockdown) {
+                val err = IllegalStateException("无法更新转写时间线隐私标记，当前保持关闭")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
+            settings = candidate
+            publish(lastError = null)
+            return Result.success(Unit)
+        } else {
+            val candidate = settings.copy(transcriptTimelineAuthorized = false)
+            settings = candidate
+            val lockdownSaved = runCatching { writeLockdownTimelineOff(true) }.getOrDefault(false)
+            val saved = store.saveSettings(candidate)
+            return if (saved.isSuccess && lockdownSaved) {
+                publish(lastError = null)
+                Result.success(Unit)
+            } else {
+                val err = saved.exceptionOrNull()
+                    ?: IllegalStateException("关闭转写时间线授权保存失败，本次会话已立即停止写入")
+                val msg = if (lockdownSaved) {
+                    "转写时间线设置文件写入失败（已启用重启防写入保护，本次会话已停止写入）：${err.message ?: "存储写入失败"}"
+                } else {
+                    "关闭转写时间线授权持久化失败，本次会话已立即停止写入，请重试：${err.message ?: "存储写入失败"}"
+                }
+                publish(lastError = msg)
+                Result.failure(IllegalStateException(msg, err))
+            }
+        }
     }
 
     /**
-     * Updates retention policy and immediately purges expired sessions with tombstones (HIS-10).
-     * Returns the count of purged sessions.
+     * Updates retention policy and immediately purges expired sessions across both unified and legacy mock stores.
+     * Failed deletes are NEVER counted as purged and never silently reported as success (P1-2 & P2-3).
      */
-    fun setRetentionPolicy(policy: HistoryRetentionPolicy): Int {
-        val (purgedCount, handleToCancel) = synchronized(lock) {
+    fun setRetentionPolicy(policy: HistoryRetentionPolicy): HistoryRetentionUpdateResult {
+        val (result, handleToCancel) = synchronized(lock) {
             var cancelHandle: SessionReviewRequestHandle? = null
             val cutoff = policy.cutoffEpochMs(nowProvider())
             val tombstones = settings.deletedSessionTombstones.toMutableSet()
             var purged = 0
+            var failedDeletes = 0
+            var mockMutated = false
+
             if (cutoff != null) {
                 val expired = sessions.filter { it.updatedAtEpochMs < cutoff }
                 expired.forEach { old ->
@@ -692,31 +929,67 @@ internal class InterviewHistoryController(
                         cancelHandle = activeReviewHandle
                         activeReviewHandle = null
                         activeReviewSessionId = null
+                        activeReviewTurnsDigest = emptyList()
                         activeReviewGeneration++
                     }
                     if (settings.activeLiveSessionId == old.id) {
                         recordingGeneration++
                     }
-                    store.deleteSession(old.id)
+                    if (old.kind == InterviewSessionKind.MOCK) {
+                        mockMutated = true
+                    }
+                    val fileRemoved = store.deleteSession(old.id)
+                    val legacyRemoved = if (old.kind == InterviewSessionKind.MOCK) {
+                        deleteLegacyMockSession(old.sourceMockSessionId.takeIf(String::isNotBlank), old.id)
+                    } else {
+                        true
+                    }
+                    // Fail-closed tombstone regardless of disk delete outcome so expired records cannot revive.
                     tombstones.add(old.id)
-                    purged++
+                    if (fileRemoved && legacyRemoved) {
+                        purged++
+                    } else {
+                        failedDeletes++
+                    }
                 }
                 if (expired.isNotEmpty()) {
                     sessions.removeAll { it.updatedAtEpochMs < cutoff }
+                    storeStateVersion++
                 }
             }
+            if (mockMutated) {
+                recordingGeneration++
+            }
+
             val nextActiveId = settings.activeLiveSessionId?.takeIf { id -> sessions.any { it.id == id } }
-            settings = settings.copy(
+            val nextSettings = settings.copy(
                 retentionPolicy = policy,
                 activeLiveSessionId = nextActiveId,
                 deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
             )
-            store.saveSettings(settings)
-            publish(reviewingSessionId = activeReviewSessionId)
-            purged to cancelHandle
+            settings = nextSettings
+            val saveResult = store.saveSettings(nextSettings)
+            val settingsSaved = saveResult.isSuccess
+
+            val errorMsg = buildList {
+                if (failedDeletes > 0) add("有 $failedDeletes 场过期记录未能完全删除本机文件，已屏蔽")
+                if (!settingsSaved) add("保留期限设置写入失败：${saveResult.exceptionOrNull()?.message ?: "存储错误"}")
+            }.takeIf { it.isNotEmpty() }?.joinToString("；")
+
+            publish(
+                reviewingSessionId = activeReviewSessionId,
+                lastError = errorMsg,
+            )
+            HistoryRetentionUpdateResult(
+                policy = policy,
+                purgedCount = purged,
+                failedDeleteCount = failedDeletes,
+                settingsSaved = settingsSaved,
+                errorMessage = errorMsg,
+            ) to cancelHandle
         }
         runCatching { handleToCancel?.cancel() }
-        return purgedCount
+        return result
     }
 
     fun search(query: String, kindFilter: InterviewSessionKind? = null): List<HistorySearchMatch> =
@@ -730,13 +1003,21 @@ internal class InterviewHistoryController(
 
     fun previewBackupRestore(rawBytes: ByteArray): Result<HistoryBackupPreview> = synchronized(lock) {
         InterviewHistoryBackupCodec.previewRestore(rawBytes, sessions.toList())
+            .map { preview -> preview.copy(baseStateVersion = storeStateVersion) }
     }
 
     /**
-     * Commits a previously validated [HistoryBackupPreview] atomically and idempotently (HIS-09).
-     * On any storage failure, pre-existing session files and in-memory state remain completely intact.
+     * Commits a previously validated [HistoryBackupPreview] atomically and idempotently (HIS-09, P1-3).
+     * Strictly verifies [HistoryBackupPreview.baseStateVersion] under lock so any session created,
+     * edited, or deleted between preview and confirm rejects the stale preview instead of overwriting
+     * fresh edits or resurrecting deleted sessions.
      */
     fun applyBackupRestore(preview: HistoryBackupPreview): Result<HistoryRestoreOutcome> = synchronized(lock) {
+        if (preview.baseStateVersion != storeStateVersion) {
+            val err = IllegalStateException("历史记录在预览后已发生变化，请重新选择备份文件并确认恢复")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
         val sessionsToWrite = preview.mergedSessions.filter { it.id in preview.restoredSessionIds }
         if (sessionsToWrite.isEmpty()) {
             return Result.success(
@@ -748,19 +1029,38 @@ internal class InterviewHistoryController(
                 ),
             )
         }
+
+        // Persist tombstone cleanup FIRST if needed so restored sessions won't be wiped on restart.
+        val previousSettings = settings
+        val nextTombstones = settings.deletedSessionTombstones - preview.restoredSessionIds
+        val tombstonesChanged = nextTombstones != settings.deletedSessionTombstones
+        if (tombstonesChanged) {
+            val updatedSettings = settings.copy(deletedSessionTombstones = nextTombstones)
+            val savedSettings = store.saveSettings(updatedSettings)
+            if (savedSettings.isFailure) {
+                val err = savedSettings.exceptionOrNull() ?: IllegalStateException("保存恢复状态失败，原有数据未被修改")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
+            settings = updatedSettings
+        }
+
         val commitResult = store.commitMergedSessionsSafely(sessionsToWrite)
         if (commitResult.isFailure) {
+            if (tombstonesChanged) {
+                settings = previousSettings
+                store.saveSettings(previousSettings)
+            }
             val err = commitResult.exceptionOrNull() ?: IllegalStateException("恢复备份失败，原有数据未被修改")
             publish(lastError = err.message)
             return Result.failure(err)
         }
-        // Only clear tombstones for IDs explicitly restored by user action.
-        val nextTombstones = settings.deletedSessionTombstones - preview.restoredSessionIds
-        if (nextTombstones != settings.deletedSessionTombstones) {
-            settings = settings.copy(deletedSessionTombstones = nextTombstones)
-            store.saveSettings(settings)
-        }
-        sessions = preview.mergedSessions.toMutableList()
+
+        // Apply ONLY the restored/merged sessions on top of current in-memory sessions.
+        val currentById = sessions.associateBy { it.id }.toMutableMap()
+        sessionsToWrite.forEach { currentById[it.id] = it }
+        sessions = currentById.values.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+        storeStateVersion++
         publish(lastError = null)
         Result.success(
             HistoryRestoreOutcome(
@@ -775,6 +1075,9 @@ internal class InterviewHistoryController(
     fun clearNotices() = synchronized(lock) {
         publish(lastNotice = null, lastError = null)
     }
+
+    private fun turnsEvidenceDigest(turns: List<HistoryTurnRecord>): List<Triple<String, String, CandidateAnswerSource>> =
+        turns.map { Triple(it.id, it.candidateActualAnswer, it.candidateAnswerSource) }
 
     private fun upsertInMemory(session: InterviewHistorySession) {
         sessions.removeAll { it.id == session.id }
@@ -798,6 +1101,8 @@ internal class InterviewHistoryController(
         recordingEnabled = settings.recordingEnabled,
         transcriptTimelineAuthorized = settings.transcriptTimelineAuthorized,
         retentionPolicy = settings.retentionPolicy,
+        deletedSessionTombstones = settings.deletedSessionTombstones,
+        stateVersion = storeStateVersion,
         reviewingSessionId = reviewingSessionId,
         reviewErrorBySessionId = reviewErrors,
         lastNotice = lastNotice,
@@ -819,13 +1124,34 @@ internal class InterviewHistoryController(
     }
 
     companion object {
+        private const val LOCKDOWN_PREFS = "history_privacy_lockdown_v1"
+        private const val KEY_LOCKDOWN_RECORDING_OFF = "lockdown_recording_off"
+        private const val KEY_LOCKDOWN_TIMELINE_OFF = "lockdown_timeline_off"
+
         fun mockSessionHistoryId(mockId: String): String {
             val clean = mockId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(64).ifBlank { "default" }
             return "mock-$clean"
         }
 
-        fun create(context: Context): InterviewHistoryController =
-            InterviewHistoryController(InterviewHistoryStore(context.applicationContext))
+        fun create(context: Context): InterviewHistoryController {
+            val app = context.applicationContext
+            val mockStore = MockInterviewSessionStore(app)
+            val lockdownPrefs = app.getSharedPreferences(LOCKDOWN_PREFS, Context.MODE_PRIVATE)
+            return InterviewHistoryController(
+                store = InterviewHistoryStore(app),
+                deleteLegacyMockSession = { exactMockId, historyId ->
+                    mockStore.deleteByExactOrMappedId(exactMockId, historyId)
+                },
+                readLockdownRecordingOff = { lockdownPrefs.getBoolean(KEY_LOCKDOWN_RECORDING_OFF, false) },
+                writeLockdownRecordingOff = { off ->
+                    runCatching { lockdownPrefs.edit().putBoolean(KEY_LOCKDOWN_RECORDING_OFF, off).commit() }.getOrDefault(false)
+                },
+                readLockdownTimelineOff = { lockdownPrefs.getBoolean(KEY_LOCKDOWN_TIMELINE_OFF, false) },
+                writeLockdownTimelineOff = { off ->
+                    runCatching { lockdownPrefs.edit().putBoolean(KEY_LOCKDOWN_TIMELINE_OFF, off).commit() }.getOrDefault(false)
+                },
+            )
+        }
 
         private fun Set<String>.takeLastSet(limit: Int): Set<String> =
             if (size <= limit) toSet() else toList().takeLast(limit).toSet()

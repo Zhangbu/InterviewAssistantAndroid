@@ -1196,6 +1196,23 @@ internal fun HistorySettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Explicit error banner whenever settings persistence, deletion, or fail-closed privacy protection reports an error (P1-4 / P2-3)
+            if (!state.lastError.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.semanticDangerBg,
+                    border = BorderStroke(1.dp, palette.semanticDangerBorder),
+                ) {
+                    Text(
+                        text = runtimeMessage(state.lastError!!),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDangerInk,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+
             // Recording & Transcript Timeline Authorization (HIS-03 & HIS-10)
             SchemeBCard {
                 Row(
@@ -1250,9 +1267,10 @@ internal fun HistorySettingsScreen(
                 }
             }
 
-            // Retention Policy (HIS-10)
+            // Retention Policy (HIS-10, P2-3)
             val purgedMsgTemplate = stringResource(R.string.history_retention_purged_notice, 0)
             val updatedMsg = stringResource(R.string.history_retention_updated_notice)
+            var retentionNoticeIsError by rememberSaveable { mutableStateOf(false) }
             SchemeBCard(
                 title = stringResource(R.string.history_settings_retention_title),
                 subtitle = stringResource(R.string.history_settings_retention_desc),
@@ -1267,11 +1285,17 @@ internal fun HistorySettingsScreen(
                     selected = state.retentionPolicy.wireValue,
                     onSelect = { wire ->
                         val policy = HistoryRetentionPolicy.fromWire(wire)
-                        val purged = historyController.setRetentionPolicy(policy)
-                        retentionNotice = if (purged > 0) {
-                            purgedMsgTemplate.replace("0", purged.toString())
+                        val outcome = historyController.setRetentionPolicy(policy)
+                        if (!outcome.isCompleteSuccess) {
+                            retentionNoticeIsError = true
+                            retentionNotice = outcome.errorMessage ?: "保留期限应用失败，请重试"
                         } else {
-                            updatedMsg
+                            retentionNoticeIsError = false
+                            retentionNotice = if (outcome.purgedCount > 0) {
+                                purgedMsgTemplate.replace("0", outcome.purgedCount.toString())
+                            } else {
+                                updatedMsg
+                            }
                         }
                     },
                 )
@@ -1279,7 +1303,7 @@ internal fun HistorySettingsScreen(
                     Text(
                         text = retentionNotice,
                         style = MaterialTheme.typography.bodySmall,
-                        color = palette.accentIris,
+                        color = if (retentionNoticeIsError) palette.semanticDangerInk else palette.accentIris,
                     )
                 }
             }
