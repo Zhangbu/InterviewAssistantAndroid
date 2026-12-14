@@ -712,10 +712,11 @@ internal fun SchemeBLanguageAndLinkSubPage(
             ) {
                 SchemeBSegmentedControl(
                     options = listOf(
-                        "zh-CN" to stringResource(R.string.answer_language_mandarin),
-                        "en-US" to stringResource(R.string.answer_language_english),
+                        InterviewLanguageMode.ZH_CN.wireValue to stringResource(R.string.bil_lang_mode_zh),
+                        InterviewLanguageMode.EN_US.wireValue to stringResource(R.string.bil_lang_mode_en),
+                        InterviewLanguageMode.AUTO.wireValue to stringResource(R.string.bil_lang_mode_auto),
                     ),
-                    selected = if (language == "zh-CN") "zh-CN" else "en-US",
+                    selected = InterviewLanguageMode.fromWire(language).wireValue,
                     enabled = !assistStarting,
                     onSelect = changeLanguage,
                 )

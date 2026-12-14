@@ -393,8 +393,11 @@ internal fun InterviewScreen(
     val credentials = interview.credentials()
     val activeModelLabel = selectedTextModelLabel(credentials) ?: stringResource(R.string.status_not_configured)
     val activeLangLabel = stringResource(
-        if (session.language == "zh-CN") R.string.answer_language_mandarin
-        else R.string.answer_language_english,
+        when (InterviewLanguageMode.fromWire(session.language)) {
+            InterviewLanguageMode.ZH_CN -> R.string.bil_lang_mode_zh
+            InterviewLanguageMode.EN_US -> R.string.bil_lang_mode_en
+            InterviewLanguageMode.AUTO -> R.string.bil_lang_mode_auto
+        },
     )
     val asrModeLabel = when (credentials.speechProviderId) {
         LOCAL_ASR_ID -> stringResource(R.string.asr_option_local)
@@ -933,7 +936,7 @@ internal fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
-                    if (!session.showingOfflinePreview && session.activeQuestionTranslation.isNotBlank()) {
+                    if (session.activeQuestionTranslation.isNotBlank()) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
@@ -1055,10 +1058,55 @@ internal fun SchemeBLiveTabContent(
                         )
                     }
 
+                    val isBilingualAnswerView = (
+                        session.activeAnswerEffectiveLanguage == "en-US" ||
+                            session.answerChinese.isNotBlank()
+                        ) && (
+                        session.answer.isNotBlank() ||
+                            session.generating ||
+                            session.answerChinese.isNotBlank() ||
+                            session.answerTranslationStatus == BilingualTranslationStatus.STREAMING ||
+                            session.answerTranslationStatus == BilingualTranslationStatus.FAILED
+                        )
+                    if (isBilingualAnswerView) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SchemeBStatusPill(
+                                label = stringResource(R.string.bil_badge_english_answer),
+                                tone = SchemeBStatusTone.IRIS,
+                            )
+                            val styleLabelRes = when (session.englishSpokenStyle) {
+                                EnglishSpokenStyle.SIMPLE_SPOKEN -> R.string.bil_style_simple_spoken
+                                EnglishSpokenStyle.NATURAL -> R.string.bil_style_natural
+                                EnglishSpokenStyle.PROFESSIONAL -> R.string.bil_style_professional
+                            }
+                            SchemeBStatusPill(
+                                label = stringResource(styleLabelRes),
+                                tone = SchemeBStatusTone.MUTED_DASHED,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.bil_section_english_answer),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentIris,
+                        )
+                    }
+
                     SchemeBFormattedAnswer(
                         text = session.answer,
                         placeholder = stringResource(R.string.placeholder_answer_empty),
                     )
+
+                    if (isBilingualAnswerView) {
+                        BilingualChineseReferenceCard(
+                            chineseAnswer = session.answerChinese,
+                            status = session.answerTranslationStatus,
+                            errorDetail = session.answerTranslationError,
+                        )
+                    }
 
                     if (session.remoteQuestionSources.isNotEmpty()) {
                         HorizontalDivider(color = palette.borderHairline)
@@ -1153,14 +1201,35 @@ internal fun SchemeBLiveTabContent(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkMuted,
                                 )
+                                Text(
+                                    text = stringResource(R.string.bil_lang_mode_label),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.inkSecondary,
+                                )
                                 SchemeBSegmentedControl(
                                     options = listOf(
-                                        "zh-CN" to stringResource(R.string.answer_language_mandarin),
-                                        "en-US" to stringResource(R.string.answer_language_english),
+                                        InterviewLanguageMode.ZH_CN.wireValue to stringResource(R.string.bil_lang_mode_zh),
+                                        InterviewLanguageMode.EN_US.wireValue to stringResource(R.string.bil_lang_mode_en),
+                                        InterviewLanguageMode.AUTO.wireValue to stringResource(R.string.bil_lang_mode_auto),
                                     ),
-                                    selected = if (session.language == "zh-CN") "zh-CN" else "en-US",
+                                    selected = InterviewLanguageMode.fromWire(session.language).wireValue,
                                     enabled = !assistStarting,
                                     onSelect = changeLanguage,
+                                )
+                                Text(
+                                    text = stringResource(R.string.bil_spoken_style_label),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.inkSecondary,
+                                )
+                                SchemeBSegmentedControl(
+                                    options = listOf(
+                                        EnglishSpokenStyle.SIMPLE_SPOKEN.wireValue to stringResource(R.string.bil_style_simple_spoken),
+                                        EnglishSpokenStyle.NATURAL.wireValue to stringResource(R.string.bil_style_natural),
+                                        EnglishSpokenStyle.PROFESSIONAL.wireValue to stringResource(R.string.bil_style_professional),
+                                    ),
+                                    selected = session.englishSpokenStyle.wireValue,
+                                    enabled = true,
+                                    onSelect = { wire -> interview.setEnglishSpokenStyle(EnglishSpokenStyle.fromWire(wire)) },
                                 )
                                 if (capture.running) {
                                     SchemeBDangerButton(
@@ -1687,6 +1756,57 @@ internal fun LiveTranscriptOverflowBannerCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.semanticDangerInk,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun BilingualChineseReferenceCard(
+    chineseAnswer: String,
+    status: BilingualTranslationStatus,
+    errorDetail: String = "",
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.surfaceSubtle,
+        border = BorderStroke(1.dp, palette.borderHairline),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.bil_section_chinese_reference),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.inkSecondary,
+            )
+            if (chineseAnswer.isNotBlank()) {
+                SchemeBFormattedAnswer(text = chineseAnswer)
+            }
+            if (status == BilingualTranslationStatus.STREAMING) {
+                Text(
+                    text = stringResource(R.string.bil_translation_streaming),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accentIris,
+                )
+            } else if (status == BilingualTranslationStatus.FAILED) {
+                Text(
+                    text = stringResource(R.string.bil_translation_failed_non_blocking),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                )
+                if (errorDetail.isNotBlank()) {
+                    Text(
+                        text = runtimeMessage(errorDetail),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                    )
+                }
             }
         }
     }

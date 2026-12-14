@@ -162,7 +162,21 @@ internal object InterviewHistoryExporter {
                 }
                 appendLine()
                 appendLine(if (useChinese) "#### AI 建议回答（非本人实际作答）" else "#### AI Suggested Answer (Not Candidate Actual Answer)")
-                appendLine(turn.aiSuggestedAnswer.ifBlank { if (useChinese) "_无 AI 建议记录_" else "_No AI suggestion recorded_" })
+                if (turn.aiSuggestedAnswerChinese.isNotBlank()) {
+                    val styleNote = spokenStyleLabel(turn.englishSpokenStyle, useChinese)
+                    val enHeading = if (useChinese) {
+                        if (styleNote.isNotBlank()) "##### 英文口述建议（$styleNote）" else "##### 英文口述建议"
+                    } else {
+                        if (styleNote.isNotBlank()) "##### English Spoken Suggestion ($styleNote)" else "##### English Spoken Suggestion"
+                    }
+                    appendLine(enHeading)
+                    appendLine(turn.aiSuggestedAnswer.ifBlank { if (useChinese) "_无英文 AI 建议记录_" else "_No English AI suggestion recorded_" })
+                    appendLine()
+                    appendLine(if (useChinese) "##### 中文对照回答（AI 建议）" else "##### Chinese Reference Answer (AI Suggestion)")
+                    appendLine(turn.aiSuggestedAnswerChinese)
+                } else {
+                    appendLine(turn.aiSuggestedAnswer.ifBlank { if (useChinese) "_无 AI 建议记录_" else "_No AI suggestion recorded_" })
+                }
                 appendLine()
                 appendLine(if (useChinese) "#### 本人实际回答" else "#### Candidate Actual Answer")
                 if (turn.hasCandidateAnswerEvidence) {
@@ -286,13 +300,20 @@ internal object InterviewHistoryExporter {
                 if (turn.rawQuestion.isNotBlank() && turn.rawQuestion != turn.question) {
                     add(PdfDocumentBlock(PdfBlockStyle.META, "${if (useChinese) "原始转写：" else "Raw Transcript: "}${turn.rawQuestion}"))
                 }
-                add(
-                    PdfDocumentBlock(
-                        PdfBlockStyle.BODY,
-                        "${if (useChinese) "【AI 建议回答（非本人实际作答）】\n" else "[AI Suggested Answer (Not Candidate Actual Answer)]\n"}" +
-                            turn.aiSuggestedAnswer.ifBlank { if (useChinese) "无 AI 建议记录" else "No AI suggestion recorded" },
-                    ),
-                )
+                val aiBody = if (turn.aiSuggestedAnswerChinese.isNotBlank()) {
+                    val styleNote = spokenStyleLabel(turn.englishSpokenStyle, useChinese)
+                    val enLabel = if (useChinese) {
+                        if (styleNote.isNotBlank()) "【AI 英文口述建议 · $styleNote（非本人实际作答）】" else "【AI 英文口述建议（非本人实际作答）】"
+                    } else {
+                        if (styleNote.isNotBlank()) "[AI English Spoken Suggestion · $styleNote (Not Candidate Actual Answer)]" else "[AI English Spoken Suggestion (Not Candidate Actual Answer)]"
+                    }
+                    val zhLabel = if (useChinese) "【AI 中文对照回答（非本人实际作答）】" else "[AI Chinese Reference Answer (Not Candidate Actual Answer)]"
+                    "$enLabel\n${turn.aiSuggestedAnswer.ifBlank { if (useChinese) "无英文 AI 建议记录" else "No English AI suggestion recorded" }}\n\n$zhLabel\n${turn.aiSuggestedAnswerChinese}"
+                } else {
+                    "${if (useChinese) "【AI 建议回答（非本人实际作答）】\n" else "[AI Suggested Answer (Not Candidate Actual Answer)]\n"}" +
+                        turn.aiSuggestedAnswer.ifBlank { if (useChinese) "无 AI 建议记录" else "No AI suggestion recorded" }
+                }
+                add(PdfDocumentBlock(PdfBlockStyle.BODY, aiBody))
                 val actualBody = if (turn.hasCandidateAnswerEvidence) {
                     "${if (useChinese) "【本人实际回答 · ${candidateSourceLabel(turn.candidateAnswerSource, true)}】\n" else "[Candidate Actual Answer · ${candidateSourceLabel(turn.candidateAnswerSource, false)}]\n"}${turn.candidateActualAnswer}"
                 } else {
@@ -443,6 +464,13 @@ internal object InterviewHistoryExporter {
     internal fun evidenceLabel(status: AnswerEvidenceStatus, useChinese: Boolean): String = when (status) {
         AnswerEvidenceStatus.RECORDED -> if (useChinese) "有本人回答证据" else "Candidate answer recorded"
         AnswerEvidenceStatus.NO_EVIDENCE -> if (useChinese) "无本人作答证据" else "No candidate answer evidence"
+    }
+
+    internal fun spokenStyleLabel(styleWire: String, useChinese: Boolean): String = when (styleWire.trim().lowercase(Locale.ROOT)) {
+        EnglishSpokenStyle.SIMPLE_SPOKEN.wireValue -> if (useChinese) "简单口语" else "Simple Spoken"
+        EnglishSpokenStyle.NATURAL.wireValue -> if (useChinese) "自然口语" else "Natural"
+        EnglishSpokenStyle.PROFESSIONAL.wireValue -> if (useChinese) "专业表达" else "Professional"
+        else -> ""
     }
 
     internal fun transcriptSourceLabel(source: TranscriptEntrySource, useChinese: Boolean): String = when (source) {

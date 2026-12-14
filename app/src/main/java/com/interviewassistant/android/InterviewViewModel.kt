@@ -53,6 +53,11 @@ internal data class InterviewState(
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
     val jdOcr: JdOcrState = JdOcrState.Hidden,
     val liveHistorySaveStatus: LiveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+    val answerChinese: String = "",
+    val answerTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+    val answerTranslationError: String = "",
+    val activeAnswerEffectiveLanguage: String = "zh-CN",
+    val englishSpokenStyle: EnglishSpokenStyle = EnglishSpokenStyle.NATURAL,
     val liveHistorySaveError: String = "",
     val unsavedHistoryTurnCount: Int = 0,
     val unsavedTranscriptEntryCount: Int = 0,
@@ -150,23 +155,35 @@ internal class LiveHistorySaveCoordinator(
             resumeName: String,
             jdExcerpt: String,
         ) -> LiveTurnRecordResult,
+        turnId: String = "turn-${java.util.UUID.randomUUID()}",
+        answerLanguage: String = completed.activeAnswerEffectiveLanguage.ifBlank { completed.language },
+        englishSpokenStyle: String = if (answerLanguage == "en-US") completed.englishSpokenStyle.wireValue else "",
+        answerChineseOverride: String? = null,
     ): InterviewState {
         val parsed = BilingualTranslation.parseStreamingResponse(rawOutput, requestChineseTranslation, isFinal = true)
         val finalAnswer = parsed.answerBody.ifBlank { rawOutput }
         val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
+        val finalChinese = (answerChineseOverride ?: parsed.embeddedChineseAnswer.ifBlank { completed.answerChinese }).trim()
         val sanitizedRawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw)
         val completedTurn = InterviewTurn(
             question = displayQuestion,
             answer = finalAnswer,
             rawQuestion = sanitizedRawQuestion,
             questionTranslation = finalTranslation,
+            answerChinese = finalChinese,
+            answerLanguage = answerLanguage,
+            englishSpokenStyle = englishSpokenStyle,
         )
         val turnRecord = HistoryTurnRecord(
+            id = turnId,
             timestampEpochMs = turnStartedAt,
             question = displayQuestion,
             rawQuestion = sanitizedRawQuestion,
             questionTranslation = finalTranslation,
             aiSuggestedAnswer = finalAnswer,
+            aiSuggestedAnswerChinese = finalChinese,
+            answerLanguage = answerLanguage,
+            englishSpokenStyle = englishSpokenStyle,
             candidateActualAnswer = "",
             candidateAnswerSource = CandidateAnswerSource.NONE,
         )
@@ -174,7 +191,7 @@ internal class LiveHistorySaveCoordinator(
             recordTurn(
                 historyWriteToken,
                 turnRecord,
-                completed.language,
+                answerLanguage,
                 selectedResumeName,
                 completed.jd,
             )
@@ -190,8 +207,10 @@ internal class LiveHistorySaveCoordinator(
             generating = false,
             notice = "",
             answer = finalAnswer,
+            answerChinese = finalChinese,
             answerError = "",
             activeQuestionTranslation = finalTranslation,
+            activeAnswerEffectiveLanguage = answerLanguage,
             pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
             history = (completed.history + completedTurn).takeLast(30),
             question = if (completed.question == question) "" else completed.question,
@@ -750,7 +769,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private val savedResumes = readResumes()
     private val projects = ProjectLibrary(application)
     private val mutable = MutableStateFlow(InterviewState(
-        language = contextPrefs.getString("language", "zh-CN") ?: "zh-CN",
+        language = InterviewLanguageMode.fromWire(contextPrefs.getString("language", "zh-CN")).wireValue,
+        englishSpokenStyle = EnglishSpokenStyle.fromWire(contextPrefs.getString("english_spoken_style", null)),
         resumes = savedResumes,
         selectedResumeId = contextPrefs.getString("selected_resume", null)
             ?: savedResumes.firstOrNull()?.id,
@@ -796,12 +816,25 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     )
     private var historyControllerOverrideForTest: InterviewHistoryController? = null
     internal var answerRequesterForTest: LiveAnswerRequester? = null
+    internal var translationRequesterForTest: LiveAnswerRequester? = null
     internal var retrievalSuspendHookForTest: (suspend () -> Unit)? = null
     internal var preSendHookForTest: (() -> Unit)? = null
+    private val activeTranslationCalls = java.util.Collections.synchronizedList(ArrayList<Call>())
+    private val activeTranslationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var boundLiveSessionId: String? = null
     @Volatile
     private var boundLiveSessionEpoch: Long = 0L
+
+    private fun cancelActiveTranslations() {
+        activeTranslationGeneration.incrementAndGet()
+        val callsToCancel = synchronized(activeTranslationCalls) {
+            val copy = activeTranslationCalls.toList()
+            activeTranslationCalls.clear()
+            copy
+        }
+        callsToCancel.forEach { runCatching { it.cancel() } }
+    }
 
     init {
         TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
@@ -910,8 +943,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
     fun setLanguage(value: String) {
-        mutable.value = mutable.value.copy(language = value)
-        contextPrefs.edit().putString("language", value).apply()
+        val normalized = InterviewLanguageMode.fromWire(value).wireValue
+        mutable.value = mutable.value.copy(language = normalized)
+        contextPrefs.edit().putString("language", normalized).apply()
+    }
+
+    fun setEnglishSpokenStyle(style: EnglishSpokenStyle) {
+        mutable.value = mutable.value.copy(englishSpokenStyle = style)
+        contextPrefs.edit().putString("english_spoken_style", style.wireValue).apply()
     }
 
     fun setBilingualTranslationEnabled(enabled: Boolean) {
@@ -1101,6 +1140,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val epochAdvanced = historyState.liveSessionEpoch != boundLiveSessionEpoch
 
         if (wasDeleted || switchedToDifferentActive || epochAdvanced) {
+            cancelActiveTranslations()
             answerRequests.invalidate()
             activeAnswerDedupKey = null
             retrievalJob?.cancel()
@@ -1116,6 +1156,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answer = turn.aiSuggestedAnswer,
                     rawQuestion = turn.rawQuestion,
                     questionTranslation = turn.questionTranslation,
+                    answerChinese = turn.aiSuggestedAnswerChinese,
+                    answerLanguage = turn.answerLanguage,
+                    englishSpokenStyle = turn.englishSpokenStyle,
                 )
             }
             mutable.update { current ->
@@ -1125,6 +1168,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     currentState = overflowCleared.copy(
                         generating = false,
                         answer = "",
+                        answerChinese = "",
+                        answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                        answerTranslationError = "",
                         answerError = "",
                         activeQuestion = "",
                         activeQuestionRaw = "",
@@ -1728,8 +1774,20 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun preview() {
         if (mutable.value.generating) return
         if (mutable.value.answerError.isNotBlank()) return notice("请先重试当前回答，或提交另一个问题")
-        mutable.value = mutable.value.copy(answer = mockAnswer(mutable.value.language), activeQuestion = "", showingOfflinePreview = true,
-            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "离线示例（固定模拟回答）")
+        val previewEnglish = mutable.value.language != InterviewLanguageMode.ZH_CN.wireValue
+        mutable.value = mutable.value.copy(
+            answer = mockAnswer(if (previewEnglish) "en-US" else "zh-CN"),
+            answerChinese = if (previewEnglish) mockAnswer("zh-CN") else "",
+            answerTranslationStatus = if (previewEnglish) BilingualTranslationStatus.READY else BilingualTranslationStatus.NOT_NEEDED,
+            answerTranslationError = "",
+            activeAnswerEffectiveLanguage = if (previewEnglish) "en-US" else "zh-CN",
+            activeQuestion = "",
+            activeQuestionTranslation = if (previewEnglish) "你会如何定位并验证线上性能瓶颈？" else "",
+            showingOfflinePreview = true,
+            remoteQuestionSources = emptyList(),
+            remoteQuestionStatus = "",
+            notice = "离线示例（固定模拟回答）",
+        )
     }
 
     private fun configured(): Boolean {
@@ -1830,6 +1888,23 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             boundLiveSessionId = historyWriteToken.sessionId
         }
         val requestSessionId = historyWriteToken?.sessionId ?: boundLiveSessionId
+        val turnId = "turn-${java.util.UUID.randomUUID()}"
+        val languageModeSnapshot = InterviewLanguageMode.fromWire(current.language)
+        val spokenStyleSnapshot = current.englishSpokenStyle
+        val displayQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(question)
+        val effectiveAnswerLanguage = BilingualTranslation.resolveEffectiveAnswerLanguage(
+            mode = languageModeSnapshot,
+            question = displayQuestion,
+            fallbackLanguage = current.activeAnswerEffectiveLanguage,
+        )
+        val isBilingualEnglishTurn = effectiveAnswerLanguage == "en-US"
+        val requestChineseTranslation = BilingualTranslation.shouldRequestQuestionChineseTranslation(
+            mode = languageModeSnapshot,
+            question = displayQuestion,
+            bilingualTranslationEnabled = current.bilingualTranslationEnabled,
+        )
+        cancelActiveTranslations()
+        val translationGen = activeTranslationGeneration.get()
         val turnStartedAt = System.currentTimeMillis()
         val selectedResumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
         activeAnswerDedupKey = dispatchedDedupKey
@@ -1839,15 +1914,30 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         healthCheckJob = null
         request?.cancel()
         request = null
-        val displayQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(question)
         val matchedRaw = resolveRawQuestionAndCorrections(displayQuestion)
         val lastTurn = current.history.lastOrNull()
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
         val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
         val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
-        val requestChineseTranslation = current.bilingualTranslationEnabled && BilingualTranslation.isEnglishQuestion(displayQuestion)
-        mutable.value = current.copy(generating = true, answer = if (preservePartial) current.answer else "",
-            answerError = "", activeQuestion = question,
+        val preserveTerms = runCatching {
+            technicalVocabulary().state.value.entries
+                .filter { it.isActive }
+                .map { it.term }
+                .take(30)
+        }.getOrDefault(emptyList())
+        mutable.value = current.copy(
+            generating = true,
+            answer = if (preservePartial) current.answer else "",
+            answerChinese = if (preservePartial && isBilingualEnglishTurn) current.answerChinese else "",
+            answerTranslationStatus = if (isBilingualEnglishTurn) {
+                BilingualTranslationStatus.STREAMING
+            } else {
+                BilingualTranslationStatus.NOT_NEEDED
+            },
+            answerTranslationError = "",
+            activeAnswerEffectiveLanguage = effectiveAnswerLanguage,
+            answerError = "",
+            activeQuestion = question,
             activeQuestionRaw = matchedRaw.first,
             activeQuestionCorrections = matchedRaw.second,
             activeQuestionIsFollowUp = isFollowUp,
@@ -1855,13 +1945,16 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
-            remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
+            remoteQuestionSources = emptyList(),
+            notice = "",
+            queuedQuestions = questions.size,
             pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT,
             liveHistorySaveStatus = when (current.liveHistorySaveStatus) {
                 LiveHistorySaveStatus.STORAGE_FAILED,
                 LiveHistorySaveStatus.RESTORE_BLOCKED -> current.liveHistorySaveStatus
                 else -> LiveHistorySaveStatus.IDLE
-            })
+            },
+        )
         // Reload project documents to ensure fresh retrieval
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
         val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
@@ -1904,25 +1997,227 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             val builtPrompt = interviewPrompt(
                 liveStateBeforeRequest.resume,
                 liveStateBeforeRequest.jd,
-                liveStateBeforeRequest.language,
+                effectiveAnswerLanguage,
                 safeHistoryForPrompt,
                 safeProjectContext,
                 remoteContext,
                 safeFollowUpNote,
                 requestChineseTranslation,
+                spokenStyleSnapshot,
+                preserveTerms,
             )
+            // BIL-05 & BIL-10: Incremental paragraph-by-paragraph Chinese follow-up coordinator for English turns.
+            // Streams English first with zero blocking; translation failures NEVER block or overwrite English.
+            val translationRequester: LiveAnswerRequester? = if (!isBilingualEnglishTurn) {
+                null
+            } else {
+                translationRequesterForTest ?: if (answerRequesterForTest != null) {
+                    null
+                } else {
+                    { creds, prompt, paragraphText, onTok, onDone ->
+                        InterviewNetwork.requestAnswer(
+                            creds,
+                            prompt,
+                            paragraphText,
+                            purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                            onToken = onTok,
+                            onDone = onDone,
+                        )
+                    }
+                }
+            }
+            val translationLock = Any()
+            var dispatchedParagraphCount = 0
+            var completedParagraphCount = 0
+            var primaryCompleted = false
+            var embeddedChineseDetected = false
+            var persistedTurnId: String? = null
+            val translatedParagraphs = java.util.TreeMap<Int, String>()
+            val failedParagraphIndices = LinkedHashSet<Int>()
+            var lastTranslationError = ""
+            val translationPrompt = if (isBilingualEnglishTurn) {
+                BilingualTranslation.chineseFollowUpTranslationPrompt(preserveTerms)
+            } else {
+                ""
+            }
+
+            fun isTranslationStillValid(): Boolean =
+                translationGen == activeTranslationGeneration.get() &&
+                    !isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
+
+            fun joinedChineseLocked(): String =
+                (0 until dispatchedParagraphCount)
+                    .mapNotNull { idx -> translatedParagraphs[idx]?.trim()?.takeIf(String::isNotBlank) }
+                    .joinToString("\n")
+
+            fun publishTranslationProgressLocked(persistToHistory: Boolean) {
+                if (!isTranslationStillValid()) return
+                val joined = joinedChineseLocked()
+                val allDone = primaryCompleted && completedParagraphCount >= dispatchedParagraphCount
+                val nextStatus = when {
+                    embeddedChineseDetected -> BilingualTranslationStatus.READY
+                    allDone && failedParagraphIndices.isEmpty() && joined.isNotBlank() -> BilingualTranslationStatus.READY
+                    allDone && (failedParagraphIndices.isNotEmpty() || joined.isBlank()) -> BilingualTranslationStatus.FAILED
+                    failedParagraphIndices.isNotEmpty() -> BilingualTranslationStatus.FAILED
+                    dispatchedParagraphCount > 0 || !primaryCompleted -> BilingualTranslationStatus.STREAMING
+                    else -> BilingualTranslationStatus.IDLE
+                }
+                val errText = if (nextStatus == BilingualTranslationStatus.FAILED) {
+                    lastTranslationError.ifBlank { "中文对照生成失败" }
+                } else {
+                    ""
+                }
+                mutable.update { stateNow ->
+                    val updatedHistory = if (persistToHistory && joined.isNotBlank() && stateNow.history.isNotEmpty()) {
+                        val last = stateNow.history.last()
+                        if (last.question == displayQuestion && last.answerLanguage == "en-US") {
+                            stateNow.history.dropLast(1) + last.copy(answerChinese = joined)
+                        } else {
+                            stateNow.history
+                        }
+                    } else {
+                        stateNow.history
+                    }
+                    stateNow.copy(
+                        answerChinese = joined.ifBlank { stateNow.answerChinese },
+                        answerTranslationStatus = nextStatus,
+                        answerTranslationError = errText,
+                        history = updatedHistory,
+                    )
+                }
+                val targetTurnId = persistedTurnId
+                if (persistToHistory && targetTurnId != null && joined.isNotBlank()) {
+                    runCatching {
+                        historyController().updateTurnAiSuggestedChinese(
+                            token = historyWriteToken,
+                            turnId = targetTurnId,
+                            chineseAnswer = joined,
+                        )
+                    }
+                }
+            }
+
+            fun dispatchChineseParagraphs(englishBody: String, isPrimaryFinal: Boolean) {
+                if (!isBilingualEnglishTurn || embeddedChineseDetected) return
+                val toDispatch = ArrayList<Pair<Int, String>>()
+                synchronized(translationLock) {
+                    if (isPrimaryFinal) primaryCompleted = true
+                    val completedParagraphs = BilingualTranslation.extractCompletedParagraphs(englishBody, isFinal = isPrimaryFinal)
+                    if (completedParagraphs.size > dispatchedParagraphCount) {
+                        for (idx in dispatchedParagraphCount until completedParagraphs.size) {
+                            toDispatch.add(idx to completedParagraphs[idx])
+                        }
+                        dispatchedParagraphCount = completedParagraphs.size
+                    }
+                    if (toDispatch.isEmpty() && isPrimaryFinal && dispatchedParagraphCount == 0) {
+                        publishTranslationProgressLocked(persistToHistory = false)
+                    }
+                }
+                if (toDispatch.isEmpty()) return
+                val trRequester = translationRequester
+                if (trRequester == null) {
+                    synchronized(translationLock) {
+                        toDispatch.forEach { (idx, _) ->
+                            failedParagraphIndices.add(idx)
+                            completedParagraphCount++
+                        }
+                        lastTranslationError = "中文对照暂不可用"
+                        publishTranslationProgressLocked(persistToHistory = false)
+                    }
+                    return
+                }
+                val hc = runCatching { historyController() }.getOrNull()
+                for ((paraIdx, paraText) in toDispatch) {
+                    if (!isTranslationStillValid()) return
+                    val paraBuffer = StringBuilder()
+                    val onTrTok: (String) -> Unit = { trTok ->
+                        main.post {
+                            if (!isTranslationStillValid()) return@post
+                            synchronized(translationLock) {
+                                paraBuffer.append(trTok)
+                                translatedParagraphs[paraIdx] = paraBuffer.toString()
+                                publishTranslationProgressLocked(persistToHistory = false)
+                            }
+                        }
+                    }
+                    val onTrDone: (String?) -> Unit = { trErr ->
+                        main.post {
+                            if (!isTranslationStillValid()) return@post
+                            synchronized(translationLock) {
+                                completedParagraphCount++
+                                val text = paraBuffer.toString().trim()
+                                if (trErr == null && text.isNotBlank()) {
+                                    translatedParagraphs[paraIdx] = text
+                                } else {
+                                    failedParagraphIndices.add(paraIdx)
+                                    if (!trErr.isNullOrBlank()) lastTranslationError = trErr
+                                }
+                                val shouldPersist = persistedTurnId != null && (
+                                    (primaryCompleted && completedParagraphCount >= dispatchedParagraphCount) ||
+                                        (trErr == null && text.isNotBlank())
+                                    )
+                                publishTranslationProgressLocked(persistToHistory = shouldPersist)
+                            }
+                        }
+                    }
+                    val enqueuedCall = if (hc != null) {
+                        hc.runIfLiveSessionNotDeletedOrSwitched(
+                            sessionId = requestSessionId,
+                            expectedSessionEpoch = requestSessionEpoch,
+                        ) {
+                            if (!isTranslationStillValid()) {
+                                null
+                            } else {
+                                runCatching {
+                                    trRequester(requestCredentials, translationPrompt, paraText, onTrTok, onTrDone)
+                                }.onFailure { err ->
+                                    onTrDone(err.message ?: "中文对照请求失败")
+                                }.getOrNull()
+                            }
+                        }
+                    } else if (isTranslationStillValid()) {
+                        runCatching {
+                            trRequester(requestCredentials, translationPrompt, paraText, onTrTok, onTrDone)
+                        }.onFailure { err ->
+                            onTrDone(err.message ?: "中文对照请求失败")
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (enqueuedCall != null) {
+                        if (isTranslationStillValid()) {
+                            activeTranslationCalls.add(enqueuedCall)
+                        } else {
+                            runCatching { enqueuedCall.cancel() }
+                        }
+                    }
+                }
+            }
+
             val onTokenCallback: (String) -> Unit = { token ->
                 main.post {
                     val revokedWhileStreaming = isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
                     if (answerRequests.isCurrent(id) && !revokedWhileStreaming) {
                         output += token
                         val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
+                        if (parsed.embeddedChineseAnswer.isNotBlank()) {
+                            synchronized(translationLock) { embeddedChineseDetected = true }
+                        }
                         if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
                             mutable.value = mutable.value.copy(
                                 answer = if (parsed.waitingForHeaderLine && preservePartial) mutable.value.answer else parsed.answerBody,
+                                answerChinese = parsed.embeddedChineseAnswer.ifBlank { mutable.value.answerChinese },
+                                answerTranslationStatus = if (parsed.embeddedChineseAnswer.isNotBlank()) {
+                                    BilingualTranslationStatus.STREAMING
+                                } else {
+                                    mutable.value.answerTranslationStatus
+                                },
                                 activeQuestion = question,
                                 activeQuestionTranslation = parsed.questionTranslation.ifBlank { mutable.value.activeQuestionTranslation },
                             )
+                        }
+                        if (isBilingualEnglishTurn && !parsed.waitingForHeaderLine && parsed.embeddedChineseAnswer.isBlank()) {
+                            dispatchChineseParagraphs(parsed.answerBody, isPrimaryFinal = false)
                         }
                     }
                 }
@@ -1933,12 +2228,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     if (answerRequests.isCurrent(id)) {
                         request = null
                         if (revokedBeforeDone) {
+                            cancelActiveTranslations()
                             runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
                             return@post
                         }
                         val completed = mutable.value
                         if (error == null) {
-                            mutable.value = liveHistorySaveCoordinator.completeAnswerDelivery(
+                            val finalParsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
+                            val finalBody = finalParsed.answerBody.ifBlank { output }
+                            if (finalParsed.embeddedChineseAnswer.isNotBlank()) {
+                                synchronized(translationLock) { embeddedChineseDetected = true }
+                            }
+                            val currentChinese = synchronized(translationLock) {
+                                finalParsed.embeddedChineseAnswer.ifBlank { joinedChineseLocked().ifBlank { completed.answerChinese } }
+                            }
+                            val deliveredState = liveHistorySaveCoordinator.completeAnswerDelivery(
                                 completed = completed,
                                 rawOutput = output,
                                 question = question,
@@ -1956,13 +2260,35 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                         jdExcerpt = jdText,
                                     )
                                 },
+                                turnId = turnId,
+                                answerLanguage = effectiveAnswerLanguage,
+                                englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
+                                answerChineseOverride = currentChinese,
                             )
+                            val postStatus = when {
+                                !isBilingualEnglishTurn -> BilingualTranslationStatus.NOT_NEEDED
+                                finalParsed.embeddedChineseAnswer.isNotBlank() -> BilingualTranslationStatus.READY
+                                else -> deliveredState.answerTranslationStatus
+                            }
+                            mutable.value = deliveredState.copy(answerTranslationStatus = postStatus)
+                            synchronized(translationLock) {
+                                persistedTurnId = turnId
+                            }
+                            if (isBilingualEnglishTurn && finalParsed.embeddedChineseAnswer.isBlank()) {
+                                dispatchChineseParagraphs(finalBody, isPrimaryFinal = true)
+                                synchronized(translationLock) {
+                                    if (completedParagraphCount >= dispatchedParagraphCount) {
+                                        publishTranslationProgressLocked(persistToHistory = true)
+                                    }
+                                }
+                            }
                             val postActiveId = runCatching { historyController().state.value.activeLiveSessionId }.getOrNull()
                             if (postActiveId != null) {
                                 boundLiveSessionId = postActiveId
                             }
                             drain()
                         } else {
+                            cancelActiveTranslations()
                             transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
                             mutable.value = completed.withAnswerFailure(error)
                         }
@@ -2023,6 +2349,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun cancel() {
+        cancelActiveTranslations()
         answerRequests.invalidate()
         activeAnswerDedupKey = null
         retrievalJob?.cancel()
@@ -2038,6 +2365,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Stops the current answer request while keeping the live capture/assistant session running. */
     fun stopAnswerGeneration() {
+        cancelActiveTranslations()
         answerRequests.invalidate()
         val stoppedKey = activeAnswerDedupKey
         activeAnswerDedupKey = null
@@ -2108,7 +2436,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         mutable.value = liveHistorySaveCoordinator.clearAll(
-            mutable.value.copy(question = "", answer = "", activeQuestion = "",
+            mutable.value.copy(question = "", answer = "", answerChinese = "",
+                answerTranslationStatus = BilingualTranslationStatus.IDLE, answerTranslationError = "",
+                activeQuestion = "",
                 activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
                 activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
                 skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
@@ -2118,6 +2448,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        cancelActiveTranslations()
         TranscriptStore.unregisterTimelineConsumer(timelineConsumerId)
         resumeRequestId++
         resumeRequest?.cancel()

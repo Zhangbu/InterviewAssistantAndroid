@@ -474,7 +474,7 @@ internal class DoubaoSession(
         val json = JSONObject()
             .put("user", JSONObject().put("uid", "user_${UUID.randomUUID()}"))
             .put("audio", JSONObject().put("format", "pcm").put("codec", "raw").put("rate", 16000)
-                .put("bits", 16).put("channel", 1).put("language", language))
+                .put("bits", 16).put("channel", 1).apply { if (language != InterviewLanguageMode.AUTO.wireValue && language.isNotBlank()) put("language", language) })
             .put("request", JSONObject().put("model_name", "bigmodel").put("enable_itn", true)
                 .put("enable_punc", true).put("enable_ddc", true).put("show_utterances", true)
                 .put("enable_nonstream", true).put("end_window_size", 900).put("force_to_speech_time", 1000))

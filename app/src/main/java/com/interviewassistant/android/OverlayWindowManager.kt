@@ -48,9 +48,15 @@ class OverlayWindowManager(
     )
     private var answerUpdatesPaused = false
     private var hasNewAnswerContent = false
+    private var chineseAnswerCollapsed = preferences.getBoolean("chinese_collapsed", false)
+    private var lastBilingualVisible = false
 
     private var questionText: TextView? = null
+    private var englishHeaderText: TextView? = null
     private var answerText: TextView? = null
+    private var chineseSectionContainer: LinearLayout? = null
+    private var chineseToggleControl: TextView? = null
+    private var chineseAnswerText: TextView? = null
     private var statusText: TextView? = null
     private var fullPanel: LinearLayout? = null
     private var compactLauncher: FrameLayout? = null
@@ -263,6 +269,19 @@ class OverlayWindowManager(
                 setOnScrollChangeListener { _, _, _, _, _ -> refreshLatestButton() }
             }
             answerScrollView = scrollView
+            val answerContentContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = FrameLayout.LayoutParams(-1, -2)
+            }
+            englishHeaderText = TextView(context).apply {
+                text = context.getString(R.string.bil_overlay_english_label)
+                textSize = 11f
+                setTextColor(secondaryText)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, 0, 0, dp(4))
+                isVisible = false
+            }
+            answerContentContainer.addView(englishHeaderText)
             answerText = TextView(context).apply {
                 text = context.getString(R.string.overlay_waiting_answer)
                 textSize = 15f
@@ -271,7 +290,38 @@ class OverlayWindowManager(
                 setTextIsSelectable(false)
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             }
-            scrollView.addView(answerText)
+            answerContentContainer.addView(answerText)
+            chineseSectionContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                isVisible = false
+                setPadding(0, dp(8), 0, 0)
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+                val chineseHeader = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(TextView(context).apply {
+                        text = context.getString(R.string.bil_overlay_chinese_label)
+                        textSize = 11f
+                        setTextColor(secondaryText)
+                        setTypeface(typeface, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    })
+                    chineseToggleControl = control(chineseToggleLabel(), 64) { toggleChineseCollapsed() }
+                    addView(chineseToggleControl)
+                }
+                addView(chineseHeader)
+                chineseAnswerText = TextView(context).apply {
+                    textSize = 14f
+                    setTextColor(secondaryText)
+                    setLineSpacing(dp(2).toFloat(), 1.0f)
+                    setTextIsSelectable(false)
+                    isVisible = !chineseAnswerCollapsed
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                }
+                addView(chineseAnswerText)
+            }
+            answerContentContainer.addView(chineseSectionContainer)
+            scrollView.addView(answerContentContainer)
             val answerViewport = FrameLayout(context).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
                 addView(scrollView, FrameLayout.LayoutParams(-1, -1))
@@ -465,12 +515,15 @@ class OverlayWindowManager(
         status: String,
         offlinePreview: Boolean = false,
         questionTranslation: String = "",
+        answerChinese: String = "",
+        translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        effectiveLanguage: String = "zh-CN",
     ) {
         val cleanQuestion = question.substringAfterLast("\nQuestion: ").trim()
         val questionLabel = if (offlinePreview) context.getString(R.string.offline_preview_question) else cleanQuestion
         val baseQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
             else context.getString(R.string.overlay_waiting_question)
-        val displayQuestion = if (!offlinePreview && questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
+        val displayQuestion = if (questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
             "$baseQuestion\n${context.getString(R.string.asr_bilingual_translation_inline, questionTranslation)}"
         } else {
             baseQuestion
@@ -480,7 +533,25 @@ class OverlayWindowManager(
         val displayAnswer = answer.ifBlank {
             context.getString(if (generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
         }
-        val answerChanged = oldAnswer != displayAnswer
+        val showBilingual = (effectiveLanguage == "en-US" || answerChinese.isNotBlank()) &&
+            (answer.isNotBlank() || generating || answerChinese.isNotBlank() ||
+                translationStatus == BilingualTranslationStatus.STREAMING ||
+                translationStatus == BilingualTranslationStatus.FAILED)
+        lastBilingualVisible = showBilingual
+        val displayChinese = when {
+            answerChinese.isNotBlank() && translationStatus == BilingualTranslationStatus.STREAMING ->
+                "$answerChinese\n${context.getString(R.string.bil_translation_streaming)}"
+            answerChinese.isNotBlank() && translationStatus == BilingualTranslationStatus.FAILED ->
+                "$answerChinese\n${context.getString(R.string.bil_translation_failed_non_blocking)}"
+            answerChinese.isNotBlank() -> answerChinese
+            translationStatus == BilingualTranslationStatus.STREAMING ->
+                context.getString(R.string.bil_translation_streaming)
+            translationStatus == BilingualTranslationStatus.FAILED ->
+                context.getString(R.string.bil_translation_failed_non_blocking)
+            else -> ""
+        }
+        val oldChinese = chineseAnswerText?.text?.toString().orEmpty()
+        val answerChanged = oldAnswer != displayAnswer || oldChinese != displayChinese
         val wasAtLatest = isAtLatest()
         questionText?.text = displayQuestion
         if (questionChanged) {
@@ -494,12 +565,32 @@ class OverlayWindowManager(
                 hasNewAnswerContent = true
             }
         }
+        englishHeaderText?.isVisible = showBilingual
         answerText?.text = styledAnswer(displayAnswer)
+        chineseSectionContainer?.isVisible = showBilingual && displayChinese.isNotBlank()
+        chineseToggleControl?.text = chineseToggleLabel()
+        chineseAnswerText?.text = styledAnswer(displayChinese)
+        chineseAnswerText?.isVisible = !chineseAnswerCollapsed && displayChinese.isNotBlank()
         statusText?.text = UiMessageLocalizer.render(context, status)
         statusText?.isVisible = status.isNotBlank()
         refreshLatestButton()
         scheduleAnswerHeightUpdate()
     }
+
+    internal fun toggleChineseCollapsed() {
+        chineseAnswerCollapsed = !chineseAnswerCollapsed
+        preferences.edit().putBoolean("chinese_collapsed", chineseAnswerCollapsed).apply()
+        chineseToggleControl?.text = chineseToggleLabel()
+        chineseAnswerText?.isVisible = !chineseAnswerCollapsed && !chineseAnswerText?.text.isNullOrBlank()
+        scheduleAnswerHeightUpdate()
+    }
+
+    internal fun isChineseCollapsed(): Boolean = chineseAnswerCollapsed
+
+    private fun chineseToggleLabel(): String = context.getString(
+        if (chineseAnswerCollapsed) R.string.bil_overlay_expand_chinese
+        else R.string.bil_overlay_collapse_chinese,
+    )
 
     fun setAnswerUpdatesPaused(paused: Boolean, pending: Boolean) {
         answerUpdatesPaused = paused
@@ -516,6 +607,9 @@ class OverlayWindowManager(
         status: String,
         offlinePreview: Boolean,
         questionTranslation: String = "",
+        answerChinese: String = "",
+        translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        effectiveLanguage: String = "zh-CN",
     ) {
         if (!isVisible) {
             context = newContext
@@ -537,7 +631,17 @@ class OverlayWindowManager(
             }
         }
         updateCollapseState(wasCollapsed)
-        updateContent(question, answer, generating, status, offlinePreview, questionTranslation)
+        updateContent(
+            question = question,
+            answer = answer,
+            generating = generating,
+            status = status,
+            offlinePreview = offlinePreview,
+            questionTranslation = questionTranslation,
+            answerChinese = answerChinese,
+            translationStatus = translationStatus,
+            effectiveLanguage = effectiveLanguage,
+        )
     }
 
     private fun scheduleAnswerHeightUpdate() {
@@ -563,8 +667,9 @@ class OverlayWindowManager(
         val fixedHeight = viewportTop + scroll.marginBottom + card.paddingBottom +
             card.marginBottom + panel.paddingBottom + panel.marginBottom + root.paddingBottom +
             scroll.paddingTop + scroll.paddingBottom
-        // ScrollView lays out the text at its full wrapped height independently of the viewport.
-        val answerHeight = text.height + text.marginTop + text.marginBottom
+        // ScrollView lays out the content container at its full wrapped height independently of the viewport.
+        val contentChild = scroll.getChildAt(0) ?: text
+        val answerHeight = contentChild.height + contentChild.marginTop + contentChild.marginBottom
         val minimumHeight = maxOf(panelHeight, fixedHeight)
         val bounds = availableBounds()
         val desired = OverlayCustomization.automaticHeight(
@@ -650,6 +755,14 @@ class OverlayWindowManager(
     var onCloseCallback: (() -> Unit)? = null
     var onPauseCallback: (() -> Unit)? = null
     var onStopGenerationCallback: (() -> Unit)? = null
+
+    internal fun createPanelForTest(): View = createFullPanel().also { fullPanel = it }
+
+    internal fun chineseAnswerVisibleForTest(): Boolean =
+        chineseSectionContainer?.isVisible == true && chineseAnswerText?.isVisible == true
+
+    internal fun chineseSectionVisibleForTest(): Boolean =
+        chineseSectionContainer?.isVisible == true
 
     private fun answerUpdatesLabel() = context.getString(
         if (answerUpdatesPaused) R.string.overlay_action_resume_answer_updates

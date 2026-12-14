@@ -706,6 +706,9 @@ internal class InterviewHistoryController(
         val sanitizedTurn = turn.copy(
             question = sanitizedQuestion,
             rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(turn.rawQuestion),
+            aiSuggestedAnswerChinese = HistoryLimits.sanitizeBody(turn.aiSuggestedAnswerChinese),
+            answerLanguage = HistoryLimits.sanitizeMeta(turn.answerLanguage).take(16),
+            englishSpokenStyle = HistoryLimits.sanitizeMeta(turn.englishSpokenStyle).take(32),
         )
 
         val now = nowProvider()
@@ -788,6 +791,75 @@ internal class InterviewHistoryController(
         }
         publish(lastError = null)
         LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = updated.id)
+    }
+
+    /**
+     * BIL-05 & BIL-08: Appends or updates the synchronized Chinese AI reference answer for an already-saved
+     * live turn ONLY if the original [HistoryWriteToken] is still valid (recording ON, same generation,
+     * session not deleted/tombstoned, restore recovery clean). NEVER revives deleted sessions, NEVER writes
+     * when recording is OFF, and NEVER modifies [HistoryTurnRecord.candidateActualAnswer].
+     */
+    fun updateTurnAiSuggestedChinese(
+        token: HistoryWriteToken?,
+        turnId: String,
+        chineseAnswer: String,
+    ): LiveTurnRecordResult = synchronized(lock) {
+        val cleanChinese = HistoryLimits.sanitizeBody(chineseAnswer)
+        if (cleanChinese.isBlank()) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (!settings.recordingEnabled) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        val effectiveToken = token ?: return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        if (effectiveToken.recordingGeneration != recordingGeneration) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (effectiveToken.sessionId in settings.deletedSessionTombstones ||
+            effectiveToken.sessionId in pendingCleanup.pendingDeleteSessionIds
+        ) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (isRestoreBlockedLocked()) {
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.RESTORE_BLOCKED,
+                errorMessage = "存在未完成的备份恢复回滚，暂未更新双语中文对照",
+                sessionId = effectiveToken.sessionId,
+            )
+        }
+        val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
+            ?: return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        val targetIdx = existing.turns.indexOfFirst { it.id == turnId }
+        if (targetIdx < 0) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        val targetTurn = existing.turns[targetIdx]
+        if (targetTurn.aiSuggestedAnswerChinese == cleanChinese) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.SAVED, sessionId = existing.id)
+        }
+        val nextTurns = existing.turns.toMutableList().apply {
+            this[targetIdx] = targetTurn.copy(aiSuggestedAnswerChinese = cleanChinese)
+        }
+        val now = nowProvider()
+        val updated = existing.copy(
+            updatedAtEpochMs = maxOf(now, existing.updatedAtEpochMs),
+            turns = nextTurns,
+            aiReview = null,
+        )
+        val saveResult = store.saveSession(updated)
+        if (saveResult.isFailure) {
+            val msg = saveResult.exceptionOrNull()?.message ?: "双语中文对照落盘失败"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = msg,
+                sessionId = existing.id,
+            )
+        }
+        upsertInMemory(updated)
+        storeStateVersion++
+        publish(lastError = null)
+        LiveTurnRecordResult(LiveTurnRecordStatus.SAVED, sessionId = existing.id)
     }
 
     /**

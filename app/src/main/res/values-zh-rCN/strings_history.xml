@@ -180,4 +180,26 @@
     <string name="history_live_transcript_overflow_detail_upstream">转写事件缓冲达到上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
     <string name="history_live_transcript_overflow_detail_retry_queue">待重试转写队列已达上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
     <string name="history_live_transcript_overflow_detail_mixed">转写事件缓冲（上限 %1$d 条）与待重试转写队列（上限 %2$d 条）均发生溢出：缓冲丢失 %3$d 条、待重试队列丢失 %4$d 条（共 %5$d 条已丢失且不可恢复）。</string>
+
+    <!-- 英中双语面试辅助 (BIL-01..BIL-10) -->
+    <string name="bil_lang_mode_label">面试语言模式</string>
+    <string name="bil_lang_mode_zh">中文</string>
+    <string name="bil_lang_mode_en">英文</string>
+    <string name="bil_lang_mode_auto">自动识别</string>
+    <string name="bil_spoken_style_label">英文口述风格</string>
+    <string name="bil_style_simple_spoken">简单口语</string>
+    <string name="bil_style_natural">自然</string>
+    <string name="bil_style_professional">专业</string>
+    <string name="bil_badge_english_answer">英文双语</string>
+    <string name="bil_badge_chinese_answer">中文</string>
+    <string name="bil_section_english_answer">英文口述建议（可直接说出口）</string>
+    <string name="bil_section_chinese_reference">中文对照回答（事实与数字一致）</string>
+    <string name="bil_translation_streaming">中文对照正在逐段跟随生成…</string>
+    <string name="bil_translation_failed_non_blocking">中文对照暂不可用，不影响上方英文建议回答。</string>
+    <string name="bil_overlay_collapse_chinese">收起中文</string>
+    <string name="bil_overlay_expand_chinese">展开中文</string>
+    <string name="bil_overlay_english_label">英文口述建议</string>
+    <string name="bil_overlay_chinese_label">中文对照回答</string>
+    <string name="bil_history_english_ai_label">英文口述建议（AI 建议）</string>
+    <string name="bil_history_chinese_ai_label">中文对照回答（AI 建议）</string>
 </resources>

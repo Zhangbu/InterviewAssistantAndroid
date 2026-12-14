@@ -79,7 +79,17 @@ class OverlayService : Service() {
 
     private fun updateContent(state: InterviewState, status: String = state.answerStatus) {
         latestState = state
-        val key = contentKey(state.activeQuestion, state.activeQuestionTranslation, state.answer, state.generating, status, state.showingOfflinePreview)
+        val key = contentKey(
+            state.activeQuestion,
+            state.activeQuestionTranslation,
+            state.answer,
+            state.answerChinese,
+            state.answerTranslationStatus.name,
+            state.activeAnswerEffectiveLanguage,
+            state.generating,
+            status,
+            state.showingOfflinePreview,
+        )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
             publishOverlayState()
@@ -89,12 +99,15 @@ class OverlayService : Service() {
         renderedContentKey = key
         hasPendingAnswer = false
         overlayWindow?.updateContent(
-            state.activeQuestion,
-            state.answer,
-            state.generating,
-            status,
-            state.showingOfflinePreview,
-            state.activeQuestionTranslation,
+            question = state.activeQuestion,
+            answer = state.answer,
+            generating = state.generating,
+            status = status,
+            offlinePreview = state.showingOfflinePreview,
+            questionTranslation = state.activeQuestionTranslation,
+            answerChinese = state.answerChinese,
+            translationStatus = state.answerTranslationStatus,
+            effectiveLanguage = state.activeAnswerEffectiveLanguage,
         )
         publishOverlayState()
     }
@@ -105,8 +118,16 @@ class OverlayService : Service() {
             else interviewSession.state.value
         runCatching {
             window.refreshLocale(
-                AppLocale.wrap(applicationContext), state.activeQuestion, state.answer, state.generating,
-                state.answerStatus, state.showingOfflinePreview, state.activeQuestionTranslation,
+                newContext = AppLocale.wrap(applicationContext),
+                question = state.activeQuestion,
+                answer = state.answer,
+                generating = state.generating,
+                status = state.answerStatus,
+                offlinePreview = state.showingOfflinePreview,
+                questionTranslation = state.activeQuestionTranslation,
+                answerChinese = state.answerChinese,
+                translationStatus = state.answerTranslationStatus,
+                effectiveLanguage = state.activeAnswerEffectiveLanguage,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -152,10 +173,23 @@ class OverlayService : Service() {
         question: String,
         questionTranslation: String,
         answer: String,
+        answerChinese: String,
+        translationStatus: String,
+        effectiveLanguage: String,
         generating: Boolean,
         status: String,
         offlinePreview: Boolean,
-    ) = listOf(question, questionTranslation, answer, generating, status, offlinePreview).joinToString("\u0000")
+    ) = listOf(
+        question,
+        questionTranslation,
+        answer,
+        answerChinese,
+        translationStatus,
+        effectiveLanguage,
+        generating,
+        status,
+        offlinePreview,
+    ).joinToString("\u0000")
 
     private fun publishOverlayState() {
         overlayWindow?.setAnswerUpdatesPaused(answerUpdatesPaused, hasPendingAnswer)

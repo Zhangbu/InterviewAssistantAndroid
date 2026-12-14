@@ -795,9 +795,39 @@ private fun QuestionByQuestionSection(
                         label = stringResource(R.string.history_ai_suggestion_badge),
                         tone = SchemeBStatusTone.IRIS,
                     )
+                    val styleRes = when (turn.englishSpokenStyle) {
+                        EnglishSpokenStyle.SIMPLE_SPOKEN.wireValue -> R.string.bil_style_simple_spoken
+                        EnglishSpokenStyle.NATURAL.wireValue -> R.string.bil_style_natural
+                        EnglishSpokenStyle.PROFESSIONAL.wireValue -> R.string.bil_style_professional
+                        else -> null
+                    }
+                    if (styleRes != null) {
+                        SchemeBStatusPill(
+                            label = stringResource(styleRes),
+                            tone = SchemeBStatusTone.MUTED_DASHED,
+                        )
+                    }
                 }
                 if (turn.aiSuggestedAnswer.isNotBlank()) {
+                    if (turn.aiSuggestedAnswerChinese.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.bil_history_english_ai_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentIris,
+                        )
+                    }
                     SchemeBFormattedAnswer(text = turn.aiSuggestedAnswer)
+                    if (turn.aiSuggestedAnswerChinese.isNotBlank()) {
+                        HorizontalDivider(color = palette.borderHairline)
+                        Text(
+                            text = stringResource(R.string.bil_history_chinese_ai_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.inkSecondary,
+                        )
+                        SchemeBFormattedAnswer(text = turn.aiSuggestedAnswerChinese)
+                    }
                 } else {
                     Text(
                         text = stringResource(R.string.history_ai_suggestion_empty),

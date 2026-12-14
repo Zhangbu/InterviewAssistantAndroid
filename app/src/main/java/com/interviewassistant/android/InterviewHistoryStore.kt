@@ -118,6 +118,15 @@ internal object InterviewHistoryCodec {
         put("rawQuestion", turn.rawQuestion)
         put("questionTranslation", turn.questionTranslation)
         put("aiSuggestedAnswer", turn.aiSuggestedAnswer)
+        if (turn.aiSuggestedAnswerChinese.isNotBlank()) {
+            put("aiSuggestedAnswerChinese", turn.aiSuggestedAnswerChinese)
+        }
+        if (turn.answerLanguage.isNotBlank()) {
+            put("answerLanguage", turn.answerLanguage)
+        }
+        if (turn.englishSpokenStyle.isNotBlank()) {
+            put("englishSpokenStyle", turn.englishSpokenStyle)
+        }
         put("candidateActualAnswer", turn.candidateActualAnswer)
         put("candidateAnswerSource", turn.candidateAnswerSource.wireValue)
         turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
@@ -150,6 +159,9 @@ internal object InterviewHistoryCodec {
             rawQuestion = HistoryLimits.sanitizeBody(obj.optString("rawQuestion", "")),
             questionTranslation = HistoryLimits.sanitizeBody(obj.optString("questionTranslation", ""), 4_000),
             aiSuggestedAnswer = HistoryLimits.sanitizeBody(obj.optString("aiSuggestedAnswer", "")),
+            aiSuggestedAnswerChinese = HistoryLimits.sanitizeBody(obj.optString("aiSuggestedAnswerChinese", "")),
+            answerLanguage = HistoryLimits.sanitizeMeta(obj.optString("answerLanguage", "")).take(16),
+            englishSpokenStyle = HistoryLimits.sanitizeMeta(obj.optString("englishSpokenStyle", "")).take(32),
             candidateActualAnswer = candidateAnswer,
             candidateAnswerSource = effectiveSource,
             candidateAnswerUpdatedAtEpochMs = updatedAt,
@@ -979,6 +991,7 @@ internal object InterviewHistorySearch {
             if (turn.rawQuestion.isNotBlank()) add(HistorySearchField.QUESTION to turn.rawQuestion)
             if (turn.questionTranslation.isNotBlank()) add(HistorySearchField.QUESTION to turn.questionTranslation)
             if (turn.aiSuggestedAnswer.isNotBlank()) add(HistorySearchField.AI_SUGGESTION to turn.aiSuggestedAnswer)
+            if (turn.aiSuggestedAnswerChinese.isNotBlank()) add(HistorySearchField.AI_SUGGESTION to turn.aiSuggestedAnswerChinese)
             if (turn.candidateActualAnswer.isNotBlank()) add(HistorySearchField.CANDIDATE_ANSWER to turn.candidateActualAnswer)
         }
 
@@ -1320,6 +1333,7 @@ internal object InterviewHistoryBackupCodec {
             if (a.id != b.id ||
                 a.question != b.question ||
                 a.aiSuggestedAnswer != b.aiSuggestedAnswer ||
+                a.aiSuggestedAnswerChinese != b.aiSuggestedAnswerChinese ||
                 a.candidateActualAnswer != b.candidateActualAnswer ||
                 a.candidateAnswerSource != b.candidateAnswerSource
             ) {
@@ -1355,6 +1369,9 @@ internal object InterviewHistoryBackupCodec {
             rawQuestion = existing.rawQuestion.ifBlank { incoming.rawQuestion },
             questionTranslation = existing.questionTranslation.ifBlank { incoming.questionTranslation },
             aiSuggestedAnswer = existing.aiSuggestedAnswer.ifBlank { incoming.aiSuggestedAnswer },
+            aiSuggestedAnswerChinese = existing.aiSuggestedAnswerChinese.ifBlank { incoming.aiSuggestedAnswerChinese },
+            answerLanguage = existing.answerLanguage.ifBlank { incoming.answerLanguage },
+            englishSpokenStyle = existing.englishSpokenStyle.ifBlank { incoming.englishSpokenStyle },
             candidateActualAnswer = winner.candidateActualAnswer,
             candidateAnswerSource = winner.candidateAnswerSource,
             candidateAnswerUpdatedAtEpochMs = winner.candidateAnswerUpdatedAtEpochMs,

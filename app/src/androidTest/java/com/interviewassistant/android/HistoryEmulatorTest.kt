@@ -120,6 +120,26 @@ class HistoryEmulatorTest {
             R.string.history_live_transcript_overflow_body,
             R.string.history_export_session_missing,
             R.string.history_backup_restoring,
+            R.string.bil_lang_mode_label,
+            R.string.bil_lang_mode_zh,
+            R.string.bil_lang_mode_en,
+            R.string.bil_lang_mode_auto,
+            R.string.bil_spoken_style_label,
+            R.string.bil_style_simple_spoken,
+            R.string.bil_style_natural,
+            R.string.bil_style_professional,
+            R.string.bil_badge_english_answer,
+            R.string.bil_badge_chinese_answer,
+            R.string.bil_section_english_answer,
+            R.string.bil_section_chinese_reference,
+            R.string.bil_translation_streaming,
+            R.string.bil_translation_failed_non_blocking,
+            R.string.bil_overlay_collapse_chinese,
+            R.string.bil_overlay_expand_chinese,
+            R.string.bil_overlay_english_label,
+            R.string.bil_overlay_chinese_label,
+            R.string.bil_history_english_ai_label,
+            R.string.bil_history_chinese_ai_label,
         )
         listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
             val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
@@ -2533,6 +2553,308 @@ class HistoryEmulatorTest {
                     assertNotNull("Expected localized mixed overflow detail for $locale", waitForNodeByExactText(expectedMixedDetail))
                 }
             }
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bil01To10EndToEndBilingualStreamingOverlayHistoryExportAndLifecycleGuardsOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-bil01-10-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_799_500_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "BilingualCorp",
+                position = "Senior Android",
+                round = "Technical",
+                language = "auto",
+                persistImmediately = true,
+            ).getOrThrow()
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            // BIL-01 & BIL-09: auto mode + SIMPLE_SPOKEN style
+            ivm.setLanguage(InterviewLanguageMode.AUTO.wireValue)
+            ivm.setEnglishSpokenStyle(EnglishSpokenStyle.SIMPLE_SPOKEN)
+            assertEquals("auto", ivm.state.value.language)
+            assertEquals(EnglishSpokenStyle.SIMPLE_SPOKEN, ivm.state.value.englishSpokenStyle)
+
+            // Scenario 1 (BIL-02..06, BIL-09): English streams FIRST; Chinese translates paragraph-by-paragraph
+            // preserving Redis, Kafka, p95, 38%, 42ms; English is visible BEFORE paragraph 2 translation finishes!
+            val capturedPrompts = java.util.Collections.synchronizedList(ArrayList<String>())
+            val capturedTrInputs = java.util.Collections.synchronizedList(ArrayList<String>())
+            val heldPara2Done = AtomicReference<((String?) -> Unit)?>(null)
+            val heldPara2Token = AtomicReference<((String) -> Unit)?>(null)
+            val para2Dispatched = CountDownLatch(1)
+            val trCallCount = AtomicInteger(0)
+
+            ivm.translationRequesterForTest = { _, _, para, onTok, onDone ->
+                capturedTrInputs.add(para)
+                val idx = trCallCount.incrementAndGet()
+                if (idx == 1) {
+                    onTok("我通过 Redis 将 p95 延迟降低了 38% 至 42ms。")
+                    onDone(null)
+                } else {
+                    heldPara2Token.set(onTok)
+                    heldPara2Done.set(onDone)
+                    para2Dispatched.countDown()
+                }
+                null
+            }
+            ivm.answerRequesterForTest = { _, prompt, _, onTok, onDone ->
+                capturedPrompts.add(prompt)
+                onTok("[中文释义] 你是如何降低 Redis 管道的 p95 延迟的？\n\n")
+                onTok("I reduced Redis p95 latency by 38% to 42ms.\n")
+                onTok("- I tuned Kafka batching to cut GC pauses by 25%.")
+                onDone(null)
+                null
+            }
+
+            ivm.enqueueQuestionForTest("How did you reduce p95 latency in your Redis pipeline?")
+            assertTrue("Second Chinese follow-up paragraph must dispatch", para2Dispatched.await(5, TimeUnit.SECONDS))
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("I reduced Redis p95 latency by 38% to 42ms.") &&
+                    ivm.state.value.answerChinese.contains("42ms")
+            }
+            // Verify English already finished & visible while paragraph 2 Chinese is still streaming!
+            assertEquals(BilingualTranslationStatus.STREAMING, ivm.state.value.answerTranslationStatus)
+            assertEquals("你是如何降低 Redis 管道的 p95 延迟的？", ivm.state.value.activeQuestionTranslation)
+            assertTrue("Prompt must include SIMPLE SPOKEN tier", capturedPrompts.last().contains("SIMPLE SPOKEN"))
+
+            // Now complete paragraph 2 Chinese -> transitions to READY & persists to history!
+            heldPara2Token.get()!!.invoke("- 我调优了 Kafka 批处理，将 GC 停顿降低了 25%。")
+            heldPara2Done.get()!!.invoke(null)
+            waitUntil(5_000L) {
+                ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ivm.state.value.answerChinese.contains("Kafka") &&
+                    ctrl.sessionById(sess.id)?.turns?.firstOrNull()?.aiSuggestedAnswerChinese?.contains("25%") == true
+            }
+            assertEquals(
+                "Fact & number consistency across English and Chinese must be exact",
+                emptySet<String>(),
+                BilingualTranslation.missingFactsOrNumbers(ivm.state.value.answer, ivm.state.value.answerChinese),
+            )
+
+            // Scenario 2 (BIL-05 & BIL-09): Translation failure + missing question translation NEVER blocks English!
+            ivm.setEnglishSpokenStyle(EnglishSpokenStyle.PROFESSIONAL)
+            val lateTokenFromTurn2 = AtomicReference<((String) -> Unit)?>(null)
+            val lateDoneFromTurn2 = AtomicReference<((String?) -> Unit)?>(null)
+            val turn2TrCount = AtomicInteger(0)
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                val c = turn2TrCount.incrementAndGet()
+                if (c == 1) {
+                    onTok("我采用 Kubernetes 蓝绿发布与自动回滚策略。")
+                    onDone(null)
+                } else {
+                    lateTokenFromTurn2.set(onTok)
+                    lateDoneFromTurn2.set(onDone)
+                    onDone("Simulated translation timeout")
+                }
+                null
+            }
+            ivm.answerRequesterForTest = { _, prompt, _, onTok, onDone ->
+                capturedPrompts.add(prompt)
+                // Intentionally omit [中文释义] to verify missing-translation graceful fallback!
+                onTok("I used Kubernetes blue-green rollouts with automatic rollback.\n")
+                onTok("- We gated traffic at 10% before full promotion.")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Explain your Kubernetes rollout strategy.")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer.contains("Kubernetes blue-green rollouts") &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED
+            }
+            assertEquals("Translation failure MUST NOT set primary answerError", "", ivm.state.value.answerError)
+            assertTrue("Earlier translated paragraph MUST remain preserved", ivm.state.value.answerChinese.contains("Kubernetes 蓝绿发布"))
+            assertTrue("Prompt must include PROFESSIONAL tier", capturedPrompts.last().contains("PROFESSIONAL"))
+            assertEquals(2, ctrl.sessionById(sess.id)!!.turns.size)
+
+            // Scenario 3 (BIL-10): Same-session Chinese tech question stays pure Chinese (zero translation calls),
+            // AND late callback from Turn 2 is strictly discarded (anti-mismatch)!
+            val turn3TrCalls = AtomicInteger(0)
+            ivm.translationRequesterForTest = { _, _, _, _, _ ->
+                turn3TrCalls.incrementAndGet()
+                null
+            }
+            ivm.answerRequesterForTest = { _, prompt, _, onTok, onDone ->
+                capturedPrompts.add(prompt)
+                onTok("我会先更新 MySQL 再删除 Redis 缓存，并通过延迟双删与 Binlog 补偿。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Redis 和 MySQL 双写一致性怎么保证？")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.activeAnswerEffectiveLanguage == "zh-CN" &&
+                    ivm.state.value.answer.contains("Binlog")
+            }
+            assertEquals(BilingualTranslationStatus.NOT_NEEDED, ivm.state.value.answerTranslationStatus)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("Pure Chinese turn must NOT trigger follow-up translation", 0, turn3TrCalls.get())
+            assertTrue(capturedPrompts.last().contains("Use Simplified Chinese"))
+
+            // Fire late callback from Turn 2 -> MUST be ignored without polluting Turn 3!
+            lateTokenFromTurn2.get()?.invoke("晚到错配中文-MUST-NOT-LEAK")
+            lateDoneFromTurn2.get()?.invoke(null)
+            SystemClock.sleep(150)
+            assertEquals("Late translation from earlier turn MUST NOT pollute current Chinese turn", "", ivm.state.value.answerChinese)
+            assertFalse(ivm.state.value.answer.contains("MUST-NOT-LEAK"))
+
+            // Scenario 4 (BIL-07): Real Live Compose layered view + real OverlayWindowManager collapsible Chinese panel!
+            val bilingualUiState = InterviewState(
+                language = "en-US",
+                activeAnswerEffectiveLanguage = "en-US",
+                englishSpokenStyle = EnglishSpokenStyle.NATURAL,
+                activeQuestion = "How did you reduce p95 latency in your Redis pipeline?",
+                activeQuestionTranslation = "你是如何降低 Redis 管道的 p95 延迟的？",
+                answer = "I reduced Redis p95 latency by 38% to 42ms.",
+                answerChinese = "我通过 Redis 将 p95 延迟降低了 38% 至 42ms。",
+                answerTranslationStatus = BilingualTranslationStatus.READY,
+            )
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var enSectionHeading: String
+                lateinit var zhSectionHeading: String
+                scenario.onActivity { activity ->
+                    enSectionHeading = activity.getString(R.string.bil_section_english_answer)
+                    zhSectionHeading = activity.getString(R.string.bil_section_chinese_reference)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                SchemeBLiveTabContent(
+                                    session = bilingualUiState,
+                                    capture = CaptureState(),
+                                    transcript = TranscriptState(),
+                                    interview = ivm,
+                                    audioSource = "Mic",
+                                    audioStatus = "Ready",
+                                    overlayEnabled = false,
+                                    overlayError = null,
+                                    assistStarting = false,
+                                    assistStartError = "",
+                                    isLocalAsr = false,
+                                    showDetails = false,
+                                    onToggleDetails = {},
+                                    beginAssist = {},
+                                    pauseAssist = {},
+                                    stopAnswer = {},
+                                    stopCapture = {},
+                                    changeLanguage = {},
+                                    toggleOverlay = {},
+                                    showOverlay = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                assertNotNull("Live screen must show English section heading", waitForNodeByExactText(enSectionHeading))
+                assertNotNull("Live screen must show Chinese reference heading", waitForNodeByExactText(zhSectionHeading))
+                assertNotNull("Live screen must show English answer", waitForNodeContainingText("I reduced Redis p95 latency by 38% to 42ms."))
+                assertNotNull("Live screen must show Chinese reference answer", waitForNodeContainingText("我通过 Redis 将 p95 延迟降低了 38% 至 42ms。"))
+            }
+
+            // Real OverlayWindowManager bilingual layered panel + collapsible Chinese toggle on device!
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var overlayMgr: OverlayWindowManager
+                lateinit var collapseLabel: String
+                lateinit var expandLabel: String
+                scenario.onActivity { activity ->
+                    // Ensure clean initial expanded state for deterministic toggle assertion
+                    activity.getSharedPreferences("overlay_customization", Context.MODE_PRIVATE)
+                        .edit().putBoolean("chinese_collapsed", false).apply()
+                    collapseLabel = activity.getString(R.string.bil_overlay_collapse_chinese)
+                    expandLabel = activity.getString(R.string.bil_overlay_expand_chinese)
+                    overlayMgr = OverlayWindowManager(activity) {}
+                    val panel = overlayMgr.createPanelForTest()
+                    activity.setContentView(panel)
+                    overlayMgr.updateContent(
+                        question = bilingualUiState.activeQuestion,
+                        answer = bilingualUiState.answer,
+                        generating = false,
+                        status = "",
+                        offlinePreview = false,
+                        questionTranslation = bilingualUiState.activeQuestionTranslation,
+                        answerChinese = bilingualUiState.answerChinese,
+                        translationStatus = BilingualTranslationStatus.READY,
+                        effectiveLanguage = "en-US",
+                    )
+                }
+                assertNotNull("Overlay must show English answer", waitForNodeContainingText("I reduced Redis p95 latency by 38% to 42ms."))
+                assertNotNull("Overlay must show Chinese answer when expanded", waitForNodeContainingText("我通过 Redis 将 p95 延迟降低了 38% 至 42ms。"))
+                assertTrue("Collapse Chinese toggle must be clickable", clickNodeByExactText(collapseLabel))
+                waitUntil(5_000L) { overlayMgr.isChineseCollapsed() && !overlayMgr.chineseAnswerVisibleForTest() }
+                assertNotNull("English answer must remain visible after collapsing Chinese", waitForNodeContainingText("I reduced Redis p95 latency by 38% to 42ms."))
+                assertTrue("Expand Chinese toggle must re-show Chinese", clickNodeByExactText(expandLabel))
+                waitUntil(5_000L) { !overlayMgr.isChineseCollapsed() && overlayMgr.chineseAnswerVisibleForTest() }
+            }
+
+            // Scenario 5 (BIL-08 + HIS-10): Detail UI, Markdown/PDF/JSON export, AI vs Candidate separation,
+            // AND recording OFF / delete / switch anti-revival guards!
+            val firstTurnId = ctrl.sessionById(sess.id)!!.turns.first().id
+            assertTrue(ctrl.updateCandidateActualAnswer(sess.id, firstTurnId, "Actual spoken answer recorded by candidate.").isSuccess)
+            val savedSess = ctrl.sessionById(sess.id)!!
+            assertEquals(3, savedSess.turns.size)
+            assertTrue("Timeline must remain empty when transcriptTimelineAuthorized is OFF", savedSess.transcriptTimeline.isEmpty())
+
+            // Verify real Android PDF export renders valid multi-block bilingual PDF!
+            val pdfFile = File(dir, "bilingual-export.pdf")
+            val pdfPages = FileOutputStream(pdfFile).use { out ->
+                HistoryPdfExporter.writePdf(savedSess, out, useChinese = true)
+            }
+            assertTrue("Bilingual PDF must produce >= 1 page", pdfPages >= 1)
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    assertEquals(pdfPages, renderer.pageCount)
+                }
+            }
+            val md = InterviewHistoryExporter.exportMarkdown(savedSess, useChinese = true)
+            assertTrue(md.contains("I reduced Redis p95 latency by 38% to 42ms."))
+            assertTrue(md.contains("我通过 Redis 将 p95 延迟降低了 38% 至 42ms。"))
+            assertTrue(md.contains("Actual spoken answer recorded by candidate."))
+            val json = InterviewHistoryExporter.exportSessionJson(savedSess)
+            assertTrue(json.contains("\"aiSuggestedAnswerChinese\""))
+
+            // History Detail screen renders bilingual AI suggestion + separate candidate answer on device!
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var enAiLabel: String
+                lateinit var zhAiLabel: String
+                scenario.onActivity { activity ->
+                    enAiLabel = activity.getString(R.string.bil_history_english_ai_label)
+                    zhAiLabel = activity.getString(R.string.bil_history_chinese_ai_label)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistorySessionDetailScreen(
+                                    sessionId = sess.id,
+                                    historyController = ctrl,
+                                    credentials = testCredentials(),
+                                    onExportSession = { _, _ -> },
+                                    onOpenPrivacySettings = {},
+                                    onBack = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                assertNotNull("Detail screen must show English AI suggestion label", waitForNodeByExactText(enAiLabel))
+                assertNotNull("Detail screen must show Chinese AI reference label", waitForNodeByExactText(zhAiLabel))
+                assertNotNull("Detail screen must show candidate actual answer separately", waitForNodeContainingText("Actual spoken answer recorded by candidate."))
+            }
+
+            // Privacy revocation & delete anti-revival on late Chinese follow-up
+            val staleTok = ctrl.captureLiveWriteToken()!!
+            assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+            assertEquals(LiveTurnRecordStatus.PRIVACY_REJECTED, ctrl.updateTurnAiSuggestedChinese(staleTok, firstTurnId, "关录禁写").status)
+            assertTrue(ctrl.setRecordingEnabled(true).isSuccess)
+            assertTrue(ctrl.deleteSession(sess.id))
+            assertEquals(LiveTurnRecordStatus.PRIVACY_REJECTED, ctrl.updateTurnAiSuggestedChinese(staleTok, firstTurnId, "删除禁复活").status)
+            assertNull("Deleted bilingual session MUST NOT be resurrected", ctrl.sessionById(sess.id))
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()

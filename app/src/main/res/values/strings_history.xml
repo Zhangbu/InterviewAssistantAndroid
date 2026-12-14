@@ -180,4 +180,26 @@
     <string name="history_live_transcript_overflow_detail_upstream">Transcript event buffer reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
     <string name="history_live_transcript_overflow_detail_retry_queue">Pending transcript retry queue reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
     <string name="history_live_transcript_overflow_detail_mixed">Both the transcript buffer (%1$d cap) and retry queue (%2$d cap) overflowed: %3$d lost in buffer and %4$d lost in retry queue (%5$d total, permanently lost and non-recoverable).</string>
+
+    <!-- Bilingual English-Chinese Assist (BIL-01..BIL-10) -->
+    <string name="bil_lang_mode_label">Interview Language Mode</string>
+    <string name="bil_lang_mode_zh">Chinese</string>
+    <string name="bil_lang_mode_en">English</string>
+    <string name="bil_lang_mode_auto">Auto</string>
+    <string name="bil_spoken_style_label">English Spoken Style</string>
+    <string name="bil_style_simple_spoken">Simple Spoken</string>
+    <string name="bil_style_natural">Natural</string>
+    <string name="bil_style_professional">Professional</string>
+    <string name="bil_badge_english_answer">EN · Bilingual</string>
+    <string name="bil_badge_chinese_answer">ZH</string>
+    <string name="bil_section_english_answer">English Spoken Suggestion</string>
+    <string name="bil_section_chinese_reference">Chinese Reference Answer (Fact-Synced)</string>
+    <string name="bil_translation_streaming">Translating Chinese reference paragraph by paragraph…</string>
+    <string name="bil_translation_failed_non_blocking">Chinese reference is unavailable right now; your English suggestion above is unaffected.</string>
+    <string name="bil_overlay_collapse_chinese">Hide CN</string>
+    <string name="bil_overlay_expand_chinese">Show CN</string>
+    <string name="bil_overlay_english_label">English Suggestion</string>
+    <string name="bil_overlay_chinese_label">Chinese Reference</string>
+    <string name="bil_history_english_ai_label">English Spoken Suggestion (AI)</string>
+    <string name="bil_history_chinese_ai_label">Chinese Reference Answer (AI)</string>
 </resources>
