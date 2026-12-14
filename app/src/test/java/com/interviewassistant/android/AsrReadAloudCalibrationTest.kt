@@ -479,7 +479,9 @@ class AsrReadAloudCalibrationTest {
         assertTrue(session2Done.await(5, TimeUnit.SECONDS))
 
         val deadline = System.currentTimeMillis() + 5_000L
-        while (controller.state.value.phase != AsrCalibrationPhase.REVIEW && System.currentTimeMillis() < deadline) {
+        while ((controller.state.value.phase != AsrCalibrationPhase.REVIEW || wipedResults.size < 2) &&
+            System.currentTimeMillis() < deadline
+        ) {
             Thread.sleep(20)
         }
         assertEquals(AsrCalibrationPhase.REVIEW, controller.state.value.phase)
