@@ -1096,4 +1096,295 @@ class InterviewHistoryTest {
         assertNotNull(result.errorMessage)
         assertNotNull(controller.state.value.lastError)
     }
+
+    @Test
+    fun p1Audit2PersistentRestoreFailureProtectsJournalBlocksCommitsAndTombstonesThenRecoversCleanly() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val seedStore = InterviewHistoryStore(dir)
+        val originalS1 = InterviewHistorySession(
+            id = "sess-orig-1",
+            company = "原始公司A",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(HistoryTurnRecord(id = "q1", question = "原始问题A")),
+        )
+        seedStore.saveSession(originalS1).getOrThrow()
+        seedStore.saveSettings(HistorySettings(deletedSessionTombstones = setOf("sess-deleted-keep"))).getOrThrow()
+
+        var blockSessionWrites = false
+        var blockDeletes = false
+        fun makeStore() = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { target, bytes ->
+                if (blockSessionWrites && target.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    throw IOException("Persistent session write failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(target, bytes)
+            },
+            deleteFile = { file ->
+                if (blockDeletes) false else file.delete()
+            },
+        )
+
+        // 1. Trigger real mid-restore failure + incomplete rollback:
+        //    write #1 overwrites sess-orig-1.json with uncommitted data, write #2 (sess-deleted-keep) throws,
+        //    and rollback write #3 (restoring sess-orig-1.json) also throws -> journal stays active with original snapshot!
+        val writesToSessions = AtomicInteger(0)
+        val firstFailStore = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { target, bytes ->
+                if (target.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && writesToSessions.incrementAndGet() >= 2) {
+                    throw IOException("Injected mid-restore & rollback failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(target, bytes)
+            },
+        )
+        val ctrl1 = InterviewHistoryController(firstFailStore, nowProvider = { now })
+        val backup1 = InterviewHistoryBackupCodec.exportBackupJson(
+            listOf(
+                originalS1.copy(company = "被替换公司", updatedAtEpochMs = now + 2_000L),
+                InterviewHistorySession(
+                    id = "sess-deleted-keep",
+                    company = "试图复活",
+                    startedAtEpochMs = now + 500L,
+                    updatedAtEpochMs = now + 500L,
+                    turns = listOf(HistoryTurnRecord(id = "qd", question = "题")),
+                ),
+            ),
+        ).toByteArray(StandardCharsets.UTF_8)
+        val preview1 = ctrl1.previewBackupRestore(backup1).getOrThrow()
+        assertTrue(ctrl1.applyBackupRestore(preview1).isFailure)
+        assertTrue(firstFailStore.hasInterruptedRestore())
+
+        val snapshotFile = File(File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR), "sess-orig-1.snapshot")
+        assertTrue("Original rollback snapshot must exist", snapshotFile.isFile)
+        val snapshotBytesBefore = snapshotFile.readBytes()
+
+        // 2. Restart while fault persists -> sessions hidden, restoreRecoveryPending=true, snapshot untouched
+        blockSessionWrites = true
+        val restartedFailing = InterviewHistoryController(makeStore(), nowProvider = { now + 2_000L })
+        assertTrue(restartedFailing.state.value.restoreRecoveryPending)
+        assertTrue(restartedFailing.state.value.sessions.isEmpty())
+        assertNotNull(restartedFailing.state.value.lastError)
+        assertTrue(snapshotFile.readBytes().contentEquals(snapshotBytesBefore))
+
+        // 3. Re-attempting commit/apply/writes while incomplete MUST be rejected, snapshot byte-for-byte untouched,
+        // and tombstones MUST NOT be mutated!
+        assertTrue(makeStore().commitMergedSessionsSafely(listOf(originalS1.copy(company = "篡改"))).isFailure)
+        assertTrue(restartedFailing.previewBackupRestore(backup1).isFailure)
+        assertTrue(restartedFailing.applyBackupRestore(preview1).isFailure)
+        assertTrue("Tombstone must NOT be cleared while restore recovery is pending", "sess-deleted-keep" in restartedFailing.state.value.deletedSessionTombstones)
+        assertNull(restartedFailing.captureLiveWriteToken())
+        assertNull(restartedFailing.startNewLiveSession(company = "冲突写入", persistImmediately = true))
+        assertTrue(restartedFailing.updateSessionMetadata("sess-orig-1", "冲突", "岗", "面").isFailure)
+        assertTrue(makeStore().saveSession(originalS1).isFailure)
+        assertTrue("Snapshot must remain byte-for-byte intact after rejected calls", snapshotFile.readBytes().contentEquals(snapshotBytesBefore))
+
+        // 4. Clear write fault but inject journal cleanup delete fault -> recovery reports cleanup failure explicitly!
+        blockSessionWrites = false
+        blockDeletes = true
+        val cleanupFail = restartedFailing.retryInterruptedRestoreRecovery()
+        assertTrue(cleanupFail.isFailure)
+        assertTrue(restartedFailing.state.value.restoreRecoveryPending)
+        assertNotNull(restartedFailing.state.value.lastError)
+
+        // 5. Clear delete fault -> safe retry cleans journal and reloads original S1 consistently!
+        blockDeletes = false
+        val recovered = restartedFailing.retryInterruptedRestoreRecovery()
+        assertTrue(recovered.isSuccess)
+        assertFalse(restartedFailing.state.value.restoreRecoveryPending)
+        assertFalse(makeStore().hasInterruptedRestore())
+        assertFalse(File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR).exists())
+        assertEquals(1, restartedFailing.state.value.sessions.size)
+        assertEquals("原始公司A", restartedFailing.sessionById("sess-orig-1")?.company)
+        assertTrue("sess-deleted-keep" in restartedFailing.state.value.deletedSessionTombstones)
+
+        // Fresh restart after recovery matches memory 100%
+        val afterRestart = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 5_000L })
+        assertFalse(afterRestart.state.value.restoreRecoveryPending)
+        assertEquals(1, afterRestart.state.value.sessions.size)
+        assertEquals("原始公司A", afterRestart.sessionById("sess-orig-1")?.company)
+    }
+
+    @Test
+    fun p1Audit2CombinedRetentionDeleteAndSettingsFailurePersistsIntentHidesOnRestartAndRetries() = withTempDir { dir ->
+        val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+        val now = 1_700_000_000_000L
+        val seedStore = InterviewHistoryStore(dir)
+        val expiredLive = InterviewHistorySession(
+            id = "sess-exp-live",
+            kind = InterviewSessionKind.LIVE,
+            startedAtEpochMs = now - 30 * dayMs,
+            updatedAtEpochMs = now - 30 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "tl1", question = "过期实战隐私题")),
+        )
+        val expiredMock = InterviewHistorySession(
+            id = InterviewHistoryController.mockSessionHistoryId("orig-mock-exp"),
+            kind = InterviewSessionKind.MOCK,
+            sourceMockSessionId = "orig-mock-exp",
+            startedAtEpochMs = now - 25 * dayMs,
+            updatedAtEpochMs = now - 25 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "tm1", question = "过期模拟隐私题")),
+        )
+        val recentLive = InterviewHistorySession(
+            id = "sess-recent-keep",
+            kind = InterviewSessionKind.LIVE,
+            startedAtEpochMs = now - dayMs,
+            updatedAtEpochMs = now - dayMs,
+            turns = listOf(HistoryTurnRecord(id = "tk1", question = "近期保留题")),
+        )
+        seedStore.saveSession(expiredLive).getOrThrow()
+        seedStore.saveSession(expiredMock).getOrThrow()
+        seedStore.saveSession(recentLive).getOrThrow()
+        seedStore.saveSettings(HistorySettings(retentionPolicy = HistoryRetentionPolicy.FOREVER)).getOrThrow()
+
+        var failSettingsWrite = true
+        var failFileDelete = true
+        var failLegacyDelete = true
+        var allowIntentWrite = true
+        var persistedCleanup = PendingHistoryCleanupState()
+        val legacyDeletedExactIds = mutableListOf<String?>()
+
+        fun makeController() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettingsWrite && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Injected settings write failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+                deleteFile = { file -> if (failFileDelete) false else file.delete() },
+            ),
+            nowProvider = { now },
+            deleteLegacyMockSession = { exactMockId, _ ->
+                if (failLegacyDelete) false else {
+                    legacyDeletedExactIds += exactMockId
+                    true
+                }
+            },
+            readPendingCleanup = { persistedCleanup },
+            writePendingCleanup = { state ->
+                if (!allowIntentWrite) false else {
+                    persistedCleanup = state
+                    true
+                }
+            },
+        )
+
+        // Part A: Combined delete + settings failure while independent cleanup intent succeeds
+        val ctrl = makeController()
+        assertEquals(3, ctrl.state.value.sessions.size)
+        val outcome = ctrl.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7)
+        assertFalse(outcome.isCompleteSuccess)
+        assertEquals(0, outcome.purgedCount)
+        assertEquals(2, outcome.failedDeleteCount)
+        assertFalse(outcome.settingsSaved)
+        assertNotNull(outcome.errorMessage)
+        assertEquals(listOf("sess-recent-keep"), ctrl.state.value.sessions.map { it.id })
+        assertTrue(ctrl.state.value.hasPendingCleanup)
+
+        // Restart while faults STILL persist: settings_v1.json still says FOREVER, yet expired records MUST stay hidden!
+        val restartedStillFailing = makeController()
+        assertEquals(listOf("sess-recent-keep"), restartedStillFailing.state.value.sessions.map { it.id })
+        assertEquals(HistoryRetentionPolicy.DAYS_7, restartedStillFailing.state.value.retentionPolicy)
+        assertTrue(restartedStillFailing.state.value.hasPendingCleanup)
+        assertNotNull(restartedStillFailing.state.value.lastError)
+
+        // Faults clear -> retryPendingCleanup deletes both files + exact mock ID & persists settings cleanly!
+        failSettingsWrite = false
+        failFileDelete = false
+        failLegacyDelete = false
+        val retryOutcome = restartedStillFailing.retryPendingCleanup()
+        assertTrue(retryOutcome.isCompleteSuccess)
+        assertEquals(2, retryOutcome.purgedCount)
+        assertEquals(0, retryOutcome.failedDeleteCount)
+        assertEquals(listOf("orig-mock-exp"), legacyDeletedExactIds)
+        assertFalse(seedStore.hasSessionFile("sess-exp-live"))
+        assertFalse(seedStore.hasSessionFile(expiredMock.id))
+        assertTrue(seedStore.hasSessionFile("sess-recent-keep"))
+        assertFalse(restartedStillFailing.state.value.hasPendingCleanup)
+        assertEquals(HistoryRetentionPolicy.DAYS_7, seedStore.loadSettings().retentionPolicy)
+
+        // Part B: When BOTH settings AND independent cleanup intent fail to persist, report explicit error & 0 purged!
+        val oldExtra = expiredLive.copy(id = "sess-total-fail", updatedAtEpochMs = now - 40 * dayMs)
+        seedStore.saveSession(oldExtra).getOrThrow()
+        seedStore.saveSettings(HistorySettings(retentionPolicy = HistoryRetentionPolicy.FOREVER)).getOrThrow()
+        persistedCleanup = PendingHistoryCleanupState()
+        val ctrlTotalFail = makeController()
+        failSettingsWrite = true
+        allowIntentWrite = false
+        val totalFail = ctrlTotalFail.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7)
+        assertFalse(totalFail.isCompleteSuccess)
+        assertEquals(0, totalFail.purgedCount)
+        assertFalse(totalFail.settingsSaved)
+        assertNotNull(totalFail.errorMessage)
+    }
+
+    @Test
+    fun p1Audit2CombinedSingleDeleteAndSettingsFailureHidesOnRestartPreservesExactMockIdAndRetries() = withTempDir { dir ->
+        val now = 1_700_000_000_000L
+        val seedStore = InterviewHistoryStore(dir)
+        val mockHistoryId = InterviewHistoryController.mockSessionHistoryId("exact-mock-99")
+        seedStore.saveSession(
+            InterviewHistorySession(
+                id = mockHistoryId,
+                kind = InterviewSessionKind.MOCK,
+                sourceMockSessionId = "exact-mock-99",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now,
+                turns = listOf(HistoryTurnRecord(id = "q1", question = "模拟隐私题")),
+            ),
+        ).getOrThrow()
+
+        var failSettingsWrite = true
+        var failFileDelete = true
+        var failLegacyDelete = true
+        var persistedCleanup = PendingHistoryCleanupState()
+        val deletedExactIds = mutableListOf<String?>()
+
+        fun makeController() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettingsWrite && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Injected settings failure on single delete")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+                deleteFile = { file -> if (failFileDelete) false else file.delete() },
+            ),
+            nowProvider = { now },
+            deleteLegacyMockSession = { exactId, _ ->
+                if (failLegacyDelete) false else {
+                    deletedExactIds += exactId
+                    true
+                }
+            },
+            readPendingCleanup = { persistedCleanup },
+            writePendingCleanup = { persistedCleanup = it; true },
+        )
+
+        val ctrl = makeController()
+        assertFalse(ctrl.deleteSession(mockHistoryId))
+        assertNotNull(ctrl.state.value.lastError)
+        assertTrue(ctrl.state.value.sessions.isEmpty())
+        assertTrue(ctrl.state.value.hasPendingCleanup)
+
+        // Restart while faults persist -> deleted session stays hidden!
+        val restartedStillFailing = makeController()
+        assertTrue(restartedStillFailing.state.value.sessions.isEmpty())
+        assertTrue(restartedStillFailing.state.value.hasPendingCleanup)
+
+        // Clear faults and retry deleteSession(mockHistoryId) WITHOUT passing exactMockId explicitly ->
+        // must still pass exact "exact-mock-99" preserved in pendingCleanup!
+        failSettingsWrite = false
+        failFileDelete = false
+        failLegacyDelete = false
+        assertTrue(restartedStillFailing.deleteSession(mockHistoryId))
+        assertEquals(listOf("exact-mock-99"), deletedExactIds)
+        assertFalse(seedStore.hasSessionFile(mockHistoryId))
+        assertFalse(restartedStillFailing.state.value.hasPendingCleanup)
+        assertNull(restartedStillFailing.state.value.lastError)
+    }
 }

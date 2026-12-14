@@ -98,6 +98,8 @@ class HistoryEmulatorTest {
             R.string.history_backup_privacy_warning,
             R.string.history_backup_action_export,
             R.string.history_backup_action_import,
+            R.string.history_action_retry_restore_recovery,
+            R.string.history_action_retry_pending_cleanup,
         )
         listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
             val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
@@ -704,6 +706,241 @@ class HistoryEmulatorTest {
         } finally {
             runCatching { mockStore.delete(testMockId) }
             runCatching { mockStore.delete(testMockId2) }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit2RestoreJournalProtectionAndCombinedDeleteFailureRetryUiPathsOnDevice() {
+        val dir = File(context.noBackupFilesDir, "test-audit2-emu-${System.nanoTime()}").apply { mkdirs() }
+        val mockStore = MockInterviewSessionStore(context)
+        val exactMockId = "emu-audit2-mock-${System.nanoTime()}"
+        val mockHistoryId = InterviewHistoryController.mockSessionHistoryId(exactMockId)
+        try {
+            val now = System.currentTimeMillis()
+            // 1. P1-1 on device: persistent restore failure -> restart -> rejected commit preserves snapshot -> UI Retry Recovery restores cleanly!
+            val dirRestore = File(dir, "restore").apply { mkdirs() }
+            val originalSession = InterviewHistorySession(
+                id = "sess-emu-orig",
+                company = "原公司-设备",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now,
+                turns = listOf(HistoryTurnRecord(id = "q1", question = "设备恢复原题")),
+            )
+            InterviewHistoryStore(dirRestore).saveSession(originalSession).getOrThrow()
+
+            val failWrites = java.util.concurrent.atomic.AtomicInteger(0)
+            val failingRestoreStore = InterviewHistoryStore(
+                storageDir = dirRestore,
+                atomicFileWriter = { file, bytes ->
+                    if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && failWrites.incrementAndGet() >= 2) {
+                        throw IOException("emu injected mid-restore+rollback failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            )
+            val ctrlFail = InterviewHistoryController(failingRestoreStore, nowProvider = { now })
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+                listOf(
+                    originalSession.copy(company = "被替换公司", updatedAtEpochMs = now + 2_000L),
+                    InterviewHistorySession(
+                        id = "sess-emu-new",
+                        company = "新场次",
+                        startedAtEpochMs = now + 500L,
+                        updatedAtEpochMs = now + 500L,
+                        turns = listOf(HistoryTurnRecord(id = "q2", question = "新题")),
+                    ),
+                ),
+            ).toByteArray(StandardCharsets.UTF_8)
+            val preview = ctrlFail.previewBackupRestore(backupBytes).getOrThrow()
+            assertTrue(ctrlFail.applyBackupRestore(preview).isFailure)
+            val snapFile = File(File(dirRestore, InterviewHistoryStore.RESTORE_JOURNAL_DIR), "sess-emu-orig.snapshot")
+            assertTrue(snapFile.isFile)
+            val snapBytes = snapFile.readBytes()
+
+            // Restart while write fault persists -> reject second restore, keep snapshot intact
+            var blockRestoreWrites = true
+            val ctrlRestart = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirRestore,
+                    atomicFileWriter = { file, bytes ->
+                        if (blockRestoreWrites && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("still failing on restart")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now + 1_000L },
+            )
+            assertTrue(ctrlRestart.state.value.restoreRecoveryPending)
+            assertTrue(ctrlRestart.applyBackupRestore(preview).isFailure)
+            assertTrue(snapFile.readBytes().contentEquals(snapBytes))
+
+            // Clear fault and tap real UI "Retry Restore Recovery" button in HistoryTabContent!
+            blockRestoreWrites = false
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var retryRecoveryLabel: String
+                scenario.onActivity { activity ->
+                    retryRecoveryLabel = activity.getString(R.string.history_action_retry_restore_recovery)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistoryTabContent(
+                                    historyController = ctrlRestart,
+                                    liveSessionBusy = false,
+                                    onStartNewLiveSession = {},
+                                    onOpenSession = {},
+                                    onOpenSettings = {},
+                                    noticeText = "",
+                                )
+                            }
+                        }
+                    }
+                }
+                assertTrue("Expected retry restore recovery button", clickNodeByExactText(retryRecoveryLabel))
+                waitUntil { !ctrlRestart.state.value.restoreRecoveryPending && ctrlRestart.sessionById("sess-emu-orig")?.company == "原公司-设备" }
+            }
+            assertFalse(File(dirRestore, InterviewHistoryStore.RESTORE_JOURNAL_DIR).exists())
+
+            // 2. P1-2 on device: combined delete + settings failure -> detail screen conditional retry,
+            // leaving detail screen, restart still hidden, then fault cleared -> retry deletes file & legacy mock!
+            val dirDel = File(dir, "delete").apply { mkdirs() }
+            mockStore.save(
+                MockInterviewSession(
+                    id = exactMockId,
+                    settings = MockInterviewSettings(role = "Android", questionCount = 5, language = "zh-CN"),
+                    questions = listOf(MockInterviewQuestion("q1", "删除重试题", "technical")),
+                    updatedAt = now,
+                ),
+            )
+            InterviewHistoryStore(dirDel).saveSession(
+                InterviewHistorySession(
+                    id = mockHistoryId,
+                    kind = InterviewSessionKind.MOCK,
+                    sourceMockSessionId = exactMockId,
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now,
+                    turns = listOf(HistoryTurnRecord(id = "q1", question = "删除重试题")),
+                ),
+            ).getOrThrow()
+
+            var failSettings = true
+            var failFileDel = true
+            var failMockDel = true
+            var cleanupState = PendingHistoryCleanupState()
+            fun makeDelController() = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirDel,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSettings && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                            throw IOException("emu settings write fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                    deleteFile = { file -> if (failFileDel) false else file.delete() },
+                ),
+                nowProvider = { now },
+                deleteLegacyMockSession = { exactId, historyId ->
+                    if (failMockDel) false else mockStore.deleteByExactOrMappedId(exactId, historyId)
+                },
+                readPendingCleanup = { cleanupState },
+                writePendingCleanup = { cleanupState = it; true },
+            )
+
+            val delCtrl = makeDelController()
+            val leftDetail = mutableStateOf(false)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var deleteBtnLabel: String
+                lateinit var deleteDialogTitle: String
+                lateinit var deleteConfirmLabel: String
+                lateinit var cancelLabel: String
+
+                scenario.onActivity { activity ->
+                    deleteBtnLabel = activity.getString(R.string.history_action_delete_session)
+                    deleteDialogTitle = activity.getString(R.string.history_delete_dialog_title)
+                    deleteConfirmLabel = activity.getString(R.string.history_delete_confirm)
+                    cancelLabel = activity.getString(R.string.action_cancel)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                if (!leftDetail.value) {
+                                    HistorySessionDetailScreen(
+                                        sessionId = mockHistoryId,
+                                        historyController = delCtrl,
+                                        credentials = testCredentials(),
+                                        onExportSession = { _, _ -> },
+                                        onOpenPrivacySettings = {},
+                                        onBack = { leftDetail.value = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Trigger delete while combined faults active -> conditional retry view stays on screen (does NOT silently exit)
+                assertTrue(clickNodeByExactText(deleteBtnLabel))
+                assertNotNull("Expected delete confirmation dialog", waitForNodeByExactText(deleteDialogTitle))
+                assertTrue(clickNodeByExactText(deleteConfirmLabel))
+                waitUntil { delCtrl.state.value.lastError != null && delCtrl.sessionById(mockHistoryId) == null }
+                // Wait for AlertDialog to dismiss and conditional retry view to render in the active window
+                waitUntil {
+                    val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow
+                    val expectedError = delCtrl.state.value.lastError.orEmpty()
+                    root != null &&
+                        expectedError.isNotBlank() &&
+                        findNodeByExactText(root, deleteDialogTitle) == null &&
+                        findNodeByExactText(root, expectedError) != null
+                }
+                assertFalse("Detail screen must remain on conditional retry view after delete failure", leftDetail.value)
+                assertNotNull("Expected conditional retry delete button", waitForNodeByExactText(deleteConfirmLabel))
+
+                // User chooses to leave detail screen via Cancel/Back
+                assertTrue(clickNodeByExactText(cancelLabel))
+                waitUntil { leftDetail.value }
+            }
+
+            // Restart while faults still active -> deleted privacy record MUST remain hidden!
+            val delRestartedFailing = makeDelController()
+            assertTrue(delRestartedFailing.state.value.sessions.isEmpty())
+            assertTrue(delRestartedFailing.state.value.hasPendingCleanup)
+
+            // Faults clear -> retry via conditional retry screen / deleteSession succeeds and cleans both stores!
+            failSettings = false
+            failFileDel = false
+            failMockDel = false
+            val exitedAfterRetry = mutableStateOf(false)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var deleteConfirmLabel: String
+                scenario.onActivity { activity ->
+                    deleteConfirmLabel = activity.getString(R.string.history_delete_confirm)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                if (!exitedAfterRetry.value) {
+                                    HistorySessionDetailScreen(
+                                        sessionId = mockHistoryId,
+                                        historyController = delRestartedFailing,
+                                        credentials = testCredentials(),
+                                        onExportSession = { _, _ -> },
+                                        onOpenPrivacySettings = {},
+                                        onBack = { exitedAfterRetry.value = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                assertTrue("Expected retry delete button on restarted detail view", clickNodeByExactText(deleteConfirmLabel))
+                waitUntil {
+                    exitedAfterRetry.value &&
+                        !delRestartedFailing.state.value.hasPendingCleanup &&
+                        !InterviewHistoryStore(dirDel).hasSessionFile(mockHistoryId) &&
+                        mockStore.load().none { it.id == exactMockId }
+                }
+            }
+        } finally {
+            runCatching { mockStore.delete(exactMockId) }
             dir.deleteRecursively()
         }
     }

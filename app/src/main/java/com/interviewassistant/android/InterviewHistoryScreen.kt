@@ -130,6 +130,44 @@ internal fun HistoryTabContent(
                 )
             }
 
+            if (historyState.restoreRecoveryPending || historyState.hasPendingCleanup) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.semanticDangerBg,
+                    border = BorderStroke(1.dp, palette.semanticDangerBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (!historyState.lastError.isNullOrBlank()) {
+                            Text(
+                                text = runtimeMessage(historyState.lastError!!),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (historyState.restoreRecoveryPending) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_restore_recovery),
+                                irisTint = true,
+                                onClick = { historyController.retryInterruptedRestoreRecovery() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (historyState.hasPendingCleanup && !historyState.restoreRecoveryPending) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_pending_cleanup),
+                                irisTint = true,
+                                onClick = { historyController.retryPendingCleanup() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+
             if (!historyState.recordingEnabled) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -1215,20 +1253,42 @@ internal fun HistorySettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Explicit error banner whenever settings persistence, deletion, or fail-closed privacy protection reports an error (P1-4 / P2-3)
-            if (!state.lastError.isNullOrBlank()) {
+            // Explicit error banner + recovery/cleanup retry controls (P1-1, P1-2, P1-4, P2-3)
+            if (!state.lastError.isNullOrBlank() || state.restoreRecoveryPending || state.hasPendingCleanup) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     color = palette.semanticDangerBg,
                     border = BorderStroke(1.dp, palette.semanticDangerBorder),
                 ) {
-                    Text(
-                        text = runtimeMessage(state.lastError!!),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.semanticDangerInk,
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (!state.lastError.isNullOrBlank()) {
+                            Text(
+                                text = runtimeMessage(state.lastError!!),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (state.restoreRecoveryPending) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_restore_recovery),
+                                irisTint = true,
+                                onClick = { historyController.retryInterruptedRestoreRecovery() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (state.hasPendingCleanup && !state.restoreRecoveryPending) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_pending_cleanup),
+                                irisTint = true,
+                                onClick = { historyController.retryPendingCleanup() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             }
 

@@ -4,6 +4,9 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
 import java.util.UUID
 
 internal data class InterviewHistoryUiState(
@@ -14,6 +17,8 @@ internal data class InterviewHistoryUiState(
     val retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
     val deletedSessionTombstones: Set<String> = emptySet(),
     val stateVersion: Long = 1L,
+    val restoreRecoveryPending: Boolean = false,
+    val pendingCleanupCount: Int = 0,
     val reviewingSessionId: String? = null,
     val reviewErrorBySessionId: Map<String, String> = emptyMap(),
     val lastNotice: String? = null,
@@ -21,6 +26,9 @@ internal data class InterviewHistoryUiState(
 ) {
     val activeLiveSession: InterviewHistorySession?
         get() = activeLiveSessionId?.let { id -> sessions.firstOrNull { it.id == id } }
+
+    val hasPendingCleanup: Boolean
+        get() = pendingCleanupCount > 0
 }
 
 /**
@@ -44,9 +52,14 @@ internal class InterviewHistoryController(
     private val writeLockdownRecordingOff: (Boolean) -> Boolean = { true },
     private val readLockdownTimelineOff: () -> Boolean = { false },
     private val writeLockdownTimelineOff: (Boolean) -> Boolean = { true },
+    private val readPendingCleanup: () -> PendingHistoryCleanupState = { PendingHistoryCleanupState() },
+    private val writePendingCleanup: (PendingHistoryCleanupState) -> Boolean = { true },
 ) {
     private val lock = Any()
     private var settings: HistorySettings
+    private var pendingCleanup: PendingHistoryCleanupState
+    private var restoreRecoveryPending: Boolean = false
+    private var settingsCorruptedOnLoad: Boolean = false
     private var sessions: MutableList<InterviewHistorySession>
     private var storeStateVersion: Long = 1L
     private var recordingGeneration: Long = 1L
@@ -63,60 +76,121 @@ internal class InterviewHistoryController(
     init {
         val lockdownRecording = runCatching { readLockdownRecordingOff() }.getOrDefault(true)
         val lockdownTimeline = runCatching { readLockdownTimelineOff() }.getOrDefault(true)
+        val initialPendingCleanup = runCatching { readPendingCleanup() }.getOrDefault(PendingHistoryCleanupState())
         val loadResult = store.loadSettingsResult(
             lockdownRecordingOff = lockdownRecording,
             lockdownTimelineOff = lockdownTimeline,
         )
+        settingsCorruptedOnLoad = loadResult.corrupted
         val loadedSettings = loadResult.settings
-        val loadedSessions = store.loadAllSessions().toMutableList()
-        val tombstones = loadedSettings.deletedSessionTombstones.toMutableSet()
-        var settingsChanged = false
+        val recovery = store.recoverInterruptedRestoreResult()
+        restoreRecoveryPending = !recovery.isClean
+
+        val loadedSessions = if (restoreRecoveryPending) {
+            mutableListOf()
+        } else {
+            store.loadAllSessions().toMutableList()
+        }
         val startupErrors = mutableListOf<String>()
         loadResult.errorMessage?.let(startupErrors::add)
-        if (store.hasInterruptedRestore()) startupErrors.add("备份恢复回滚尚未完成，历史已暂时隐藏，请检查存储后重试")
-        val pendingLegacyDeletes = loadedSettings.pendingLegacyMockDeletes.filterTo(LinkedHashSet()) { exactId ->
-            !deleteLegacyMockSession(exactId, mockSessionHistoryId(exactId))
+        if (restoreRecoveryPending) {
+            startupErrors.add(recovery.errorMessage ?: "备份恢复回滚尚未完成，历史已暂时隐藏，请检查存储后重试")
         }
-        if (pendingLegacyDeletes.isNotEmpty()) startupErrors.add("有 ${pendingLegacyDeletes.size} 条关联模拟记录待清理，请重试")
-        if (pendingLegacyDeletes != loadedSettings.pendingLegacyMockDeletes) settingsChanged = true
 
-        // Remove any lingering files or legacy mock entries for tombstoned sessions.
+        // Apply durable pending cleanup intent FIRST (P1-2) so failed delete/retention+settings never resurrect records.
+        val effectiveRetentionPolicy = initialPendingCleanup.pendingRetentionPolicy ?: loadedSettings.retentionPolicy
+        val effectiveNow = maxOf(nowProvider(), initialPendingCleanup.pendingRetentionAppliedAtEpochMs ?: 0L)
+        val tombstones = (loadedSettings.deletedSessionTombstones + initialPendingCleanup.pendingDeleteSessionIds).toMutableSet()
+        val remainingPendingDeleteIds = LinkedHashSet<String>()
+        val remainingPendingMockMap = LinkedHashMap<String, String>()
+        val remainingLegacyDeletes = LinkedHashSet<String>()
+        var settingsChanged = effectiveRetentionPolicy != loadedSettings.retentionPolicy ||
+            tombstones != loadedSettings.deletedSessionTombstones
+        var failedCleanupCount = 0
+
+        // 1. Prioritize explicitly pending single/retention deletes persisted in independent cleanup intent.
+        val sessionsById = loadedSessions.associateBy { it.id }
+        for (pendingId in initialPendingCleanup.pendingDeleteSessionIds) {
+            val existingSession = sessionsById[pendingId]
+            val exactMockId = initialPendingCleanup.pendingDeleteExactMockIds[pendingId]
+                ?: existingSession?.sourceMockSessionId?.takeIf(String::isNotBlank)
+            val fileRemoved = if (restoreRecoveryPending) false else store.deleteSession(pendingId)
+            val isMock = existingSession?.kind == InterviewSessionKind.MOCK ||
+                pendingId.startsWith("mock-") ||
+                exactMockId != null
+            val legacyRemoved = if (isMock) deleteLegacyMockSession(exactMockId, pendingId) else true
+            if (!fileRemoved || !legacyRemoved) {
+                remainingPendingDeleteIds.add(pendingId)
+                if (exactMockId != null) remainingPendingMockMap[pendingId] = exactMockId
+                if (!legacyRemoved && exactMockId != null) remainingLegacyDeletes.add(exactMockId)
+                failedCleanupCount++
+            }
+            tombstones.add(pendingId)
+        }
+
+        // 2. Retry any legacy mock deletes stored in settings.pendingLegacyMockDeletes.
+        for (exactId in loadedSettings.pendingLegacyMockDeletes) {
+            if (!deleteLegacyMockSession(exactId, mockSessionHistoryId(exactId))) {
+                remainingLegacyDeletes.add(exactId)
+                val histId = mockSessionHistoryId(exactId)
+                remainingPendingDeleteIds.add(histId)
+                remainingPendingMockMap[histId] = exactId
+            }
+        }
+        if (remainingLegacyDeletes != loadedSettings.pendingLegacyMockDeletes) settingsChanged = true
+
+        // 3. Remove/hide any lingering files or legacy mock entries for tombstoned sessions.
         val iter = loadedSessions.iterator()
         while (iter.hasNext()) {
             val s = iter.next()
             if (s.id in tombstones) {
-                store.deleteSession(s.id)
-                if (s.kind == InterviewSessionKind.MOCK) {
-                    deleteLegacyMockSession(s.sourceMockSessionId.takeIf(String::isNotBlank), s.id)
+                val fileRemoved = if (restoreRecoveryPending) false else store.deleteSession(s.id)
+                val exactMockId = s.sourceMockSessionId.takeIf(String::isNotBlank)
+                    ?: initialPendingCleanup.pendingDeleteExactMockIds[s.id]
+                val legacyRemoved = if (s.kind == InterviewSessionKind.MOCK) {
+                    deleteLegacyMockSession(exactMockId, s.id)
+                } else {
+                    true
+                }
+                if (!fileRemoved || !legacyRemoved) {
+                    remainingPendingDeleteIds.add(s.id)
+                    if (exactMockId != null) remainingPendingMockMap[s.id] = exactMockId
+                    if (!legacyRemoved && exactMockId != null) remainingLegacyDeletes.add(exactMockId)
+                    failedCleanupCount++
                 }
                 iter.remove()
             }
         }
 
-        // Apply configured retention policy on startup (HIS-10).
-        val cutoff = loadedSettings.retentionPolicy.cutoffEpochMs(nowProvider())
-        if (cutoff != null) {
+        // 4. Apply effective retention policy on startup (HIS-10, P1-2) — hiding expired records even on delete failure.
+        val cutoff = effectiveRetentionPolicy.cutoffEpochMs(effectiveNow)
+        if (cutoff != null && !restoreRecoveryPending) {
             val expired = loadedSessions.filter { it.updatedAtEpochMs < cutoff }
             if (expired.isNotEmpty()) {
-                var startupFailedDeletes = 0
                 expired.forEach { old ->
                     val fileRemoved = store.deleteSession(old.id)
+                    val exactMockId = old.sourceMockSessionId.takeIf(String::isNotBlank)
                     val legacyRemoved = if (old.kind == InterviewSessionKind.MOCK) {
-                        deleteLegacyMockSession(old.sourceMockSessionId.takeIf(String::isNotBlank), old.id)
+                        deleteLegacyMockSession(exactMockId, old.id)
                     } else {
                         true
                     }
-                    if (!fileRemoved || !legacyRemoved) {
-                        startupFailedDeletes++
-                    }
                     tombstones.add(old.id)
+                    if (!fileRemoved || !legacyRemoved) {
+                        remainingPendingDeleteIds.add(old.id)
+                        if (exactMockId != null) remainingPendingMockMap[old.id] = exactMockId
+                        if (!legacyRemoved && exactMockId != null) remainingLegacyDeletes.add(exactMockId)
+                        failedCleanupCount++
+                    }
                 }
                 loadedSessions.removeAll { it.updatedAtEpochMs < cutoff }
                 settingsChanged = true
-                if (startupFailedDeletes > 0) {
-                    startupErrors.add("启动清理过期历史时有 $startupFailedDeletes 场未能完全删除文件，已在本次会话屏蔽")
-                }
             }
+        }
+
+        if (failedCleanupCount > 0 || remainingLegacyDeletes.isNotEmpty()) {
+            val totalRemaining = maxOf(remainingPendingDeleteIds.size, remainingLegacyDeletes.size)
+            startupErrors.add("启动清理时有 $totalRemaining 条待清理的历史或关联模拟记录尚未完全清除，已隐藏残留，请重试清理")
         }
 
         val validActiveId = loadedSettings.activeLiveSessionId
@@ -126,18 +200,35 @@ internal class InterviewHistoryController(
         }
 
         settings = loadedSettings.copy(
+            retentionPolicy = effectiveRetentionPolicy,
             activeLiveSessionId = validActiveId,
             deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
-            pendingLegacyMockDeletes = pendingLegacyDeletes,
+            pendingLegacyMockDeletes = remainingLegacyDeletes.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
         )
         sessions = loadedSessions.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
 
         // Never silently overwrite a corrupted settings file on startup; preserve evidence & keep fail-closed.
+        var settingsSyncOk = true
         if (settingsChanged && !loadResult.corrupted) {
             val saved = store.saveSettings(settings)
             if (saved.isFailure) {
+                settingsSyncOk = false
                 startupErrors.add(saved.exceptionOrNull()?.message ?: "启动同步历史设置失败")
             }
+        } else if (loadResult.corrupted && initialPendingCleanup.pendingRetentionPolicy != null) {
+            settingsSyncOk = false
+        }
+
+        val keepPendingRetention = initialPendingCleanup.pendingRetentionPolicy != null &&
+            (!settingsSyncOk || restoreRecoveryPending)
+        pendingCleanup = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = remainingPendingDeleteIds.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+            pendingDeleteExactMockIds = remainingPendingMockMap,
+            pendingRetentionPolicy = if (keepPendingRetention) initialPendingCleanup.pendingRetentionPolicy else null,
+            pendingRetentionAppliedAtEpochMs = if (keepPendingRetention) initialPendingCleanup.pendingRetentionAppliedAtEpochMs else null,
+        )
+        if (pendingCleanup != initialPendingCleanup) {
+            runCatching { writePendingCleanup(pendingCleanup) }
         }
 
         _state = MutableStateFlow(
@@ -147,11 +238,15 @@ internal class InterviewHistoryController(
         )
     }
 
+    private fun isRestoreBlockedLocked(): Boolean =
+        restoreRecoveryPending || store.hasInterruptedRestore()
+
     fun isRecordingEnabled(): Boolean = synchronized(lock) { settings.recordingEnabled }
 
     fun isTranscriptTimelineAuthorized(): Boolean = synchronized(lock) { settings.transcriptTimelineAuthorized }
 
     fun captureTranscriptWriteToken(): HistoryWriteToken? = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return null
         if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return null
         val targetId = settings.activeLiveSessionId ?: pendingLiveSessionId
             ?: "sess-${UUID.randomUUID()}".also { pendingLiveSessionId = it }
@@ -169,14 +264,15 @@ internal class InterviewHistoryController(
 
     fun isMockSessionTombstoned(mockSessionId: String): Boolean = synchronized(lock) {
         val historyId = mockSessionHistoryId(mockSessionId)
-        historyId in settings.deletedSessionTombstones
+        historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds
     }
 
     /**
      * Captures a generation-bound write token before an async live operation starts.
-     * Returns null when recording is OFF so no disk write will occur.
+     * Returns null when recording is OFF or interrupted restore recovery is pending.
      */
     fun captureLiveWriteToken(): HistoryWriteToken? = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return null
         if (!settings.recordingEnabled) return null
         val targetId = settings.activeLiveSessionId
             ?: pendingLiveSessionId?.takeIf { it !in settings.deletedSessionTombstones }
@@ -186,12 +282,13 @@ internal class InterviewHistoryController(
 
     /**
      * Captures a generation-bound write token before a mock interview async operation (P1-1).
-     * Returns null if recording is OFF or the mock session has been deleted/expired.
+     * Returns null if recording is OFF, restore recovery is pending, or the mock session is deleted/expired.
      */
     fun captureMockWriteToken(mockSessionId: String): HistoryWriteToken? = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return null
         if (!settings.recordingEnabled) return null
         val historyId = mockSessionHistoryId(mockSessionId)
-        if (historyId in settings.deletedSessionTombstones) return null
+        if (historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds) return null
         HistoryWriteToken(sessionId = historyId, recordingGeneration = recordingGeneration)
     }
 
@@ -201,9 +298,10 @@ internal class InterviewHistoryController(
      * or deleting the session invalidates the token and blocks ALL disk persistence.
      */
     fun canPersistMockWrite(mockSessionId: String, token: HistoryWriteToken? = null): Boolean = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return false
         if (!settings.recordingEnabled) return false
         val historyId = mockSessionHistoryId(mockSessionId)
-        if (historyId in settings.deletedSessionTombstones) return false
+        if (historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds) return false
         if (token != null) {
             if (token.recordingGeneration != recordingGeneration) return false
             if (token.sessionId != historyId) return false
@@ -223,6 +321,10 @@ internal class InterviewHistoryController(
         jdExcerpt: String = "",
         persistImmediately: Boolean = false,
     ): InterviewHistorySession? = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            publish(lastError = "存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
+            return null
+        }
         recordingGeneration++
         pendingLiveSessionId = null
         if (!settings.recordingEnabled) {
@@ -279,6 +381,7 @@ internal class InterviewHistoryController(
         resumeName: String = "",
         jdExcerpt: String = "",
     ): Boolean = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return false
         if (!settings.recordingEnabled) return false
         val effectiveToken = token ?: return false
         if (effectiveToken.recordingGeneration != recordingGeneration) return false
@@ -353,6 +456,7 @@ internal class InterviewHistoryController(
         resumeName: String = "",
         jdExcerpt: String = "",
     ): Boolean = synchronized(lock) {
+        if (isRestoreBlockedLocked()) return false
         if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return false
         val effectiveToken = token ?: return false
         if (effectiveToken.recordingGeneration != recordingGeneration || effectiveToken.timelineGeneration != timelineGeneration) return false
@@ -531,6 +635,11 @@ internal class InterviewHistoryController(
         position: String,
         round: String,
     ): Result<InterviewHistorySession> = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改场次，请先完成恢复重试")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
         if (sessionId in settings.deletedSessionTombstones) {
             return Result.failure(IllegalStateException("该场次已删除"))
         }
@@ -566,6 +675,11 @@ internal class InterviewHistoryController(
         actualAnswer: String,
     ): Result<InterviewHistorySession> {
         val (result, handleToCancel) = synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改本人回答，请先完成恢复重试")
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
             if (sessionId in settings.deletedSessionTombstones) {
                 return Result.failure(IllegalStateException("该场次已删除"))
             }
@@ -641,6 +755,10 @@ internal class InterviewHistoryController(
         onComplete: ((Result<SessionAiReview>) -> Unit)? = null,
     ): Boolean {
         val (sessionSnapshot, reviewGen, expectedDigest) = synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                publish(lastError = "存在未完成的备份恢复回滚，请先完成恢复重试后再发起复盘")
+                return false
+            }
             if (sessionId in settings.deletedSessionTombstones) return false
             val target = sessions.firstOrNull { it.id == sessionId } ?: return false
             if (target.turns.isEmpty()) {
@@ -791,12 +909,16 @@ internal class InterviewHistoryController(
 
     /**
      * Permanently deletes one session across BOTH unified history store AND legacy mock store (P1-2),
-     * persists a tombstone, cancels any in-flight review, and bumps generations so late callbacks
-     * can NEVER revive it (HIS-10). Never silently reports success when file, legacy mock, or
-     * tombstone persistence fails.
+     * persists durable cleanup intent BEFORE deleting files, cancels any in-flight review, and bumps
+     * generations so late callbacks can NEVER revive it (HIS-10). Never silently reports success when
+     * persistence or deletion fails; preserves exact mock ID across retries.
      */
     fun deleteSession(sessionId: String, exactMockId: String? = null): Boolean {
         val (deletedCleanly, reviewHandleToCancel) = synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                publish(lastError = "存在未完成的备份恢复回滚，请先完成恢复重试后再删除场次")
+                return false
+            }
             val targetSession = sessions.firstOrNull { it.id == sessionId }
             var handleToCancel: SessionReviewRequestHandle? = null
             if (activeReviewSessionId == sessionId) {
@@ -810,45 +932,93 @@ internal class InterviewHistoryController(
                 recordingGeneration++
                 pendingLiveSessionId = null
             }
-            if (targetSession?.kind == InterviewSessionKind.MOCK || sessionId.startsWith("mock-")) {
+            val resolvedMockId = exactMockId?.takeIf(String::isNotBlank)
+                ?: targetSession?.sourceMockSessionId?.takeIf(String::isNotBlank)
+                ?: pendingCleanup.pendingDeleteExactMockIds[sessionId]
+            val isMock = targetSession?.kind == InterviewSessionKind.MOCK ||
+                sessionId.startsWith("mock-") ||
+                resolvedMockId != null
+            if (isMock) {
                 recordingGeneration++
             }
 
             val nextTombstones = (settings.deletedSessionTombstones + sessionId)
                 .takeLastSet(HistoryLimits.MAX_TOMBSTONES)
-            val resolvedMockId = exactMockId?.takeIf(String::isNotBlank)
-                ?: targetSession?.sourceMockSessionId?.takeIf(String::isNotBlank)
-            settings = settings.copy(
+            val nextPendingLegacy = (settings.pendingLegacyMockDeletes + listOfNotNull(resolvedMockId))
+                .takeLastSet(HistoryLimits.MAX_TOMBSTONES)
+            val nextSettings = settings.copy(
                 activeLiveSessionId = settings.activeLiveSessionId.takeUnless { it == sessionId },
                 deletedSessionTombstones = nextTombstones,
-                pendingLegacyMockDeletes = (settings.pendingLegacyMockDeletes + listOfNotNull(resolvedMockId))
-                    .takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+                pendingLegacyMockDeletes = nextPendingLegacy,
             )
-            val tombstoneSaved = store.saveSettings(settings).isSuccess
+            val nextCleanup = pendingCleanup.copy(
+                pendingDeleteSessionIds = (pendingCleanup.pendingDeleteSessionIds + sessionId)
+                    .takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+                pendingDeleteExactMockIds = if (resolvedMockId != null) {
+                    pendingCleanup.pendingDeleteExactMockIds + (sessionId to resolvedMockId)
+                } else {
+                    pendingCleanup.pendingDeleteExactMockIds
+                },
+            )
+
+            // P1-2: Persist durable cleanup intent & tombstone BEFORE touching session files.
+            val intentSaved = runCatching { writePendingCleanup(nextCleanup) }.getOrDefault(false)
+            val initialSettingsSaved = store.saveSettings(nextSettings).isSuccess
+            settings = nextSettings
+            pendingCleanup = nextCleanup
+
+            // Hide immediately in memory so user never sees deleted session in this process.
+            val removedInMemory = sessions.removeAll { it.id == sessionId }
+            if (removedInMemory || targetSession != null) {
+                storeStateVersion++
+            }
+
+            if (!intentSaved && !initialSettingsSaved) {
+                val msg = "无法持久化删除意图与设置，未完成删除，已在本次会话隐藏该场次，请检查存储后重试"
+                publish(
+                    reviewingSessionId = activeReviewSessionId,
+                    reviewErrors = _state.value.reviewErrorBySessionId - sessionId,
+                    lastError = msg,
+                )
+                return@synchronized false to handleToCancel
+            }
+
             val fileRemoved = store.deleteSession(sessionId)
-            val legacyMockRemoved = if (targetSession?.kind == InterviewSessionKind.MOCK ||
-                sessionId.startsWith("mock-") ||
-                resolvedMockId != null
-            ) {
+            val legacyMockRemoved = if (isMock) {
                 deleteLegacyMockSession(resolvedMockId, sessionId)
             } else {
                 true
             }
-            if (legacyMockRemoved && resolvedMockId != null) {
-                val cleared = settings.copy(pendingLegacyMockDeletes = settings.pendingLegacyMockDeletes - resolvedMockId)
-                if (store.saveSettings(cleared).isSuccess) settings = cleared
+
+            var finalSettingsSaved = initialSettingsSaved
+            if (fileRemoved && legacyMockRemoved) {
+                val cleanedSettings = if (resolvedMockId != null) {
+                    settings.copy(pendingLegacyMockDeletes = settings.pendingLegacyMockDeletes - resolvedMockId)
+                } else {
+                    settings
+                }
+                if (!initialSettingsSaved || cleanedSettings != settings) {
+                    val savedAgain = store.saveSettings(cleanedSettings).isSuccess
+                    if (savedAgain) {
+                        settings = cleanedSettings
+                        finalSettingsSaved = true
+                    }
+                }
+                val cleanedIntent = pendingCleanup.copy(
+                    pendingDeleteSessionIds = pendingCleanup.pendingDeleteSessionIds - sessionId,
+                    pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds - sessionId,
+                )
+                pendingCleanup = cleanedIntent
+                runCatching { writePendingCleanup(cleanedIntent) }
             }
 
-            sessions.removeAll { it.id == sessionId }
-            storeStateVersion++
-
-            val allOk = tombstoneSaved && fileRemoved && legacyMockRemoved
+            val allOk = finalSettingsSaved && fileRemoved && legacyMockRemoved
             val errorMsg = when {
                 allOk -> null
-                !fileRemoved && !legacyMockRemoved -> "删除历史文件与关联模拟记录失败，已在本次会话屏蔽该场次，请重试"
-                !fileRemoved -> "删除本机历史文件失败，已在本次会话屏蔽该场次，请重试"
-                !legacyMockRemoved -> "删除关联模拟面试记录失败，已屏蔽该场次，请重试"
-                else -> "保存删除状态失败，已在本次会话屏蔽该场次，请检查存储后重试"
+                !fileRemoved && !legacyMockRemoved -> "删除历史文件与关联模拟记录失败，已持久记录清理意图并屏蔽该场次，请重试"
+                !fileRemoved -> "删除本机历史文件失败，已持久记录清理意图并屏蔽该场次，请重试"
+                !legacyMockRemoved -> "删除关联模拟面试记录失败，已持久记录清理意图并屏蔽该场次，请重试"
+                else -> "保存删除设置失败，已通过独立清理保护记录该场次，重启将优先清理，请重试"
             }
             publish(
                 reviewingSessionId = activeReviewSessionId,
@@ -968,69 +1138,153 @@ internal class InterviewHistoryController(
 
     /**
      * Updates retention policy and immediately purges expired sessions across both unified and legacy mock stores.
-     * Failed deletes are NEVER counted as purged and never silently reported as success (P1-2 & P2-3).
+     * Persists durable cleanup intent BEFORE deleting any files so combined delete + settings failures
+     * NEVER resurrect expired privacy records on restart; never counts failed deletes as purged (P1-2 & P2-3).
      */
     fun setRetentionPolicy(policy: HistoryRetentionPolicy): HistoryRetentionUpdateResult {
         val (result, handleToCancel) = synchronized(lock) {
+            if (isRestoreBlockedLocked()) {
+                val msg = "存在未完成的备份恢复回滚，请先完成恢复重试后再修改保留期限"
+                publish(lastError = msg)
+                return HistoryRetentionUpdateResult(
+                    policy = settings.retentionPolicy,
+                    purgedCount = 0,
+                    failedDeleteCount = 0,
+                    settingsSaved = false,
+                    errorMessage = msg,
+                )
+            }
             var cancelHandle: SessionReviewRequestHandle? = null
-            val cutoff = policy.cutoffEpochMs(nowProvider())
-            val tombstones = settings.deletedSessionTombstones.toMutableSet()
-            var purged = 0
-            var failedDeletes = 0
+            val now = nowProvider()
+            val cutoff = policy.cutoffEpochMs(now)
+            val expired = if (cutoff != null) sessions.filter { it.updatedAtEpochMs < cutoff } else emptyList()
+            val expiredIds = expired.map { it.id }
+            val expiredMockMap = LinkedHashMap<String, String>()
             var mockMutated = false
 
-            if (cutoff != null) {
-                val expired = sessions.filter { it.updatedAtEpochMs < cutoff }
-                expired.forEach { old ->
-                    if (activeReviewSessionId == old.id) {
-                        cancelHandle = activeReviewHandle
-                        activeReviewHandle = null
-                        activeReviewSessionId = null
-                        activeReviewTurnsDigest = emptyList()
-                        activeReviewGeneration++
-                    }
-                    if (settings.activeLiveSessionId == old.id) {
-                        recordingGeneration++
-                    }
-                    if (old.kind == InterviewSessionKind.MOCK) {
-                        mockMutated = true
-                    }
-                    val fileRemoved = store.deleteSession(old.id)
-                    val legacyRemoved = if (old.kind == InterviewSessionKind.MOCK) {
-                        deleteLegacyMockSession(old.sourceMockSessionId.takeIf(String::isNotBlank), old.id)
-                    } else {
-                        true
-                    }
-                    // Fail-closed tombstone regardless of disk delete outcome so expired records cannot revive.
-                    tombstones.add(old.id)
-                    if (fileRemoved && legacyRemoved) {
-                        purged++
-                    } else {
-                        failedDeletes++
-                    }
+            expired.forEach { old ->
+                if (activeReviewSessionId == old.id) {
+                    cancelHandle = activeReviewHandle
+                    activeReviewHandle = null
+                    activeReviewSessionId = null
+                    activeReviewTurnsDigest = emptyList()
+                    activeReviewGeneration++
                 }
-                if (expired.isNotEmpty()) {
-                    sessions.removeAll { it.updatedAtEpochMs < cutoff }
-                    storeStateVersion++
+                if (settings.activeLiveSessionId == old.id) {
+                    recordingGeneration++
+                }
+                if (old.kind == InterviewSessionKind.MOCK) {
+                    mockMutated = true
+                    old.sourceMockSessionId.takeIf(String::isNotBlank)?.let { exactId ->
+                        expiredMockMap[old.id] = exactId
+                    }
                 }
             }
             if (mockMutated) {
                 recordingGeneration++
             }
 
-            val nextActiveId = settings.activeLiveSessionId?.takeIf { id -> sessions.any { it.id == id } }
+            val nextTombstones = (settings.deletedSessionTombstones + expiredIds)
+                .takeLastSet(HistoryLimits.MAX_TOMBSTONES)
+            val nextPendingLegacy = (settings.pendingLegacyMockDeletes + expiredMockMap.values)
+                .takeLastSet(HistoryLimits.MAX_TOMBSTONES)
+            val remainingSessions = if (expiredIds.isEmpty()) sessions.toList() else sessions.filterNot { it.id in expiredIds }
+            val nextActiveId = settings.activeLiveSessionId?.takeIf { id -> remainingSessions.any { it.id == id } }
             val nextSettings = settings.copy(
                 retentionPolicy = policy,
                 activeLiveSessionId = nextActiveId,
-                deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+                deletedSessionTombstones = nextTombstones,
+                pendingLegacyMockDeletes = nextPendingLegacy,
             )
+            val nextCleanup = pendingCleanup.copy(
+                pendingDeleteSessionIds = (pendingCleanup.pendingDeleteSessionIds + expiredIds)
+                    .takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+                pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds + expiredMockMap,
+                pendingRetentionPolicy = policy,
+                pendingRetentionAppliedAtEpochMs = now,
+            )
+
+            // P1-2: Persist durable cleanup intent & settings BEFORE deleting any files!
+            val intentSaved = runCatching { writePendingCleanup(nextCleanup) }.getOrDefault(false)
+            val initialSettingsResult = store.saveSettings(nextSettings)
+            val initialSettingsSaved = initialSettingsResult.isSuccess
+
+            if (expired.isNotEmpty()) {
+                sessions.removeAll { it.id in expiredIds }
+                storeStateVersion++
+            }
             settings = nextSettings
-            val saveResult = store.saveSettings(nextSettings)
-            val settingsSaved = saveResult.isSuccess
+            pendingCleanup = nextCleanup
+
+            if (!intentSaved && !initialSettingsSaved) {
+                val errMsg = "无法持久化保留期限与过期清理意图，未虚报清理，请检查存储后重试：${initialSettingsResult.exceptionOrNull()?.message ?: "存储写入失败"}"
+                publish(
+                    reviewingSessionId = activeReviewSessionId,
+                    lastError = errMsg,
+                )
+                return@synchronized HistoryRetentionUpdateResult(
+                    policy = policy,
+                    purgedCount = 0,
+                    failedDeleteCount = expired.size,
+                    settingsSaved = false,
+                    errorMessage = errMsg,
+                ) to cancelHandle
+            }
+
+            var purged = 0
+            var failedDeletes = 0
+            val succeededIds = LinkedHashSet<String>()
+            val succeededLegacyMockIds = LinkedHashSet<String>()
+            for (old in expired) {
+                val fileRemoved = store.deleteSession(old.id)
+                val exactMockId = old.sourceMockSessionId.takeIf(String::isNotBlank)
+                val legacyRemoved = if (old.kind == InterviewSessionKind.MOCK) {
+                    deleteLegacyMockSession(exactMockId, old.id)
+                } else {
+                    true
+                }
+                if (legacyRemoved && exactMockId != null) {
+                    succeededLegacyMockIds.add(exactMockId)
+                }
+                if (fileRemoved && legacyRemoved) {
+                    purged++
+                    succeededIds.add(old.id)
+                } else {
+                    failedDeletes++
+                }
+            }
+
+            var finalSettingsSaved = initialSettingsSaved
+            var settingsSaveError: Throwable? = initialSettingsResult.exceptionOrNull()
+            val cleanedSettings = if (succeededLegacyMockIds.isNotEmpty()) {
+                settings.copy(pendingLegacyMockDeletes = settings.pendingLegacyMockDeletes - succeededLegacyMockIds)
+            } else {
+                settings
+            }
+            if (!initialSettingsSaved || cleanedSettings != settings) {
+                val retrySave = store.saveSettings(cleanedSettings)
+                if (retrySave.isSuccess) {
+                    settings = cleanedSettings
+                    finalSettingsSaved = true
+                    settingsSaveError = null
+                } else if (!initialSettingsSaved) {
+                    settingsSaveError = retrySave.exceptionOrNull()
+                }
+            }
+
+            val keepPendingRetention = !finalSettingsSaved
+            val finalCleanup = pendingCleanup.copy(
+                pendingDeleteSessionIds = pendingCleanup.pendingDeleteSessionIds - succeededIds,
+                pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds - succeededIds,
+                pendingRetentionPolicy = if (keepPendingRetention) policy else null,
+                pendingRetentionAppliedAtEpochMs = if (keepPendingRetention) now else null,
+            )
+            pendingCleanup = finalCleanup
+            runCatching { writePendingCleanup(finalCleanup) }
 
             val errorMsg = buildList {
-                if (failedDeletes > 0) add("有 $failedDeletes 场过期记录未能完全删除本机文件，已屏蔽")
-                if (!settingsSaved) add("保留期限设置写入失败：${saveResult.exceptionOrNull()?.message ?: "存储错误"}")
+                if (failedDeletes > 0) add("有 $failedDeletes 场过期记录未能完全删除本机文件，已持久屏蔽并支持重试")
+                if (!finalSettingsSaved) add("保留期限设置写入失败（已通过独立清理保护生效，重启将优先清理）：${settingsSaveError?.message ?: "存储错误"}")
             }.takeIf { it.isNotEmpty() }?.joinToString("；")
 
             publish(
@@ -1041,12 +1295,199 @@ internal class InterviewHistoryController(
                 policy = policy,
                 purgedCount = purged,
                 failedDeleteCount = failedDeletes,
-                settingsSaved = settingsSaved,
+                settingsSaved = finalSettingsSaved,
                 errorMessage = errorMsg,
             ) to cancelHandle
         }
         runCatching { handleToCancel?.cancel() }
         return result
+    }
+
+    /**
+     * Safely retries an interrupted backup restore recovery / journal cleanup (P1-1).
+     * Once recovery and journal cleanup succeed, reloads sessions consistently and re-enforces
+     * tombstones, pending cleanup, and retention policies.
+     */
+    fun retryInterruptedRestoreRecovery(): Result<Int> = synchronized(lock) {
+        val recovery = store.recoverInterruptedRestoreResult()
+        if (!recovery.isClean) {
+            restoreRecoveryPending = true
+            val msg = recovery.errorMessage ?: "备份恢复回滚或日志清理仍未完成，请检查存储后重试"
+            publish(lastError = msg)
+            return Result.failure(IOException(msg))
+        }
+        restoreRecoveryPending = false
+        val reloaded = store.loadAllSessions().toMutableList()
+        val tombstones = (settings.deletedSessionTombstones + pendingCleanup.pendingDeleteSessionIds).toMutableSet()
+        val remainingPending = LinkedHashSet<String>()
+        val remainingMockMap = LinkedHashMap<String, String>()
+        val remainingLegacy = LinkedHashSet(settings.pendingLegacyMockDeletes)
+
+        val byId = reloaded.associateBy { it.id }
+        for (pendingId in pendingCleanup.pendingDeleteSessionIds) {
+            val existing = byId[pendingId]
+            val exactMockId = pendingCleanup.pendingDeleteExactMockIds[pendingId]
+                ?: existing?.sourceMockSessionId?.takeIf(String::isNotBlank)
+            val fileRemoved = store.deleteSession(pendingId)
+            val isMock = existing?.kind == InterviewSessionKind.MOCK || pendingId.startsWith("mock-") || exactMockId != null
+            val legacyRemoved = if (isMock) deleteLegacyMockSession(exactMockId, pendingId) else true
+            if (!fileRemoved || !legacyRemoved) {
+                remainingPending.add(pendingId)
+                if (exactMockId != null) remainingMockMap[pendingId] = exactMockId
+            } else if (exactMockId != null) {
+                remainingLegacy.remove(exactMockId)
+            }
+            tombstones.add(pendingId)
+        }
+
+        val effectivePolicy = pendingCleanup.pendingRetentionPolicy ?: settings.retentionPolicy
+        val effectiveNow = maxOf(nowProvider(), pendingCleanup.pendingRetentionAppliedAtEpochMs ?: 0L)
+        val cutoff = effectivePolicy.cutoffEpochMs(effectiveNow)
+        reloaded.removeAll { s ->
+            val removeByTombstone = s.id in tombstones
+            val removeByRetention = cutoff != null && s.updatedAtEpochMs < cutoff
+            if (removeByTombstone || removeByRetention) {
+                val fileRemoved = store.deleteSession(s.id)
+                val exactMockId = s.sourceMockSessionId.takeIf(String::isNotBlank)
+                val legacyRemoved = if (s.kind == InterviewSessionKind.MOCK) {
+                    deleteLegacyMockSession(exactMockId, s.id)
+                } else {
+                    true
+                }
+                tombstones.add(s.id)
+                if (!fileRemoved || !legacyRemoved) {
+                    remainingPending.add(s.id)
+                    if (exactMockId != null) remainingMockMap[s.id] = exactMockId
+                    if (!legacyRemoved && exactMockId != null) remainingLegacy.add(exactMockId)
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        val nextSettings = settings.copy(
+            retentionPolicy = effectivePolicy,
+            activeLiveSessionId = settings.activeLiveSessionId?.takeIf { id -> reloaded.any { it.id == id } },
+            deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+            pendingLegacyMockDeletes = remainingLegacy.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+        )
+        val settingsSaved = if (!settingsCorruptedOnLoad) store.saveSettings(nextSettings).isSuccess else false
+        settings = nextSettings
+        val keepPendingRetention = pendingCleanup.pendingRetentionPolicy != null && !settingsSaved
+        pendingCleanup = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = remainingPending.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+            pendingDeleteExactMockIds = remainingMockMap,
+            pendingRetentionPolicy = if (keepPendingRetention) pendingCleanup.pendingRetentionPolicy else null,
+            pendingRetentionAppliedAtEpochMs = if (keepPendingRetention) pendingCleanup.pendingRetentionAppliedAtEpochMs else null,
+        )
+        runCatching { writePendingCleanup(pendingCleanup) }
+
+        sessions = reloaded.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+        storeStateVersion++
+        val remainingError = if (remainingPending.isNotEmpty() || keepPendingRetention) {
+            "历史数据已恢复，但仍有待完成的清理任务，请点击重试清理"
+        } else {
+            null
+        }
+        publish(lastError = remainingError)
+        Result.success(sessions.size)
+    }
+
+    /**
+     * Retries any pending single-session deletes, legacy mock deletes, or retention settings sync (P1-2).
+     */
+    fun retryPendingCleanup(): HistoryRetentionUpdateResult = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            val msg = "存在未完成的备份恢复回滚，请先完成恢复重试"
+            publish(lastError = msg)
+            return HistoryRetentionUpdateResult(
+                policy = settings.retentionPolicy,
+                purgedCount = 0,
+                failedDeleteCount = pendingCleanup.pendingDeleteSessionIds.size,
+                settingsSaved = false,
+                errorMessage = msg,
+            )
+        }
+        val effectivePolicy = pendingCleanup.pendingRetentionPolicy ?: settings.retentionPolicy
+        val effectiveNow = maxOf(nowProvider(), pendingCleanup.pendingRetentionAppliedAtEpochMs ?: 0L)
+        val cutoff = effectivePolicy.cutoffEpochMs(effectiveNow)
+        val extraExpired = if (cutoff != null) sessions.filter { it.updatedAtEpochMs < cutoff } else emptyList()
+
+        val targetIds = LinkedHashSet<String>()
+        targetIds.addAll(pendingCleanup.pendingDeleteSessionIds)
+        extraExpired.forEach { targetIds.add(it.id) }
+
+        val exactMockMap = LinkedHashMap(pendingCleanup.pendingDeleteExactMockIds)
+        extraExpired.forEach { old ->
+            if (old.kind == InterviewSessionKind.MOCK && old.sourceMockSessionId.isNotBlank()) {
+                exactMockMap[old.id] = old.sourceMockSessionId
+            }
+        }
+        settings.pendingLegacyMockDeletes.forEach { exactId ->
+            val histId = mockSessionHistoryId(exactId)
+            targetIds.add(histId)
+            exactMockMap[histId] = exactId
+        }
+
+        var purged = 0
+        var failed = 0
+        val remainingIds = LinkedHashSet<String>()
+        val remainingMockMap = LinkedHashMap<String, String>()
+        val remainingLegacy = LinkedHashSet<String>()
+
+        for (id in targetIds) {
+            val exactMockId = exactMockMap[id]
+            val isMock = id.startsWith("mock-") || exactMockId != null
+            val fileRemoved = store.deleteSession(id)
+            val legacyRemoved = if (isMock) deleteLegacyMockSession(exactMockId, id) else true
+            if (fileRemoved && legacyRemoved) {
+                purged++
+            } else {
+                failed++
+                remainingIds.add(id)
+                if (exactMockId != null) remainingMockMap[id] = exactMockId
+                if (!legacyRemoved && exactMockId != null) remainingLegacy.add(exactMockId)
+            }
+        }
+
+        if (extraExpired.isNotEmpty()) {
+            val extraSet = extraExpired.map { it.id }.toSet()
+            sessions.removeAll { it.id in extraSet }
+            storeStateVersion++
+        }
+
+        val nextSettings = settings.copy(
+            retentionPolicy = effectivePolicy,
+            activeLiveSessionId = settings.activeLiveSessionId?.takeIf { id -> sessions.any { it.id == id } },
+            deletedSessionTombstones = (settings.deletedSessionTombstones + targetIds).takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+            pendingLegacyMockDeletes = remainingLegacy.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+        )
+        val saveRes = store.saveSettings(nextSettings)
+        val settingsSaved = saveRes.isSuccess
+        settings = nextSettings
+        val keepPendingRetention = pendingCleanup.pendingRetentionPolicy != null && !settingsSaved
+        pendingCleanup = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = remainingIds.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
+            pendingDeleteExactMockIds = remainingMockMap,
+            pendingRetentionPolicy = if (keepPendingRetention) effectivePolicy else null,
+            pendingRetentionAppliedAtEpochMs = if (keepPendingRetention) effectiveNow else null,
+        )
+        runCatching { writePendingCleanup(pendingCleanup) }
+
+        val errorMsg = buildList {
+            if (failed > 0) add("仍有 $failed 项历史或模拟记录清理失败，请再次重试")
+            if (!settingsSaved) add("保存清理设置失败：${saveRes.exceptionOrNull()?.message ?: "存储错误"}")
+        }.takeIf { it.isNotEmpty() }?.joinToString("；")
+
+        publish(lastError = errorMsg)
+        HistoryRetentionUpdateResult(
+            policy = effectivePolicy,
+            purgedCount = purged,
+            failedDeleteCount = failed,
+            settingsSaved = settingsSaved,
+            errorMessage = errorMsg,
+        )
     }
 
     fun search(query: String, kindFilter: InterviewSessionKind? = null): List<HistorySearchMatch> =
@@ -1059,17 +1500,26 @@ internal class InterviewHistoryController(
     }
 
     fun previewBackupRestore(rawBytes: ByteArray): Result<HistoryBackupPreview> = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            return Result.failure(IllegalStateException("存在未完成的备份恢复回滚，请先完成恢复重试后再导入备份"))
+        }
         InterviewHistoryBackupCodec.previewRestore(rawBytes, sessions.toList())
             .map { preview -> preview.copy(baseStateVersion = storeStateVersion) }
     }
 
     /**
-     * Commits a previously validated [HistoryBackupPreview] atomically and idempotently (HIS-09, P1-3).
-     * Strictly verifies [HistoryBackupPreview.baseStateVersion] under lock so any session created,
-     * edited, or deleted between preview and confirm rejects the stale preview instead of overwriting
-     * fresh edits or resurrecting deleted sessions.
+     * Commits a previously validated [HistoryBackupPreview] atomically and idempotently (HIS-09, P1-1, P1-3).
+     * Rejects immediately BEFORE modifying tombstones if an interrupted restore journal exists,
+     * and strictly verifies [HistoryBackupPreview.baseStateVersion] under lock.
      */
     fun applyBackupRestore(preview: HistoryBackupPreview): Result<HistoryRestoreOutcome> = synchronized(lock) {
+        // P1-1: NEVER mutate tombstones or start a new restore while a prior interrupted restore journal exists!
+        if (isRestoreBlockedLocked()) {
+            restoreRecoveryPending = true
+            val err = IllegalStateException("存在未完成的备份恢复日志，已拒绝新恢复并保留原始快照，请先完成恢复重试")
+            publish(lastError = err.message)
+            return Result.failure(err)
+        }
         if (preview.baseStateVersion != storeStateVersion) {
             val err = IllegalStateException("历史记录在预览后已发生变化，请重新选择备份文件并确认恢复")
             publish(lastError = err.message)
@@ -1089,8 +1539,11 @@ internal class InterviewHistoryController(
 
         // Persist tombstone cleanup FIRST if needed so restored sessions won't be wiped on restart.
         val previousSettings = settings
+        val previousCleanup = pendingCleanup
         val nextTombstones = settings.deletedSessionTombstones - preview.restoredSessionIds
+        val nextPendingDeleteIds = pendingCleanup.pendingDeleteSessionIds - preview.restoredSessionIds
         val tombstonesChanged = nextTombstones != settings.deletedSessionTombstones
+        val cleanupChanged = nextPendingDeleteIds != pendingCleanup.pendingDeleteSessionIds
         if (tombstonesChanged) {
             val updatedSettings = settings.copy(deletedSessionTombstones = nextTombstones)
             val savedSettings = store.saveSettings(updatedSettings)
@@ -1101,12 +1554,28 @@ internal class InterviewHistoryController(
             }
             settings = updatedSettings
         }
+        if (cleanupChanged) {
+            val updatedCleanup = pendingCleanup.copy(
+                pendingDeleteSessionIds = nextPendingDeleteIds,
+                pendingDeleteExactMockIds = pendingCleanup.pendingDeleteExactMockIds - preview.restoredSessionIds,
+            )
+            if (runCatching { writePendingCleanup(updatedCleanup) }.getOrDefault(false)) {
+                pendingCleanup = updatedCleanup
+            }
+        }
 
         val commitResult = store.commitMergedSessionsSafely(sessionsToWrite)
         if (commitResult.isFailure) {
+            if (store.hasInterruptedRestore()) {
+                restoreRecoveryPending = true
+            }
             if (tombstonesChanged) {
                 settings = previousSettings
                 store.saveSettings(previousSettings)
+            }
+            if (cleanupChanged) {
+                pendingCleanup = previousCleanup
+                runCatching { writePendingCleanup(previousCleanup) }
             }
             val err = commitResult.exceptionOrNull() ?: IllegalStateException("恢复备份失败，原有数据未被修改")
             publish(lastError = err.message)
@@ -1160,6 +1629,9 @@ internal class InterviewHistoryController(
         retentionPolicy = settings.retentionPolicy,
         deletedSessionTombstones = settings.deletedSessionTombstones,
         stateVersion = storeStateVersion,
+        restoreRecoveryPending = restoreRecoveryPending || store.hasInterruptedRestore(),
+        pendingCleanupCount = pendingCleanup.pendingDeleteSessionIds.size +
+            (if (pendingCleanup.pendingRetentionPolicy != null) 1 else 0),
         reviewingSessionId = reviewingSessionId,
         reviewErrorBySessionId = reviewErrors,
         lastNotice = lastNotice,
@@ -1184,10 +1656,62 @@ internal class InterviewHistoryController(
         private const val LOCKDOWN_PREFS = "history_privacy_lockdown_v1"
         private const val KEY_LOCKDOWN_RECORDING_OFF = "lockdown_recording_off"
         private const val KEY_LOCKDOWN_TIMELINE_OFF = "lockdown_timeline_off"
+        private const val KEY_PENDING_CLEANUP_JSON = "pending_cleanup_v1"
 
         fun mockSessionHistoryId(mockId: String): String {
             val clean = mockId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(64).ifBlank { "default" }
             return "mock-$clean"
+        }
+
+        internal fun encodePendingCleanup(state: PendingHistoryCleanupState): String = JSONObject().apply {
+            put("pendingDeleteSessionIds", JSONArray(state.pendingDeleteSessionIds.take(HistoryLimits.MAX_TOMBSTONES)))
+            val mockMap = JSONObject()
+            state.pendingDeleteExactMockIds.forEach { (histId, exactMockId) ->
+                if (HistoryLimits.isSafeId(histId) && exactMockId.isNotBlank()) {
+                    mockMap.put(histId, exactMockId)
+                }
+            }
+            put("pendingDeleteExactMockIds", mockMap)
+            state.pendingRetentionPolicy?.let { put("pendingRetentionPolicy", it.wireValue) }
+            state.pendingRetentionAppliedAtEpochMs?.let { put("pendingRetentionAppliedAtEpochMs", it) }
+        }.toString()
+
+        internal fun decodePendingCleanup(raw: String?): PendingHistoryCleanupState {
+            if (raw.isNullOrBlank()) return PendingHistoryCleanupState()
+            return runCatching {
+                val root = JSONObject(raw)
+                val ids = LinkedHashSet<String>()
+                root.optJSONArray("pendingDeleteSessionIds")?.let { arr ->
+                    for (i in 0 until minOf(arr.length(), HistoryLimits.MAX_TOMBSTONES)) {
+                        val id = arr.optString(i, "").trim()
+                        if (HistoryLimits.isSafeId(id)) ids.add(id)
+                    }
+                }
+                val mockMap = LinkedHashMap<String, String>()
+                root.optJSONObject("pendingDeleteExactMockIds")?.let { obj ->
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val value = obj.optString(key, "").trim()
+                        if (HistoryLimits.isSafeId(key) && value.isNotBlank()) {
+                            mockMap[key] = value
+                        }
+                    }
+                }
+                val policyWire = root.optString("pendingRetentionPolicy", "").trim()
+                val policy = if (policyWire.isNotEmpty()) HistoryRetentionPolicy.fromWire(policyWire) else null
+                val appliedAt = if (root.has("pendingRetentionAppliedAtEpochMs") && !root.isNull("pendingRetentionAppliedAtEpochMs")) {
+                    root.optLong("pendingRetentionAppliedAtEpochMs", 0L).takeIf { it > 0L }
+                } else {
+                    null
+                }
+                PendingHistoryCleanupState(
+                    pendingDeleteSessionIds = ids,
+                    pendingDeleteExactMockIds = mockMap,
+                    pendingRetentionPolicy = policy,
+                    pendingRetentionAppliedAtEpochMs = appliedAt,
+                )
+            }.getOrDefault(PendingHistoryCleanupState())
         }
 
         fun create(context: Context): InterviewHistoryController {
@@ -1206,6 +1730,15 @@ internal class InterviewHistoryController(
                 readLockdownTimelineOff = { lockdownPrefs.getBoolean(KEY_LOCKDOWN_TIMELINE_OFF, false) },
                 writeLockdownTimelineOff = { off ->
                     runCatching { lockdownPrefs.edit().putBoolean(KEY_LOCKDOWN_TIMELINE_OFF, off).commit() }.getOrDefault(false)
+                },
+                readPendingCleanup = { decodePendingCleanup(lockdownPrefs.getString(KEY_PENDING_CLEANUP_JSON, null)) },
+                writePendingCleanup = { state ->
+                    runCatching {
+                        val editor = lockdownPrefs.edit()
+                        if (state.isEmpty) editor.remove(KEY_PENDING_CLEANUP_JSON)
+                        else editor.putString(KEY_PENDING_CLEANUP_JSON, encodePendingCleanup(state))
+                        editor.commit()
+                    }.getOrDefault(false)
                 },
             )
         }

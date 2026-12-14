@@ -160,4 +160,6 @@
     <string name="history_backup_import_confirm_action">确认恢复合并</string>
     <string name="history_backup_import_success">备份恢复完成：新增 %1$d 场，合并 %2$d 场，未变 %3$d 场。</string>
     <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
+    <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>
+    <string name="history_action_retry_pending_cleanup">重试待完成清理</string>
 </resources>

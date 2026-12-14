@@ -350,7 +350,7 @@ internal class InterviewHistoryStore(
     }
 
     fun loadAllSessions(): List<InterviewHistorySession> {
-        if (!recoverInterruptedRestore()) return emptyList()
+        if (!recoverInterruptedRestoreResult().isClean) return emptyList()
         if (!sessionsDir.isDirectory) return emptyList()
         val files = sessionsDir.listFiles { file ->
             file.isFile && file.name.endsWith(".json")
@@ -369,9 +369,17 @@ internal class InterviewHistoryStore(
         return loaded.sortedByDescending { it.updatedAtEpochMs }
     }
 
-    fun hasInterruptedRestore(): Boolean = File(storageDir, "restore_in_progress/active").isFile
+    private val restoreDir: File get() = File(storageDir, RESTORE_JOURNAL_DIR)
+    private val restoreActiveMarker: File get() = File(restoreDir, RESTORE_ACTIVE_MARKER)
+    private val restoreCommittedMarker: File get() = File(restoreDir, RESTORE_COMMITTED_MARKER)
+
+    fun hasInterruptedRestore(): Boolean =
+        restoreActiveMarker.isFile || restoreCommittedMarker.isFile
 
     fun saveSession(session: InterviewHistorySession): Result<Unit> = runCatching {
+        if (hasInterruptedRestore()) {
+            throw IOException("存在未完成的备份恢复回滚，已禁止冲突写入，请先完成恢复重试")
+        }
         require(HistoryLimits.isSafeId(session.id)) { "Unsafe session id" }
         ensureDirectories()
         val bytes = InterviewHistoryCodec.encodeSession(session).toString(2).toByteArray(StandardCharsets.UTF_8)
@@ -391,11 +399,17 @@ internal class InterviewHistoryStore(
     }
 
     /**
-     * Failure-safe multi-session commit for backup restore (HIS-09).
-     * Stages and validates all payloads first; if any write fails, restores previously existing
-     * session bytes and cleans newly written files so old data is NEVER corrupted.
+     * Failure-safe multi-session commit for backup restore (HIS-09, P1-1).
+     * Never clears or overwrites an existing incomplete `restore_in_progress` journal.
+     * Stages pre-restore snapshots first; if apply fails, rolls back via [atomicFileWriter]/[deleteFile];
+     * if rollback or cleanup fails, preserves journal intact and reports explicit failure.
      */
     fun commitMergedSessionsSafely(sessionsToWrite: List<InterviewHistorySession>): Result<Unit> {
+        if (hasInterruptedRestore()) {
+            return Result.failure(
+                IOException("存在未完成的备份恢复日志，已拒绝新的恢复提交以保护原始快照，请先完成恢复重试"),
+            )
+        }
         val encoded = LinkedHashMap<String, ByteArray>(sessionsToWrite.size)
         for (session in sessionsToWrite) {
             if (!HistoryLimits.isSafeId(session.id)) {
@@ -411,32 +425,47 @@ internal class InterviewHistoryStore(
         }
 
         val rollbackSnapshots = LinkedHashMap<File, ByteArray?>()
-        val restoreDir = File(storageDir, "restore_in_progress")
+        var transactionMarkedActive = false
         val result = runCatching {
             ensureDirectories()
-            restoreDir.deleteRecursively()
-            check(restoreDir.mkdirs()) { "Unable to create restore recovery directory" }
+            // Only clean leftover non-active staging directory (active/committed already rejected above).
+            if (restoreDir.exists()) {
+                check(deleteJournalDirectory()) { "Unable to clear stale restore staging directory" }
+            }
+            check(restoreDir.mkdirs() || restoreDir.isDirectory) { "Unable to create restore recovery directory" }
             for (sessionId in encoded.keys) {
                 val target = sessionFileFor(sessionId)
                 val old = if (target.isFile) target.readBytes() else null
                 rollbackSnapshots[target] = old
-                val snapshot = File(restoreDir, "$sessionId.snapshot")
-                if (old == null) File(restoreDir, "$sessionId.absent").createNewFile()
-                else atomicFileWriter(snapshot, old)
+                if (old == null) {
+                    atomicFileWriter(File(restoreDir, "$sessionId.absent"), ByteArray(0))
+                } else {
+                    atomicFileWriter(File(restoreDir, "$sessionId.snapshot"), old)
+                }
             }
-            check(File(restoreDir, "active").createNewFile()) { "Unable to mark restore transaction" }
+            atomicFileWriter(restoreActiveMarker, "active".toByteArray(StandardCharsets.UTF_8))
+            transactionMarkedActive = true
             for ((sessionId, bytes) in encoded) {
                 val target = sessionFileFor(sessionId)
                 atomicFileWriter(target, bytes)
             }
         }
         if (result.isFailure) {
+            if (!transactionMarkedActive) {
+                // Failed before writing any target session; best-effort clean staging without harming sessions.
+                runCatching { deleteJournalDirectory() }
+                return result
+            }
             // Roll back every file touched during this restore so pre-existing data stays untouched.
             val rollbackErrors = mutableListOf<Throwable>()
             for ((file, previousBytes) in rollbackSnapshots) {
                 runCatching {
                     if (previousBytes == null) {
-                        if (file.exists()) check(deleteFile(file) || !file.exists()) { "Unable to remove newly restored session ${file.name}" }
+                        if (file.exists()) {
+                            check(deleteFile(file) && !file.exists()) {
+                                "Unable to remove newly restored session ${file.name}"
+                            }
+                        }
                     } else {
                         atomicFileWriter(file, previousBytes)
                     }
@@ -445,46 +474,179 @@ internal class InterviewHistoryStore(
                 }
             }
             if (rollbackErrors.isNotEmpty()) {
-                val failure = IOException("Backup restore failed and rollback was incomplete; recovery will run before history is loaded", result.exceptionOrNull())
+                val failure = IOException(
+                    "备份恢复失败且回滚未完成，原始快照已保留，请先完成恢复重试后再操作",
+                    result.exceptionOrNull(),
+                )
                 rollbackErrors.forEach(failure::addSuppressed)
                 return Result.failure(failure)
             }
+            // Rollback succeeded completely: clean journal; if cleanup fails, preserve journal error explicitly.
+            if (!deleteJournalDirectory()) {
+                val failure = IOException(
+                    "备份恢复失败后已回滚原数据，但清理恢复日志失败，请重试恢复清理",
+                    result.exceptionOrNull(),
+                )
+                return Result.failure(failure)
+            }
+            return result
         }
-        if (result.isSuccess) {
-            runCatching { restoreDir.deleteRecursively() }
+
+        // Apply succeeded: mark committed BEFORE deleting snapshots so even a mid-cleanup failure never rolls back!
+        val markedCommitted = runCatching {
+            atomicFileWriter(restoreCommittedMarker, "committed".toByteArray(StandardCharsets.UTF_8))
+        }.isSuccess
+        val cleaned = deleteJournalDirectory()
+        if (!cleaned) {
+            val msg = if (markedCommitted) {
+                "备份已写入，但清理恢复日志失败，请点击重试恢复清理"
+            } else {
+                "备份已写入，但无法标记提交并清理恢复日志，请重试恢复清理"
+            }
+            return Result.failure(IOException(msg))
         }
-        return result
+        return Result.success(Unit)
     }
 
-    private fun recoverInterruptedRestore(): Boolean {
-        val restoreDir = File(storageDir, "restore_in_progress")
-        if (!File(restoreDir, "active").isFile) return true
-        val snapshots = restoreDir.listFiles().orEmpty()
-        for (snapshot in snapshots) {
-            val name = snapshot.name
-            if (name == "active" || !HistoryLimits.isSafeId(name.substringBefore('.'))) continue
-            val sessionId = name.substringBefore('.')
-            val target = sessionFileFor(sessionId)
-            if (name.endsWith(".absent")) {
-                runCatching { deleteFile(target) }
-            } else if (name.endsWith(".snapshot")) {
-                runCatching { defaultAtomicWrite(target, snapshot.readBytes()) }
+    /**
+     * Recovers an interrupted backup restore journal without ever destroying snapshots before
+     * verifying target restoration, and explicitly reports cleanup failures (P1-1).
+     */
+    fun recoverInterruptedRestoreResult(): RestoreRecoveryResult {
+        if (!restoreDir.exists()) {
+            return RestoreRecoveryResult(pending = false, recovered = true)
+        }
+        if (!restoreActiveMarker.isFile && !restoreCommittedMarker.isFile) {
+            // Unactivated staging directory only; clean up safely.
+            val cleaned = deleteJournalDirectory()
+            return if (cleaned) {
+                RestoreRecoveryResult(pending = false, recovered = true)
+            } else {
+                RestoreRecoveryResult(
+                    pending = true,
+                    recovered = true,
+                    cleanupFailed = true,
+                    errorMessage = "清理未激活的恢复临时目录失败，请重试清理",
+                )
             }
         }
-        if (snapshots.all { it.name == "active" || it.name.endsWith(".snapshot") || it.name.endsWith(".absent") }) {
-            val recovered = snapshots.all { file ->
+
+        // Committed restore whose cleanup was interrupted: NEVER roll back, only finish cleanup.
+        if (restoreCommittedMarker.isFile) {
+            val cleaned = deleteJournalDirectory()
+            return if (cleaned) {
+                RestoreRecoveryResult(pending = false, recovered = true)
+            } else {
+                RestoreRecoveryResult(
+                    pending = true,
+                    recovered = true,
+                    cleanupFailed = true,
+                    errorMessage = "备份已提交，但清理恢复日志失败，请重试恢复清理",
+                )
+            }
+        }
+
+        // Active (uncommitted) restore journal: restore every target from its snapshot / absent marker.
+        val journalFiles = restoreDir.listFiles().orEmpty()
+        val entries = journalFiles.filter { it.name != RESTORE_ACTIVE_MARKER && it.name != RESTORE_COMMITTED_MARKER }
+        var rollbackError: Throwable? = null
+        for (entry in entries) {
+            val name = entry.name
+            val sessionId = name.substringBefore('.')
+            if (!HistoryLimits.isSafeId(sessionId)) continue
+            val target = sessionFileFor(sessionId)
+            val stepResult = runCatching {
                 when {
-                    file.name == "active" -> true
-                    file.name.endsWith(".absent") -> !sessionFileFor(file.name.removeSuffix(".absent")).exists()
-                    file.name.endsWith(".snapshot") -> runCatching {
-                        sessionFileFor(file.name.removeSuffix(".snapshot")).readBytes().contentEquals(file.readBytes())
-                    }.getOrDefault(false)
-                    else -> false
+                    name.endsWith(".absent") -> {
+                        if (target.exists()) {
+                            check(deleteFile(target) && !target.exists()) {
+                                "无法移除未提交的新场次 ${target.name}"
+                            }
+                        }
+                    }
+                    name.endsWith(".snapshot") -> {
+                        val expectedBytes = entry.readBytes()
+                        atomicFileWriter(target, expectedBytes)
+                    }
                 }
             }
-            if (recovered) runCatching { restoreDir.deleteRecursively() }
+            if (stepResult.isFailure && rollbackError == null) {
+                rollbackError = stepResult.exceptionOrNull()
+            }
         }
-        return !File(restoreDir, "active").isFile
+
+        val allVerified = entries.all { file ->
+            val name = file.name
+            val sessionId = name.substringBefore('.')
+            if (!HistoryLimits.isSafeId(sessionId)) return@all false
+            when {
+                name.endsWith(".absent") -> !sessionFileFor(sessionId).exists()
+                name.endsWith(".snapshot") -> runCatching {
+                    val target = sessionFileFor(sessionId)
+                    target.isFile && target.readBytes().contentEquals(file.readBytes())
+                }.getOrDefault(false)
+                else -> false
+            }
+        }
+
+        if (!allVerified) {
+            // Keep ALL snapshots & active marker completely untouched for future retry!
+            return RestoreRecoveryResult(
+                pending = true,
+                recovered = false,
+                cleanupFailed = false,
+                errorMessage = "备份恢复回滚尚未完成，原始快照已保留，请检查存储后重试恢复：${rollbackError?.message ?: "文件校验未通过"}",
+            )
+        }
+
+        // All targets verified back to original state; now remove journal directory using checked deletes.
+        val cleaned = deleteJournalDirectory()
+        return if (cleaned) {
+            RestoreRecoveryResult(pending = false, recovered = true)
+        } else {
+            RestoreRecoveryResult(
+                pending = true,
+                recovered = true,
+                cleanupFailed = true,
+                errorMessage = "原始历史数据已回滚恢复，但清理恢复日志失败，请重试恢复清理",
+            )
+        }
+    }
+
+    private fun deleteJournalDirectory(): Boolean {
+        if (!restoreDir.exists()) return true
+        val children = restoreDir.listFiles().orEmpty()
+        val isCommittedCleanup = restoreCommittedMarker.isFile
+        var allRemoved = true
+        val ordered = children.sortedBy {
+            if (isCommittedCleanup) {
+                // Committed restore cleanup: delete `active` FIRST so rollback can never trigger,
+                // then snapshots, then `committed` LAST so interrupted cleanup still knows it committed.
+                when (it.name) {
+                    RESTORE_ACTIVE_MARKER -> 0
+                    RESTORE_COMMITTED_MARKER -> 2
+                    else -> 1
+                }
+            } else {
+                // Rollback / unactivated staging cleanup: delete snapshots first, then `active` last.
+                when (it.name) {
+                    RESTORE_ACTIVE_MARKER -> 2
+                    RESTORE_COMMITTED_MARKER -> 1
+                    else -> 0
+                }
+            }
+        }
+        for (child in ordered) {
+            if (child.exists()) {
+                val removed = runCatching { deleteFile(child) }.getOrDefault(false) && !child.exists()
+                if (!removed) allRemoved = false
+            }
+        }
+        if (allRemoved && restoreDir.exists()) {
+            val dirRemoved = runCatching { deleteFile(restoreDir) }.getOrDefault(false) && !restoreDir.exists()
+            if (!dirRemoved) allRemoved = false
+        }
+        return allRemoved && !restoreActiveMarker.isFile && !restoreCommittedMarker.isFile
     }
 
     private fun ensureDirectories() {
@@ -500,6 +662,9 @@ internal class InterviewHistoryStore(
         const val STORAGE_DIR: String = "interview_history"
         const val SESSIONS_SUBDIR: String = "sessions"
         const val SETTINGS_FILE: String = "settings_v1.json"
+        const val RESTORE_JOURNAL_DIR: String = "restore_in_progress"
+        const val RESTORE_ACTIVE_MARKER: String = "active"
+        const val RESTORE_COMMITTED_MARKER: String = "committed"
 
         fun defaultAtomicWrite(target: File, bytes: ByteArray) {
             val parent = target.parentFile ?: throw IOException("Target has no parent directory")

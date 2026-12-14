@@ -229,6 +229,34 @@ internal data class HistoryRetentionUpdateResult(
         get() = failedDeleteCount == 0 && settingsSaved
 }
 
+/**
+ * Result of checking/recovering an interrupted backup restore journal (`restore_in_progress`).
+ */
+internal data class RestoreRecoveryResult(
+    val pending: Boolean,
+    val recovered: Boolean,
+    val cleanupFailed: Boolean = false,
+    val errorMessage: String? = null,
+) {
+    val isClean: Boolean get() = !pending && recovered && !cleanupFailed
+}
+
+/**
+ * Independent durable cleanup intent stored outside `settings_v1.json` so combined
+ * file-delete + settings-save failures can NEVER resurrect deleted or expired records on restart (P1-2).
+ */
+internal data class PendingHistoryCleanupState(
+    val pendingDeleteSessionIds: Set<String> = emptySet(),
+    val pendingDeleteExactMockIds: Map<String, String> = emptyMap(),
+    val pendingRetentionPolicy: HistoryRetentionPolicy? = null,
+    val pendingRetentionAppliedAtEpochMs: Long? = null,
+) {
+    val isEmpty: Boolean
+        get() = pendingDeleteSessionIds.isEmpty() &&
+            pendingDeleteExactMockIds.isEmpty() &&
+            pendingRetentionPolicy == null
+}
+
 internal enum class HistorySearchField {
     METADATA,
     QUESTION,

@@ -160,4 +160,6 @@
     <string name="history_backup_import_confirm_action">Restore &amp; Merge</string>
     <string name="history_backup_import_success">Restore complete: %1$d added, %2$d merged, %3$d unchanged.</string>
     <string name="history_backup_import_failed">Backup validation or restore failed (existing data untouched): %1$s</string>
+    <string name="history_action_retry_restore_recovery">Retry Restore Recovery</string>
+    <string name="history_action_retry_pending_cleanup">Retry Pending Cleanup</string>
 </resources>
