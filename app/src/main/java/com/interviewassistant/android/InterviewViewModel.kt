@@ -57,6 +57,7 @@ internal data class InterviewState(
     val unsavedHistoryTurnCount: Int = 0,
     val unsavedTranscriptEntryCount: Int = 0,
     val droppedTranscriptEntryCount: Int = 0,
+    val transcriptOverflowWarning: String = "",
     val unsavedHistoryCanRetrySave: Boolean = false,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
@@ -89,6 +90,23 @@ internal class LiveHistorySaveCoordinator {
     private val pendingTurns = ArrayList<PendingUnsavedLiveTurn>()
     private val pendingTranscripts = ArrayList<PendingUnsavedTranscriptEntry>()
     private var droppedTranscriptCount: Int = 0
+    private var droppedTranscriptWarning: String = ""
+    private var droppedTranscriptSessionId: String? = null
+
+    private fun formatOverflowWarningLocked(isUpstreamBuffer: Boolean): String {
+        if (droppedTranscriptCount <= 0) return ""
+        return if (isUpstreamBuffer) {
+            "转写事件缓冲达到上限（${TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS} 条），有 $droppedTranscriptCount 条较早的已授权转写已丢失且不可恢复"
+        } else {
+            "待重试转写队列已达上限（${HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION} 条），有 $droppedTranscriptCount 条较早的已授权转写已丢失且不可恢复"
+        }
+    }
+
+    private fun resetOverflowLocked() {
+        droppedTranscriptCount = 0
+        droppedTranscriptWarning = ""
+        droppedTranscriptSessionId = null
+    }
 
     fun completeAnswerDelivery(
         completed: InterviewState,
@@ -186,6 +204,8 @@ internal class LiveHistorySaveCoordinator {
                             liveHistorySaveError = "",
                             unsavedHistoryTurnCount = 0,
                             unsavedTranscriptEntryCount = 0,
+                            droppedTranscriptEntryCount = droppedTranscriptCount,
+                            transcriptOverflowWarning = droppedTranscriptWarning,
                             unsavedHistoryCanRetrySave = false,
                         )
                     }
@@ -200,6 +220,8 @@ internal class LiveHistorySaveCoordinator {
                             liveHistorySaveError = "",
                             unsavedHistoryTurnCount = 0,
                             unsavedTranscriptEntryCount = 0,
+                            droppedTranscriptEntryCount = droppedTranscriptCount,
+                            transcriptOverflowWarning = droppedTranscriptWarning,
                             unsavedHistoryCanRetrySave = false,
                         )
                     }
@@ -263,7 +285,18 @@ internal class LiveHistorySaveCoordinator {
                     if (pendingTranscripts.size > HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION) {
                         val dropCount = pendingTranscripts.size - HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION
                         repeat(dropCount) { pendingTranscripts.removeAt(0) }
+                        val overflowSessionId = token?.sessionId ?: result.sessionId
+                        if (overflowSessionId != null &&
+                            droppedTranscriptSessionId != null &&
+                            droppedTranscriptSessionId != overflowSessionId
+                        ) {
+                            droppedTranscriptCount = 0
+                        }
+                        if (overflowSessionId != null) {
+                            droppedTranscriptSessionId = overflowSessionId
+                        }
                         droppedTranscriptCount += dropCount
+                        droppedTranscriptWarning = formatOverflowWarningLocked(isUpstreamBuffer = false)
                     }
                     applyPendingSnapshotLocked(currentState)
                 }
@@ -275,22 +308,20 @@ internal class LiveHistorySaveCoordinator {
                     } else if (currentState.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED ||
                         currentState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
                     ) {
-                        val overflowWarning = if (droppedTranscriptCount > 0) {
-                            "转写队列曾溢出，有 $droppedTranscriptCount 条较早转写未能保留"
-                        } else {
-                            ""
-                        }
                         currentState.copy(
                             liveHistorySaveStatus = LiveHistorySaveStatus.SAVED,
-                            liveHistorySaveError = overflowWarning,
-                            notice = if (overflowWarning.isNotBlank()) overflowWarning else currentState.notice,
+                            liveHistorySaveError = "",
                             unsavedHistoryTurnCount = 0,
                             unsavedTranscriptEntryCount = 0,
                             droppedTranscriptEntryCount = droppedTranscriptCount,
+                            transcriptOverflowWarning = droppedTranscriptWarning,
                             unsavedHistoryCanRetrySave = false,
                         )
                     } else {
-                        currentState
+                        currentState.copy(
+                            droppedTranscriptEntryCount = droppedTranscriptCount,
+                            transcriptOverflowWarning = droppedTranscriptWarning,
+                        )
                     }
                 }
 
@@ -302,29 +333,34 @@ internal class LiveHistorySaveCoordinator {
     }
 
     /**
-     * Records an explicit non-silent warning when authorized transcript events overflow either
-     * the upstream [TranscriptStore] 10,000-item retention cap or the 2,000-item retry queue cap,
-     * while preserving capacity limits and never reporting unauthorized events.
+     * Records an explicit non-silent, non-recoverable overflow warning when authorized transcript events
+     * overflow either the upstream [TranscriptStore] 10,000-item retention cap or the 2,000-item retry queue cap,
+     * cleanly isolated per session and decoupled from retryable disk write errors.
      */
     fun recordTranscriptOverflow(
         currentState: InterviewState,
         droppedCount: Int,
         isUpstreamBuffer: Boolean,
+        sessionId: String? = null,
     ): InterviewState = synchronized(lock) {
         if (droppedCount <= 0) return@synchronized currentState
+        if (sessionId != null &&
+            droppedTranscriptSessionId != null &&
+            droppedTranscriptSessionId != sessionId
+        ) {
+            droppedTranscriptCount = 0
+        }
+        if (sessionId != null) {
+            droppedTranscriptSessionId = sessionId
+        }
         droppedTranscriptCount += droppedCount
+        droppedTranscriptWarning = formatOverflowWarningLocked(isUpstreamBuffer)
         if (hasPendingLocked()) {
             applyPendingSnapshotLocked(currentState)
         } else {
-            val warning = if (isUpstreamBuffer) {
-                "转写事件缓冲达到上限（${TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS} 条），有 $droppedTranscriptCount 条较早的已授权转写未能完整保留"
-            } else {
-                "待重试转写队列已达上限（${HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION} 条），有 $droppedTranscriptCount 条较早转写未能保留"
-            }
             currentState.copy(
-                liveHistorySaveError = warning,
-                notice = warning,
                 droppedTranscriptEntryCount = droppedTranscriptCount,
+                transcriptOverflowWarning = droppedTranscriptWarning,
             )
         }
     }
@@ -493,52 +529,68 @@ internal class LiveHistorySaveCoordinator {
                 else -> LiveHistorySaveStatus.IDLE
             }
             val succeeded = savedCount > 0 || clearedNullRestoreBlocked
-            val overflowWarning = if (droppedTranscriptCount > 0 && controller.isRecordingEnabled() && controller.isTranscriptTimelineAuthorized()) {
-                "已补存 $savedCount 条记录，但因队列/缓冲溢出有 $droppedTranscriptCount 条较早转写未能保留"
-            } else {
-                if (!controller.isRecordingEnabled() || !controller.isTranscriptTimelineAuthorized()) {
-                    droppedTranscriptCount = 0
-                }
-                ""
+            if (!controller.isRecordingEnabled() || !controller.isTranscriptTimelineAuthorized()) {
+                resetOverflowLocked()
             }
             succeeded to currentState.copy(
                 liveHistorySaveStatus = resolvedStatus,
-                liveHistorySaveError = overflowWarning,
-                notice = if (overflowWarning.isNotBlank()) overflowWarning else currentState.notice,
+                liveHistorySaveError = "",
                 unsavedHistoryTurnCount = 0,
                 unsavedTranscriptEntryCount = 0,
                 droppedTranscriptEntryCount = droppedTranscriptCount,
+                transcriptOverflowWarning = droppedTranscriptWarning,
                 unsavedHistoryCanRetrySave = false,
             )
         }
     }
 
+    fun clearOverflowForSessionChange(currentState: InterviewState): InterviewState = synchronized(lock) {
+        resetOverflowLocked()
+        currentState.copy(
+            droppedTranscriptEntryCount = 0,
+            transcriptOverflowWarning = "",
+        )
+    }
+
     fun reconcile(
         controller: InterviewHistoryController,
         currentState: InterviewState,
+        boundSessionId: String? = null,
     ): InterviewState = synchronized(lock) {
         val timelinePermitted = controller.isRecordingEnabled() && controller.isTranscriptTimelineAuthorized()
-        if (!timelinePermitted) {
-            droppedTranscriptCount = 0
+        val historyState = controller.state.value
+        val overflowSessionRevokedOrSwitched = droppedTranscriptSessionId != null && (
+            droppedTranscriptSessionId in historyState.deletedSessionTombstones ||
+                (boundSessionId != null && droppedTranscriptSessionId != boundSessionId) ||
+                (historyState.activeLiveSessionId != null && historyState.activeLiveSessionId != droppedTranscriptSessionId)
+            )
+        if (!timelinePermitted || overflowSessionRevokedOrSwitched) {
+            resetOverflowLocked()
         }
         if (!hasPendingLocked()) {
             if (currentState.unsavedHistoryTurnCount == 0 &&
                 currentState.unsavedTranscriptEntryCount == 0 &&
-                currentState.droppedTranscriptEntryCount == droppedTranscriptCount
+                currentState.droppedTranscriptEntryCount == droppedTranscriptCount &&
+                currentState.transcriptOverflowWarning == droppedTranscriptWarning
             ) {
                 return@synchronized currentState
             }
             val clearedStatus = if (!timelinePermitted) {
                 LiveHistorySaveStatus.PRIVACY_SKIPPED
-            } else {
+            } else if (currentState.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED ||
+                currentState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+            ) {
                 LiveHistorySaveStatus.IDLE
+            } else {
+                currentState.liveHistorySaveStatus
             }
             return@synchronized currentState.copy(
                 liveHistorySaveStatus = clearedStatus,
-                liveHistorySaveError = if (droppedTranscriptCount > 0) currentState.liveHistorySaveError else "",
+                liveHistorySaveError = "",
                 unsavedHistoryTurnCount = 0,
                 unsavedTranscriptEntryCount = 0,
                 droppedTranscriptEntryCount = droppedTranscriptCount,
+                transcriptOverflowWarning = droppedTranscriptWarning,
                 unsavedHistoryCanRetrySave = false,
             )
         }
@@ -563,7 +615,8 @@ internal class LiveHistorySaveCoordinator {
             }
         }
         if (pendingTurns.size + pendingTranscripts.size == beforeSize &&
-            currentState.droppedTranscriptEntryCount == droppedTranscriptCount
+            currentState.droppedTranscriptEntryCount == droppedTranscriptCount &&
+            currentState.transcriptOverflowWarning == droppedTranscriptWarning
         ) return@synchronized currentState
         if (hasPendingLocked()) {
             applyPendingSnapshotLocked(currentState)
@@ -579,6 +632,7 @@ internal class LiveHistorySaveCoordinator {
                 unsavedHistoryTurnCount = 0,
                 unsavedTranscriptEntryCount = 0,
                 droppedTranscriptEntryCount = droppedTranscriptCount,
+                transcriptOverflowWarning = droppedTranscriptWarning,
                 unsavedHistoryCanRetrySave = false,
             )
         }
@@ -587,13 +641,14 @@ internal class LiveHistorySaveCoordinator {
     fun clearAll(currentState: InterviewState): InterviewState = synchronized(lock) {
         pendingTurns.clear()
         pendingTranscripts.clear()
-        droppedTranscriptCount = 0
+        resetOverflowLocked()
         currentState.copy(
             liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
             liveHistorySaveError = "",
             unsavedHistoryTurnCount = 0,
             unsavedTranscriptEntryCount = 0,
             droppedTranscriptEntryCount = 0,
+            transcriptOverflowWarning = "",
             unsavedHistoryCanRetrySave = false,
         )
     }
@@ -616,18 +671,13 @@ internal class LiveHistorySaveCoordinator {
         }
         val baseError = pendingTranscripts.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail
             ?: pendingTurns.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail.orEmpty()
-        val latestError = if (droppedTranscriptCount > 0) {
-            val overflowNote = "待重试转写队列/缓冲已达上限，较早的 $droppedTranscriptCount 条已授权转写未能保留，请尽快重试保存其余 ${pendingTranscripts.size} 条"
-            if (baseError.isBlank()) overflowNote else "$overflowNote（$baseError）"
-        } else {
-            baseError
-        }
         return state.copy(
             liveHistorySaveStatus = status,
-            liveHistorySaveError = latestError,
+            liveHistorySaveError = baseError,
             unsavedHistoryTurnCount = pendingTurns.size + pendingTranscripts.size,
             unsavedTranscriptEntryCount = pendingTranscripts.size,
             droppedTranscriptEntryCount = droppedTranscriptCount,
+            transcriptOverflowWarning = droppedTranscriptWarning,
             unsavedHistoryCanRetrySave = pendingTurns.any { it.token != null } || pendingTranscripts.any { it.token != null },
         )
     }
@@ -675,11 +725,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var historyControllerOverrideForTest: InterviewHistoryController? = null
     internal var answerRequesterForTest: LiveAnswerRequester? = null
     internal var retrievalSuspendHookForTest: (suspend () -> Unit)? = null
+    internal var preSendHookForTest: (() -> Unit)? = null
     @Volatile
     private var boundLiveSessionId: String? = null
+    @Volatile
+    private var boundLiveSessionEpoch: Long = 0L
 
     init {
         TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
+        boundLiveSessionEpoch = runCatching { historyController().currentLiveSessionEpoch() }.getOrDefault(0L)
         observeHistoryController()
         syncDynamicHotwords()
         // HIS-01: restore active live session turns across app restarts.
@@ -922,8 +976,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
         historyControllerOverrideForTest = controller
-        val activeSession = runCatching { historyController().activeLiveSession() }.getOrNull()
+        val hc = runCatching { historyController() }.getOrNull()
+        val activeSession = hc?.activeLiveSession()
         boundLiveSessionId = activeSession?.id
+        boundLiveSessionEpoch = hc?.currentLiveSessionEpoch() ?: 0L
         synchronized(timelineProcessLock) {
             val baselineSeq = TranscriptStore.latestTimelineSequence()
             recordedTimelineCount = baselineSeq
@@ -965,8 +1021,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val switchedToDifferentActive = currentBoundId != null &&
             historyState.activeLiveSessionId != null &&
             historyState.activeLiveSessionId != currentBoundId
+        val epochAdvanced = historyState.liveSessionEpoch != boundLiveSessionEpoch
 
-        if (wasDeleted || switchedToDifferentActive) {
+        if (wasDeleted || switchedToDifferentActive || epochAdvanced) {
             answerRequests.invalidate()
             activeAnswerDedupKey = null
             retrievalJob?.cancel()
@@ -975,6 +1032,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             request = null
             val replacementSession = historyState.activeLiveSession
             boundLiveSessionId = replacementSession?.id
+            boundLiveSessionEpoch = historyState.liveSessionEpoch
             val replacementTurns = replacementSession?.turns.orEmpty().takeLast(30).map { turn ->
                 InterviewTurn(
                     question = turn.question,
@@ -984,9 +1042,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             mutable.update { current ->
+                val overflowCleared = liveHistorySaveCoordinator.clearOverflowForSessionChange(current)
                 liveHistorySaveCoordinator.reconcile(
-                    controller,
-                    current.copy(
+                    controller = controller,
+                    currentState = overflowCleared.copy(
                         generating = false,
                         answer = "",
                         answerError = "",
@@ -999,6 +1058,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         history = replacementTurns,
                         pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
                     ),
+                    boundSessionId = boundLiveSessionId,
                 )
             }
             return
@@ -1010,8 +1070,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             if (activeTurns.isNotEmpty() && mutable.value.history.isEmpty()) {
                 mutable.update { current ->
                     liveHistorySaveCoordinator.reconcile(
-                        controller,
-                        current.copy(
+                        controller = controller,
+                        currentState = current.copy(
                             history = activeTurns.takeLast(30).map { turn ->
                                 InterviewTurn(
                                     question = turn.question,
@@ -1021,13 +1081,20 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 )
                             },
                         ),
+                        boundSessionId = boundLiveSessionId,
                     )
                 }
                 return
             }
         }
 
-        mutable.update { current -> liveHistorySaveCoordinator.reconcile(controller, current) }
+        mutable.update { current ->
+            liveHistorySaveCoordinator.reconcile(
+                controller = controller,
+                currentState = current,
+                boundSessionId = boundLiveSessionId,
+            )
+        }
     }
 
     internal fun retryUnsavedHistorySaves(): Boolean {
@@ -1041,6 +1108,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 unsavedHistoryTurnCount = updatedState.unsavedHistoryTurnCount,
                 unsavedTranscriptEntryCount = updatedState.unsavedTranscriptEntryCount,
                 droppedTranscriptEntryCount = updatedState.droppedTranscriptEntryCount,
+                transcriptOverflowWarning = updatedState.transcriptOverflowWarning,
                 unsavedHistoryCanRetrySave = updatedState.unsavedHistoryCanRetrySave,
             )
         }
@@ -1053,21 +1121,32 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (readResult.droppedAuthorizedCount > 0) {
             val controller = runCatching { historyController() }.getOrNull()
             if (controller != null && controller.isRecordingEnabled() && controller.isTranscriptTimelineAuthorized()) {
-                val updated = liveHistorySaveCoordinator.recordTranscriptOverflow(
-                    currentState = mutable.value,
-                    droppedCount = readResult.droppedAuthorizedCount,
-                    isUpstreamBuffer = true,
-                )
-                mutable.update { current ->
-                    current.copy(
-                        liveHistorySaveStatus = updated.liveHistorySaveStatus,
-                        liveHistorySaveError = updated.liveHistorySaveError,
-                        notice = if (updated.notice.isNotBlank()) updated.notice else current.notice,
-                        unsavedHistoryTurnCount = updated.unsavedHistoryTurnCount,
-                        unsavedTranscriptEntryCount = updated.unsavedTranscriptEntryCount,
-                        droppedTranscriptEntryCount = updated.droppedTranscriptEntryCount,
-                        unsavedHistoryCanRetrySave = updated.unsavedHistoryCanRetrySave,
+                val hcState = controller.state.value
+                val currentSessionId = hcState.activeLiveSessionId ?: boundLiveSessionId
+                val validDropsBySession = readResult.droppedAuthorizedBySession.filterKeys { sid ->
+                    sid !in hcState.deletedSessionTombstones &&
+                        (currentSessionId == null || sid == currentSessionId)
+                }
+                val droppedForCurrentSession = validDropsBySession.values.sum()
+                val overflowSessionId = currentSessionId ?: validDropsBySession.keys.lastOrNull()
+                if (droppedForCurrentSession > 0) {
+                    val updated = liveHistorySaveCoordinator.recordTranscriptOverflow(
+                        currentState = mutable.value,
+                        droppedCount = droppedForCurrentSession,
+                        isUpstreamBuffer = true,
+                        sessionId = overflowSessionId,
                     )
+                    mutable.update { current ->
+                        current.copy(
+                            liveHistorySaveStatus = updated.liveHistorySaveStatus,
+                            liveHistorySaveError = updated.liveHistorySaveError,
+                            unsavedHistoryTurnCount = updated.unsavedHistoryTurnCount,
+                            unsavedTranscriptEntryCount = updated.unsavedTranscriptEntryCount,
+                            droppedTranscriptEntryCount = updated.droppedTranscriptEntryCount,
+                            transcriptOverflowWarning = updated.transcriptOverflowWarning,
+                            unsavedHistoryCanRetrySave = updated.unsavedHistoryCanRetrySave,
+                        )
+                    }
                 }
             }
         }
@@ -1075,8 +1154,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val recent = recentConversationContext()
         val entries = technicalVocabulary().state.value.entries
         val resumeTitle = mutable.value.resumes.firstOrNull { it.id == mutable.value.selectedResumeId }?.name.orEmpty()
+        val controllerForFastSkip = runCatching { historyController() }.getOrNull()
+        val surfaceRestoreBlockForNullToken = controllerForFastSkip != null &&
+            controllerForFastSkip.isRecordingEnabled() &&
+            controllerForFastSkip.isTranscriptTimelineAuthorized() &&
+            controllerForFastSkip.state.value.restoreRecoveryPending
 
         fun persistOneEvent(ev: FinalizedTranscriptEvent) {
+            if (ev.historyToken == null && !surfaceRestoreBlockForNullToken) return
             val rawLine = ev.rawText.trim()
             if (rawLine.isBlank()) return
             val correctedLine = AsrContextCorrector.correct(rawLine, hints, recent, entries).correctedText.trim()
@@ -1118,6 +1203,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     unsavedHistoryTurnCount = updated.unsavedHistoryTurnCount,
                     unsavedTranscriptEntryCount = updated.unsavedTranscriptEntryCount,
                     droppedTranscriptEntryCount = updated.droppedTranscriptEntryCount,
+                    transcriptOverflowWarning = updated.transcriptOverflowWarning,
                     unsavedHistoryCanRetrySave = updated.unsavedHistoryCanRetrySave,
                 )
             }
@@ -1130,6 +1216,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 recordedTimelineCount = maxOf(recordedTimelineCount, ev.sequence)
                 persistOneEvent(ev)
             }
+        }
+        if (readResult.nextCursor > lastProcessedTimelineSeq) {
+            lastProcessedTimelineSeq = readResult.nextCursor
+            recordedTimelineCount = maxOf(recordedTimelineCount, readResult.nextCursor)
         }
 
         // Fallback for direct synthetic TranscriptState calls that bypassed TranscriptStore.update/appendFinalized.
@@ -1651,6 +1741,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
         val historyWriteToken = runCatching { historyController().captureLiveWriteToken() }.getOrNull()
+        val requestSessionEpoch = runCatching { historyController().currentLiveSessionEpoch() }.getOrDefault(boundLiveSessionEpoch)
         if (boundLiveSessionId == null && historyWriteToken != null) {
             boundLiveSessionId = historyWriteToken.sessionId
         }
@@ -1726,10 +1817,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 ProjectRetrieval.retrieve(activeProjects, safeRetrievalQuery, safeHistoryForPrompt, topK = 3, maxChars = 6_000)
             }
-            val dispatchedCall = runCatching {
-            requester(requestCredentials, interviewPrompt(liveStateBeforeRequest.resume, liveStateBeforeRequest.jd, liveStateBeforeRequest.language,
-                safeHistoryForPrompt, safeProjectContext, remoteContext, safeFollowUpNote, requestChineseTranslation), question,
-                { token -> main.post {
+            val builtPrompt = interviewPrompt(
+                liveStateBeforeRequest.resume,
+                liveStateBeforeRequest.jd,
+                liveStateBeforeRequest.language,
+                safeHistoryForPrompt,
+                safeProjectContext,
+                remoteContext,
+                safeFollowUpNote,
+                requestChineseTranslation,
+            )
+            val onTokenCallback: (String) -> Unit = { token ->
+                main.post {
                     val revokedWhileStreaming = isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
                     if (answerRequests.isCurrent(id) && !revokedWhileStreaming) {
                         output += token
@@ -1742,7 +1841,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             )
                         }
                     }
-                } }, { error -> main.post {
+                }
+            }
+            val onDoneCallback: (String?) -> Unit = { error ->
+                main.post {
                     val revokedBeforeDone = isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
                     if (answerRequests.isCurrent(id)) {
                         request = null
@@ -1781,11 +1883,50 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             mutable.value = completed.withAnswerFailure(error)
                         }
                     }
-                } })
-            }.getOrElse {
-            transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
-            mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
-            null
+                }
+            }
+            // Hook invoked strictly AFTER payload construction and BEFORE the shared serialization boundary,
+            // allowing deterministic concurrency tests to interleave deleteSession/sessionSwitch here.
+            preSendHookForTest?.invoke()
+            var dispatched = false
+            var syncDispatchFailure: Throwable? = null
+            val controller = runCatching { historyController() }.getOrNull()
+            val dispatchedCall: Call? = if (controller != null) {
+                controller.runIfLiveSessionNotDeletedOrSwitched(
+                    sessionId = requestSessionId,
+                    expectedSessionEpoch = requestSessionEpoch,
+                ) {
+                    if (!answerRequests.isCurrent(id)) {
+                        null
+                    } else {
+                        dispatched = true
+                        runCatching {
+                            requester(requestCredentials, builtPrompt, question, onTokenCallback, onDoneCallback)
+                        }.getOrElse { error ->
+                            syncDispatchFailure = error
+                            null
+                        }
+                    }
+                }
+            } else if (answerRequests.isCurrent(id)) {
+                dispatched = true
+                runCatching {
+                    requester(requestCredentials, builtPrompt, question, onTokenCallback, onDoneCallback)
+                }.getOrElse { error ->
+                    syncDispatchFailure = error
+                    null
+                }
+            } else {
+                null
+            }
+            if (!dispatched) {
+                runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
+                return@launch
+            }
+            if (syncDispatchFailure != null) {
+                transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
+                mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
+                return@launch
             }
             if (isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) || !answerRequests.isCurrent(id)) {
                 dispatchedCall?.cancel()

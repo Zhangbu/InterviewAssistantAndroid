@@ -117,6 +117,7 @@ class HistoryEmulatorTest {
             R.string.history_live_restore_blocked_recover_only_body,
             R.string.history_live_action_retry_restore_and_save,
             R.string.history_live_transcript_save_failed_title,
+            R.string.history_live_transcript_overflow_body,
             R.string.history_export_session_missing,
             R.string.history_backup_restoring,
         )
@@ -135,6 +136,7 @@ class HistoryEmulatorTest {
             assertTrue(localized.getString(R.string.history_retention_purged_notice, 2).contains("2"))
             assertTrue(localized.getString(R.string.history_live_save_failed_title, 2).contains("2"))
             assertTrue(localized.getString(R.string.history_live_restore_blocked_title, 1).contains("1"))
+            assertTrue(localized.getString(R.string.history_live_transcript_overflow_title, 3).contains("3"))
         }
     }
 
@@ -2205,6 +2207,168 @@ class HistoryEmulatorTest {
             assertFalse("Deleted Y1 must never enter prompt", capturedPrompts[0].contains("关录机密题-Y1"))
             assertFalse("Deleted Y1 answer must never enter prompt", capturedPrompts[0].contains("关录机密答-Y1"))
         } finally {
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit10LiveOverflowBannerNonRecoverableSerializedDeleteBeforeSendAndSessionIsolationOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit10-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_797_500_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            val sessA = ctrl.startNewLiveSessionDetailed(company = "溢出横幅A", persistImmediately = true).getOrThrow()
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            TranscriptStore.clear()
+            val gen = TranscriptStore.begin()
+
+            // Part A (Items 1, 3, 4): Atomic upstream 10,001 burst overflow WITHOUT any disk failure ->
+            //   1 authorized (evicted before consumer wakes) + 9,999 unauthorized + 1 authorized (saved cleanly!)
+            val tokA = ctrl.captureTranscriptWriteToken()!!
+            val emittedIdx = AtomicInteger(0)
+            TranscriptStore.setHistoryTokenProvider {
+                val idx = emittedIdx.getAndIncrement()
+                if (idx == 0 || idx == 10_000) tokA else null
+            }
+            TranscriptStore.appendFinalized(
+                id = gen,
+                confirmed = (0..10_000).map { i ->
+                    when (i) {
+                        0 -> "上游溢出授权首条"
+                        10_000 -> "保留的授权末条"
+                        else -> "u"
+                    }
+                },
+                speaker = SpeakerIdentity.OTHER,
+                source = TranscriptEntrySource.DOUBAO_ASR,
+                partial = "",
+                stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+                timestampEpochMs = now + 100L,
+            )
+
+            ivm.processTranscriptTimelineDelta(TranscriptStore.state.value)
+            assertEquals("No disk failure occurred -> liveHistorySaveStatus must not be STORAGE_FAILED", LiveHistorySaveStatus.IDLE, ivm.state.value.liveHistorySaveStatus)
+            assertEquals("No disk failure -> retryable liveHistorySaveError must remain empty", "", ivm.state.value.liveHistorySaveError)
+            assertEquals("Exact 1 authorized event evicted (excluding 9,999 unauthorized)", 1, ivm.state.value.droppedTranscriptEntryCount)
+            assertTrue("Non-recoverable warning must be populated", ivm.state.value.transcriptOverflowWarning.contains("不可恢复"))
+            assertEquals("Retained authorized event persisted cleanly", 1, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+
+            // Mount REAL SchemeBLiveTabContent on device and verify Compose assertions!
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var expectedOverflowTitle: String
+                lateinit var expectedOverflowBody: String
+                lateinit var retrySaveLabel: String
+                scenario.onActivity { activity ->
+                    expectedOverflowTitle = activity.getString(R.string.history_live_transcript_overflow_title, 1)
+                    expectedOverflowBody = activity.getString(R.string.history_live_transcript_overflow_body)
+                    retrySaveLabel = activity.getString(R.string.history_live_action_retry_save)
+                    activity.setContent {
+                        val liveState by ivm.state.collectAsState()
+                        val transcriptState by TranscriptStore.state.collectAsState()
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                SchemeBLiveTabContent(
+                                    session = liveState,
+                                    capture = CaptureState(),
+                                    transcript = transcriptState,
+                                    interview = ivm,
+                                    audioSource = "Mic",
+                                    audioStatus = "Ready",
+                                    overlayEnabled = false,
+                                    overlayError = null,
+                                    assistStarting = false,
+                                    assistStartError = "",
+                                    isLocalAsr = false,
+                                    showDetails = false,
+                                    onToggleDetails = {},
+                                    beginAssist = {},
+                                    pauseAssist = {},
+                                    stopAnswer = {},
+                                    stopCapture = {},
+                                    changeLanguage = {},
+                                    toggleOverlay = {},
+                                    showOverlay = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                assertNotNull("Non-recoverable overflow banner title MUST be visible on Live screen even without disk failure", waitForNodeByExactText(expectedOverflowTitle))
+                assertNotNull("Non-recoverable overflow body MUST be visible on Live screen", waitForNodeByExactText(expectedOverflowBody))
+                assertNull("Retryable storage failure button MUST NOT appear for pure upstream overflow", waitForNodeByExactText(retrySaveLabel, timeoutMs = 400L))
+
+                // Deliver a subsequent successful answer (SAVED) -> overflow banner MUST REMAIN VISIBLE!
+                val ansDone = CountDownLatch(1)
+                ivm.answerRequesterForTest = { _, _, _, onToken, onDone ->
+                    onToken("后续正常回答内容")
+                    onDone(null)
+                    ansDone.countDown()
+                    null
+                }
+                ivm.enqueueQuestionForTest("请问后续正常回答会清空溢出警告吗？")
+                assertTrue(ansDone.await(5, TimeUnit.SECONDS))
+                waitUntil(5_000L) {
+                    ivm.state.value.liveHistorySaveStatus == LiveHistorySaveStatus.SAVED &&
+                        ivm.state.value.answer.contains("后续正常回答内容")
+                }
+                assertEquals(1, ivm.state.value.droppedTranscriptEntryCount)
+                assertNotNull("Subsequent successful answer MUST NOT clear non-recoverable overflow banner on Live UI", waitForNodeByExactText(expectedOverflowTitle))
+
+                // Switch to new session sessB -> overflow banner MUST DISAPPEAR synchronously (zero cross-session pollution)!
+                val sessB = ctrl.startNewLiveSessionDetailed(company = "干净新场次B", persistImmediately = true).getOrThrow()
+                waitUntil(5_000L) {
+                    ivm.state.value.droppedTranscriptEntryCount == 0 &&
+                        ivm.state.value.transcriptOverflowWarning.isEmpty()
+                }
+                waitUntil(5_000L) {
+                    val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow
+                    root == null || findNodeByExactText(root, expectedOverflowTitle) == null
+                }
+                assertNotNull(ctrl.sessionById(sessB.id))
+            }
+
+            // Part B (Item 2): Deterministic post-payload-build, pre-send concurrency interleaving on shared serialization boundary!
+            val sessDel = ctrl.startNewLiveSessionDetailed(company = "构建后删除C", persistImmediately = true).getOrThrow()
+            val tokDel = ctrl.captureLiveWriteToken()!!
+            assertTrue(ctrl.recordLiveTurn(tokDel, HistoryTurnRecord(id = "del-t1", question = "后置构建机密题-Z9", aiSuggestedAnswer = "后置构建机密答-Z9")))
+            ivm.setHistoryControllerForTest(ctrl)
+            assertEquals("后置构建机密题-Z9", ivm.state.value.history.single().question)
+
+            val preSendEntered = CountDownLatch(1)
+            val deleteDone = CountDownLatch(1)
+            val requesterCalls = AtomicInteger(0)
+            ivm.preSendHookForTest = {
+                preSendEntered.countDown()
+                assertTrue("Timed out waiting for concurrent deleteSession", deleteDone.await(5, TimeUnit.SECONDS))
+            }
+            ivm.answerRequesterForTest = { _, _, _, onToken, onDone ->
+                requesterCalls.incrementAndGet()
+                onToken("绝不应被发出")
+                onDone(null)
+                null
+            }
+
+            ivm.enqueueQuestionForTest("继续追问后置构建的机密细节")
+            assertTrue("startAnswer MUST reach preSendHookForTest AFTER prompt payload construction", preSendEntered.await(5, TimeUnit.SECONDS))
+
+            // Delete sessDel on a separate thread while startAnswer is poised strictly AFTER payload build and BEFORE send!
+            val deleteThread = Thread {
+                assertTrue(ctrl.deleteSession(sessDel.id))
+                deleteDone.countDown()
+            }
+            deleteThread.start()
+            deleteThread.join(5_000L)
+            waitUntil(5_000L) { ivm.state.value.history.isEmpty() && !ivm.state.value.generating }
+            SystemClock.sleep(150)
+            assertEquals("When deleteSession finishes before shared serialization boundary, requester MUST NEVER be called (0 outbound requests)", 0, requesterCalls.get())
+            ivm.preSendHookForTest = null
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()
             dir.deleteRecursively()
         }

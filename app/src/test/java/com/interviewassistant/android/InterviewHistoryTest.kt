@@ -3872,16 +3872,18 @@ class InterviewHistoryTest {
         assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
         assertEquals("Pending retry queue must preserve 2000 capacity cap", HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION, uiState.unsavedTranscriptEntryCount)
         assertEquals("2001st failed entry must report 1 dropped entry (never silent)", 1, uiState.droppedTranscriptEntryCount)
-        assertTrue("Overflow warning must be surfaced in liveHistorySaveError", uiState.liveHistorySaveError.contains("1 条"))
+        assertTrue("Non-recoverable overflow warning must be surfaced separately in transcriptOverflowWarning", uiState.transcriptOverflowWarning.contains("1 条") && uiState.transcriptOverflowWarning.contains("不可恢复"))
+        assertTrue("Retryable disk error must stay cleanly scoped in liveHistorySaveError", uiState.liveHistorySaveError.contains("Disk full"))
 
-        // Recover storage -> retry persists all 2,000 retained entries with zero duplicates AND preserves non-silent overflow warning!
+        // Recover storage -> retry persists all 2,000 retained entries with zero duplicates, clears retryable error, AND preserves non-recoverable overflow warning!
         failSessionWrite.set(false)
         val (retryOk, afterRetry) = coordinator.retryPendingSaves(ctrl, uiState)
         assertTrue(retryOk)
         assertEquals(LiveHistorySaveStatus.SAVED, afterRetry.liveHistorySaveStatus)
         assertEquals(0, afterRetry.unsavedTranscriptEntryCount)
+        assertEquals("", afterRetry.liveHistorySaveError)
         assertEquals(1, afterRetry.droppedTranscriptEntryCount)
-        assertTrue("Post-retry warning must remain non-silent about dropped entries", afterRetry.liveHistorySaveError.contains("1 条"))
+        assertTrue("Post-retry non-recoverable overflow warning must remain visible", afterRetry.transcriptOverflowWarning.contains("1 条") && afterRetry.transcriptOverflowWarning.contains("不可恢复"))
         assertEquals(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION, ctrl.activeLiveSession()!!.transcriptTimeline.size)
         assertEquals("tr-ovf-2", ctrl.activeLiveSession()!!.transcriptTimeline.first().id)
         assertEquals("tr-ovf-2001", ctrl.activeLiveSession()!!.transcriptTimeline.last().id)
@@ -3926,14 +3928,23 @@ class InterviewHistoryTest {
             assertEquals("10001st authorized event must report 1 dropped authorized event", 1, authRead.droppedAuthorizedCount)
 
             val freshCoord = LiveHistorySaveCoordinator()
-            var overflowState = freshCoord.recordTranscriptOverflow(InterviewState(), authRead.droppedAuthorizedCount, isUpstreamBuffer = true)
+            var overflowState = freshCoord.recordTranscriptOverflow(
+                currentState = InterviewState(),
+                droppedCount = authRead.droppedAuthorizedCount,
+                isUpstreamBuffer = true,
+                sessionId = ctrl.activeLiveSession()?.id,
+            )
+            assertEquals(LiveHistorySaveStatus.IDLE, overflowState.liveHistorySaveStatus)
+            assertEquals("", overflowState.liveHistorySaveError)
             assertEquals(1, overflowState.droppedTranscriptEntryCount)
-            assertTrue(overflowState.liveHistorySaveError.contains("10000"))
+            assertTrue(overflowState.transcriptOverflowWarning.contains("10000"))
+            assertTrue(overflowState.transcriptOverflowWarning.contains("不可恢复"))
 
             // Revoking timeline auth clears overflow state on reconcile (respecting privacy).
             assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
             overflowState = freshCoord.reconcile(ctrl, overflowState)
             assertEquals(0, overflowState.droppedTranscriptEntryCount)
+            assertEquals("", overflowState.transcriptOverflowWarning)
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()
@@ -4147,5 +4158,200 @@ class InterviewHistoryTest {
             baseReview,
             InterviewHistoryBackupCodec.mergeSessionIdempotently(baseSession, nonReviewOnly).aiReview,
         )
+    }
+
+    @Test
+    fun audit10ExactPerCursorAuthorizedEvictionAccountingAcrossSlowConsumersAndInterleavedBatches() {
+        val now = 1_797_000_000_000L
+        val tokA = HistoryWriteToken(sessionId = "sess-a10-A", recordingGeneration = 1L, timelineGeneration = 1L)
+        val tokB = HistoryWriteToken(sessionId = "sess-a10-B", recordingGeneration = 2L, timelineGeneration = 1L)
+        TranscriptStore.clear()
+        try {
+            val gen = TranscriptStore.begin()
+            val baseSeq = TranscriptStore.latestTimelineSequence()
+
+            // Batch 1: 1..1000 authorized (sessA)
+            TranscriptStore.setHistoryTokenProvider { tokA }
+            TranscriptStore.appendFinalized(gen, (1..1_000).map { "a1-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now)
+            // Batch 2: 1001..1500 unauthorized (null)
+            TranscriptStore.setHistoryTokenProvider { null }
+            TranscriptStore.appendFinalized(gen, (1..500).map { "u-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 100L)
+            // Batch 3: 1501..2000 authorized (sessA)
+            TranscriptStore.setHistoryTokenProvider { tokA }
+            TranscriptStore.appendFinalized(gen, (1..500).map { "a2-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 200L)
+            // Batch 4: 2001..12000 (10,000 events) authorized (sessB) -> evicts EXACTLY sequences 1..2000!
+            TranscriptStore.setHistoryTokenProvider { tokB }
+            TranscriptStore.appendFinalized(gen, (1..10_000).map { "b-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 300L)
+
+            // Cursor at baseSeq (0): missed 1..1000 (1000 auth) + 1501..2000 (500 auth) = exact 1500!
+            val readFrom0 = TranscriptStore.readTimelineEventsAfterDetailed(baseSeq)
+            assertEquals(10_000, readFrom0.events.size)
+            assertEquals("Cursor at 0 must count exact 1500 authorized evictions (excluding 500 unauthorized)", 1_500, readFrom0.droppedAuthorizedCount)
+            assertEquals(mapOf("sess-a10-A" to 1_500), readFrom0.droppedAuthorizedBySession)
+
+            // Slow consumer already took snapshot at baseSeq + 1200 -> only missed 1501..2000 = exact 500!
+            val readFrom1200 = TranscriptStore.readTimelineEventsAfterDetailed(baseSeq + 1_200L)
+            assertEquals("Slow consumer at 1200 must count exact 500 authorized evictions", 500, readFrom1200.droppedAuthorizedCount)
+            assertEquals(mapOf("sess-a10-A" to 500), readFrom1200.droppedAuthorizedBySession)
+
+            // Slow consumer already took snapshot at baseSeq + 1700 -> only missed 1701..2000 = exact 300!
+            val readFrom1700 = TranscriptStore.readTimelineEventsAfterDetailed(baseSeq + 1_700L)
+            assertEquals("Slow consumer at 1700 must count exact 300 authorized evictions", 300, readFrom1700.droppedAuthorizedCount)
+
+            // Advancing cursor to nextCursor -> subsequent read MUST report 0 dropped (zero double-counting!)
+            val reRead = TranscriptStore.readTimelineEventsAfterDetailed(readFrom0.nextCursor)
+            assertTrue(reRead.events.isEmpty())
+            assertEquals("Re-reading at nextCursor MUST NOT double-count evictions", 0, reRead.droppedAuthorizedCount)
+
+            // Bounded memory stress test: > MAX_EVICTED_RUNS (600 alternating auth/unauth batches) evicted past 10,000 cap
+            TranscriptStore.clear()
+            val genStress = TranscriptStore.begin()
+            val stressBase = TranscriptStore.latestTimelineSequence()
+            for (batch in 1..600) {
+                TranscriptStore.setHistoryTokenProvider { tokA }
+                TranscriptStore.appendFinalized(genStress, listOf("s-auth-$batch"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + batch)
+                TranscriptStore.setHistoryTokenProvider { null }
+                TranscriptStore.appendFinalized(genStress, listOf("s-unauth-$batch"), SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + batch)
+            }
+            // Push 10,000 more so all 600 alternating pairs are evicted
+            TranscriptStore.setHistoryTokenProvider { null }
+            TranscriptStore.appendFinalized(genStress, (1..10_000).map { "pad-$it" }, SpeakerIdentity.OTHER, TranscriptEntrySource.DOUBAO_ASR, "", AssistPipelineStage.TRANSCRIPT_FINALIZED, timestampEpochMs = now + 2_000L)
+            assertTrue(
+                "Evicted run buffer MUST stay bounded <= MAX_EVICTED_RUNS (${TranscriptStore.MAX_EVICTED_RUNS}), actual=${TranscriptStore.evictedRunCountForTest()}",
+                TranscriptStore.evictedRunCountForTest() <= TranscriptStore.MAX_EVICTED_RUNS,
+            )
+            val stressRead = TranscriptStore.readTimelineEventsAfterDetailed(stressBase)
+            assertEquals("Compacted runs from cursor 0 still preserve exact total 600 authorized evictions", 600, stressRead.droppedAuthorizedCount)
+            assertEquals(0, TranscriptStore.readTimelineEventsAfterDetailed(stressRead.nextCursor).droppedAuthorizedCount)
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+        }
+    }
+
+    @Test
+    fun audit10OverflowIsolatedPerSessionAndPreservedAcrossSuccessfulAnswerDelivery() = withTempDir { dir ->
+        val now = 1_797_100_000_000L
+        val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val sessA = ctrl.startNewLiveSessionDetailed(company = "溢出场次A", persistImmediately = true).getOrThrow()
+        val coordinator = LiveHistorySaveCoordinator()
+
+        // 1. Upstream overflow WITHOUT any disk failure -> IDLE status, empty liveHistorySaveError, non-recoverable warning visible!
+        var state = coordinator.recordTranscriptOverflow(
+            currentState = InterviewState(language = "zh-CN"),
+            droppedCount = 3,
+            isUpstreamBuffer = true,
+            sessionId = sessA.id,
+        )
+        assertEquals(LiveHistorySaveStatus.IDLE, state.liveHistorySaveStatus)
+        assertEquals("", state.liveHistorySaveError)
+        assertEquals(3, state.droppedTranscriptEntryCount)
+        assertTrue(state.transcriptOverflowWarning.contains("3 条") && state.transcriptOverflowWarning.contains("不可恢复"))
+
+        // 2. Subsequent successful answer delivery (SAVED) MUST NOT clear the non-recoverable overflow warning!
+        val tokA = ctrl.captureLiveWriteToken()!!
+        state = coordinator.completeAnswerDelivery(
+            completed = state,
+            rawOutput = "回答成功内容",
+            question = "请介绍 Redis 持久化",
+            displayQuestion = "请介绍 Redis 持久化",
+            requestChineseTranslation = false,
+            historyWriteToken = tokA,
+            turnStartedAt = now + 1_000L,
+            selectedResumeName = "林晓",
+            recordTurn = ctrl::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.SAVED, state.liveHistorySaveStatus)
+        assertEquals("", state.liveHistorySaveError)
+        assertEquals("Successful answer MUST NOT clear droppedTranscriptEntryCount", 3, state.droppedTranscriptEntryCount)
+        assertTrue("Successful answer MUST NOT clear non-recoverable transcriptOverflowWarning", state.transcriptOverflowWarning.contains("不可恢复"))
+
+        // 3. Switch to sessB -> synchronously clears sessA's overflow so it NEVER pollutes sessB!
+        val sessB = ctrl.startNewLiveSessionDetailed(company = "干净场次B", persistImmediately = true).getOrThrow()
+        state = coordinator.reconcile(ctrl, state, boundSessionId = sessB.id)
+        assertEquals("Session switch MUST clear old session overflow count", 0, state.droppedTranscriptEntryCount)
+        assertEquals("Session switch MUST clear old session overflow warning", "", state.transcriptOverflowWarning)
+
+        // 4. Overflow on sessB -> delete sessB -> synchronously clears overflow!
+        state = coordinator.recordTranscriptOverflow(state, droppedCount = 2, isUpstreamBuffer = true, sessionId = sessB.id)
+        assertEquals(2, state.droppedTranscriptEntryCount)
+        assertTrue(ctrl.deleteSession(sessB.id))
+        state = coordinator.reconcile(ctrl, state, boundSessionId = null)
+        assertEquals("Session deletion MUST clear deleted session overflow count", 0, state.droppedTranscriptEntryCount)
+        assertEquals("Session deletion MUST clear deleted session overflow warning", "", state.transcriptOverflowWarning)
+
+        // 5. Overflow on sessC -> revoke timeline auth -> synchronously clears overflow!
+        val sessC = ctrl.startNewLiveSessionDetailed(company = "撤权场次C", persistImmediately = true).getOrThrow()
+        state = coordinator.recordTranscriptOverflow(state, droppedCount = 4, isUpstreamBuffer = true, sessionId = sessC.id)
+        assertEquals(4, state.droppedTranscriptEntryCount)
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+        state = coordinator.reconcile(ctrl, state, boundSessionId = sessC.id)
+        assertEquals("Revoking timeline auth MUST clear overflow count", 0, state.droppedTranscriptEntryCount)
+        assertEquals("Revoking timeline auth MUST clear overflow warning", "", state.transcriptOverflowWarning)
+    }
+
+    @Test
+    fun audit10SharedSerializationBoundarySerializesPreSendEnqueueAgainstConcurrentDeleteAndSwitch() = withTempDir { dir ->
+        val now = 1_797_200_000_000L
+        val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+
+        // Case 1: Delete finishes BEFORE runIfLiveSessionNotDeletedOrSwitched -> enqueue callback is NEVER invoked!
+        val sessA = ctrl.startNewLiveSessionDetailed(company = "边界A", persistImmediately = true).getOrThrow()
+        val epochA = ctrl.currentLiveSessionEpoch()
+        assertTrue(ctrl.deleteSession(sessA.id))
+        val calledAfterDelete = AtomicBoolean(false)
+        val resAfterDelete = ctrl.runIfLiveSessionNotDeletedOrSwitched(sessA.id, epochA) {
+            calledAfterDelete.set(true)
+            "dispatched"
+        }
+        assertNull(resAfterDelete)
+        assertFalse("Enqueue MUST NOT run if deleteSession finished first", calledAfterDelete.get())
+
+        // Case 2: Blank detached startNewLiveSession finishes BEFORE runIfLiveSessionNotDeletedOrSwitched -> NEVER invoked!
+        val sessB = ctrl.startNewLiveSessionDetailed(company = "边界B", persistImmediately = true).getOrThrow()
+        val epochB = ctrl.currentLiveSessionEpoch()
+        ctrl.startNewLiveSession(persistImmediately = false)
+        val calledAfterSwitch = AtomicBoolean(false)
+        val resAfterSwitch = ctrl.runIfLiveSessionNotDeletedOrSwitched(sessB.id, epochB) {
+            calledAfterSwitch.set(true)
+            "dispatched"
+        }
+        assertNull(resAfterSwitch)
+        assertFalse("Enqueue MUST NOT run if startNewLiveSession finished first", calledAfterSwitch.get())
+
+        // Case 3: True mutual exclusion on shared lock — concurrent deleteSession blocks while enqueue executes, then completes immediately once enqueue releases lock!
+        val sessC = ctrl.startNewLiveSessionDetailed(company = "并发互斥C", persistImmediately = true).getOrThrow()
+        val epochC = ctrl.currentLiveSessionEpoch()
+        val enqueueEntered = CountDownLatch(1)
+        val releaseEnqueue = CountDownLatch(1)
+        val deleteFinished = CountDownLatch(1)
+        val enqueueThread = Thread {
+            ctrl.runIfLiveSessionNotDeletedOrSwitched(sessC.id, epochC) {
+                enqueueEntered.countDown()
+                assertTrue(releaseEnqueue.await(5, TimeUnit.SECONDS))
+                "enqueued"
+            }
+        }
+        enqueueThread.start()
+        assertTrue(enqueueEntered.await(5, TimeUnit.SECONDS))
+        val deleteThread = Thread {
+            assertTrue(ctrl.deleteSession(sessC.id))
+            deleteFinished.countDown()
+        }
+        deleteThread.start()
+        // Delete MUST still be waiting on the shared lock while enqueue holds the boundary!
+        assertFalse("deleteSession must serialize against enqueue on shared lock", deleteFinished.await(120, TimeUnit.MILLISECONDS))
+        releaseEnqueue.countDown()
+        enqueueThread.join(5_000L)
+        assertTrue("deleteSession must finish immediately after enqueue releases lock", deleteFinished.await(5, TimeUnit.SECONDS))
+        deleteThread.join(5_000L)
+        // Subsequent attempt for sessC is now deterministically blocked!
+        val secondEnqueueCalled = AtomicBoolean(false)
+        assertNull(ctrl.runIfLiveSessionNotDeletedOrSwitched(sessC.id, epochC) {
+            secondEnqueueCalled.set(true)
+            "should-not-run"
+        })
+        assertFalse(secondEnqueueCalled.get())
     }
 }

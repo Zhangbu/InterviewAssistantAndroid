@@ -892,6 +892,10 @@ internal fun SchemeBLiveTabContent(
             )
         }
 
+        if (session.droppedTranscriptEntryCount > 0) {
+            LiveTranscriptOverflowBannerCard(session = session)
+        }
+
         // 2. Scrollable Answer Card (occupies remaining height; never pushes bottom action bar off-screen)
         Surface(
             modifier = Modifier
@@ -1620,6 +1624,47 @@ internal fun LiveHistorySaveAlertCard(
                 onClick = onRetry,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+    }
+}
+
+@Composable
+internal fun LiveTranscriptOverflowBannerCard(
+    session: InterviewState,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val dropped = session.droppedTranscriptEntryCount.coerceAtLeast(1)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(14.dp),
+        color = palette.semanticDangerBg,
+        border = BorderStroke(1.dp, palette.semanticDangerBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.history_live_transcript_overflow_title, dropped),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.semanticDangerInk,
+            )
+            Text(
+                text = stringResource(R.string.history_live_transcript_overflow_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.semanticDangerInk,
+            )
+            if (session.transcriptOverflowWarning.isNotBlank()) {
+                Text(
+                    text = session.transcriptOverflowWarning,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.semanticDangerInk,
+                )
+            }
         }
     }
 }

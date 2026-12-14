@@ -175,4 +175,6 @@
     <string name="history_live_restore_blocked_recover_only_body">记录产生时备份恢复回滚尚未完成，未签发场次写入令牌，不会自动跨场补写。请先完成下方恢复重试以恢复后续记录。</string>
     <string name="history_live_action_retry_restore_and_save">重试恢复并保存</string>
     <string name="history_live_transcript_save_failed_title">转写时间线写入失败（%1$d 条未落盘）</string>
+    <string name="history_live_transcript_overflow_title">已丢失 %1$d 条较早转写（不可恢复）</string>
+    <string name="history_live_transcript_overflow_body">转写缓冲或待重试队列已达容量上限，较早的已授权转写已溢出丢弃且无法通过重试恢复；当前及后续语音将继续正常保存。</string>
 </resources>

@@ -175,4 +175,6 @@
     <string name="history_live_restore_blocked_recover_only_body">Interrupted backup restore recovery was pending when this record started, so no session write token was issued. Complete restore recovery below before saving future records.</string>
     <string name="history_live_action_retry_restore_and_save">Retry Recovery &amp; Save</string>
     <string name="history_live_transcript_save_failed_title">Transcript timeline write failed (%1$d unsaved)</string>
+    <string name="history_live_transcript_overflow_title">%1$d earlier transcript(s) lost (non-recoverable)</string>
+    <string name="history_live_transcript_overflow_body">The transcript buffer or retry queue reached capacity, so earlier authorized entries were dropped and cannot be recovered by retry. Current and subsequent speech will continue saving normally.</string>
 </resources>

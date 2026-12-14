@@ -16,6 +16,7 @@ internal data class InterviewHistoryUiState(
     val transcriptTimelineAuthorized: Boolean = false,
     val retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
     val deletedSessionTombstones: Set<String> = emptySet(),
+    val liveSessionEpoch: Long = 0L,
     val stateVersion: Long = 1L,
     val restoreRecoveryPending: Boolean = false,
     val pendingCleanupCount: Int = 0,
@@ -71,6 +72,7 @@ internal class InterviewHistoryController(
     private var storeStateVersion: Long = 1L
     private var recordingGeneration: Long = 1L
     private var timelineGeneration: Long = 1L
+    private var liveSessionEpoch: Long = 0L
     private var pendingLiveSessionId: String? = null
     private var activeReviewGeneration: Long = 0L
     private var activeReviewSessionId: String? = null
@@ -337,6 +339,43 @@ internal class InterviewHistoryController(
         HistoryWriteToken(sessionId = targetId, recordingGeneration = recordingGeneration, timelineGeneration = timelineGeneration)
     }
 
+    fun currentLiveSessionEpoch(): Long = synchronized(lock) { liveSessionEpoch }
+
+    /**
+     * Atomically verifies that [sessionId] has NOT been deleted or switched away from, and invokes
+     * the non-blocking [enqueueRequest] callback under the same [lock] as [deleteSession] and
+     * [startNewLiveSession] / [startNewLiveSessionDetailed].
+     *
+     * Because [enqueueRequest] only enqueues an async network [Call] (never blocking on network I/O),
+     * this provides a true shared serialization boundary between final permission check + request enqueue
+     * and session deletion/switching without locking network waits.
+     */
+    fun <T> runIfLiveSessionNotDeletedOrSwitched(
+        sessionId: String?,
+        expectedSessionEpoch: Long? = null,
+        enqueueRequest: () -> T,
+    ): T? = synchronized(lock) {
+        if (expectedSessionEpoch != null && expectedSessionEpoch != liveSessionEpoch) {
+            return null
+        }
+        if (sessionId != null) {
+            if (sessionId in settings.deletedSessionTombstones ||
+                sessionId in pendingCleanup.pendingDeleteSessionIds
+            ) {
+                return null
+            }
+            val active = settings.activeLiveSessionId
+            if (active != null && active != sessionId) {
+                return null
+            }
+            val pending = pendingLiveSessionId
+            if (active == null && pending != null && pending != sessionId) {
+                return null
+            }
+        }
+        enqueueRequest()
+    }
+
     /**
      * Checks whether a previously captured live write token is still permitted by privacy/session lifecycle rules.
      * Does NOT check restore blocking so a valid in-flight token can safely wait for restore recovery without
@@ -516,6 +555,7 @@ internal class InterviewHistoryController(
                 return null
             }
             recordingGeneration++
+            liveSessionEpoch++
             pendingLiveSessionId = null
             if (!settings.recordingEnabled) {
                 val ptrRes = persistActiveLivePointerLocked(null)
@@ -554,6 +594,7 @@ internal class InterviewHistoryController(
             return Result.failure(err)
         }
         recordingGeneration++
+        liveSessionEpoch++
         pendingLiveSessionId = null
         val now = nowProvider()
         val sessionStart = monotonicLiveSessionStartEpochMsLocked(now)
@@ -1409,6 +1450,7 @@ internal class InterviewHistoryController(
             }
             if (settings.activeLiveSessionId == sessionId || pendingLiveSessionId == sessionId) {
                 recordingGeneration++
+                liveSessionEpoch++
                 pendingLiveSessionId = null
             }
             val resolvedMockId = exactMockId?.takeIf(String::isNotBlank)
@@ -1852,6 +1894,7 @@ internal class InterviewHistoryController(
         val effectiveTimelineAuthorized = if (preserveTimelineOff) false else reloadedSettingsResult.settings.transcriptTimelineAuthorized
         if (preserveRecordingOff) {
             recordingGeneration++
+            liveSessionEpoch++
             pendingLiveSessionId = null
         }
         if (preserveTimelineOff) {
@@ -2267,6 +2310,7 @@ internal class InterviewHistoryController(
         transcriptTimelineAuthorized = settings.transcriptTimelineAuthorized,
         retentionPolicy = settings.retentionPolicy,
         deletedSessionTombstones = settings.deletedSessionTombstones,
+        liveSessionEpoch = liveSessionEpoch,
         stateVersion = storeStateVersion,
         restoreRecoveryPending = restoreRecoveryPending || store.hasInterruptedRestore(),
         pendingCleanupCount = pendingCleanup.pendingDeleteSessionIds.size +
