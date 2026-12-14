@@ -1031,4 +1031,97 @@ class BilingualTranslationTest {
             ).isConsistent,
         )
     }
+
+    @Test
+    fun bilAuditContextualNumbersYearsCommasClassifiersMultipliersAndIdiomsParameterized() {
+        // Positive parameterized matrix: all linguistically faithful translations MUST pass
+        val shouldPass = listOf(
+            // Spoken years <-> Chinese 4-digit years & Arabic years
+            "In twenty twenty-four, we migrated the order cluster." to "二〇二四年，我们迁移了订单集群。",
+            "In twenty twenty-four, we migrated the order cluster." to "二零二四年，我们迁移了订单集群。",
+            "In twenty twenty-four, we migrated the order cluster." to "2024 年，我们迁移了订单集群。",
+            "Since nineteen ninety-eight, the spec stayed backward compatible." to "自一九九八年起，该规范保持向后兼容。",
+            "We launched the service in twenty oh-eight." to "我们在 2008 年上线了该服务。",
+            // Comma-separated large numbers
+            "We processed two thousand, five hundred events." to "我们处理了 2500 条事件。",
+            "We processed two thousand, five hundred events." to "我们处理了两千五百条事件。",
+            "Peak traffic hit one million, two hundred thousand, five hundred QPS." to "峰值流量达到 1200500 QPS。",
+            // Countable nouns <-> Chinese classifiers (incl. 名, 种, 次, 个, 套, 项)
+            "Five engineers led the migration." to "五名工程师主导了此次迁移。",
+            "Five engineers led the migration." to "5 名工程师主导了此次迁移。",
+            "We supported two types of storage." to "我们支持两种存储。",
+            "We supported two types of storage." to "我们支持 2 种存储。",
+            "We had one outage last quarter." to "上季度我们发生了一次中断。",
+            "We had one outage last quarter." to "上季度我们发生了 1 次中断。",
+            "We had zero outages last quarter." to "上季度我们发生了零次中断。",
+            "We had zero outages last quarter." to "上季度我们发生了 0 次中断。",
+            // Multipliers vs repetitions
+            "The new pipeline is three times as fast." to "新流水线速度是原来的三倍。",
+            "The new pipeline is three times as fast as the old one." to "新流水线比旧版快 3 倍。",
+            "The new pipeline is 3 times as fast." to "新流水线快了三倍。",
+            "The new design delivered three times the throughput." to "新设计带来了三倍吞吐量。",
+            "We retried three times after timeout." to "超时后我们重试了三次。",
+            "We retried three times after timeout." to "超时后我们重试了 3 次。",
+            // Idioms, parallel numbers, year+clause separation, and English "a/an" <-> Chinese "一个/一种"
+            "I added a local cache for 10000 QPS." to "我针对 10000 QPS 添加了一个本地缓存。",
+            "We tested two thousand, three thousand, and five thousand QPS." to "我们测试了 2000、3000 和 5000 QPS。",
+            "Latency ranged from twenty to twenty-four ms." to "延迟在 20 到 24 ms 之间波动。",
+            "In two thousand, five engineers built v1.2." to "在 2000 年，五名工程师构建了 v1.2。",
+            "We used unified APIs, unique instances, and zero-copy buffers without spare parts." to "我们采用统一接口、唯一实例和零拷贝缓冲，没有额外零件，这一次一次性完成了配置。",
+            "We reduced latency by thirty-eight percent and memory by thirty-eight percent on v2.1." to "我们在 v2.1 上将延迟降低了 38%，并将内存降低了百分之三十八。",
+        )
+        shouldPass.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertTrue(
+                "Expected PASS for EN='$en' <-> ZH='$zh', but got missing=${res.missingInChinese}, unexpected=${res.unexpectedInChinese}",
+                res.isConsistent,
+            )
+        }
+
+        // Negative parameterized matrix: wrong values, omissions, and multiplier/repetition swaps MUST fail
+        val shouldReject = listOf(
+            // Critical outage fact distortions & omissions
+            "We had one outage last quarter." to "上季度我们发生了零次中断。",
+            "We had one outage last quarter." to "上季度我们发生了零次故障。",
+            "We had one outage last quarter." to "上季度我们实现了零故障。",
+            "We had one outage last quarter." to "上季度我们发生了两次中断。",
+            "We had one outage last quarter." to "上季度我们发生了中断。",
+            "We had zero outages last quarter." to "上季度我们发生了一次中断。",
+            "We had zero outages last quarter." to "上季度我们发生了中断。",
+            // Year distortions & omissions
+            "In twenty twenty-four, we migrated the order cluster." to "二〇二三年，我们迁移了订单集群。",
+            "In twenty twenty-four, we migrated the order cluster." to "2025 年，我们迁移了订单集群。",
+            "In twenty twenty-four, we migrated the order cluster." to "我们迁移了订单集群。",
+            // Comma-separated large number distortions & omissions
+            "We processed two thousand, five hundred events." to "我们处理了 2000 条事件。",
+            "We processed two thousand, five hundred events." to "我们处理了 500 条事件。",
+            "We processed two thousand, five hundred events." to "我们处理了 2600 条事件。",
+            "We processed two thousand, five hundred events." to "我们处理了大量事件。",
+            // Count distortions & omissions
+            "Five engineers led the migration." to "三名工程师主导了此次迁移。",
+            "Five engineers led the migration." to "工程师主导了此次迁移。",
+            "We supported two types of storage." to "我们支持三种存储。",
+            "We supported two types of storage." to "我们支持多种存储。",
+            // Multiplier vs repetition confusion & omissions
+            "The new pipeline is three times as fast." to "新流水线速度是原来的四倍。",
+            "The new pipeline is three times as fast." to "新流水线运行了三次。",
+            "The new pipeline is three times as fast." to "新流水线更快了。",
+            "We retried three times after timeout." to "超时后速度提升了三倍。",
+            "We retried three times after timeout." to "超时后我们重试了两次。",
+            "We retried three times after timeout." to "超时后我们进行了重试。",
+            // Percentages, versions, units, and duplicate count regressions
+            "We reduced latency by thirty-eight percent." to "我们降低了延迟。",
+            "We reduced latency by thirty-eight percent." to "我们将延迟降低了 83%。",
+            "We cut latency by thirty-eight percent and memory by thirty-eight percent." to "我们将延迟和内存降低了 38%。",
+            "Latency was 320 ms on v2.1." to "在 v2.1 上延迟为 320 s。",
+            "Latency was 320 ms on v2.1." to "在 v3.1 上延迟为 320 ms。",
+        )
+        shouldReject.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertFalse(
+                "Expected REJECT for EN='$en' <-> ZH='$zh', but consistency check passed!",
+                res.isConsistent,
+            )
+        }
+    }
 }

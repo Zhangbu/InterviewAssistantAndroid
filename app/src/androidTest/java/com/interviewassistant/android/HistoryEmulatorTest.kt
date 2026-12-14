@@ -3438,6 +3438,121 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun bilAuditContextualNumbersVmStreamingEmbeddedAndHistoryOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-bil-ctx-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        try {
+            val now = 1_799_700_000_000L
+            val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+            val sess = ctrl.startNewLiveSessionDetailed(
+                company = "ContextNumCorp",
+                position = "Staff Engineer",
+                language = "en-US",
+                persistImmediately = true,
+            ).getOrThrow()
+
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(ctrl)
+            ivm.setLanguage("en-US")
+
+            val richEn = "In twenty twenty-four, five engineers handled two thousand, five hundred events with two types of caches, three times as fast, and only one outage."
+            val validZh = "二〇二四年，五名工程师用两种缓存处理了 2500 条事件，速度是原来的三倍，且仅发生了一次中断。"
+            val wrongZeroOutageZh = "二〇二四年，五名工程师用两种缓存处理了 2500 条事件，速度是原来的三倍，且仅发生了零次中断。"
+            val wrongZeroFaultZh = "二〇二四年，五名工程师用两种缓存处理了 2500 条事件，速度是原来的三倍，且仅发生了零次故障。"
+
+            // 1. Streaming path (InterviewViewModel onTrDone): "one outage" -> "零次中断" MUST fail, not persist, English intact!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(wrongZeroOutageZh)
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(richEn)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Summarize your 2024 migration impact (case 1 streaming zero-outage)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == richEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 1
+            }
+            assertEquals("English MUST NOT be blocked", "", ivm.state.value.answerError)
+            assertEquals("Invalid zero-outage translation MUST be stripped from UI", "", ivm.state.value.answerChinese)
+            assertEquals("Invalid zero-outage translation MUST NOT enter history", "", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 2. Streaming path: "one outage" -> "零次故障" MUST fail, not persist, English intact!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(wrongZeroFaultZh)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Summarize your 2024 migration impact (case 2 streaming zero-fault)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 2
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 3. Streaming path: faithful contextual translation MUST reach READY & persist to history!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(validZh)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Summarize your 2024 migration impact (case 3 streaming valid)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 3 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == validZh
+            }
+            assertEquals(validZh, ivm.state.value.answerChinese)
+
+            // 4. Embedded [中文回答] path (InterviewViewModel onDoneCallback): "one outage" -> "零次故障" MUST fail & not persist!
+            ivm.translationRequesterForTest = { _, _, _, _, _ -> null }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$richEn\n\n[中文回答]\n$wrongZeroFaultZh")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Summarize your 2024 migration impact (case 4 embedded zero-fault)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == richEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 4
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 5. Embedded [中文回答] path: valid contextual translation MUST reach READY & persist!
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$richEn\n\n[中文回答]\n$validZh")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Summarize your 2024 migration impact (case 5 embedded valid)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 5
+            }
+            assertEquals(validZh, ivm.state.value.answerChinese)
+            assertEquals(validZh, ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+            dir.deleteRecursively()
+        }
+    }
+
     private fun waitForNodeContainingText(substring: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs

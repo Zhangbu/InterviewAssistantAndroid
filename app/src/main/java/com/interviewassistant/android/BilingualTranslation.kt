@@ -94,13 +94,28 @@ internal object BilingualTranslation {
         "(?<![A-Za-z0-9_.])(\\d+(?:,\\d{3})*(?:\\.\\d+)?)[ \\t]+(hundred|thousand|million|billion)(?![A-Za-z0-9_])",
         RegexOption.IGNORE_CASE,
     )
-    private val arabicTimesComparativeRegex = Regex(
-        "(?<![A-Za-z0-9_.])(\\d+(?:,\\d{3})*(?:\\.\\d+)?)[ \\t]+times(?=[ \\t]+(?:faster|slower|higher|lower|larger|smaller|bigger|more|less|better|greater|longer|shorter)(?![A-Za-z0-9_]))",
+    private val arabicTimesMultiplierRegex = Regex(
+        "(?<![A-Za-z0-9_.])(\\d+(?:,\\d{3})*(?:\\.\\d+)?)[ \\t]+times(?=[ \\t]+(?:as[ \\t]+[A-Za-z]+|the[ \\t]+[A-Za-z]+|faster|slower|higher|lower|larger|smaller|bigger|more|less|better|greater|longer|shorter|quicker|cheaper|heavier|lighter|wider|deeper|stronger|older|newer|fewer)(?![A-Za-z0-9_]))",
         RegexOption.IGNORE_CASE,
     )
     private val idiomaticHyphenAdjectiveFollowers = setOf(
         "copy", "downtime", "trust", "overhead", "latency", "way", "phase", "tier",
         "sided", "party", "shot", "off", "time", "pager", "liner", "click", "step", "pass", "hop",
+    )
+    private val uncountableZeroIdioms = setOf("copy", "downtime", "trust", "overhead")
+    private val yearPrepositions = setOf("in", "since", "until", "before", "after", "by", "from", "around", "during", "through")
+    private val englishNonNounAfterOne = setOf(
+        "of", "in", "on", "at", "to", "for", "with", "from", "by", "as", "into", "over", "under",
+        "about", "after", "before", "between", "through", "during", "without", "within", "than",
+        "that", "which", "who", "whom", "whose", "where", "when", "while", "if", "because",
+        "although", "though", "unless", "until", "since", "and", "or", "but", "so", "yet", "nor",
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+        "not", "never", "always", "often", "also", "just", "only", "still", "even",
+        "here", "there", "then", "now", "more", "most", "less", "very", "too", "quite", "rather",
+        "the", "a", "an", "this", "these", "those", "my", "our", "your", "his", "her", "its", "their",
+        "i", "we", "you", "he", "she", "it", "they",
+        "thing", "hand", "another",
     )
     private val chineseUnitSuffixPattern =
         "ms|毫秒|us|μs|µs|微秒|ns|纳秒|seconds?|secs?|秒|minutes?|mins?|分钟|hours?|hrs?|小时|kb|mb|gb|tb|pb|qps|rps|tps|fps|bps|kbps|mbps|gbps|hz|khz|mhz|ghz|倍|x"
@@ -111,8 +126,16 @@ internal object BilingualTranslation {
     private val chineseStandaloneCompoundRegex = Regex(
         "(?<!第)(?<![零〇一二两三四五六七八九十百千万亿点])([零〇一二两三四五六七八九十百千万亿]{2,}(?:点[零〇一二三四五六七八九]+)?|[零〇一二两三四五六七八九]+点[零〇一二三四五六七八九]+)(?![零〇一二两三四五六七八九十百千万亿点])",
     )
-    private val chineseSingleWithClassifierRegex = Regex(
-        "(?<!第)(?<![零〇一二两三四五六七八九十百千万亿点])([二两三四五六七八九十])(?=[个台次年月天周层条核]|节点|副本|分片|实例|集群|线程|服务)",
+    private val chineseClassifierTailPattern =
+        "[个名位种类款套组批份项件笔单版代级层次回轮场遍趟年月天日周期台颗块张条行列页段篇封座处把根架辆核路端维]|节点|副本|分片|实例|集群|线程|协程|进程|服务|接口|模块|任务|队列|分区|机房|团队|项目|故障|中断|事故"
+    private val chineseZeroWithClassifierRegex = Regex(
+        "(?<!第)(?<![零〇一二两三四五六七八九十百千万亿点])([零〇])(?!(?:件))(?=$chineseClassifierTailPattern)",
+    )
+    private val chineseOneWithClassifierRegex = Regex(
+        "(?<![第统单唯同每某另何这那上下])(?<![零〇一二两三四五六七八九十百千万亿点])一(?!次性)(?=$chineseClassifierTailPattern)",
+    )
+    private val chineseSingleMultiWithClassifierRegex = Regex(
+        "(?<!第)(?<![零〇一二两三四五六七八九十百千万亿点])([二两三四五六七八九十])(?=[人]|$chineseClassifierTailPattern)",
     )
     private val englishUnitTokens = setOf(
         "%", "percent", "ms", "millisecond", "milliseconds",
@@ -130,7 +153,9 @@ internal object BilingualTranslation {
         "hz", "khz", "mhz", "ghz", "x",
     )
     private val englishMultiplierComparatives = setOf(
-        "faster", "slower", "higher", "lower", "larger", "smaller", "bigger", "more", "less", "better", "greater", "longer", "shorter",
+        "faster", "slower", "higher", "lower", "larger", "smaller", "bigger", "more", "less",
+        "better", "greater", "longer", "shorter", "quicker", "cheaper", "heavier", "lighter",
+        "wider", "deeper", "stronger", "older", "newer", "fewer",
     )
     private val englishUnitsWordMap = mapOf(
         "zero" to 0L, "one" to 1L, "two" to 2L, "three" to 3L, "four" to 4L,
@@ -406,6 +431,15 @@ internal object BilingualTranslation {
             return null
         }
 
+        // Positional 4-digit Chinese year (e.g. 二〇二四 / 二零二四 / 一九九八 -> 2024 / 1998)
+        if (fracPartStr == null &&
+            intPartStr.length == 4 &&
+            (intPartStr[0] == '一' || intPartStr[0] == '二') &&
+            intPartStr.all { ch -> ch != '两' && chineseDigitValue(ch) != null }
+        ) {
+            return intPartStr.map { ch -> chineseDigitValue(ch)!! }.joinToString("")
+        }
+
         // Parse integer part
         var total = 0L
         var section = 0L
@@ -486,7 +520,18 @@ internal object BilingualTranslation {
         }
     }
 
-    private fun normalizeChineseSpelledNumbers(text: String): String {
+    private data class NormalizedChineseResult(
+        val text: String,
+        val indefiniteOneCount: Int,
+    )
+
+    private data class NormalizedEnglishResult(
+        val text: String,
+        val indefiniteArticleCount: Int,
+    )
+
+    private fun normalizeChineseSpelledNumbers(text: String): NormalizedChineseResult {
+        var indefiniteOneCount = 0
         var result = chineseHundredPercentRegex.replace(text, " 100% ")
         result = chinesePercentPrefixRegex.replace(result) { match ->
             val rawNum = match.groupValues[1]
@@ -510,15 +555,20 @@ internal object BilingualTranslation {
             val parsed = parseChineseNumeral(rawNum, allowBareScaleUnit = false)
             if (parsed != null) " $parsed " else match.value
         }
-        result = chineseSingleWithClassifierRegex.replace(result) { match ->
+        result = chineseZeroWithClassifierRegex.replace(result, " 0 ")
+        result = chineseOneWithClassifierRegex.replace(result) {
+            indefiniteOneCount++
+            " 1 "
+        }
+        result = chineseSingleMultiWithClassifierRegex.replace(result) { match ->
             val rawNum = match.groupValues[1]
             val parsed = parseChineseNumeral(rawNum, allowBareScaleUnit = false)
             if (parsed != null) " $parsed " else match.value
         }
-        return result
+        return NormalizedChineseResult(text = result, indefiniteOneCount = indefiniteOneCount)
     }
 
-    private fun normalizeEnglishSpelledNumbers(text: String): String {
+    private fun normalizeEnglishSpelledNumbers(text: String): NormalizedEnglishResult {
         var result = englishFoldRegex.replace(text) { match ->
             val word = match.groupValues[1].lowercase()
             val value = englishUnitsWordMap[word]
@@ -537,18 +587,21 @@ internal object BilingualTranslation {
             }
             if (scaled != null) formatExactDecimal(scaled) else match.value
         }
-        result = arabicTimesComparativeRegex.replace(result) { match ->
+        result = arabicTimesMultiplierRegex.replace(result) { match ->
             "${match.groupValues[1].replace(",", "")}x"
         }
 
         val matches = englishWordTokenRegex.findAll(result).toList()
-        if (matches.isEmpty()) return result
+        if (matches.isEmpty()) return NormalizedEnglishResult(result, 0)
 
         fun isHorizontalSpaceOrHyphen(between: String): Boolean =
             between.isNotEmpty() && between.all { it == ' ' || it == '\t' || it == '-' }
 
         fun isHorizontalSpace(between: String): Boolean =
             between.isNotEmpty() && between.all { it == ' ' || it == '\t' }
+
+        fun isCommaGap(between: String): Boolean =
+            between.isNotEmpty() && between[0] == ',' && between.drop(1).all { it == ' ' || it == '\t' }
 
         fun isEnglishNumberStarter(word: String): Boolean =
             word in englishUnitsWordMap ||
@@ -557,12 +610,98 @@ internal object BilingualTranslation {
                 word in englishScaleWordMap ||
                 word == "a"
 
+        // Peeks the highest scale (hundred=100, thousand=1000, million=1_000_000, billion=1_000_000_000, or 0)
+        // of the contiguous number phrase starting at startIdx, to distinguish comma-grouped large numbers
+        // ("two thousand, five hundred") from parallel lists ("two thousand, three thousand").
+        fun peekCommaGroupInfo(startIdx: Int): Pair<Boolean, Long> {
+            var k = startIdx
+            var sawNumberWord = false
+            var maxScale = 0L
+            while (k < matches.size) {
+                val tok = matches[k]
+                val w = tok.value.lowercase()
+                if (k > startIdx) {
+                    val g = result.substring(matches[k - 1].range.last + 1, tok.range.first)
+                    if (!isHorizontalSpaceOrHyphen(g)) break
+                }
+                if (w == "and" && sawNumberWord) {
+                    k++
+                    continue
+                }
+                if (w in englishUnitsWordMap || w in englishTeensWordMap || w in englishTensWordMap) {
+                    sawNumberWord = true
+                    k++
+                    continue
+                }
+                val sc = englishScaleWordMap[w]
+                if (sc != null) {
+                    sawNumberWord = true
+                    if (sc > maxScale) maxScale = sc
+                    k++
+                    continue
+                }
+                break
+            }
+            return sawNumberWord to maxScale
+        }
+
+        // Attempts to parse the 2-digit second half of a spoken 4-digit year (e.g. "twenty-four", "nineteen", "oh-eight").
+        // Returns Pair(secondHalfValue 1..99, nextTokenIndexAfterSecondHalf) or null.
+        fun tryParseSpokenYearSecondHalf(startIdx: Int): Pair<Long, Int>? {
+            val first = matches.getOrNull(startIdx) ?: return null
+            val fw = first.value.lowercase()
+            val candidate: Pair<Long, Int>? = when {
+                (fw == "oh" || fw == "o") -> {
+                    val second = matches.getOrNull(startIdx + 1) ?: return null
+                    val g = result.substring(first.range.last + 1, second.range.first)
+                    val u = englishUnitsWordMap[second.value.lowercase()]
+                    if (isHorizontalSpaceOrHyphen(g) && u != null && u in 1L..9L) u to (startIdx + 2) else null
+                }
+                fw in englishTeensWordMap -> englishTeensWordMap[fw]!! to (startIdx + 1)
+                fw in englishTensWordMap -> {
+                    val base = englishTensWordMap[fw]!!
+                    val second = matches.getOrNull(startIdx + 1)
+                    if (second != null) {
+                        val g = result.substring(first.range.last + 1, second.range.first)
+                        val u = englishUnitsWordMap[second.value.lowercase()]
+                        if (isHorizontalSpaceOrHyphen(g) && u != null && u in 1L..9L) {
+                            (base + u) to (startIdx + 2)
+                        } else {
+                            base to (startIdx + 1)
+                        }
+                    } else {
+                        base to (startIdx + 1)
+                    }
+                }
+                else -> null
+            }
+            if (candidate == null) return null
+            val (_, endIdx) = candidate
+            val afterYear = matches.getOrNull(endIdx)
+            if (afterYear != null) {
+                val afterGap = result.substring(matches[endIdx - 1].range.last + 1, afterYear.range.first)
+                val aw = afterYear.value.lowercase()
+                if (isHorizontalSpaceOrHyphen(afterGap) &&
+                    (aw in englishUnitTokens || aw in englishScaleWordMap || aw == "per" || aw == "times")
+                ) {
+                    return null
+                }
+            }
+            return candidate
+        }
+
         val out = StringBuilder(result.length)
         var cursor = 0
         var i = 0
+        var indefiniteArticleCount = 0
         while (i < matches.size) {
             val firstMatch = matches[i]
             val firstWord = firstMatch.value.lowercase()
+            if (firstWord == "an") {
+                indefiniteArticleCount++
+                i++
+                continue
+            }
             if (!isEnglishNumberStarter(firstWord)) {
                 i++
                 continue
@@ -574,15 +713,24 @@ internal object BilingualTranslation {
                     !isHorizontalSpace(result.substring(firstMatch.range.last + 1, next.range.first)) ||
                     next.value.lowercase() !in englishScaleWordMap
                 ) {
+                    indefiniteArticleCount++
                     i++
                     continue
                 }
+            }
+
+            val prevTok = matches.getOrNull(i - 1)
+            val prevWord = if (prevTok != null && isHorizontalSpace(result.substring(prevTok.range.last + 1, firstMatch.range.first))) {
+                prevTok.value.lowercase()
+            } else {
+                null
             }
 
             var total = 0L
             var current = 0L
             var j = i
             var lastKind = 0 // 1=unit, 2=teen, 3=tens, 4=hundred, 5=largeScale
+            var lastLargeScale = 0L
             var wordCount = 0
             var hasScale = false
             var isCompound = false
@@ -594,7 +742,29 @@ internal object BilingualTranslation {
                 val w = tok.value.lowercase()
                 if (j > i) {
                     val gap = result.substring(matches[j - 1].range.last + 1, tok.range.first)
-                    if (!isHorizontalSpaceOrHyphen(gap)) break
+                    if (!isHorizontalSpaceOrHyphen(gap)) {
+                        // Allow comma separator ONLY after thousand/million/billion when followed by a strictly
+                        // smaller place-value group (e.g. "two thousand, five hundred" -> 2500), NEVER for parallel
+                        // lists ("two thousand, three thousand") or year+clause ("in two thousand, five engineers").
+                        if (lastKind == 5 && isCommaGap(gap)) {
+                            val groupStart = if (w == "and") j + 1 else j
+                            val (hasNum, nextGroupScale) = peekCommaGroupInfo(groupStart)
+                            val looksLikeYearCommaClause = prevWord in yearPrepositions &&
+                                total in 1000L..2099L &&
+                                nextGroupScale == 0L
+                            if (hasNum && nextGroupScale < lastLargeScale && !looksLikeYearCommaClause) {
+                                isCompound = true
+                                if (w == "and") {
+                                    j++
+                                    continue
+                                }
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
                 }
 
                 // Optional "and" ONLY immediately after hundred/thousand/million/billion
@@ -706,6 +876,7 @@ internal object BilingualTranslation {
                         total += base * scaleVal
                         current = 0L
                         lastKind = 5
+                        lastLargeScale = scaleVal
                     }
                     wordCount++
                     j++
@@ -719,60 +890,106 @@ internal object BilingualTranslation {
                 continue
             }
 
+            // Spoken 4-digit year combination: e.g. "twenty twenty-four" -> 2024, "nineteen ninety-eight" -> 1998,
+            // "twenty oh-eight" -> 2008 (ONLY when space-separated century 11..20 + 2-digit year, no unit/scale).
+            if (wordCount == 1 && total == 0L && current in 11L..20L && fracBuilder == null) {
+                val nextTok = matches.getOrNull(j)
+                if (nextTok != null) {
+                    val yearGap = result.substring(matches[j - 1].range.last + 1, nextTok.range.first)
+                    if (isHorizontalSpace(yearGap)) {
+                        val yearSecond = tryParseSpokenYearSecondHalf(j)
+                        if (yearSecond != null) {
+                            val (secondHalf, yearEndIdx) = yearSecond
+                            val fullYear = current * 100L + secondHalf
+                            out.append(result, cursor, firstMatch.range.first)
+                            out.append(fullYear)
+                            cursor = matches[yearEndIdx - 1].range.last + 1
+                            i = yearEndIdx
+                            continue
+                        }
+                    }
+                }
+            }
+
             val numEndIndex = matches[j - 1].range.last
             var spanEndIndex = numEndIndex
             var nextTokenIndex = j
             var unitSuffix = ""
-            var attachedToNonUnitHyphenWord = false
+            var attachedToIdiomaticContext = false
 
-            // Inspect immediately following token for percent, unit, "times <comparative>", or hyphenated non-unit adjective
+            // Inspect immediately following token for percent, unit, multiplier ("times as <adj>" / "times <comp>" /
+            // "times the <noun>"), or idiomatic non-numeric usage of "one"/"zero"/hyphenated compounds.
             val follower = matches.getOrNull(j)
-            if (follower != null) {
-                val gap = result.substring(numEndIndex + 1, follower.range.first)
-                val fw = follower.value.lowercase()
-                if (isHorizontalSpaceOrHyphen(gap)) {
-                    if (fw == "per") {
-                        val centTok = matches.getOrNull(j + 1)
-                        if (centTok != null &&
-                            centTok.value.equals("cent", ignoreCase = true) &&
-                            isHorizontalSpace(result.substring(follower.range.last + 1, centTok.range.first))
-                        ) {
-                            unitSuffix = "%"
-                            spanEndIndex = centTok.range.last
-                            nextTokenIndex = j + 2
+            val followerGap = if (follower != null) result.substring(numEndIndex + 1, follower.range.first) else ""
+            val fw = follower?.value?.lowercase()
+            if (follower != null && isHorizontalSpaceOrHyphen(followerGap)) {
+                if (fw == "per") {
+                    val centTok = matches.getOrNull(j + 1)
+                    if (centTok != null &&
+                        centTok.value.equals("cent", ignoreCase = true) &&
+                        isHorizontalSpace(result.substring(follower.range.last + 1, centTok.range.first))
+                    ) {
+                        unitSuffix = "%"
+                        spanEndIndex = centTok.range.last
+                        nextTokenIndex = j + 2
+                    }
+                } else if (fw in englishUnitTokens) {
+                    unitSuffix = normalizeUnit(fw!!)
+                    spanEndIndex = follower.range.last
+                    nextTokenIndex = j + 1
+                } else if (fw == "times") {
+                    val afterTimes = matches.getOrNull(j + 1)
+                    val afterTimesGap = if (afterTimes != null) {
+                        result.substring(follower.range.last + 1, afterTimes.range.first)
+                    } else {
+                        ""
+                    }
+                    val atw = afterTimes?.value?.lowercase()
+                    val isMultiplierTimes = afterTimes != null && isHorizontalSpace(afterTimesGap) && when {
+                        atw in englishMultiplierComparatives -> true
+                        atw == "as" || atw == "the" -> {
+                            val third = matches.getOrNull(j + 2)
+                            third != null &&
+                                isHorizontalSpace(result.substring(afterTimes.range.last + 1, third.range.first)) &&
+                                third.value.all(Char::isLetter)
                         }
-                    } else if (fw in englishUnitTokens) {
-                        unitSuffix = normalizeUnit(fw)
+                        else -> false
+                    }
+                    if (isMultiplierTimes) {
+                        unitSuffix = "x"
                         spanEndIndex = follower.range.last
                         nextTokenIndex = j + 1
-                    } else if (fw == "times") {
-                        val afterTimes = matches.getOrNull(j + 1)
-                        val afterTimesGap = if (afterTimes != null) {
-                            result.substring(follower.range.last + 1, afterTimes.range.first)
-                        } else {
-                            ""
-                        }
-                        if (afterTimes != null &&
-                            isHorizontalSpace(afterTimesGap) &&
-                            afterTimes.value.lowercase() in englishMultiplierComparatives
-                        ) {
-                            unitSuffix = "x"
-                            spanEndIndex = follower.range.last
-                            nextTokenIndex = j + 1
-                        }
-                    } else if (gap == "-" && wordCount == 1 && firstWord in setOf("zero", "one", "two", "three") && fw in idiomaticHyphenAdjectiveFollowers) {
-                        // Hyphenated idiomatic adjective like "zero-copy", "two-phase", "three-way", "one-way"
-                        attachedToNonUnitHyphenWord = true
                     }
+                } else if (followerGap == "-" &&
+                    wordCount == 1 &&
+                    firstWord in setOf("zero", "one", "two", "three") &&
+                    fw in idiomaticHyphenAdjectiveFollowers
+                ) {
+                    // Hyphenated idiomatic adjective like "zero-copy", "two-phase", "three-way", "one-way"
+                    attachedToIdiomaticContext = true
                 }
             }
 
             val hasDecimal = fracBuilder != null
             val hasUnitOrPercent = unitSuffix.isNotEmpty()
-            val isBareOneOrZero = wordCount == 1 && !hasScale && !hasDecimal && !hasUnitOrPercent &&
-                (firstWord == "one" || firstWord == "zero")
+            if (!attachedToIdiomaticContext && wordCount == 1 && !hasScale && !hasDecimal && !hasUnitOrPercent) {
+                if (firstWord == "one") {
+                    val followedByCountableNoun = follower != null &&
+                        isHorizontalSpace(followerGap) &&
+                        fw != null &&
+                        fw !in englishNonNounAfterOne &&
+                        !(prevWord == "at" && fw == "point")
+                    if (!followedByCountableNoun) {
+                        attachedToIdiomaticContext = true
+                    }
+                } else if (firstWord == "zero") {
+                    if (follower != null && isHorizontalSpaceOrHyphen(followerGap) && fw in uncountableZeroIdioms) {
+                        attachedToIdiomaticContext = true
+                    }
+                }
+            }
 
-            if (attachedToNonUnitHyphenWord || isBareOneOrZero) {
+            if (attachedToIdiomaticContext) {
                 i = j
                 continue
             }
@@ -796,21 +1013,20 @@ internal object BilingualTranslation {
         if (cursor < result.length) {
             out.append(result, cursor, result.length)
         }
-        return out.toString()
+        return NormalizedEnglishResult(text = out.toString(), indefiniteArticleCount = indefiniteArticleCount)
     }
 
-    /**
-     * BIL-04 & BIL-06: Extracts normalized numeric facts, percentages, versions, and latency/scale
-     * unit tokens in order (preserving multiplicity) for deterministic consistency validation.
-     * Supports Arabic numerals, spelled-out English numbers (incl. hyphenated compounds, scales,
-     * percent, and units), and Chinese numerals (incl. "百分之三十八", "三百二十毫秒", etc.) without
-     * misclassifying ordinary prose words.
-     */
-    fun extractNumericMetricTokens(text: String): List<String> {
-        if (text.isBlank()) return emptyList()
+    private data class ExtractedNumericMetrics(
+        val tokens: List<String>,
+        val chineseIndefiniteOneCount: Int,
+        val englishIndefiniteArticleCount: Int,
+    )
+
+    private fun extractNumericMetricTokensDetailed(text: String): ExtractedNumericMetrics {
+        if (text.isBlank()) return ExtractedNumericMetrics(emptyList(), 0, 0)
         val zhNormalized = normalizeChineseSpelledNumbers(text)
-        val normalized = normalizeEnglishSpelledNumbers(zhNormalized)
-        return numericMetricRegex.findAll(normalized).map { match ->
+        val enNormalized = normalizeEnglishSpelledNumbers(zhNormalized.text)
+        val tokens = numericMetricRegex.findAll(enNormalized.text).map { match ->
             val percentile = match.groupValues[1]
             val version = match.groupValues[2]
             when {
@@ -824,7 +1040,19 @@ internal object BilingualTranslation {
                 }
             }
         }.toList()
+        return ExtractedNumericMetrics(
+            tokens = tokens,
+            chineseIndefiniteOneCount = zhNormalized.indefiniteOneCount,
+            englishIndefiniteArticleCount = enNormalized.indefiniteArticleCount,
+        )
     }
+
+    /**
+     * BIL-04 & BIL-06: Extracts normalized numeric facts, percentages, versions, years, multipliers,
+     * and latency/scale unit tokens in order (preserving multiplicity) for deterministic consistency validation.
+     */
+    fun extractNumericMetricTokens(text: String): List<String> =
+        extractNumericMetricTokensDetailed(text).tokens
 
     /**
      * BIL-04 & BIL-06: Extracts distinct normalized numeric facts and latency/scale metrics.
@@ -834,12 +1062,16 @@ internal object BilingualTranslation {
 
     /**
      * BIL-04 & BIL-05: Verifies multiset consistency of numbers, percentages, percentiles, versions,
-     * and units between [english] and [chinese]. Catches omissions (e.g. missing 38%), substitutions
-     * (e.g. 38% -> 83%), unit changes (e.g. 320 ms -> 320 s, 10 GB -> 10 MB), and hallucinated metrics.
+     * years, multipliers, and units between [english] and [chinese]. Catches omissions (e.g. missing 38%
+     * or missing "one outage"), substitutions (e.g. 38% -> 83%, one outage -> 零次中断), unit/multiplier
+     * mismatches (320 ms -> 320 s, three times as fast -> 三次), and hallucinated metrics, while allowing
+     * Chinese indefinite "一 + classifier" (e.g. "一个本地缓存") when licensed by an English "a/an" article.
      */
     fun checkNumericConsistency(english: String, chinese: String): NumericConsistencyResult {
-        val enTokens = extractNumericMetricTokens(english)
-        val zhTokens = extractNumericMetricTokens(chinese)
+        val enExtracted = extractNumericMetricTokensDetailed(english)
+        val zhExtracted = extractNumericMetricTokensDetailed(chinese)
+        val enTokens = enExtracted.tokens
+        val zhTokens = zhExtracted.tokens
         if (enTokens.isEmpty() && zhTokens.isEmpty()) {
             return NumericConsistencyResult(emptyList(), emptyList())
         }
@@ -855,7 +1087,14 @@ internal object BilingualTranslation {
         }
         val unexpected = ArrayList<String>()
         for ((tok, count) in zhCounts) {
-            val diff = count - (enCounts[tok] ?: 0)
+            var diff = count - (enCounts[tok] ?: 0)
+            if (diff > 0 && tok == "1") {
+                val licensedIndefiniteOnes = minOf(
+                    zhExtracted.chineseIndefiniteOneCount,
+                    enExtracted.englishIndefiniteArticleCount,
+                )
+                diff = (diff - licensedIndefiniteOnes).coerceAtLeast(0)
+            }
             if (diff > 0) repeat(diff) { unexpected.add(tok) }
         }
         return NumericConsistencyResult(missingInChinese = missing, unexpectedInChinese = unexpected)
