@@ -2596,4 +2596,369 @@ class InterviewHistoryTest {
         lateCallback2?.invoke(Result.success(validReviewJson))
         assertNull("Late callback after round change must be discarded", controller.sessionById(sessionId)!!.aiReview)
     }
+
+    @Test
+    fun p1Audit6LateAiReviewBlockedAfterRecordingOffAndOffThenOn() = withTempDir { dir ->
+        val now = 1_780_000_000_000L
+        val sessionWriteCount = AtomicInteger(0)
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    sessionWriteCount.incrementAndGet()
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+        val tok = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(tok, HistoryTurnRecord(id = "q1", question = "协程原理？", aiSuggestedAnswer = "状态机。")))
+        val sessionId = controller.activeLiveSession()!!.id
+        assertTrue(controller.updateCandidateActualAnswer(sessionId, "q1", "我讲了状态机与挂起恢复。").isSuccess)
+
+        val validReviewJson = """{"overallSummary":"ok","evidenceNotice":"ok","strengths":["好"],"gapsAndRisks":[],"actionItems":[],"questionReviews":[{"turnId":"q1","evidenceStatus":"recorded","assessment":"不错"}]}"""
+
+        // Case A: Recording turned OFF while AI review is in flight -> cancels handle & discards late callback without writing disk!
+        var lateCallbackOff: ((Result<String>) -> Unit)? = null
+        var cancelledOff = false
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                lateCallbackOff = onResult
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        cancelledOff = true
+                    }
+                }
+            }),
+        )
+        val writesBeforeOff = sessionWriteCount.get()
+        assertTrue(controller.setRecordingEnabled(false).isSuccess)
+        assertTrue("Disabling recording MUST cancel in-flight AI review", cancelledOff)
+        lateCallbackOff?.invoke(Result.success(validReviewJson))
+        assertEquals("Late AI review after recording OFF MUST NOT write to disk", writesBeforeOff, sessionWriteCount.get())
+        assertNull(controller.sessionById(sessionId)!!.aiReview)
+        assertNull(InterviewHistoryController(InterviewHistoryStore(dir)).sessionById(sessionId)!!.aiReview)
+
+        // Starting a new review while recording is OFF must also be rejected!
+        assertFalse(controller.triggerAiReview(sessionId, testCredentials()))
+
+        // Case B: Recording toggled OFF -> ON while AI review is in flight -> cancels handle & discards late callback!
+        assertTrue(controller.setRecordingEnabled(true).isSuccess)
+        var lateCallbackToggle: ((Result<String>) -> Unit)? = null
+        var cancelledToggle = false
+        assertTrue(
+            controller.triggerAiReview(sessionId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                lateCallbackToggle = onResult
+                object : SessionReviewRequestHandle {
+                    override fun cancel() {
+                        cancelledToggle = true
+                    }
+                }
+            }),
+        )
+        val writesBeforeToggle = sessionWriteCount.get()
+        assertTrue(controller.setRecordingEnabled(false).isSuccess)
+        assertTrue(controller.setRecordingEnabled(true).isSuccess)
+        assertTrue("Toggling recording OFF->ON MUST cancel in-flight AI review", cancelledToggle)
+        lateCallbackToggle?.invoke(Result.success(validReviewJson))
+        assertEquals("Late AI review after OFF->ON toggle MUST NOT write to disk", writesBeforeToggle, sessionWriteCount.get())
+        assertNull(controller.sessionById(sessionId)!!.aiReview)
+        assertNull(InterviewHistoryController(InterviewHistoryStore(dir)).sessionById(sessionId)!!.aiReview)
+    }
+
+    @Test
+    fun p1Audit6DualSettingsAndLockdownWriteFailureSupportsSameValueRetryAndPersistsAcrossRestart() = withTempDir { dir ->
+        val now = 1_780_000_100_000L
+        var failSettingsWrite = false
+        var failLockdownWrite = false
+        var lockdownRecOff = false
+        var lockdownTimelineOff = false
+        val settingsWriteSuccesses = AtomicInteger(0)
+
+        fun makeCtrl() = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSettingsWrite && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Dual failure: settings write failed")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    if (file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        settingsWriteSuccesses.incrementAndGet()
+                    }
+                },
+            ),
+            nowProvider = { now },
+            readLockdownRecordingOff = { lockdownRecOff },
+            writeLockdownRecordingOff = { off ->
+                if (failLockdownWrite) false else {
+                    lockdownRecOff = off
+                    true
+                }
+            },
+            readLockdownTimelineOff = { lockdownTimelineOff },
+            writeLockdownTimelineOff = { off ->
+                if (failLockdownWrite) false else {
+                    lockdownTimelineOff = off
+                    true
+                }
+            },
+        )
+
+        val ctrl = makeCtrl()
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        assertTrue(ctrl.isRecordingEnabled())
+        assertTrue(ctrl.isTranscriptTimelineAuthorized())
+
+        // Inject DUAL failure: BOTH settings_v1.json write AND lockdown marker writes fail!
+        failSettingsWrite = true
+        failLockdownWrite = true
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isFailure)
+        assertTrue(ctrl.setRecordingEnabled(false).isFailure)
+        assertFalse(ctrl.isRecordingEnabled())
+        assertFalse(ctrl.isTranscriptTimelineAuthorized())
+        assertTrue("UI state must flag pending privacy settings sync", ctrl.state.value.hasPendingPrivacySettingsSync)
+
+        // Restore I/O and re-request SAME values (`false`) -> MUST actually write BOTH settings & lockdown!
+        failSettingsWrite = false
+        failLockdownWrite = false
+        val writesBeforeRetry = settingsWriteSuccesses.get()
+        assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+        assertTrue("Same-value retry must actually persist settings_v1.json", settingsWriteSuccesses.get() >= writesBeforeRetry + 2)
+        assertTrue(lockdownRecOff)
+        assertTrue(lockdownTimelineOff)
+        assertFalse(ctrl.state.value.hasPendingPrivacySettingsSync)
+
+        // Restart from disk -> recording and timeline MUST stay OFF!
+        val restarted = makeCtrl()
+        assertFalse(restarted.isRecordingEnabled())
+        assertFalse(restarted.isTranscriptTimelineAuthorized())
+
+        // Also verify retryPendingPrivacySettingsSync() end-to-end after dual failure!
+        assertTrue(restarted.setRecordingEnabled(true).isSuccess)
+        assertTrue(restarted.setTranscriptTimelineAuthorized(true).isSuccess)
+        failSettingsWrite = true
+        failLockdownWrite = true
+        assertTrue(restarted.setTranscriptTimelineAuthorized(false).isFailure)
+        assertTrue(restarted.setRecordingEnabled(false).isFailure)
+        assertTrue(restarted.state.value.hasPendingPrivacySettingsSync)
+
+        failSettingsWrite = false
+        failLockdownWrite = false
+        assertTrue(restarted.retryPendingPrivacySettingsSync().isSuccess)
+        assertFalse(restarted.state.value.hasPendingPrivacySettingsSync)
+        val restarted2 = makeCtrl()
+        assertFalse(restarted2.isRecordingEnabled())
+        assertFalse(restarted2.isTranscriptTimelineAuthorized())
+    }
+
+    @Test
+    fun p1Audit6BackupRestoreEnforcesTargetRetentionPolicyAndNeverPersistsOrExportsExpiredSessions() = withTempDir { dir ->
+        val dayMs = HistoryRetentionPolicy.MILLIS_PER_DAY
+        var now = 1_780_000_200_000L
+        val expired40d = InterviewHistorySession(
+            id = "sess-expired-40d",
+            company = "40天前过期公司",
+            startedAtEpochMs = now - 40 * dayMs,
+            updatedAtEpochMs = now - 40 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "q-old", question = "40天前旧题")),
+        )
+        val fresh2d = InterviewHistorySession(
+            id = "sess-fresh-2d",
+            company = "2天前有效公司",
+            startedAtEpochMs = now - 2 * dayMs,
+            updatedAtEpochMs = now - 2 * dayMs,
+            turns = listOf(HistoryTurnRecord(id = "q-new", question = "2天前新题")),
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+            listOf(expired40d, fresh2d),
+            appVersion = "0.0.8",
+            exportedAtEpochMs = now,
+        ).getOrThrow()
+
+        val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        assertTrue(ctrl.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7).isCompleteSuccess)
+
+        val preview = ctrl.previewBackupRestore(backupBytes).getOrThrow()
+        assertEquals(2, preview.incomingCount)
+        assertEquals(1, preview.addedCount)
+        assertEquals(1, preview.skippedExpiredCount)
+        assertEquals(setOf("sess-fresh-2d"), preview.restoredSessionIds)
+        assertTrue(preview.warnings.any { it.contains("sess-expired-40d") })
+
+        val outcome = ctrl.applyBackupRestore(preview).getOrThrow()
+        assertEquals(1, outcome.addedCount)
+        assertEquals(1, outcome.totalSessions)
+        assertEquals(listOf("sess-fresh-2d"), ctrl.state.value.sessions.map { it.id })
+        assertFalse("Expired 40d session MUST NOT be written to disk", InterviewHistoryStore(dir).hasSessionFile("sess-expired-40d"))
+        assertFalse("Expired 40d session MUST NOT appear in re-exported backup", ctrl.exportBackupJson().contains("sess-expired-40d"))
+
+        // Defense-in-depth: if time advances between preview and confirm so even fresh2d becomes expired,
+        // applyBackupRestore MUST NOT persist it!
+        val ctrl2 = InterviewHistoryController(InterviewHistoryStore(File(dir, "clock-advance").apply { mkdirs() }), nowProvider = { now })
+        assertTrue(ctrl2.setRetentionPolicy(HistoryRetentionPolicy.DAYS_7).isCompleteSuccess)
+        val preview2 = ctrl2.previewBackupRestore(backupBytes).getOrThrow()
+        now += 10 * dayMs // fresh2d is now 12 days old (> 7d)!
+        val outcome2 = ctrl2.applyBackupRestore(preview2).getOrThrow()
+        assertEquals(0, outcome2.addedCount)
+        assertTrue(ctrl2.state.value.sessions.isEmpty())
+    }
+
+    @Test
+    fun p2Audit6BackupMergeMetadataConflictInvalidatesStaleOldCompanyAiReview() = withTempDir { dir ->
+        val now = 1_780_000_300_000L
+        val oldReview = SessionAiReview(
+            generatedAtEpochMs = now + 1_000L,
+            providerLabel = "DeepSeek",
+            overallSummary = "旧公司面试总评",
+            evidenceNotice = "ok",
+            strengths = listOf("符合旧公司岗位要求"),
+            gapsAndRisks = emptyList(),
+            actionItems = emptyList(),
+            questionReviews = listOf(QuestionReviewItem("t1", AnswerEvidenceStatus.RECORDED, "不错")),
+        )
+        val localOldCompany = InterviewHistorySession(
+            id = "sess-meta-merge",
+            company = "旧公司A",
+            position = "Android",
+            round = "一面",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 1_000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "t1",
+                    timestampEpochMs = now,
+                    question = "题目1",
+                    candidateActualAnswer = "我的回答",
+                    candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                    candidateAnswerUpdatedAtEpochMs = now + 500L,
+                ),
+            ),
+            aiReview = oldReview,
+        )
+        val seedStore = InterviewHistoryStore(dir)
+        seedStore.saveSession(localOldCompany).getOrThrow()
+
+        // Newer incoming backup updates company -> "新公司B" with aiReview = null -> MUST invalidate old company's review!
+        val newerNewCompany = localOldCompany.copy(
+            company = "新公司B",
+            updatedAtEpochMs = now + 5_000L,
+            aiReview = null,
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(listOf(newerNewCompany), "0.0.8", now + 5_000L).getOrThrow()
+        val ctrl = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 6_000L })
+        val preview = ctrl.previewBackupRestore(backupBytes).getOrThrow()
+        assertTrue(ctrl.applyBackupRestore(preview).isSuccess)
+        val merged = ctrl.sessionById("sess-meta-merge")!!
+        assertEquals("新公司B", merged.company)
+        assertNull("Stale review from old company MUST be invalidated on metadata conflict merge", merged.aiReview)
+        assertNull(InterviewHistoryController(InterviewHistoryStore(dir)).sessionById("sess-meta-merge")!!.aiReview)
+
+        // Same-metadata merge preserves valid review cleanly!
+        val sameMetaMerged = InterviewHistoryBackupCodec.mergeSessionIdempotently(
+            localOldCompany,
+            localOldCompany.copy(updatedAtEpochMs = now + 2_000L, aiReview = null),
+        )
+        assertNotNull("Identical metadata merge should preserve valid review", sameMetaMerged.aiReview)
+    }
+
+    @Test
+    fun p2Audit6PendingRestoreRecoveryBlocksExportAndPreventsLegacyMockDeletesOrSettingsWritesOnColdStart() = withTempDir { dir ->
+        val now = 1_780_000_400_000L
+        val exactMockId = "exact-mock-pending-keep"
+        val mockHistoryId = InterviewHistoryController.mockSessionHistoryId(exactMockId)
+        val originalLive = InterviewHistorySession(
+            id = "sess-orig-keep",
+            company = "原公司",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 2_000L,
+            turns = listOf(HistoryTurnRecord(id = "q1", question = "原题")),
+        )
+        val seedStore = InterviewHistoryStore(dir)
+        seedStore.saveSession(originalLive).getOrThrow()
+        seedStore.saveSettings(
+            HistorySettings(
+                recordingEnabled = true,
+                activeLiveSessionId = originalLive.id,
+                pendingLegacyMockDeletes = setOf(exactMockId),
+            ),
+        ).getOrThrow()
+
+        // Create a real incomplete restore_in_progress journal on disk
+        val writes = AtomicInteger(0)
+        val failStore = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && writes.incrementAndGet() >= 2) {
+                    throw IOException("Injected mid-restore+rollback failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val failCtrl = InterviewHistoryController(failStore, nowProvider = { now })
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+            listOf(
+                originalLive.copy(company = "被替换公司", updatedAtEpochMs = now + 3_000L),
+                InterviewHistorySession(id = "sess-new-2", startedAtEpochMs = now, updatedAtEpochMs = now + 500L, turns = listOf(HistoryTurnRecord(id = "q2", question = "新题"))),
+            ),
+            "0.0.8",
+            now + 4_000L,
+        ).getOrThrow()
+        val preview = failCtrl.previewBackupRestore(backupBytes).getOrThrow()
+        assertTrue(failCtrl.applyBackupRestore(preview).isFailure)
+        assertTrue(failStore.hasInterruptedRestore())
+
+        // Cold start while rollback STILL fails: assert ZERO legacy mock deletes, ZERO settings writes, ZERO cleanup writes,
+        // AND exportBackupPayload / exportBackupJson MUST reject instead of producing a 0-session backup!
+        var blockSessionWrites = true
+        val legacyDeleteCalls = AtomicInteger(0)
+        val settingsWritesOnColdStart = AtomicInteger(0)
+        val cleanupWritesOnColdStart = AtomicInteger(0)
+        val pendingCleanupState = PendingHistoryCleanupState(
+            pendingDeleteSessionIds = setOf(mockHistoryId),
+            pendingDeleteExactMockIds = mapOf(mockHistoryId to exactMockId),
+        )
+        val coldStartCtrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (blockSessionWrites && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Persistent rollback block")
+                    }
+                    if (file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        settingsWritesOnColdStart.incrementAndGet()
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now + 10_000L },
+            deleteLegacyMockSession = { _, _ ->
+                legacyDeleteCalls.incrementAndGet()
+                true
+            },
+            readPendingCleanup = { pendingCleanupState },
+            writePendingCleanup = {
+                cleanupWritesOnColdStart.incrementAndGet()
+                true
+            },
+        )
+
+        assertTrue(coldStartCtrl.state.value.restoreRecoveryPending)
+        assertTrue(coldStartCtrl.state.value.sessions.isEmpty())
+        assertEquals("Cold start with pending recovery MUST NOT delete legacy mock sessions", 0, legacyDeleteCalls.get())
+        assertEquals("Cold start with pending recovery MUST NOT write settings_v1.json", 0, settingsWritesOnColdStart.get())
+        assertEquals("Cold start with pending recovery MUST NOT write pendingCleanup", 0, cleanupWritesOnColdStart.get())
+        assertTrue("exportBackupPayload MUST fail while restoreRecoveryPending", coldStartCtrl.exportBackupPayload().isFailure)
+        val exportThrew = runCatching { coldStartCtrl.exportBackupJson() }.isFailure
+        assertTrue("exportBackupJson MUST throw while restoreRecoveryPending", exportThrew)
+
+        // Once storage fault clears and recovery completes, export works with real restored session count!
+        blockSessionWrites = false
+        assertTrue(coldStartCtrl.retryInterruptedRestoreRecovery().isSuccess)
+        assertFalse(coldStartCtrl.state.value.restoreRecoveryPending)
+        val (exportedBytes, exportedCount) = coldStartCtrl.exportBackupPayload().getOrThrow()
+        assertEquals(1, exportedCount)
+        assertTrue(String(exportedBytes, StandardCharsets.UTF_8).contains("原公司"))
+    }
 }

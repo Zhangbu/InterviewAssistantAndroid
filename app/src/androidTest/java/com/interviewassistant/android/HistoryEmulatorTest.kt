@@ -108,6 +108,7 @@ class HistoryEmulatorTest {
             R.string.history_backup_action_import,
             R.string.history_action_retry_restore_recovery,
             R.string.history_action_retry_pending_cleanup,
+            R.string.history_action_retry_privacy_sync,
             R.string.history_live_status_saved,
             R.string.history_live_status_not_recorded,
             R.string.history_live_save_failed_body,
@@ -1570,6 +1571,142 @@ class HistoryEmulatorTest {
                 assertNotNull("Expected controlled zero-evidence summary on Detail screen", waitForNodeByExactText(controlledSummary))
                 assertNull("Fabricated praise MUST NOT appear on Detail screen", waitForNodeByExactText("候选人回答非常流畅出色", timeoutMs = 400L))
             }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit6PendingRecoveryBlocksSafExportAndDualPrivacyFailureUiRetryOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit6-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val now = 1_780_000_500_000L
+            // 1. P2 UI: Cold-start with pending interrupted restore MUST block SAF backup export (never produce 0-session success!).
+            val dirPending = File(dir, "pending-export").apply { mkdirs() }
+            val orig = InterviewHistorySession(
+                id = "sess-emu-a6-orig",
+                company = "原公司-A6",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now + 2_000L,
+                turns = listOf(HistoryTurnRecord(id = "q1", question = "原题")),
+            )
+            InterviewHistoryStore(dirPending).saveSession(orig).getOrThrow()
+            val writes = AtomicInteger(0)
+            val failCtrl = InterviewHistoryController(
+                InterviewHistoryStore(
+                    storageDir = dirPending,
+                    atomicFileWriter = { file, bytes ->
+                        if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && writes.incrementAndGet() >= 2) {
+                            throw IOException("emu a6 restore fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+                listOf(
+                    orig.copy(company = "新公司", updatedAtEpochMs = now + 3_000L),
+                    InterviewHistorySession(id = "sess-emu-a6-new", startedAtEpochMs = now, updatedAtEpochMs = now + 500L, turns = listOf(HistoryTurnRecord(id = "q2", question = "新题"))),
+                ),
+                "0.0.8",
+                now + 4_000L,
+            ).getOrThrow()
+            val preview = failCtrl.previewBackupRestore(backupBytes).getOrThrow()
+            assertTrue(failCtrl.applyBackupRestore(preview).isFailure)
+
+            val coldStartPendingCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirPending,
+                    atomicFileWriter = { file, bytes ->
+                        if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("still failing on cold start")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now + 5_000L },
+            )
+            assertTrue(coldStartPendingCtrl.state.value.restoreRecoveryPending)
+
+            val outBackupFile = File(dir, "must-not-be-written.json")
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val latch = CountDownLatch(1)
+                val exportRes = AtomicReference<Result<Int>?>(null)
+                scenario.onActivity { activity ->
+                    activity.setHistoryControllerForTest(coldStartPendingCtrl)
+                    activity.deliverBackupExportUriForTest(Uri.fromFile(outBackupFile)) { res ->
+                        exportRes.set(res)
+                        latch.countDown()
+                    }
+                }
+                assertTrue(latch.await(5, TimeUnit.SECONDS))
+                assertTrue("Cold-start SAF backup export MUST fail when restoreRecoveryPending", exportRes.get()?.isFailure == true)
+                assertFalse("Must NOT write 0-session backup file while restoreRecoveryPending", outBackupFile.exists())
+                scenario.onActivity { it.setHistoryControllerForTest(null) }
+            }
+
+            // 2. P1 Failure Recovery on device: dual settings + lockdown failure shows UI retry button,
+            //    clicking it persists OFF across restart!
+            val dirPrivacy = File(dir, "privacy-retry").apply { mkdirs() }
+            val failSettings = AtomicBoolean(true)
+            val failLockdown = AtomicBoolean(true)
+            val lockdownOff = AtomicBoolean(false)
+            fun makePrivacyCtrl() = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirPrivacy,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSettings.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                            throw IOException("emu settings fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+                readLockdownRecordingOff = { lockdownOff.get() },
+                writeLockdownRecordingOff = { off ->
+                    if (failLockdown.get()) false else {
+                        lockdownOff.set(off)
+                        true
+                    }
+                },
+            )
+            val privacyCtrl = makePrivacyCtrl()
+            assertTrue(privacyCtrl.setRecordingEnabled(false).isFailure)
+            assertTrue(privacyCtrl.state.value.hasPendingPrivacySettingsSync)
+
+            failSettings.set(false)
+            failLockdown.set(false)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var retryPrivacyLabel: String
+                scenario.onActivity { activity ->
+                    retryPrivacyLabel = activity.getString(R.string.history_action_retry_privacy_sync)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistorySettingsScreen(
+                                    historyController = privacyCtrl,
+                                    pendingRestorePreview = null,
+                                    backupFeedback = null,
+                                    onRequestBackupExport = {},
+                                    onRequestBackupImport = {},
+                                    onConfirmBackupRestore = {},
+                                    onDismissBackupRestore = {},
+                                    onBack = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                assertTrue("Expected Retry Saving Privacy Settings button", clickNodeByExactText(retryPrivacyLabel))
+                waitUntil(5_000L) {
+                    !privacyCtrl.state.value.hasPendingPrivacySettingsSync &&
+                        privacyCtrl.state.value.lastError == null &&
+                        lockdownOff.get()
+                }
+            }
+            val restartedPrivacy = makePrivacyCtrl()
+            assertFalse("Recording MUST remain OFF after restart once UI retry persisted", restartedPrivacy.isRecordingEnabled())
         } finally {
             dir.deleteRecursively()
         }

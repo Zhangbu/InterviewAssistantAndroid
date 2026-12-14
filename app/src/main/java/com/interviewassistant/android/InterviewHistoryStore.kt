@@ -1099,6 +1099,8 @@ internal object InterviewHistoryBackupCodec {
         rawBytes: ByteArray,
         existingSessions: List<InterviewHistorySession>,
         maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
+        retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
+        nowEpochMs: Long = System.currentTimeMillis(),
     ): Result<HistoryBackupPreview> {
         if (rawBytes.isEmpty()) {
             return Result.failure(IllegalArgumentException("Backup file is empty"))
@@ -1166,13 +1168,20 @@ internal object InterviewHistoryBackupCodec {
         val existingById = existingSessions.associateBy { it.id }
         val resultById = existingById.toMutableMap()
         val restoredIds = LinkedHashSet<String>()
+        val retentionCutoff = retentionPolicy.cutoffEpochMs(nowEpochMs)
         var addedCount = 0
         var mergedCount = 0
         var unchangedCount = 0
+        var skippedExpiredCount = 0
 
         for (candidate in incoming) {
             val existing = existingById[candidate.id]
             if (existing == null) {
+                if (retentionCutoff != null && candidate.updatedAtEpochMs < retentionCutoff) {
+                    skippedExpiredCount++
+                    warnings.add("Skipped expired session '${candidate.id}' under ${retentionPolicy.wireValue} retention policy.")
+                    continue
+                }
                 if (resultById.size >= HistoryLimits.MAX_SESSIONS) {
                     warnings.add("Session limit (${HistoryLimits.MAX_SESSIONS}) reached; skipped '${candidate.id}'.")
                     continue
@@ -1182,6 +1191,11 @@ internal object InterviewHistoryBackupCodec {
                 addedCount++
             } else {
                 val merged = mergeSessionIdempotently(existing, candidate)
+                if (retentionCutoff != null && merged.updatedAtEpochMs < retentionCutoff) {
+                    skippedExpiredCount++
+                    warnings.add("Skipped expired session '${candidate.id}' under ${retentionPolicy.wireValue} retention policy.")
+                    continue
+                }
                 if (merged == existing) {
                     unchangedCount++
                 } else {
@@ -1203,6 +1217,7 @@ internal object InterviewHistoryBackupCodec {
                 warnings = warnings,
                 mergedSessions = resultById.values.sortedByDescending { it.updatedAtEpochMs },
                 restoredSessionIds = restoredIds,
+                skippedExpiredCount = skippedExpiredCount,
             ),
         )
     }
@@ -1244,13 +1259,20 @@ internal object InterviewHistoryBackupCodec {
             .take(HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION)
 
         val newestAnswerEditAt = mergedTurns.mapNotNull { it.candidateAnswerUpdatedAtEpochMs }.maxOrNull() ?: 0L
-        val mergedReview = when {
-            existing.aiReview == null -> incoming.aiReview
-            incoming.aiReview == null -> existing.aiReview
-            incoming.aiReview.generatedAtEpochMs > existing.aiReview.generatedAtEpochMs -> incoming.aiReview
-            else -> existing.aiReview
-        }?.takeIf { review ->
-            review.generatedAtEpochMs >= newestAnswerEditAt &&
+        val reviewSource = when {
+            existing.aiReview == null && incoming.aiReview == null -> null
+            existing.aiReview == null -> incoming
+            incoming.aiReview == null -> existing
+            incoming.aiReview.generatedAtEpochMs > existing.aiReview.generatedAtEpochMs -> incoming
+            else -> existing
+        }
+        val metadataMatchesReviewSource = reviewSource != null &&
+            reviewSource.company == company &&
+            reviewSource.position == position &&
+            reviewSource.round == round
+        val mergedReview = reviewSource?.aiReview?.takeIf { review ->
+            metadataMatchesReviewSource &&
+                review.generatedAtEpochMs >= newestAnswerEditAt &&
                 review.questionReviews.map { it.turnId }.toSet() == mergedTurns.map { it.id }.toSet() &&
                 review.questionReviews.all { item ->
                     val turn = mergedTurns.firstOrNull { it.id == item.turnId }

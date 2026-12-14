@@ -328,6 +328,7 @@ internal data class HistoryBackupPreview(
     val mergedSessions: List<InterviewHistorySession>,
     val restoredSessionIds: Set<String>,
     val baseStateVersion: Long = 0L,
+    val skippedExpiredCount: Int = 0,
 )
 
 internal data class HistoryRestoreOutcome(

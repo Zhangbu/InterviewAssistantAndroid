@@ -1177,6 +1177,7 @@ internal fun HistorySettingsScreen(
             },
             confirmButton = {
                 TextButton(
+                    enabled = !restoreInProgress && !state.restoreRecoveryPending,
                     onClick = {
                         showExportPrivacyConfirm = false
                         onRequestBackupExport()
@@ -1361,6 +1362,13 @@ internal fun HistorySettingsScreen(
                         onCheckedChange = { historyController.setTranscriptTimelineAuthorized(it) },
                     )
                 }
+                if (state.hasPendingPrivacySettingsSync) {
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.history_action_retry_privacy_sync),
+                        onClick = { historyController.retryPendingPrivacySettingsSync() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
 
             // Retention Policy (HIS-10, P2-3)
@@ -1423,7 +1431,7 @@ internal fun HistorySettingsScreen(
                     first = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_export),
-                            enabled = !restoreInProgress,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
                             irisTint = true,
                             onClick = { showExportPrivacyConfirm = true },
                             modifier = mod,
@@ -1432,7 +1440,7 @@ internal fun HistorySettingsScreen(
                     second = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_import),
-                            enabled = !restoreInProgress,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
                             onClick = onRequestBackupImport,
                             modifier = mod,
                         )

@@ -182,11 +182,22 @@ class MainActivity : ComponentActivity() {
         writePendingHistoryExport(uri, HistoryExportFormat.JSON)
     }
     private val exportBackupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri == null) return@registerForActivityResult
+        writeBackupExportToUri(uri)
+    }
+
+    private fun writeBackupExportToUri(
+        uri: Uri?,
+        onFinished: ((Result<Int>) -> Unit)? = null,
+    ) {
+        if (uri == null) {
+            onFinished?.invoke(Result.success(0))
+            return
+        }
+        val controller = historyController
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val (bytes, exportedCount) = historyController.exportBackupPayload().getOrThrow()
+                    val (bytes, exportedCount) = controller.exportBackupPayload().getOrThrow()
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(bytes)
                         out.flush()
@@ -198,9 +209,19 @@ class MainActivity : ComponentActivity() {
                 onSuccess = { exportedCount -> getString(R.string.history_backup_export_success, exportedCount) },
                 onFailure = { getString(R.string.history_backup_export_failed, it.message ?: "I/O error") },
             )
-            historyBackupFeedback = msg
+            if (!isDestroyed && !isFinishing) {
+                historyBackupFeedback = msg
+            }
             interview.notice(msg)
+            onFinished?.invoke(result)
         }
+    }
+
+    internal fun deliverBackupExportUriForTest(
+        uri: Uri?,
+        onFinished: ((Result<Int>) -> Unit)? = null,
+    ) {
+        writeBackupExportToUri(uri, onFinished)
     }
     private val importBackupLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null || historyRestoreInProgress) return@registerForActivityResult
@@ -640,12 +661,12 @@ class MainActivity : ComponentActivity() {
                          historyRestoreInProgress = historyRestoreInProgress,
                          onExportHistorySession = ::startHistoryExport,
                          onRequestHistoryBackupExport = {
-                             if (!historyRestoreInProgress) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
                                  exportBackupLauncher.launch(InterviewHistoryExporter.suggestBackupFileName())
                              }
                          },
                          onRequestHistoryBackupImport = {
-                             if (!historyRestoreInProgress) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
                                  importBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
                              }
                          },

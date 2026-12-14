@@ -164,6 +164,7 @@
     <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
     <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>
     <string name="history_action_retry_pending_cleanup">重试待完成清理</string>
+    <string name="history_action_retry_privacy_sync">重试保存隐私关闭设置</string>
     <string name="history_live_status_saved">已保存到面试历史</string>
     <string name="history_live_status_not_recorded">未写入面试历史（已关闭记录或场次已切换）</string>
     <string name="history_live_save_failed_title">回答已生成，但未保存到面试历史（%1$d 条未落盘）</string>

@@ -164,6 +164,7 @@
     <string name="history_backup_import_failed">Backup validation or restore failed (existing data untouched): %1$s</string>
     <string name="history_action_retry_restore_recovery">Retry Restore Recovery</string>
     <string name="history_action_retry_pending_cleanup">Retry Pending Cleanup</string>
+    <string name="history_action_retry_privacy_sync">Retry Saving Privacy Settings</string>
     <string name="history_live_status_saved">Saved to interview history</string>
     <string name="history_live_status_not_recorded">History not saved (recording off or session changed)</string>
     <string name="history_live_save_failed_title">Answer delivered, not saved to history (%1$d unsaved)</string>
