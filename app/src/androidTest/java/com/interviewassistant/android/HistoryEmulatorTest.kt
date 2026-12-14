@@ -1248,6 +1248,137 @@ class HistoryEmulatorTest {
         }
     }
 
+    @Test
+    fun audit4MockManualEditClearPreservedAndRestoreMarkerCleanupAllOldOrAllNewOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit4-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            // 1. P1-1 on device: manual edit & explicit clear on synced mock session survive subsequent mock save / stage switch, restart & old backup.
+            val dirMock = File(dir, "mock-sync").apply { mkdirs() }
+            var now = 1_760_000_000_000L
+            val mockId = "emu-mock-audit4"
+            val historyId = InterviewHistoryController.mockSessionHistoryId(mockId)
+            val mockSession = MockInterviewSession(
+                id = mockId,
+                settings = MockInterviewSettings(role = "Android", questionCount = 5, language = "zh-CN"),
+                stage = MockInterviewStage.ANSWERING,
+                questions = listOf(
+                    MockInterviewQuestion("q1", "设备测试题1", "technical"),
+                    MockInterviewQuestion("q2", "设备测试题2", "technical"),
+                ),
+                answers = mapOf("q1" to "旧模拟答1", "q2" to "旧模拟答2"),
+                updatedAt = now,
+            )
+            val mockCtrl = InterviewHistoryController(InterviewHistoryStore(dirMock), nowProvider = { now })
+            assertTrue(mockCtrl.syncMockSession(mockSession))
+            now += 5_000L
+            val manualAt = now
+            assertTrue(mockCtrl.updateCandidateActualAnswer(historyId, "mockq-q1", "设备人工补录1").isSuccess)
+            now += 5_000L
+            val clearAt = now
+            assertTrue(mockCtrl.updateCandidateActualAnswer(historyId, "mockq-q2", "").isSuccess)
+
+            // Re-sync original mock session after stage switch -> MUST NOT overwrite manual edit or revive cleared Q2!
+            now += 5_000L
+            assertTrue(mockCtrl.syncMockSession(mockSession.copy(stage = MockInterviewStage.REPORT, updatedAt = now)))
+            val restartedMock = InterviewHistoryController(InterviewHistoryStore(dirMock), nowProvider = { now + 1_000L })
+            val reloadedSession = restartedMock.sessionById(historyId)!!
+            assertEquals("设备人工补录1", reloadedSession.turns[0].candidateActualAnswer)
+            assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, reloadedSession.turns[0].candidateAnswerSource)
+            assertEquals(manualAt, reloadedSession.turns[0].candidateAnswerUpdatedAtEpochMs)
+            assertEquals("", reloadedSession.turns[1].candidateActualAnswer)
+            assertEquals(CandidateAnswerSource.NONE, reloadedSession.turns[1].candidateAnswerSource)
+            assertEquals(clearAt, reloadedSession.turns[1].candidateAnswerUpdatedAtEpochMs)
+
+            // 2. P1-2 on device: committed marker success + `active` deletion failure -> restart -> UI Retry Restore Recovery -> 100% ALL-NEW!
+            val dirRestore = File(dir, "restore-committed").apply { mkdirs() }
+            val old1 = InterviewHistorySession(
+                id = "sess-emu-a4-old",
+                company = "旧公司-A4",
+                startedAtEpochMs = now,
+                updatedAtEpochMs = now + 1_000L,
+                turns = listOf(HistoryTurnRecord(id = "q1", question = "旧题")),
+            )
+            InterviewHistoryStore(dirRestore).saveSession(old1).getOrThrow()
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+                listOf(
+                    old1.copy(company = "新公司-A4", updatedAtEpochMs = now + 10_000L),
+                    InterviewHistorySession(
+                        id = "sess-emu-a4-new",
+                        company = "新增公司-A4",
+                        startedAtEpochMs = now,
+                        updatedAtEpochMs = now + 9_000L,
+                        turns = listOf(HistoryTurnRecord(id = "q2", question = "新增题")),
+                    ),
+                ),
+                appVersion = "0.0.8",
+                exportedAtEpochMs = now + 11_000L,
+            ).toByteArray(StandardCharsets.UTF_8)
+
+            val blockActiveDelete = AtomicBoolean(true)
+            fun makeRestoreCtrl() = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirRestore,
+                    deleteFile = { file ->
+                        if (blockActiveDelete.get() && file.name == InterviewHistoryStore.RESTORE_ACTIVE_MARKER) {
+                            false
+                        } else {
+                            file.delete()
+                        }
+                    },
+                ),
+                nowProvider = { now + 12_000L },
+            )
+            val restoreCtrl1 = makeRestoreCtrl()
+            val preview = restoreCtrl1.previewBackupRestore(backupBytes).getOrThrow()
+            val applyResult = restoreCtrl1.applyBackupRestore(preview)
+            assertTrue(applyResult.isFailure)
+            assertTrue(applyResult.exceptionOrNull() is RestoreCommittedCleanupPendingException)
+            val journalDir = File(dirRestore, InterviewHistoryStore.RESTORE_JOURNAL_DIR)
+            assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+            assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+
+            // Restart while active delete still fails, then clear fault and click UI Retry Restore Recovery button!
+            val restoreCtrlRestart = makeRestoreCtrl()
+            assertTrue(restoreCtrlRestart.state.value.restoreRecoveryPending)
+            assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+
+            blockActiveDelete.set(false)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var retryRecoveryLabel: String
+                scenario.onActivity { activity ->
+                    retryRecoveryLabel = activity.getString(R.string.history_action_retry_restore_recovery)
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                HistoryTabContent(
+                                    historyController = restoreCtrlRestart,
+                                    liveSessionBusy = false,
+                                    onStartNewLiveSession = {},
+                                    onOpenSession = {},
+                                    onOpenSettings = {},
+                                    noticeText = "",
+                                )
+                            }
+                        }
+                    }
+                }
+                assertTrue("Expected retry restore recovery button on History tab", clickNodeByExactText(retryRecoveryLabel))
+                waitUntil(5_000L) {
+                    !restoreCtrlRestart.state.value.restoreRecoveryPending &&
+                        restoreCtrlRestart.sessionById("sess-emu-a4-old")?.company == "新公司-A4" &&
+                        restoreCtrlRestart.sessionById("sess-emu-a4-new")?.company == "新增公司-A4"
+                }
+            }
+            assertFalse(journalDir.exists())
+            val finalRestart = InterviewHistoryController(InterviewHistoryStore(dirRestore))
+            assertEquals(setOf("sess-emu-a4-old", "sess-emu-a4-new"), finalRestart.state.value.sessions.map { it.id }.toSet())
+            assertEquals("新公司-A4", finalRestart.sessionById("sess-emu-a4-old")?.company)
+            assertEquals("新增公司-A4", finalRestart.sessionById("sess-emu-a4-new")?.company)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun waitForNodeByExactText(text: String, timeoutMs: Long = 5_000L): AccessibilityNodeInfo? {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val deadline = SystemClock.uptimeMillis() + timeoutMs

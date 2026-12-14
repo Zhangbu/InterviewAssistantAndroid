@@ -1,5 +1,8 @@
 package com.interviewassistant.android
 
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.UUID
 
 internal object HistoryLimits {
@@ -16,8 +19,19 @@ internal object HistoryLimits {
     const val MAX_JD_EXCERPT_LENGTH: Int = 4_000
     const val MAX_TOMBSTONES: Int = 2_000
     val SAFE_ID_REGEX: Regex = Regex("^[A-Za-z0-9_-]{1,80}$")
+    private val MOCK_ANSWER_DIGEST_REGEX: Regex = Regex("^[0-9a-f]{64}$")
 
     fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
+
+    fun isValidMockAnswerDigest(value: String?): Boolean =
+        value != null && MOCK_ANSWER_DIGEST_REGEX.matches(value)
+
+    fun computeMockAnswerDigest(answerText: String): String {
+        val normalized = sanitizeBody(answerText)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
 
     fun sanitizeMeta(value: String): String = value
         .replace('\r', ' ')
@@ -139,6 +153,12 @@ internal data class HistoryTurnRecord(
     val candidateActualAnswer: String = "",
     val candidateAnswerSource: CandidateAnswerSource = CandidateAnswerSource.NONE,
     val candidateAnswerUpdatedAtEpochMs: Long? = null,
+    /**
+     * SHA-256 hex digest of the last synced `MockInterviewSession.answers[q.id]` value (normalized).
+     * Allows [InterviewHistoryController.syncMockSession] to distinguish unchanged legacy mock drafts
+     * from genuine new mock answers without retaining plaintext of cleared answers.
+     */
+    val mockAnswerDigest: String? = null,
 ) {
     val hasCandidateAnswerEvidence: Boolean
         get() = candidateActualAnswer.isNotBlank() && candidateAnswerSource != CandidateAnswerSource.NONE
@@ -240,6 +260,16 @@ internal data class RestoreRecoveryResult(
 ) {
     val isClean: Boolean get() = !pending && recovered && !cleanupFailed
 }
+
+/**
+ * Thrown by [InterviewHistoryStore.commitMergedSessionsSafely] when all restored sessions AND the
+ * durable `committed` marker are on disk (ALL-NEW committed), but removing the recovery journal
+ * failed partway. Callers MUST NOT revert tombstones/settings or roll back the committed sessions.
+ */
+internal class RestoreCommittedCleanupPendingException(
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
 
 /**
  * Independent durable cleanup intent stored outside `settings_v1.json` so combined

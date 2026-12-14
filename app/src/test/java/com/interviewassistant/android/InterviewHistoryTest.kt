@@ -1782,4 +1782,386 @@ class InterviewHistoryTest {
         assertTrue(controller.state.value.sessions.isEmpty())
         assertTrue(InterviewHistoryController(InterviewHistoryStore(dir)).state.value.sessions.isEmpty())
     }
+
+    @Test
+    fun p1Audit4SyncMockSessionPreservesManualEditsExplicitClearsAndReviewAcrossSavesStageSwitchesRestartAndBackup() = withTempDir { dir ->
+        var now = 1_760_000_000_000L
+        val mockId = "mock-audit4-sync"
+        val historyId = InterviewHistoryController.mockSessionHistoryId(mockId)
+        val questions = listOf(
+            MockInterviewQuestion(id = "q1", text = "请讲讲 Binder 机制", category = "technical"),
+            MockInterviewQuestion(id = "q2", text = "请讲讲 OkHttp 拦截器链", category = "technical"),
+            MockInterviewQuestion(id = "q3", text = "请讲讲 Jetpack Compose 重组", category = "technical"),
+        )
+        val initialReport = MockInterviewReport(
+            overallScore = 82,
+            summary = "旧模拟总评（基于旧答案1与旧答案2）",
+            strengths = listOf("旧优点"),
+            improvements = listOf("旧建议"),
+            answers = listOf(
+                MockInterviewAnswerReport("q1", 85, "旧反馈1", "AI建议1"),
+                MockInterviewAnswerReport("q2", 80, "旧反馈2", "AI建议2"),
+                MockInterviewAnswerReport("q3", 0, "未作答", "AI建议3"),
+            ),
+        )
+        val initialMock = MockInterviewSession(
+            id = mockId,
+            settings = MockInterviewSettings(role = "Android 工程师", questionCount = 5, language = "zh-CN"),
+            stage = MockInterviewStage.ANSWERING,
+            questions = questions,
+            answers = mapOf("q1" to "旧模拟回答1", "q2" to "旧模拟回答2"),
+            report = initialReport,
+            updatedAt = now,
+        )
+
+        val validReviewJson = """
+            {
+              "overallSummary": "整场复盘总结",
+              "evidenceNotice": "严格基于已记录本人回答",
+              "strengths": ["人工补录扎实"],
+              "gapsAndRisks": ["Q2 已清空无证据"],
+              "actionItems": ["补充 Q2 复盘"],
+              "questionReviews": [
+                {"turnId": "mockq-q1", "evidenceStatus": "recorded", "assessment": "基于人工补录回答复盘"},
+                {"turnId": "mockq-q2", "evidenceStatus": "no_evidence", "assessment": "无作答证据"},
+                {"turnId": "mockq-q3", "evidenceStatus": "no_evidence", "assessment": "无作答证据"}
+              ]
+            }
+        """.trimIndent()
+
+        val controller = InterviewHistoryController(
+            store = InterviewHistoryStore(dir),
+            nowProvider = { now },
+        )
+        assertTrue(controller.syncMockSession(initialMock))
+        val preEditBackupBytes = controller.exportBackupJson(appVersion = "0.0.8").toByteArray(StandardCharsets.UTF_8)
+
+        val syncedInitial = controller.sessionById(historyId)!!
+        assertEquals("旧模拟回答1", syncedInitial.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MOCK_USER_ANSWER, syncedInitial.turns[0].candidateAnswerSource)
+        assertEquals(HistoryLimits.computeMockAnswerDigest("旧模拟回答1"), syncedInitial.turns[0].mockAnswerDigest)
+        assertEquals("旧模拟回答2", syncedInitial.turns[1].candidateActualAnswer)
+        assertNotNull(syncedInitial.aiReview)
+
+        // 1. User manually supplements Q1 and explicitly clears Q2 in History Detail.
+        now += 10_000L
+        val manualEditAt = now
+        assertTrue(controller.updateCandidateActualAnswer(historyId, "mockq-q1", "人工补充后的完整回答1").isSuccess)
+        now += 5_000L
+        val explicitClearAt = now
+        assertTrue(controller.updateCandidateActualAnswer(historyId, "mockq-q2", "").isSuccess)
+
+        val afterEdit = controller.sessionById(historyId)!!
+        assertEquals("人工补充后的完整回答1", afterEdit.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, afterEdit.turns[0].candidateAnswerSource)
+        assertEquals(manualEditAt, afterEdit.turns[0].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("", afterEdit.turns[1].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.NONE, afterEdit.turns[1].candidateAnswerSource)
+        assertEquals(explicitClearAt, afterEdit.turns[1].candidateAnswerUpdatedAtEpochMs)
+        assertNull("Manual edit/clear MUST invalidate stale mock report", afterEdit.aiReview)
+
+        // 2. Original mock session saves again & switches stage (still holding old answers & old report!).
+        now += 20_000L
+        val resavedStageSwitch = initialMock.copy(
+            stage = MockInterviewStage.REPORT,
+            updatedAt = now,
+        )
+        assertTrue(controller.syncMockSession(resavedStageSwitch))
+        val afterResync = controller.sessionById(historyId)!!
+        assertEquals("人工补充后的完整回答1", afterResync.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, afterResync.turns[0].candidateAnswerSource)
+        assertEquals(manualEditAt, afterResync.turns[0].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("", afterResync.turns[1].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.NONE, afterResync.turns[1].candidateAnswerSource)
+        assertEquals(explicitClearAt, afterResync.turns[1].candidateAnswerUpdatedAtEpochMs)
+        assertNull("Stale mock report MUST NOT resurrect after manual edit/clear", afterResync.aiReview)
+
+        // 3. Generate a fresh whole-session AI review in History, then re-save mock session again -> review & edits preserved!
+        now += 5_000L
+        assertTrue(
+            controller.triggerAiReview(historyId, testCredentials(), runnerOverride = { _, _, _, onResult ->
+                onResult(Result.success(validReviewJson))
+                object : SessionReviewRequestHandle {
+                    override fun cancel() = Unit
+                }
+            }),
+        )
+        val afterReview = controller.sessionById(historyId)!!
+        assertNotNull(afterReview.aiReview)
+        val historyReviewLabel = afterReview.aiReview!!.providerLabel
+        assertTrue(historyReviewLabel != "模拟面试报告" && historyReviewLabel != "Mock Interview Report")
+        assertEquals(AnswerEvidenceStatus.RECORDED, afterReview.aiReview?.questionReviews?.get(0)?.evidenceStatus)
+        assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, afterReview.aiReview?.questionReviews?.get(1)?.evidenceStatus)
+
+        now += 5_000L
+        assertTrue(controller.syncMockSession(resavedStageSwitch.copy(updatedAt = now)))
+        val afterSecondResync = controller.sessionById(historyId)!!
+        assertEquals(historyReviewLabel, afterSecondResync.aiReview?.providerLabel)
+        assertEquals("人工补充后的完整回答1", afterSecondResync.turns[0].candidateActualAnswer)
+        assertEquals("", afterSecondResync.turns[1].candidateActualAnswer)
+
+        // 4. Restart from disk & re-import OLD pre-edit backup -> old answers & stale review MUST NOT resurrect!
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 1_000L })
+        val previewOldBackup = restarted.previewBackupRestore(preEditBackupBytes).getOrThrow()
+        assertTrue(restarted.applyBackupRestore(previewOldBackup).isSuccess)
+        val afterOldBackup = restarted.sessionById(historyId)!!
+        assertEquals("人工补充后的完整回答1", afterOldBackup.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, afterOldBackup.turns[0].candidateAnswerSource)
+        assertEquals(manualEditAt, afterOldBackup.turns[0].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("", afterOldBackup.turns[1].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.NONE, afterOldBackup.turns[1].candidateAnswerSource)
+        assertEquals(explicitClearAt, afterOldBackup.turns[1].candidateAnswerUpdatedAtEpochMs)
+        assertEquals(historyReviewLabel, afterOldBackup.aiReview?.providerLabel)
+
+        // Subsequent mock sync after restart + old backup restore STILL does not resurrect old Q2!
+        now += 10_000L
+        assertTrue(restarted.syncMockSession(resavedStageSwitch.copy(updatedAt = now)))
+        assertEquals("", restarted.sessionById(historyId)!!.turns[1].candidateActualAnswer)
+        assertEquals(explicitClearAt, restarted.sessionById(historyId)!!.turns[1].candidateAnswerUpdatedAtEpochMs)
+
+        // 5. Genuine NEW mock answer on Q3 and modified answer on Q1 DO update as MOCK_USER_ANSWER,
+        // while untouched Q2 stays explicitly cleared and stale review invalidates!
+        now += 10_000L
+        val genuineNewAnswerMock = resavedStageSwitch.copy(
+            stage = MockInterviewStage.ANSWERING,
+            answers = mapOf(
+                "q1" to "真实重答后的新模拟回答1",
+                "q2" to "旧模拟回答2", // unchanged in mock -> MUST stay explicitly cleared!
+                "q3" to "真实新模拟回答3",
+            ),
+            report = null,
+            updatedAt = now,
+        )
+        assertTrue(restarted.syncMockSession(genuineNewAnswerMock))
+        val afterGenuineNew = restarted.sessionById(historyId)!!
+        assertEquals("真实重答后的新模拟回答1", afterGenuineNew.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MOCK_USER_ANSWER, afterGenuineNew.turns[0].candidateAnswerSource)
+        assertEquals(now, afterGenuineNew.turns[0].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("", afterGenuineNew.turns[1].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.NONE, afterGenuineNew.turns[1].candidateAnswerSource)
+        assertEquals(explicitClearAt, afterGenuineNew.turns[1].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("真实新模拟回答3", afterGenuineNew.turns[2].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MOCK_USER_ANSWER, afterGenuineNew.turns[2].candidateAnswerSource)
+        assertNull("Genuine new mock answer must invalidate stale review", afterGenuineNew.aiReview)
+
+        // 6. Legacy session without mockAnswerDigest on disk preserves manual edits & explicit clears on first sync.
+        val legacyDir = File(dir, "legacy-digest").apply { mkdirs() }
+        val legacyStore = InterviewHistoryStore(legacyDir)
+        val legacySession = InterviewHistorySession(
+            id = historyId,
+            kind = InterviewSessionKind.MOCK,
+            sourceMockSessionId = mockId,
+            startedAtEpochMs = 1000L,
+            updatedAtEpochMs = 2000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "mockq-q1",
+                    timestampEpochMs = 1000L,
+                    question = "请讲讲 Binder 机制",
+                    candidateActualAnswer = "历史手工补录",
+                    candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                    candidateAnswerUpdatedAtEpochMs = 1500L,
+                    mockAnswerDigest = null,
+                ),
+                HistoryTurnRecord(
+                    id = "mockq-q2",
+                    timestampEpochMs = 1001L,
+                    question = "请讲讲 OkHttp 拦截器链",
+                    candidateActualAnswer = "",
+                    candidateAnswerSource = CandidateAnswerSource.NONE,
+                    candidateAnswerUpdatedAtEpochMs = 1600L,
+                    mockAnswerDigest = null,
+                ),
+            ),
+        )
+        legacyStore.saveSession(legacySession).getOrThrow()
+        val legacyCtrl = InterviewHistoryController(legacyStore, nowProvider = { 3000L })
+        assertTrue(legacyCtrl.syncMockSession(initialMock.copy(questions = questions.take(2), updatedAt = 3000L)))
+        val legacyAfter = legacyCtrl.sessionById(historyId)!!
+        assertEquals("历史手工补录", legacyAfter.turns[0].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, legacyAfter.turns[0].candidateAnswerSource)
+        assertEquals(1500L, legacyAfter.turns[0].candidateAnswerUpdatedAtEpochMs)
+        assertEquals("", legacyAfter.turns[1].candidateActualAnswer)
+        assertEquals(CandidateAnswerSource.NONE, legacyAfter.turns[1].candidateAnswerSource)
+        assertEquals(1600L, legacyAfter.turns[1].candidateAnswerUpdatedAtEpochMs)
+    }
+
+    @Test
+    fun p1Audit4RestoreCommittedMarkerFailureAndPartialCleanupFaultsGuaranteeAllOldOrAllNewAcrossRestarts() = withTempDir { dir ->
+        val now = 1_760_000_500_000L
+        val seedStore = InterviewHistoryStore(dir)
+        val old1 = InterviewHistorySession(
+            id = "sess-old-1",
+            company = "旧公司1",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 2_000L,
+            turns = listOf(HistoryTurnRecord(id = "q1", question = "旧题1")),
+        )
+        val old2 = InterviewHistorySession(
+            id = "sess-old-2",
+            company = "旧公司2",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now + 1_000L,
+            turns = listOf(HistoryTurnRecord(id = "q2", question = "旧题2")),
+        )
+        seedStore.saveSession(old1).getOrThrow()
+        seedStore.saveSession(old2).getOrThrow()
+        seedStore.saveSettings(
+            HistorySettings(
+                recordingEnabled = true,
+                activeLiveSessionId = old1.id,
+                deletedSessionTombstones = setOf("sess-tomb"),
+            ),
+        ).getOrThrow()
+
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+            listOf(
+                old1.copy(company = "新公司1", updatedAtEpochMs = now + 10_000L),
+                old2.copy(company = "新公司2", updatedAtEpochMs = now + 9_000L),
+                InterviewHistorySession(
+                    id = "sess-new-1",
+                    company = "新增公司1",
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now + 8_000L,
+                    turns = listOf(HistoryTurnRecord(id = "qn1", question = "新增题1")),
+                ),
+                InterviewHistorySession(
+                    id = "sess-tomb",
+                    company = "恢复墓碑公司",
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now + 7_000L,
+                    turns = listOf(HistoryTurnRecord(id = "qt1", question = "恢复墓碑题")),
+                ),
+            ),
+            appVersion = "0.0.8",
+            exportedAtEpochMs = now + 11_000L,
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        // --- Scenario A: `committed` marker write FAILS + rollback fails partway + cleanup fails partway -> MUST converge to 100% ALL-OLD ---
+        var failCommittedWrite = false
+        var failRollbackOld2 = false
+        var failDeleteNames = mutableSetOf<String>()
+        fun makeFaultStore() = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failCommittedWrite && file.name == InterviewHistoryStore.RESTORE_COMMITTED_MARKER) {
+                    throw IOException("Injected committed marker write failure")
+                }
+                if (failRollbackOld2 && file.name == "sess-old-2.json" && String(bytes, StandardCharsets.UTF_8).contains("旧公司2")) {
+                    throw IOException("Injected rollback write failure on sess-old-2")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+            deleteFile = { file ->
+                if (file.name in failDeleteNames) false else file.delete()
+            },
+        )
+
+        val ctrlA = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 12_000L })
+        val previewA = ctrlA.previewBackupRestore(backupBytes).getOrThrow()
+        failCommittedWrite = true
+        failRollbackOld2 = true
+        failDeleteNames.add("sess-new-1.json")
+
+        val applyA = ctrlA.applyBackupRestore(previewA)
+        assertTrue(applyA.isFailure)
+        assertTrue(ctrlA.state.value.restoreRecoveryPending)
+        val journalDir = File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR)
+        // NOT committed -> active AND ALL 4 snapshot/absent files MUST still exist!
+        assertFalse(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).exists())
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        assertTrue(File(journalDir, "sess-old-1.snapshot").isFile)
+        assertTrue(File(journalDir, "sess-old-2.snapshot").isFile)
+        assertTrue(File(journalDir, "sess-new-1.absent").isFile)
+        assertTrue(File(journalDir, "sess-tomb.absent").isFile)
+        assertTrue("Uncommitted failure must restore tombstone", "sess-tomb" in ctrlA.state.value.deletedSessionTombstones)
+
+        // Restart #1 while rollback fault persists -> NO mixed state exposed!
+        val restartA1 = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 13_000L })
+        assertTrue(restartA1.state.value.restoreRecoveryPending)
+        assertTrue(restartA1.state.value.sessions.isEmpty())
+        assertTrue(makeFaultStore().loadAllSessions().isEmpty())
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        assertTrue(File(journalDir, "sess-old-2.snapshot").isFile)
+
+        // Restart #2: clear rollback faults, inject partial cleanup delete failure on `sess-old-1.snapshot`!
+        failRollbackOld2 = false
+        failDeleteNames.clear()
+        failDeleteNames.add("sess-old-1.snapshot")
+        val restartA2 = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 14_000L })
+        assertTrue(restartA2.state.value.restoreRecoveryPending)
+        // Rollback verified 100% ALL-OLD on disk, and FAIL-STOP kept `active` intact!
+        assertTrue("FAIL-STOP must keep active marker while snapshot cleanup failed", File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        val diskAllOld = makeFaultStore().loadAllSessions().associateBy { it.id }
+        assertEquals(setOf("sess-old-1", "sess-old-2"), diskAllOld.keys)
+        assertEquals("旧公司1", diskAllOld["sess-old-1"]?.company)
+        assertEquals("旧公司2", diskAllOld["sess-old-2"]?.company)
+        assertFalse(seedStore.hasSessionFile("sess-new-1"))
+        assertFalse(seedStore.hasSessionFile("sess-tomb"))
+
+        // Restart #3: clear delete fault -> journal removed cleanly, 100% ALL-OLD!
+        failDeleteNames.clear()
+        val restartA3 = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 15_000L })
+        assertFalse(restartA3.state.value.restoreRecoveryPending)
+        assertFalse(journalDir.exists())
+        assertEquals(setOf("sess-old-1", "sess-old-2"), restartA3.state.value.sessions.map { it.id }.toSet())
+        assertEquals("旧公司1", restartA3.sessionById("sess-old-1")?.company)
+        assertEquals("旧公司2", restartA3.sessionById("sess-old-2")?.company)
+        assertEquals(old1.id, restartA3.activeLiveSession()?.id)
+        assertTrue("sess-tomb" in restartA3.state.value.deletedSessionTombstones)
+
+        // --- Scenario B: `committed` marker write SUCCEEDS, then partial cleanup fails on `active` AND then on `.snapshot` -> MUST stay 100% ALL-NEW across restarts! ---
+        failCommittedWrite = false
+        failDeleteNames.clear()
+        val ctrlB = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 20_000L })
+        val previewB = ctrlB.previewBackupRestore(backupBytes).getOrThrow()
+        // Fail deleting `active` AND `sess-old-1.snapshot`
+        failDeleteNames.add(InterviewHistoryStore.RESTORE_ACTIVE_MARKER)
+        failDeleteNames.add("sess-old-1.snapshot")
+
+        val applyB = ctrlB.applyBackupRestore(previewB)
+        assertTrue(applyB.isFailure)
+        assertTrue(applyB.exceptionOrNull() is RestoreCommittedCleanupPendingException)
+        assertTrue(ctrlB.state.value.restoreRecoveryPending)
+        // FAIL-STOP: `active` failed first, so `committed` MUST still exist on disk (commit evidence preserved!)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        assertFalse("Committed restore must NOT revert tombstone removal", "sess-tomb" in ctrlB.state.value.deletedSessionTombstones)
+
+        // Restart #1: `active` delete STILL fails -> `committed` stays intact, NEVER rolls back, disk is 100% ALL-NEW!
+        val restartB1 = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 21_000L })
+        assertTrue(restartB1.state.value.restoreRecoveryPending)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+        assertTrue(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).isFile)
+        val diskNew1 = makeFaultStore().loadAllSessions().associateBy { it.id }
+        assertEquals(setOf("sess-old-1", "sess-old-2", "sess-new-1", "sess-tomb"), diskNew1.keys)
+        assertEquals("新公司1", diskNew1["sess-old-1"]?.company)
+        assertEquals("新公司2", diskNew1["sess-old-2"]?.company)
+
+        // Restart #2: allow `active` delete, keep `sess-old-1.snapshot` delete failing -> `active` deleted, `committed` STILL kept by FAIL-STOP!
+        failDeleteNames.remove(InterviewHistoryStore.RESTORE_ACTIVE_MARKER)
+        val restartB2 = InterviewHistoryController(makeFaultStore(), nowProvider = { now + 22_000L })
+        assertTrue(restartB2.state.value.restoreRecoveryPending)
+        assertFalse(File(journalDir, InterviewHistoryStore.RESTORE_ACTIVE_MARKER).exists())
+        assertTrue("FAIL-STOP must keep committed marker until all snapshots are deleted", File(journalDir, InterviewHistoryStore.RESTORE_COMMITTED_MARKER).isFile)
+        assertTrue(File(journalDir, "sess-old-1.snapshot").isFile)
+
+        // Retry after clearing all delete faults -> journal completely removed, 100% ALL-NEW in memory AND after restart!
+        failDeleteNames.clear()
+        val retryB = restartB2.retryInterruptedRestoreRecovery()
+        assertTrue(retryB.isSuccess)
+        assertFalse(restartB2.state.value.restoreRecoveryPending)
+        assertFalse(journalDir.exists())
+        assertEquals(setOf("sess-old-1", "sess-old-2", "sess-new-1", "sess-tomb"), restartB2.state.value.sessions.map { it.id }.toSet())
+        assertEquals("新公司1", restartB2.sessionById("sess-old-1")?.company)
+        assertEquals("新公司2", restartB2.sessionById("sess-old-2")?.company)
+        assertEquals("新增公司1", restartB2.sessionById("sess-new-1")?.company)
+        assertEquals("恢复墓碑公司", restartB2.sessionById("sess-tomb")?.company)
+
+        val finalRestartB = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 23_000L })
+        assertFalse(finalRestartB.state.value.restoreRecoveryPending)
+        assertEquals(setOf("sess-old-1", "sess-old-2", "sess-new-1", "sess-tomb"), finalRestartB.state.value.sessions.map { it.id }.toSet())
+        assertEquals("新公司1", finalRestartB.sessionById("sess-old-1")?.company)
+        assertEquals("恢复墓碑公司", finalRestartB.sessionById("sess-tomb")?.company)
+    }
 }

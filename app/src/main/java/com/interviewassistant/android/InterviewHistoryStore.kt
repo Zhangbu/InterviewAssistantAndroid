@@ -121,6 +121,7 @@ internal object InterviewHistoryCodec {
         put("candidateActualAnswer", turn.candidateActualAnswer)
         put("candidateAnswerSource", turn.candidateAnswerSource.wireValue)
         turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
+        turn.mockAnswerDigest?.let { put("mockAnswerDigest", it) }
     }
 
     private fun decodeTurn(obj: JSONObject): HistoryTurnRecord {
@@ -152,6 +153,7 @@ internal object InterviewHistoryCodec {
             candidateActualAnswer = candidateAnswer,
             candidateAnswerSource = effectiveSource,
             candidateAnswerUpdatedAtEpochMs = updatedAt,
+            mockAnswerDigest = obj.optString("mockAnswerDigest", "").takeIf(HistoryLimits::isValidMockAnswerDigest),
         )
     }
 
@@ -350,7 +352,10 @@ internal class InterviewHistoryStore(
     }
 
     fun loadAllSessions(): List<InterviewHistorySession> {
-        if (!recoverInterruptedRestoreResult().isClean) return emptyList()
+        // Only hide history while on-disk data is NOT verified consistent (uncommitted & not rolled back).
+        // A committed restore (all-new) or verified rollback (all-old) whose journal cleanup is still pending
+        // is consistent and may be read; writes stay blocked by [hasInterruptedRestore].
+        if (!recoverInterruptedRestoreResult().recovered) return emptyList()
         if (!sessionsDir.isDirectory) return emptyList()
         val files = sessionsDir.listFiles { file ->
             file.isFile && file.name.endsWith(".json")
@@ -424,7 +429,6 @@ internal class InterviewHistoryStore(
             encoded[session.id] = bytes
         }
 
-        val rollbackSnapshots = LinkedHashMap<File, ByteArray?>()
         var transactionMarkedActive = false
         val result = runCatching {
             ensureDirectories()
@@ -436,7 +440,6 @@ internal class InterviewHistoryStore(
             for (sessionId in encoded.keys) {
                 val target = sessionFileFor(sessionId)
                 val old = if (target.isFile) target.readBytes() else null
-                rollbackSnapshots[target] = old
                 if (old == null) {
                     atomicFileWriter(File(restoreDir, "$sessionId.absent"), ByteArray(0))
                 } else {
@@ -456,56 +459,100 @@ internal class InterviewHistoryStore(
                 runCatching { deleteJournalDirectory() }
                 return result
             }
-            // Roll back every file touched during this restore so pre-existing data stays untouched.
-            val rollbackErrors = mutableListOf<Throwable>()
-            for ((file, previousBytes) in rollbackSnapshots) {
-                runCatching {
-                    if (previousBytes == null) {
-                        if (file.exists()) {
-                            check(deleteFile(file) && !file.exists()) {
-                                "Unable to remove newly restored session ${file.name}"
-                            }
-                        }
-                    } else {
-                        atomicFileWriter(file, previousBytes)
-                    }
-                }.getOrElse { error ->
-                    rollbackErrors.add(IOException("Restore rollback failed for ${file.name}; recovery is journaled", error))
-                }
-            }
-            if (rollbackErrors.isNotEmpty()) {
-                val failure = IOException(
-                    "备份恢复失败且回滚未完成，原始快照已保留，请先完成恢复重试后再操作",
-                    result.exceptionOrNull(),
-                )
-                rollbackErrors.forEach(failure::addSuppressed)
-                return Result.failure(failure)
-            }
-            // Rollback succeeded completely: clean journal; if cleanup fails, preserve journal error explicitly.
-            if (!deleteJournalDirectory()) {
-                val failure = IOException(
-                    "备份恢复失败后已回滚原数据，但清理恢复日志失败，请重试恢复清理",
-                    result.exceptionOrNull(),
-                )
-                return Result.failure(failure)
-            }
-            return result
+            // Roll back every journaled target from the ON-DISK journal and verify byte-for-byte.
+            return rollbackActiveJournalThenCleanup(
+                cause = result.exceptionOrNull(),
+                rollbackIncompleteMessage = "备份恢复失败且回滚未完成，原始快照已保留，请先完成恢复重试后再操作",
+                cleanupFailedMessage = "备份恢复失败后已回滚原数据，但清理恢复日志失败，请重试恢复清理",
+                successMessage = null,
+            )
         }
 
-        // Apply succeeded: mark committed BEFORE deleting snapshots so even a mid-cleanup failure never rolls back!
-        val markedCommitted = runCatching {
+        // Apply succeeded: the restore is ONLY committed once the `committed` marker is durably present.
+        val markerError = runCatching {
             atomicFileWriter(restoreCommittedMarker, "committed".toByteArray(StandardCharsets.UTF_8))
-        }.isSuccess
-        val cleaned = deleteJournalDirectory()
-        if (!cleaned) {
-            val msg = if (markedCommitted) {
-                "备份已写入，但清理恢复日志失败，请点击重试恢复清理"
-            } else {
-                "备份已写入，但无法标记提交并清理恢复日志，请重试恢复清理"
-            }
-            return Result.failure(IOException(msg))
+        }.exceptionOrNull()
+        if (markerError != null && !restoreCommittedMarker.isFile) {
+            // NOT committed: never clear snapshots first. Fully & verifiably roll back to the pre-restore state
+            // (all-old); if rollback cannot be verified, keep the complete journal (active + every snapshot).
+            return rollbackActiveJournalThenCleanup(
+                cause = markerError,
+                rollbackIncompleteMessage = "备份恢复提交标记写入失败且回滚未完成，原始快照与恢复日志已完整保留，请检查存储后重试恢复",
+                cleanupFailedMessage = "备份恢复提交标记写入失败，已完整回滚至恢复前数据，但清理恢复日志失败，请重试恢复清理",
+                successMessage = "备份恢复提交标记写入失败，已完整回滚至恢复前数据，原有记录未改变，请稍后重试恢复",
+            )
+        }
+
+        // Committed (all-new). Cleanup is fail-stop: the `committed` marker is removed LAST and only after
+        // `active` and every snapshot are gone, so an interrupted cleanup never loses commit evidence.
+        if (!deleteJournalDirectory()) {
+            return Result.failure(
+                RestoreCommittedCleanupPendingException(
+                    "备份已完整写入并已提交，但清理恢复日志未完成（提交标记已保留，不会回滚），请点击重试恢复清理",
+                ),
+            )
         }
         return Result.success(Unit)
+    }
+
+    /**
+     * Rolls back an ACTIVE (uncommitted) journal using the snapshots/absent markers persisted on disk,
+     * verifies every target, and only then cleans the journal with fail-stop ordering.
+     * Returns failure in all cases except [successMessage] == null with a clean rollback.
+     */
+    private fun rollbackActiveJournalThenCleanup(
+        cause: Throwable?,
+        rollbackIncompleteMessage: String,
+        cleanupFailedMessage: String,
+        successMessage: String?,
+    ): Result<Unit> {
+        val (verified, rollbackError) = rollbackActiveJournalAndVerify()
+        if (!verified) {
+            val failure = IOException(rollbackIncompleteMessage, cause)
+            rollbackError?.let(failure::addSuppressed)
+            return Result.failure(failure)
+        }
+        if (!deleteJournalDirectory()) {
+            return Result.failure(IOException(cleanupFailedMessage, cause))
+        }
+        return Result.failure(
+            if (successMessage != null) IOException(successMessage, cause) else (cause ?: IOException(rollbackIncompleteMessage)),
+        )
+    }
+
+    private fun journalEntries(): List<File> = restoreDir.listFiles().orEmpty().filter { file ->
+        file.isFile &&
+            (file.name.endsWith(JOURNAL_SNAPSHOT_SUFFIX) || file.name.endsWith(JOURNAL_ABSENT_SUFFIX)) &&
+            HistoryLimits.isSafeId(file.name.substringBeforeLast('.'))
+    }
+
+    /** Restores every journaled target and verifies byte-for-byte. Never deletes any journal file. */
+    private fun rollbackActiveJournalAndVerify(): Pair<Boolean, Throwable?> {
+        val entries = journalEntries()
+        var rollbackError: Throwable? = null
+        for (entry in entries) {
+            val sessionId = entry.name.substringBeforeLast('.')
+            val target = sessionFileFor(sessionId)
+            val step = runCatching {
+                if (entry.name.endsWith(JOURNAL_ABSENT_SUFFIX)) {
+                    if (target.exists()) {
+                        check(deleteFile(target) && !target.exists()) { "无法移除未提交的新场次 ${target.name}" }
+                    }
+                } else {
+                    atomicFileWriter(target, entry.readBytes())
+                }
+            }
+            if (step.isFailure && rollbackError == null) rollbackError = step.exceptionOrNull()
+        }
+        val allVerified = entries.all { entry ->
+            val target = sessionFileFor(entry.name.substringBeforeLast('.'))
+            if (entry.name.endsWith(JOURNAL_ABSENT_SUFFIX)) {
+                !target.exists()
+            } else {
+                runCatching { target.isFile && target.readBytes().contentEquals(entry.readBytes()) }.getOrDefault(false)
+            }
+        }
+        return allVerified to rollbackError
     }
 
     /**
@@ -547,47 +594,8 @@ internal class InterviewHistoryStore(
         }
 
         // Active (uncommitted) restore journal: restore every target from its snapshot / absent marker.
-        val journalFiles = restoreDir.listFiles().orEmpty()
-        val entries = journalFiles.filter { it.name != RESTORE_ACTIVE_MARKER && it.name != RESTORE_COMMITTED_MARKER }
-        var rollbackError: Throwable? = null
-        for (entry in entries) {
-            val name = entry.name
-            val sessionId = name.substringBefore('.')
-            if (!HistoryLimits.isSafeId(sessionId)) continue
-            val target = sessionFileFor(sessionId)
-            val stepResult = runCatching {
-                when {
-                    name.endsWith(".absent") -> {
-                        if (target.exists()) {
-                            check(deleteFile(target) && !target.exists()) {
-                                "无法移除未提交的新场次 ${target.name}"
-                            }
-                        }
-                    }
-                    name.endsWith(".snapshot") -> {
-                        val expectedBytes = entry.readBytes()
-                        atomicFileWriter(target, expectedBytes)
-                    }
-                }
-            }
-            if (stepResult.isFailure && rollbackError == null) {
-                rollbackError = stepResult.exceptionOrNull()
-            }
-        }
-
-        val allVerified = entries.all { file ->
-            val name = file.name
-            val sessionId = name.substringBefore('.')
-            if (!HistoryLimits.isSafeId(sessionId)) return@all false
-            when {
-                name.endsWith(".absent") -> !sessionFileFor(sessionId).exists()
-                name.endsWith(".snapshot") -> runCatching {
-                    val target = sessionFileFor(sessionId)
-                    target.isFile && target.readBytes().contentEquals(file.readBytes())
-                }.getOrDefault(false)
-                else -> false
-            }
-        }
+        // Stray `.tmp` leftovers are ignored for verification and removed during cleanup.
+        val (allVerified, rollbackError) = rollbackActiveJournalAndVerify()
 
         if (!allVerified) {
             // Keep ALL snapshots & active marker completely untouched for future retry!
@@ -613,40 +621,34 @@ internal class InterviewHistoryStore(
         }
     }
 
+    /**
+     * FAIL-STOP journal cleanup: stops at the first failed delete so a later (more authoritative) marker is
+     * NEVER removed after an earlier step failed.
+     * - Committed cleanup: `active` first (rollback can never trigger), then snapshots/leftovers, `committed` LAST.
+     * - Rollback / staging cleanup (only after verified rollback): snapshots/leftovers first, `active` LAST, so a
+     *   partially cleaned journal keeps `active` and stays fully re-verifiable.
+     */
     private fun deleteJournalDirectory(): Boolean {
         if (!restoreDir.exists()) return true
-        val children = restoreDir.listFiles().orEmpty()
-        val isCommittedCleanup = restoreCommittedMarker.isFile
-        var allRemoved = true
-        val ordered = children.sortedBy {
-            if (isCommittedCleanup) {
-                // Committed restore cleanup: delete `active` FIRST so rollback can never trigger,
-                // then snapshots, then `committed` LAST so interrupted cleanup still knows it committed.
-                when (it.name) {
-                    RESTORE_ACTIVE_MARKER -> 0
-                    RESTORE_COMMITTED_MARKER -> 2
-                    else -> 1
-                }
-            } else {
-                // Rollback / unactivated staging cleanup: delete snapshots first, then `active` last.
-                when (it.name) {
-                    RESTORE_ACTIVE_MARKER -> 2
-                    RESTORE_COMMITTED_MARKER -> 1
-                    else -> 0
-                }
-            }
+        val children = restoreDir.listFiles().orEmpty().toList()
+        val activeMarkers = children.filter { it.name == RESTORE_ACTIVE_MARKER }
+        val committedMarkers = children.filter { it.name == RESTORE_COMMITTED_MARKER }
+        val others = children.filter { it.name != RESTORE_ACTIVE_MARKER && it.name != RESTORE_COMMITTED_MARKER }
+        val ordered = if (committedMarkers.isNotEmpty()) {
+            activeMarkers + others + committedMarkers
+        } else {
+            others + activeMarkers
         }
         for (child in ordered) {
-            if (child.exists()) {
-                val removed = runCatching { deleteFile(child) }.getOrDefault(false) && !child.exists()
-                if (!removed) allRemoved = false
-            }
+            if (!child.exists()) continue
+            val removed = runCatching { deleteFile(child) }.getOrDefault(false) && !child.exists()
+            if (!removed) return false
         }
-        if (allRemoved && restoreDir.exists()) {
+        if (restoreDir.exists()) {
             val dirRemoved = runCatching { deleteFile(restoreDir) }.getOrDefault(false) && !restoreDir.exists()
-            if (!dirRemoved) allRemoved = false
+            if (!dirRemoved) return false
         }
-        return allRemoved && !restoreActiveMarker.isFile && !restoreCommittedMarker.isFile
+        return !restoreActiveMarker.isFile && !restoreCommittedMarker.isFile
     }
 
     private fun ensureDirectories() {
@@ -665,6 +667,8 @@ internal class InterviewHistoryStore(
         const val RESTORE_JOURNAL_DIR: String = "restore_in_progress"
         const val RESTORE_ACTIVE_MARKER: String = "active"
         const val RESTORE_COMMITTED_MARKER: String = "committed"
+        const val JOURNAL_SNAPSHOT_SUFFIX: String = ".snapshot"
+        const val JOURNAL_ABSENT_SUFFIX: String = ".absent"
 
         fun defaultAtomicWrite(target: File, bytes: ByteArray) {
             val parent = target.parentFile ?: throw IOException("Target has no parent directory")
@@ -1044,29 +1048,25 @@ internal object InterviewHistoryBackupCodec {
     }
 
     private fun mergeTurn(existing: HistoryTurnRecord, incoming: HistoryTurnRecord): HistoryTurnRecord {
-        val (candidateAnswer, answerSource, answerUpdatedAt) = when {
-            !existing.hasCandidateAnswerEvidence && existing.candidateAnswerUpdatedAtEpochMs != null && incoming.hasCandidateAnswerEvidence ->
-                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
-            !incoming.hasCandidateAnswerEvidence && incoming.candidateAnswerUpdatedAtEpochMs != null && existing.hasCandidateAnswerEvidence ->
-                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
-            (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
-                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
-            (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) > (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
-                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
-            !existing.hasCandidateAnswerEvidence && incoming.hasCandidateAnswerEvidence ->
-                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
-            existing.hasCandidateAnswerEvidence && !incoming.hasCandidateAnswerEvidence ->
-                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
-            else ->
-                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
+        val preferIncomingAnswer = when {
+            !existing.hasCandidateAnswerEvidence && existing.candidateAnswerUpdatedAtEpochMs != null && incoming.hasCandidateAnswerEvidence -> false
+            !incoming.hasCandidateAnswerEvidence && incoming.candidateAnswerUpdatedAtEpochMs != null && existing.hasCandidateAnswerEvidence -> true
+            (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) -> true
+            (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) > (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) -> false
+            !existing.hasCandidateAnswerEvidence && incoming.hasCandidateAnswerEvidence -> true
+            existing.hasCandidateAnswerEvidence && !incoming.hasCandidateAnswerEvidence -> false
+            else -> false
         }
+        val winner = if (preferIncomingAnswer) incoming else existing
+        val fallback = if (preferIncomingAnswer) existing else incoming
         return existing.copy(
             rawQuestion = existing.rawQuestion.ifBlank { incoming.rawQuestion },
             questionTranslation = existing.questionTranslation.ifBlank { incoming.questionTranslation },
             aiSuggestedAnswer = existing.aiSuggestedAnswer.ifBlank { incoming.aiSuggestedAnswer },
-            candidateActualAnswer = candidateAnswer,
-            candidateAnswerSource = answerSource,
-            candidateAnswerUpdatedAtEpochMs = answerUpdatedAt,
+            candidateActualAnswer = winner.candidateActualAnswer,
+            candidateAnswerSource = winner.candidateAnswerSource,
+            candidateAnswerUpdatedAtEpochMs = winner.candidateAnswerUpdatedAtEpochMs,
+            mockAnswerDigest = winner.mockAnswerDigest ?: fallback.mockAnswerDigest,
         )
     }
 

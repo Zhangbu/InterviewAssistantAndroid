@@ -193,8 +193,12 @@ internal class InterviewHistoryController(
             startupErrors.add("启动清理时有 $totalRemaining 条待清理的历史或关联模拟记录尚未完全清除，已隐藏残留，请重试清理")
         }
 
-        val validActiveId = loadedSettings.activeLiveSessionId
-            ?.takeIf { id -> id !in tombstones && loadedSessions.any { it.id == id && it.kind == InterviewSessionKind.LIVE } }
+        val validActiveId = if (restoreRecoveryPending) {
+            loadedSettings.activeLiveSessionId
+        } else {
+            loadedSettings.activeLiveSessionId
+                ?.takeIf { id -> id !in tombstones && loadedSessions.any { it.id == id && it.kind == InterviewSessionKind.LIVE } }
+        }
         if (validActiveId != loadedSettings.activeLiveSessionId) {
             settingsChanged = true
         }
@@ -595,12 +599,54 @@ internal class InterviewHistoryController(
         val mappedTurns = mockSession.questions.mapIndexed { idx, q ->
             val turnId = "mockq-${q.id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(40).ifBlank { idx.toString() }}"
             val existingTurn = existingTurnsById[turnId]
-            val userAnswer = mockSession.answers[q.id].orEmpty().trim()
+            val rawMockAnswer = HistoryLimits.sanitizeBody(mockSession.answers[q.id].orEmpty())
+            val incomingMockDigest = HistoryLimits.computeMockAnswerDigest(rawMockAnswer)
             val aiSuggested = reportByQuestionId[q.id]?.suggestedAnswer.orEmpty().ifBlank {
                 existingTurn?.aiSuggestedAnswer.orEmpty()
             }
-            val effectiveActual = userAnswer
-            val effectiveSource = if (userAnswer.isNotBlank()) CandidateAnswerSource.MOCK_USER_ANSWER else CandidateAnswerSource.NONE
+
+            val (effectiveActual, effectiveSource, effectiveUpdatedAt) = if (existingTurn == null) {
+                Triple(
+                    rawMockAnswer,
+                    if (rawMockAnswer.isNotBlank()) CandidateAnswerSource.MOCK_USER_ANSWER else CandidateAnswerSource.NONE,
+                    if (rawMockAnswer.isNotBlank()) now else null,
+                )
+            } else {
+                val isManualOrExplicitlyCleared =
+                    existingTurn.candidateAnswerSource == CandidateAnswerSource.MANUAL_SUPPLEMENT ||
+                        existingTurn.candidateAnswerSource == CandidateAnswerSource.VERIFIED_SELF_TRANSCRIPT ||
+                        (!existingTurn.hasCandidateAnswerEvidence && existingTurn.candidateAnswerUpdatedAtEpochMs != null)
+                val baselineDigest = existingTurn.mockAnswerDigest ?: when {
+                    existingTurn.candidateAnswerSource == CandidateAnswerSource.MOCK_USER_ANSWER ->
+                        HistoryLimits.computeMockAnswerDigest(existingTurn.candidateActualAnswer)
+                    isManualOrExplicitlyCleared -> incomingMockDigest
+                    else -> HistoryLimits.computeMockAnswerDigest("")
+                }
+                val mockAnswerChanged = incomingMockDigest != baselineDigest
+                when {
+                    !mockAnswerChanged -> Triple(
+                        existingTurn.candidateActualAnswer,
+                        existingTurn.candidateAnswerSource,
+                        existingTurn.candidateAnswerUpdatedAtEpochMs,
+                    )
+                    rawMockAnswer.isNotBlank() -> Triple(
+                        rawMockAnswer,
+                        CandidateAnswerSource.MOCK_USER_ANSWER,
+                        now,
+                    )
+                    isManualOrExplicitlyCleared -> Triple(
+                        existingTurn.candidateActualAnswer,
+                        existingTurn.candidateAnswerSource,
+                        existingTurn.candidateAnswerUpdatedAtEpochMs,
+                    )
+                    else -> Triple(
+                        "",
+                        CandidateAnswerSource.NONE,
+                        now,
+                    )
+                }
+            }
+
             HistoryTurnRecord(
                 id = turnId,
                 timestampEpochMs = existingTurn?.timestampEpochMs ?: (mockSession.updatedAt + idx),
@@ -608,14 +654,28 @@ internal class InterviewHistoryController(
                 aiSuggestedAnswer = aiSuggested,
                 candidateActualAnswer = effectiveActual,
                 candidateAnswerSource = effectiveSource,
-                candidateAnswerUpdatedAtEpochMs = if (effectiveActual.isNotBlank()) now else null,
+                candidateAnswerUpdatedAtEpochMs = effectiveUpdatedAt,
+                mockAnswerDigest = incomingMockDigest,
             )
         }
 
         // If candidate answers changed relative to existing review, invalidate old review (P2-1).
         val turnsChanged = existing != null && turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(mappedTurns)
+        val hasHistoryManagedReview = existing?.aiReview != null &&
+            existing.aiReview.providerLabel != "模拟面试报告" &&
+            existing.aiReview.providerLabel != "Mock Interview Report"
+        val hasDivergedHistoryEdit = existing != null && mappedTurns.indices.any { idx ->
+            val qId = mockSession.questions[idx].id
+            val turn = mappedTurns[idx]
+            val mockAns = HistoryLimits.sanitizeBody(mockSession.answers[qId].orEmpty())
+            turn.candidateActualAnswer != mockAns ||
+                turn.candidateAnswerSource == CandidateAnswerSource.MANUAL_SUPPLEMENT ||
+                (!turn.hasCandidateAnswerEvidence && turn.candidateAnswerUpdatedAtEpochMs != null && mockAns.isNotBlank())
+        }
 
-        val mappedReview = if (mockSession.report != null) {
+        val mappedReview = if (hasHistoryManagedReview) {
+            if (turnsChanged) null else existing?.aiReview
+        } else if (mockSession.report != null && !hasDivergedHistoryEdit) {
             val report = mockSession.report
             val useChinese = mockSession.settings.language.startsWith("zh", ignoreCase = true)
             val questionReviews = mappedTurns.mapIndexed { idx, turn ->
@@ -1631,6 +1691,18 @@ internal class InterviewHistoryController(
 
         val commitResult = store.commitMergedSessionsSafely(sessionsToWrite)
         if (commitResult.isFailure) {
+            val err = commitResult.exceptionOrNull() ?: IllegalStateException("恢复备份失败，原有数据未被修改")
+            val committedCleanupPending = err is RestoreCommittedCleanupPendingException
+            if (committedCleanupPending) {
+                // Restore IS durably committed (ALL-NEW); NEVER revert tombstones or roll back sessions.
+                restoreRecoveryPending = true
+                val currentById = sessions.associateBy { it.id }.toMutableMap()
+                sessionsToWrite.forEach { currentById[it.id] = it }
+                sessions = currentById.values.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+                storeStateVersion++
+                publish(lastError = err.message)
+                return Result.failure(err)
+            }
             if (store.hasInterruptedRestore()) {
                 restoreRecoveryPending = true
             }
@@ -1642,7 +1714,6 @@ internal class InterviewHistoryController(
                 pendingCleanup = previousCleanup
                 runCatching { writePendingCleanup(previousCleanup) }
             }
-            val err = commitResult.exceptionOrNull() ?: IllegalStateException("恢复备份失败，原有数据未被修改")
             publish(lastError = err.message)
             return Result.failure(err)
         }
