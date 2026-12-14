@@ -209,6 +209,7 @@ internal data class HistorySettings(
     val retentionPolicy: HistoryRetentionPolicy = HistoryRetentionPolicy.FOREVER,
     val activeLiveSessionId: String? = null,
     val deletedSessionTombstones: Set<String> = emptySet(),
+    val pendingLegacyMockDeletes: Set<String> = emptySet(),
 )
 
 internal data class HistorySettingsLoadResult(
@@ -271,4 +272,5 @@ internal data class HistoryRestoreOutcome(
 internal data class HistoryWriteToken(
     val sessionId: String,
     val recordingGeneration: Long,
+    val timelineGeneration: Long = 0L,
 )

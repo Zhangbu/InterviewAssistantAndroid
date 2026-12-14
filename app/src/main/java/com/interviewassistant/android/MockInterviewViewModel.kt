@@ -163,6 +163,9 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                 MockInterviewRetryAction.EVALUATE_ANSWERS -> evaluate(interview)
                 MockInterviewRetryAction.START_RECORDING, MockInterviewRetryAction.LOAD_HISTORY,
                 MockInterviewRetryAction.RESUME_SESSION -> onExternal(action)
+                MockInterviewRetryAction.SAVE_SESSION -> {
+                    if (save()) publish(error = null) else publish(error = state.value.error ?: MockInterviewUiError("历史保存仍未成功"))
+                }
                 MockInterviewRetryAction.NONE -> Unit
             }
             MockInterviewAction.DismissError -> publish(error = null)
@@ -277,14 +280,14 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                             session = previous.copy(stage = MockInterviewStage.ANSWERING, questions = questions,
                                 answers = emptyMap(), report = null, ragReference = reference)
                             generationSourceSession = null
-                            if (hadRecordingAtStart) save(writeToken)
-                            publish(submitting = false, error = null, notice = outcome.notice())
+                            val saved = !hadRecordingAtStart || save(writeToken)
+                            publish(submitting = false, error = if (saved) null else state.value.error, notice = outcome.notice())
                         }.onFailure {
                             session = generationSourceSession ?: sessionAfterGenerateCancelled(previous)
                             generationSourceSession = null
-                            if (hadRecordingAtStart) save(if (session.id == sourceSession.id) sourceWriteToken else writeToken)
+                            val saved = !hadRecordingAtStart || save(if (session.id == sourceSession.id) sourceWriteToken else writeToken)
                             publish(submitting = false,
-                                error = MockInterviewUiError(it.message ?: "题目生成失败",
+                                error = if (!saved) state.value.error else MockInterviewUiError(it.message ?: "题目生成失败",
                                     retryAction = MockInterviewRetryAction.GENERATE_QUESTIONS), notice = outcome.notice())
                         }
                         this@MockInterviewViewModel.request = null
@@ -300,9 +303,9 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                 .onFailure {
                     session = generationSourceSession ?: sessionAfterGenerateCancelled(session)
                     generationSourceSession = null
-                    if (hadRecordingAtStart) save(if (session.id == sourceSession.id) sourceWriteToken else writeToken)
+                    val saved = !hadRecordingAtStart || save(if (session.id == sourceSession.id) sourceWriteToken else writeToken)
                     publish(submitting = false,
-                        error = MockInterviewUiError(it.message ?: "题目生成失败",
+                        error = if (!saved) state.value.error else MockInterviewUiError(it.message ?: "题目生成失败",
                             retryAction = MockInterviewRetryAction.GENERATE_QUESTIONS), notice = outcome.notice())
                 }
         }
@@ -335,13 +338,13 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                         result.onSuccess { report ->
                             session = session.copy(stage = MockInterviewStage.REPORT, report = report,
                                 ragReference = cachedReference)
-                            if (hadRecordingAtStart) save(writeToken)
-                            publish(submitting = false, error = null)
+                            val saved = !hadRecordingAtStart || save(writeToken)
+                            publish(submitting = false, error = if (saved) null else state.value.error)
                         }.onFailure {
                             session = previous.copy(stage = MockInterviewStage.ANSWERING, answers = session.answers)
-                            if (hadRecordingAtStart) save(writeToken)
+                            val saved = !hadRecordingAtStart || save(writeToken)
                             publish(submitting = false,
-                                error = MockInterviewUiError(it.message ?: "评估失败",
+                                error = if (!saved) state.value.error else MockInterviewUiError(it.message ?: "评估失败",
                                     retryAction = MockInterviewRetryAction.EVALUATE_ANSWERS))
                         }
                         request = null
@@ -491,17 +494,17 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             return false
         }
         val legacySaved = runCatching { persistLegacyMockSession(value) }
-            .onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败")) }
+            .onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败", retryAction = MockInterviewRetryAction.SAVE_SESSION)) }
             .isSuccess
         if (!legacySaved) return false
         if (hc != null) {
             val unifiedSync = runCatching { hc.syncMockSession(value, writeToken) }
             if (unifiedSync.isFailure) {
-                publish(error = MockInterviewUiError(unifiedSync.exceptionOrNull()?.message ?: "统一面试历史同步失败"))
+                publish(error = MockInterviewUiError(unifiedSync.exceptionOrNull()?.message ?: "统一面试历史同步失败", retryAction = MockInterviewRetryAction.SAVE_SESSION))
                 return false
             }
             if (unifiedSync.getOrDefault(false).not() && hc.canPersistMockWrite(value.id, writeToken) && value.questions.isNotEmpty()) {
-                publish(error = MockInterviewUiError(hc.state.value.lastError ?: "统一面试历史同步失败"))
+                publish(error = MockInterviewUiError(hc.state.value.lastError ?: "统一面试历史同步失败", retryAction = MockInterviewRetryAction.SAVE_SESSION))
                 return false
             }
         }

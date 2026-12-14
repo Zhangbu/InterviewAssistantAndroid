@@ -157,9 +157,10 @@ class HistoryEmulatorTest {
 
             // HIS-03: enable explicit authorization -> subsequent timeline entries persist with timestamp & source
             controller.setTranscriptTimelineAuthorized(true)
+            val authorizedTimelineToken = controller.captureTranscriptWriteToken()
             assertTrue(
                 controller.recordTranscriptEntry(
-                    tok,
+                    authorizedTimelineToken,
                     HistoryTranscriptEntry(
                         id = "tr-allowed",
                         timestampEpochMs = now + 1_500L,
@@ -627,6 +628,9 @@ class HistoryEmulatorTest {
             assertFalse(mockVm.persistMockSessionForTest(failedSyncSession))
             assertTrue(mockVm.state.value.error?.message?.contains("injected unified history failure") == true)
             mockVm.historyControllerOverride = controller
+            mockVm.dispatch(MockInterviewAction.RetryError(MockInterviewRetryAction.SAVE_SESSION), InterviewViewModel(app))
+            assertNull(mockVm.state.value.error)
+            assertNotNull(controller.sessionById(InterviewHistoryController.mockSessionHistoryId(failedSyncSession.id)))
 
             // Capture token before disabling recording, then toggle OFF -> ON
             val staleMockToken = controller.captureMockWriteToken(testMockId2)!!

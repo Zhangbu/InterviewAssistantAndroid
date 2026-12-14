@@ -246,6 +246,7 @@ internal object InterviewHistoryCodec {
             put("activeLiveSessionId", settings.activeLiveSessionId)
         }
         put("deletedSessionTombstones", JSONArray(settings.deletedSessionTombstones.take(HistoryLimits.MAX_TOMBSTONES)))
+        put("pendingLegacyMockDeletes", JSONArray(settings.pendingLegacyMockDeletes.take(HistoryLimits.MAX_TOMBSTONES)))
     }.toString(2)
 
     fun decodeSettings(raw: String): HistorySettings {
@@ -261,12 +262,19 @@ internal object InterviewHistoryCodec {
                 if (HistoryLimits.isSafeId(id)) tombstones.add(id)
             }
         }
+        val pendingLegacyDeletes = LinkedHashSet<String>()
+        root.optJSONArray("pendingLegacyMockDeletes")?.let { pending ->
+            for (i in 0 until minOf(pending.length(), HistoryLimits.MAX_TOMBSTONES)) {
+                pending.optString(i, "").trim().takeIf(HistoryLimits::isSafeId)?.let(pendingLegacyDeletes::add)
+            }
+        }
         return HistorySettings(
             recordingEnabled = root.optBoolean("recordingEnabled", true),
             transcriptTimelineAuthorized = root.optBoolean("transcriptTimelineAuthorized", false),
             retentionPolicy = HistoryRetentionPolicy.fromWire(root.optString("retentionPolicy", "forever")),
             activeLiveSessionId = activeId,
             deletedSessionTombstones = tombstones,
+            pendingLegacyMockDeletes = pendingLegacyDeletes,
         )
     }
 }
@@ -342,6 +350,7 @@ internal class InterviewHistoryStore(
     }
 
     fun loadAllSessions(): List<InterviewHistorySession> {
+        if (!recoverInterruptedRestore()) return emptyList()
         if (!sessionsDir.isDirectory) return emptyList()
         val files = sessionsDir.listFiles { file ->
             file.isFile && file.name.endsWith(".json")
@@ -359,6 +368,8 @@ internal class InterviewHistoryStore(
         }
         return loaded.sortedByDescending { it.updatedAtEpochMs }
     }
+
+    fun hasInterruptedRestore(): Boolean = File(storageDir, "restore_in_progress/active").isFile
 
     fun saveSession(session: InterviewHistorySession): Result<Unit> = runCatching {
         require(HistoryLimits.isSafeId(session.id)) { "Unsafe session id" }
@@ -400,25 +411,80 @@ internal class InterviewHistoryStore(
         }
 
         val rollbackSnapshots = LinkedHashMap<File, ByteArray?>()
-        return runCatching {
+        val restoreDir = File(storageDir, "restore_in_progress")
+        val result = runCatching {
             ensureDirectories()
+            restoreDir.deleteRecursively()
+            check(restoreDir.mkdirs()) { "Unable to create restore recovery directory" }
+            for (sessionId in encoded.keys) {
+                val target = sessionFileFor(sessionId)
+                val old = if (target.isFile) target.readBytes() else null
+                rollbackSnapshots[target] = old
+                val snapshot = File(restoreDir, "$sessionId.snapshot")
+                if (old == null) File(restoreDir, "$sessionId.absent").createNewFile()
+                else atomicFileWriter(snapshot, old)
+            }
+            check(File(restoreDir, "active").createNewFile()) { "Unable to mark restore transaction" }
             for ((sessionId, bytes) in encoded) {
                 val target = sessionFileFor(sessionId)
-                rollbackSnapshots[target] = if (target.isFile) target.readBytes() else null
                 atomicFileWriter(target, bytes)
             }
-        }.onFailure {
+        }
+        if (result.isFailure) {
             // Roll back every file touched during this restore so pre-existing data stays untouched.
+            val rollbackErrors = mutableListOf<Throwable>()
             for ((file, previousBytes) in rollbackSnapshots) {
                 runCatching {
                     if (previousBytes == null) {
-                        if (file.exists()) deleteFile(file)
+                        if (file.exists()) check(deleteFile(file) || !file.exists()) { "Unable to remove newly restored session ${file.name}" }
                     } else {
-                        defaultAtomicWrite(file, previousBytes)
+                        atomicFileWriter(file, previousBytes)
                     }
+                }.getOrElse { error ->
+                    rollbackErrors.add(IOException("Restore rollback failed for ${file.name}; recovery is journaled", error))
                 }
             }
+            if (rollbackErrors.isNotEmpty()) {
+                val failure = IOException("Backup restore failed and rollback was incomplete; recovery will run before history is loaded", result.exceptionOrNull())
+                rollbackErrors.forEach(failure::addSuppressed)
+                return Result.failure(failure)
+            }
         }
+        if (result.isSuccess) {
+            runCatching { restoreDir.deleteRecursively() }
+        }
+        return result
+    }
+
+    private fun recoverInterruptedRestore(): Boolean {
+        val restoreDir = File(storageDir, "restore_in_progress")
+        if (!File(restoreDir, "active").isFile) return true
+        val snapshots = restoreDir.listFiles().orEmpty()
+        for (snapshot in snapshots) {
+            val name = snapshot.name
+            if (name == "active" || !HistoryLimits.isSafeId(name.substringBefore('.'))) continue
+            val sessionId = name.substringBefore('.')
+            val target = sessionFileFor(sessionId)
+            if (name.endsWith(".absent")) {
+                runCatching { deleteFile(target) }
+            } else if (name.endsWith(".snapshot")) {
+                runCatching { defaultAtomicWrite(target, snapshot.readBytes()) }
+            }
+        }
+        if (snapshots.all { it.name == "active" || it.name.endsWith(".snapshot") || it.name.endsWith(".absent") }) {
+            val recovered = snapshots.all { file ->
+                when {
+                    file.name == "active" -> true
+                    file.name.endsWith(".absent") -> !sessionFileFor(file.name.removeSuffix(".absent")).exists()
+                    file.name.endsWith(".snapshot") -> runCatching {
+                        sessionFileFor(file.name.removeSuffix(".snapshot")).readBytes().contentEquals(file.readBytes())
+                    }.getOrDefault(false)
+                    else -> false
+                }
+            }
+            if (recovered) runCatching { restoreDir.deleteRecursively() }
+        }
+        return !File(restoreDir, "active").isFile
     }
 
     private fun ensureDirectories() {
@@ -675,11 +741,12 @@ internal object InterviewHistoryBackupCodec {
         }
 
         val expectedSha = root.optString("sha256", "").trim()
-        if (expectedSha.isNotEmpty()) {
-            val actualSha = sha256Hex(sessionsArray.toString())
-            if (!expectedSha.equals(actualSha, ignoreCase = true)) {
-                return Result.failure(IllegalArgumentException("Backup integrity check failed (checksum mismatch)"))
-            }
+        if (!expectedSha.matches(Regex("[0-9a-fA-F]{64}"))) {
+            return Result.failure(IllegalArgumentException("Backup is missing a valid sha256 checksum"))
+        }
+        val actualSha = sha256Hex(sessionsArray.toString())
+        if (!expectedSha.equals(actualSha, ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("Backup integrity check failed (checksum mismatch)"))
         }
 
         val incoming = ArrayList<InterviewHistorySession>(sessionsArray.length())
@@ -813,6 +880,10 @@ internal object InterviewHistoryBackupCodec {
 
     private fun mergeTurn(existing: HistoryTurnRecord, incoming: HistoryTurnRecord): HistoryTurnRecord {
         val (candidateAnswer, answerSource, answerUpdatedAt) = when {
+            !existing.hasCandidateAnswerEvidence && existing.candidateAnswerUpdatedAtEpochMs != null && incoming.hasCandidateAnswerEvidence ->
+                Triple(existing.candidateActualAnswer, existing.candidateAnswerSource, existing.candidateAnswerUpdatedAtEpochMs)
+            !incoming.hasCandidateAnswerEvidence && incoming.candidateAnswerUpdatedAtEpochMs != null && existing.hasCandidateAnswerEvidence ->
+                Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
             (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) > (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) ->
                 Triple(incoming.candidateActualAnswer, incoming.candidateAnswerSource, incoming.candidateAnswerUpdatedAtEpochMs)
             (existing.candidateAnswerUpdatedAtEpochMs ?: 0L) > (incoming.candidateAnswerUpdatedAtEpochMs ?: 0L) ->

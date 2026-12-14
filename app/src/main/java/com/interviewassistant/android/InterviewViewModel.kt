@@ -99,6 +99,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var jdAiCall: Call? = null
 
     init {
+        TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
         syncDynamicHotwords()
         // HIS-01: restore active live session turns across app restarts.
         runCatching {
@@ -123,8 +124,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     val delta = (transcript.finalizedCount - recordedTimelineCount).toInt()
                         .coerceIn(0, transcript.finalized.size)
                     recordedTimelineCount = transcript.finalizedCount
-                    if (delta > 0 && historyController().isRecordingEnabled() && historyController().isTranscriptTimelineAuthorized()) {
-                        val token = historyController().captureLiveWriteToken()
+                    if (delta > 0) {
                         val startIdx = (transcript.finalized.size - delta).coerceAtLeast(0)
                         val hints = normalizationHints()
                         val recent = recentConversationContext()
@@ -139,7 +139,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             val ts = transcript.finalizedTimestamps.getOrNull(i) ?: System.currentTimeMillis()
                             val entryId = "tr-${transcript.finalizedCount - (transcript.finalized.size - 1 - i)}-$ts"
                             historyController().recordTranscriptEntry(
-                                token = token,
+                                token = transcript.finalizedHistoryTokens.getOrNull(i),
                                 entry = HistoryTranscriptEntry(
                                     id = entryId,
                                     timestampEpochMs = ts,

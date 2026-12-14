@@ -81,10 +81,11 @@ internal fun HistoryTabContent(
             initialCompany = active?.company.orEmpty(),
             initialPosition = active?.position.orEmpty(),
             initialRound = active?.round.orEmpty(),
+            errorMessage = historyState.lastError,
             onDismiss = { editingActiveMeta = false },
             onSave = { company, position, round ->
                 if (active != null) {
-                    historyController.updateSessionMetadata(active.id, company, position, round)
+                    if (historyController.updateSessionMetadata(active.id, company, position, round).isFailure) return@SessionMetadataEditDialog
                 } else {
                     historyController.startNewLiveSession(
                         company = company,
@@ -422,7 +423,21 @@ internal fun HistorySessionDetailScreen(
     val session = historyState.sessions.firstOrNull { it.id == sessionId }
 
     if (session == null) {
-        onBack()
+        if (sessionId in historyState.deletedSessionTombstones && historyState.lastError != null) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(historyState.lastError.orEmpty(), color = schemeBColors().semanticDangerInk)
+                SchemeBSecondaryButton(
+                    text = stringResource(R.string.history_delete_confirm),
+                    onClick = { historyController.deleteSession(sessionId) },
+                )
+                SchemeBSecondaryButton(text = stringResource(R.string.action_cancel), onClick = onBack)
+            }
+        } else {
+            onBack()
+        }
         return
     }
 
@@ -444,10 +459,10 @@ internal fun HistorySessionDetailScreen(
             initialCompany = session.company,
             initialPosition = session.position,
             initialRound = session.round,
+            errorMessage = historyState.lastError,
             onDismiss = { showEditMeta = false },
             onSave = { company, position, round ->
-                historyController.updateSessionMetadata(session.id, company, position, round)
-                showEditMeta = false
+                if (historyController.updateSessionMetadata(session.id, company, position, round).isSuccess) showEditMeta = false
             },
         )
     }
@@ -458,10 +473,10 @@ internal fun HistorySessionDetailScreen(
             CandidateAnswerEditDialog(
                 question = turn.question,
                 initialAnswer = turn.candidateActualAnswer,
+                errorMessage = historyState.lastError,
                 onDismiss = { editingTurnId = null },
                 onSave = { updatedAnswer ->
-                    historyController.updateCandidateActualAnswer(session.id, turn.id, updatedAnswer)
-                    editingTurnId = null
+                    if (historyController.updateCandidateActualAnswer(session.id, turn.id, updatedAnswer).isSuccess) editingTurnId = null
                 },
             )
         } else {
@@ -521,17 +536,18 @@ internal fun HistorySessionDetailScreen(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text(stringResource(R.string.history_delete_dialog_title)) },
             text = {
-                Text(
-                    text = stringResource(R.string.history_delete_dialog_text, title),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(text = stringResource(R.string.history_delete_dialog_text, title), style = MaterialTheme.typography.bodyMedium)
+                    historyState.lastError?.let { Text(it, color = palette.semanticDangerInk, style = MaterialTheme.typography.bodySmall) }
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showDeleteConfirm = false
-                        historyController.deleteSession(session.id)
-                        onBack()
+                        if (historyController.deleteSession(session.id)) {
+                            showDeleteConfirm = false
+                            onBack()
+                        }
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
@@ -554,6 +570,9 @@ internal fun HistorySessionDetailScreen(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        historyState.lastError?.let { error ->
+            Text(error, color = palette.semanticDangerInk, style = MaterialTheme.typography.bodySmall)
+        }
         SchemeBSubPageTopBar(
             title = title,
             backLabel = stringResource(R.string.history_detail_back),
@@ -1358,6 +1377,7 @@ private fun SessionMetadataEditDialog(
     initialCompany: String,
     initialPosition: String,
     initialRound: String,
+    errorMessage: String?,
     onDismiss: () -> Unit,
     onSave: (company: String, position: String, round: String) -> Unit,
 ) {
@@ -1370,6 +1390,7 @@ private fun SessionMetadataEditDialog(
         title = { Text(stringResource(R.string.history_meta_dialog_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                errorMessage?.let { Text(it, color = schemeBColors().semanticDangerInk, style = MaterialTheme.typography.bodySmall) }
                 OutlinedTextField(
                     value = company,
                     onValueChange = { company = it },
@@ -1413,6 +1434,7 @@ private fun SessionMetadataEditDialog(
 private fun CandidateAnswerEditDialog(
     question: String,
     initialAnswer: String,
+    errorMessage: String?,
     onDismiss: () -> Unit,
     onSave: (String) -> Unit,
 ) {
@@ -1438,6 +1460,7 @@ private fun CandidateAnswerEditDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
+                errorMessage?.let { Text(it, color = palette.semanticDangerInk, style = MaterialTheme.typography.bodySmall) }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },

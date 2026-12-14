@@ -116,10 +116,11 @@ class InterviewHistoryTest {
         // Explicitly authorize transcript timeline storage
         controller.setTranscriptTimelineAuthorized(true)
         assertTrue(controller.isTranscriptTimelineAuthorized())
+        val authorizedToken = controller.captureTranscriptWriteToken()
 
         assertTrue(
             controller.recordTranscriptEntry(
-                token = token,
+                token = authorizedToken,
                 entry = HistoryTranscriptEntry(
                     id = "tr-auth-1",
                     timestampEpochMs = now + 500L,
@@ -678,7 +679,6 @@ class InterviewHistoryTest {
         val backup = InterviewHistoryBackupCodec.exportBackupJson(listOf(source), exportedAtEpochMs = now)
         store.saveSession(source).getOrThrow()
         val controller = InterviewHistoryController(store, nowProvider = { now })
-        now += 1_000
         assertTrue(controller.updateCandidateActualAnswer("sess-backup-clear", "turn-clear", "").isSuccess)
 
         repeat(2) {
@@ -694,6 +694,144 @@ class InterviewHistoryTest {
         val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
         assertEquals("", restarted.sessionById("sess-backup-clear")!!.turns.single().candidateActualAnswer)
         assertNull(restarted.sessionById("sess-backup-clear")!!.aiReview)
+    }
+
+    @Test
+    fun addingQuestionInvalidatesSavedAndInFlightReviews() = withTempDir { dir ->
+        val store = InterviewHistoryStore(dir)
+        val source = InterviewHistorySession(
+            id = "review-turns-change",
+            turns = listOf(HistoryTurnRecord(id = "q1", question = "初始问题")),
+            aiReview = SessionAiReview(1L, "test", "旧复盘", "notice", questionReviews = listOf(
+                QuestionReviewItem("q1", AnswerEvidenceStatus.NO_EVIDENCE, "旧评价"),
+            )),
+        )
+        store.saveSession(source).getOrThrow()
+        store.saveSettings(HistorySettings(activeLiveSessionId = source.id)).getOrThrow()
+        val controller = InterviewHistoryController(store)
+        var late: ((Result<String>) -> Unit)? = null
+        assertTrue(controller.triggerAiReview("review-turns-change", testCredentials(), runnerOverride = { _, _, _, callback ->
+            late = callback
+            object : SessionReviewRequestHandle { override fun cancel() = Unit }
+        }))
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(token, HistoryTurnRecord(id = "q2", question = "新增问题")))
+        assertNull(controller.sessionById("review-turns-change")!!.aiReview)
+        late?.invoke(Result.success("""{"overallSummary":"迟到","evidenceNotice":"","questionReviews":[{"turnId":"q1","evidenceStatus":"no_evidence","assessment":"late"}]}"""))
+        assertNull(controller.sessionById("review-turns-change")!!.aiReview)
+    }
+
+    @Test
+    fun explicitAnswerClearWinsEqualAndClockSkewedBackupMergesInEitherDirection() {
+        val editedAt = 1_700_000_000_000L
+        val answered = HistoryTurnRecord(
+            id = "same-turn", question = "题目", candidateActualAnswer = "已回答",
+            candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+            candidateAnswerUpdatedAtEpochMs = editedAt,
+        )
+        val cleared = answered.copy(candidateActualAnswer = "", candidateAnswerSource = CandidateAnswerSource.NONE)
+        val original = InterviewHistorySession(id = "merge-clear", turns = listOf(answered), updatedAtEpochMs = editedAt)
+        val clearedSession = original.copy(turns = listOf(cleared), updatedAtEpochMs = editedAt)
+        val oldAnswerBackup = InterviewHistoryBackupCodec.exportBackupJson(listOf(original))
+        val clearBackup = InterviewHistoryBackupCodec.exportBackupJson(listOf(clearedSession))
+        val clearedLocal = InterviewHistoryBackupCodec.previewRestore(oldAnswerBackup.toByteArray(), listOf(clearedSession)).getOrThrow()
+            .mergedSessions.single().turns.single()
+        val clearedIncoming = InterviewHistoryBackupCodec.previewRestore(clearBackup.toByteArray(), listOf(original)).getOrThrow()
+            .mergedSessions.single().turns.single()
+        assertEquals("", clearedLocal.candidateActualAnswer)
+        assertEquals("", clearedIncoming.candidateActualAnswer)
+
+        val futureAnswer = answered.copy(candidateAnswerUpdatedAtEpochMs = editedAt + 86_400_000L)
+        val skewed = InterviewHistoryBackupCodec.previewRestore(
+            InterviewHistoryBackupCodec.exportBackupJson(listOf(original.copy(turns = listOf(futureAnswer)))).toByteArray(),
+            listOf(clearedSession),
+        ).getOrThrow().mergedSessions.single().turns.single()
+        assertEquals("", skewed.candidateActualAnswer)
+    }
+
+    @Test
+    fun transcriptFinalizationCarriesAuthorizationSnapshotAcrossDelayedConsumption() = withTempDir { dir ->
+        val controller = InterviewHistoryController(InterviewHistoryStore(dir))
+        assertTrue(controller.setTranscriptTimelineAuthorized(true).isSuccess)
+        TranscriptStore.setHistoryTokenProvider(controller::captureTranscriptWriteToken)
+        try {
+            val generation = TranscriptStore.begin()
+            TranscriptStore.update(generation) { it.copy(finalized = listOf("遅延转写"), finalizedCount = it.finalizedCount + 1) }
+            val token = TranscriptStore.state.value.finalizedHistoryTokens.single()
+            assertNotNull(token)
+            assertTrue(controller.setTranscriptTimelineAuthorized(false).isSuccess)
+            assertTrue(controller.setTranscriptTimelineAuthorized(true).isSuccess)
+            assertFalse(controller.recordTranscriptEntry(token, HistoryTranscriptEntry(
+                id = "delayed-final", timestampEpochMs = 1L, rawText = "遅延转写", correctedText = "延迟转写",
+            )))
+            assertTrue(controller.state.value.sessions.isEmpty())
+        } finally {
+            TranscriptStore.setHistoryTokenProvider(null)
+            TranscriptStore.clear()
+        }
+    }
+
+    @Test
+    fun backupRequiresValidSha256AndPendingMockDeleteRetriesAfterRestart() = withTempDir { dir ->
+        val store = InterviewHistoryStore(dir)
+        val session = InterviewHistorySession(
+            id = InterviewHistoryController.mockSessionHistoryId("exact-id"),
+            kind = InterviewSessionKind.MOCK,
+            sourceMockSessionId = "exact-id",
+            turns = listOf(HistoryTurnRecord(id = "q", question = "问题")),
+        )
+        store.saveSession(session).getOrThrow()
+        var legacyDeleteCount = 0
+        var allowDelete = false
+        val controller = InterviewHistoryController(store, deleteLegacyMockSession = { exactId, _ ->
+            assertEquals("exact-id", exactId)
+            legacyDeleteCount++
+            allowDelete
+        })
+        assertFalse(controller.deleteSession(session.id))
+        assertEquals(setOf("exact-id"), controller.state.value.sessions.let { store.loadSettingsResult(false, false).settings.pendingLegacyMockDeletes })
+        val restartedWhileFailing = InterviewHistoryController(store, deleteLegacyMockSession = { _, _ -> legacyDeleteCount++; false })
+        assertTrue(restartedWhileFailing.state.value.lastError.orEmpty().contains("待清理"))
+        allowDelete = true
+        val restartedAfterRetry = InterviewHistoryController(store, deleteLegacyMockSession = { _, _ -> true })
+        assertTrue(restartedAfterRetry.state.value.sessions.isEmpty())
+        assertEquals(2, legacyDeleteCount)
+
+        val validBackup = InterviewHistoryBackupCodec.exportBackupJson(listOf(session))
+        val root = JSONObject(validBackup)
+        root.remove("sha256")
+        assertTrue(InterviewHistoryBackupCodec.previewRestore(root.toString().toByteArray(), emptyList()).isFailure)
+        root.put("sha256", "")
+        assertTrue(InterviewHistoryBackupCodec.previewRestore(root.toString().toByteArray(), emptyList()).isFailure)
+        root.put("sha256", "z".repeat(64))
+        assertTrue(InterviewHistoryBackupCodec.previewRestore(root.toString().toByteArray(), emptyList()).isFailure)
+    }
+
+    @Test
+    fun interruptedRestoreRecoversPreviousSessionsBeforeReloading() = withTempDir { dir ->
+        val baseStore = InterviewHistoryStore(dir)
+        val original = listOf("restore-a", "restore-b").map { id ->
+            InterviewHistorySession(id = id, turns = listOf(HistoryTurnRecord(id = "q-$id", question = "原始 $id")))
+        }
+        original.forEach { baseStore.saveSession(it).getOrThrow() }
+        val writes = AtomicInteger()
+        val flakyStore = InterviewHistoryStore(dir, atomicFileWriter = { target, bytes ->
+            when (writes.incrementAndGet()) {
+                4, 5 -> throw IOException("injected mid-restore and rollback failure")
+                else -> InterviewHistoryStore.defaultAtomicWrite(target, bytes)
+            }
+        })
+        val controller = InterviewHistoryController(flakyStore)
+        val replacement = original.map { it.copy(turns = listOf(HistoryTurnRecord(id = "new-${it.id}", question = "未提交"))) }
+        val backup = InterviewHistoryBackupCodec.exportBackupJson(replacement)
+        val preview = controller.previewBackupRestore(backup.toByteArray()).getOrThrow()
+        assertTrue(controller.applyBackupRestore(preview).isFailure)
+
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir))
+        original.forEach { expected ->
+            assertEquals(expected.turns.single().question, restarted.sessionById(expected.id)?.turns?.single()?.question)
+        }
+        assertFalse(File(dir, "restore_in_progress").exists())
     }
 
     @Test

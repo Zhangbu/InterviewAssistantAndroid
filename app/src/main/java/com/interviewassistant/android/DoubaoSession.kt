@@ -24,6 +24,7 @@ internal data class TranscriptState(
     val finalized: List<String> = emptyList(),
     val finalizedSpeakers: List<SpeakerIdentity> = emptyList(),
     val finalizedTimestamps: List<Long> = emptyList(),
+    val finalizedHistoryTokens: List<HistoryWriteToken?> = emptyList(),
     val source: TranscriptEntrySource = TranscriptEntrySource.LOCAL_ASR,
     val lastSpeaker: SpeakerIdentity = SpeakerIdentity.UNCERTAIN,
     val partial: String = "",
@@ -49,6 +50,11 @@ internal object TranscriptStore {
     private val transcript = MutableStateFlow(TranscriptState())
     val state = transcript.asStateFlow()
     private var generation = 0L
+    private var historyTokenProvider: (() -> HistoryWriteToken?)? = null
+
+    @Synchronized fun setHistoryTokenProvider(provider: (() -> HistoryWriteToken?)?) {
+        historyTokenProvider = provider
+    }
 
     @Synchronized fun begin(): Long {
         generation++
@@ -67,7 +73,18 @@ internal object TranscriptStore {
     }
 
     @Synchronized fun update(id: Long, transform: (TranscriptState) -> TranscriptState) {
-        if (id == generation) transcript.value = transform(transcript.value)
+        if (id == generation) {
+            val previous = transcript.value
+            val updated = transform(previous)
+            if (updated.finalizedCount > previous.finalizedCount) {
+                val delta = (updated.finalizedCount - previous.finalizedCount).toInt().coerceAtMost(updated.finalized.size)
+                val base = if (previous.finalizedHistoryTokens.size == previous.finalized.size) previous.finalizedHistoryTokens else emptyList()
+                val added = List(delta) { historyTokenProvider?.invoke() }
+                transcript.value = updated.copy(finalizedHistoryTokens = (base + added).takeLast(updated.finalized.size))
+            } else {
+                transcript.value = updated
+            }
+        }
     }
 
     @Synchronized fun clear() {
@@ -76,6 +93,7 @@ internal object TranscriptStore {
             finalized = emptyList(),
             finalizedSpeakers = emptyList(),
             finalizedTimestamps = emptyList(),
+            finalizedHistoryTokens = emptyList(),
             lastSpeaker = SpeakerIdentity.UNCERTAIN,
             partial = "",
         )
