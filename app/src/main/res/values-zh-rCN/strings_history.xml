@@ -162,4 +162,13 @@
     <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
     <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>
     <string name="history_action_retry_pending_cleanup">重试待完成清理</string>
+    <string name="history_live_status_saved">已保存到面试历史</string>
+    <string name="history_live_status_not_recorded">未写入面试历史（已关闭记录或场次已切换）</string>
+    <string name="history_live_save_failed_title">回答已生成，但未保存到面试历史（%1$d 条未落盘）</string>
+    <string name="history_live_save_failed_body">本机存储写入失败。已生成的回答已保留在当前页面，点击下方安全重试落盘，不会重复请求模型。</string>
+    <string name="history_live_action_retry_save">重试保存到历史</string>
+    <string name="history_live_restore_blocked_title">回答已生成，但因备份恢复未完成暂未保存到历史（%1$d 条未落盘）</string>
+    <string name="history_live_restore_blocked_retry_save_body">存在未完成的备份恢复回滚，当前问答未写入历史。点击下方先完成恢复重试并安全补存，不会重复请求模型。</string>
+    <string name="history_live_restore_blocked_recover_only_body">本题开始时备份恢复回滚尚未完成，未签发场次写入令牌，不会自动跨场补写。请先完成下方恢复重试以恢复后续记录。</string>
+    <string name="history_live_action_retry_restore_and_save">重试恢复并保存</string>
 </resources>

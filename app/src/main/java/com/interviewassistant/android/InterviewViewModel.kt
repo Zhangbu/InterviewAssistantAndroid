@@ -51,6 +51,10 @@ internal data class InterviewState(
     val remoteHealthStatus: String = "",
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
     val jdOcr: JdOcrState = JdOcrState.Hidden,
+    val liveHistorySaveStatus: LiveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+    val liveHistorySaveError: String = "",
+    val unsavedHistoryTurnCount: Int = 0,
+    val unsavedHistoryCanRetrySave: Boolean = false,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
     val answerStatus get() = if (answerError.isBlank()) pipelineStage.label else {
@@ -60,6 +64,310 @@ internal data class InterviewState(
 
     fun withAnswerFailure(reason: String) = copy(generating = false, answerError = reason,
         pipelineStage = AssistPipelineStage.ANSWER_ERROR)
+}
+
+internal typealias LiveAnswerRequester = (
+    credentials: Credentials,
+    systemPrompt: String,
+    question: String,
+    onToken: (String) -> Unit,
+    onDone: (String?) -> Unit,
+) -> Call?
+
+/**
+ * Coordinates live Q&A answer delivery with history persistence so:
+ * - Answer delivery, dedup, and queue draining stay intact even when history persistence fails.
+ * - Storage I/O errors and interrupted-restore blocks are surfaced cleanly with safe, non-LLM retries.
+ * - Privacy/lifecycle rejections (recording OFF, deleted/switched session, stale/null token) NEVER
+ *   misreport disk errors, mint new tokens, auto-backfill, or resurrect across sessions.
+ */
+internal class LiveHistorySaveCoordinator {
+    private val lock = Any()
+    private val pendingTurns = ArrayList<PendingUnsavedLiveTurn>()
+
+    fun completeAnswerDelivery(
+        completed: InterviewState,
+        rawOutput: String,
+        question: String,
+        displayQuestion: String,
+        requestChineseTranslation: Boolean,
+        historyWriteToken: HistoryWriteToken?,
+        turnStartedAt: Long,
+        selectedResumeName: String,
+        recordTurn: (
+            token: HistoryWriteToken?,
+            turn: HistoryTurnRecord,
+            language: String,
+            resumeName: String,
+            jdExcerpt: String,
+        ) -> LiveTurnRecordResult,
+    ): InterviewState {
+        val parsed = BilingualTranslation.parseStreamingResponse(rawOutput, requestChineseTranslation, isFinal = true)
+        val finalAnswer = parsed.answerBody.ifBlank { rawOutput }
+        val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
+        val sanitizedRawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw)
+        val completedTurn = InterviewTurn(
+            question = displayQuestion,
+            answer = finalAnswer,
+            rawQuestion = sanitizedRawQuestion,
+            questionTranslation = finalTranslation,
+        )
+        val turnRecord = HistoryTurnRecord(
+            timestampEpochMs = turnStartedAt,
+            question = displayQuestion,
+            rawQuestion = sanitizedRawQuestion,
+            questionTranslation = finalTranslation,
+            aiSuggestedAnswer = finalAnswer,
+            candidateActualAnswer = "",
+            candidateAnswerSource = CandidateAnswerSource.NONE,
+        )
+        val recordResult = runCatching {
+            recordTurn(
+                historyWriteToken,
+                turnRecord,
+                completed.language,
+                selectedResumeName,
+                completed.jd,
+            )
+        }.getOrElse { error ->
+            LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = error.message?.takeIf(String::isNotBlank) ?: "面试记录落盘失败",
+                sessionId = historyWriteToken?.sessionId,
+            )
+        }
+
+        val deliveredBase = completed.copy(
+            generating = false,
+            notice = "",
+            answer = finalAnswer,
+            answerError = "",
+            activeQuestionTranslation = finalTranslation,
+            pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
+            history = (completed.history + completedTurn).takeLast(30),
+            question = if (completed.question == question) "" else completed.question,
+        )
+
+        return synchronized(lock) {
+            when (recordResult.status) {
+                LiveTurnRecordStatus.STORAGE_FAILED,
+                LiveTurnRecordStatus.RESTORE_BLOCKED -> {
+                    pendingTurns.removeAll { it.id == turnRecord.id }
+                    pendingTurns.add(
+                        PendingUnsavedLiveTurn(
+                            id = turnRecord.id,
+                            token = historyWriteToken,
+                            turn = turnRecord,
+                            language = completed.language,
+                            resumeName = selectedResumeName,
+                            jdExcerpt = completed.jd,
+                            status = recordResult.status,
+                            errorDetail = recordResult.errorMessage.orEmpty(),
+                        ),
+                    )
+                    if (pendingTurns.size > 30) {
+                        val dropCount = pendingTurns.size - 30
+                        repeat(dropCount) { pendingTurns.removeAt(0) }
+                    }
+                    applyPendingSnapshotLocked(deliveredBase)
+                }
+
+                LiveTurnRecordStatus.SAVED -> {
+                    if (pendingTurns.isNotEmpty()) {
+                        applyPendingSnapshotLocked(deliveredBase)
+                    } else {
+                        deliveredBase.copy(
+                            liveHistorySaveStatus = LiveHistorySaveStatus.SAVED,
+                            liveHistorySaveError = "",
+                            unsavedHistoryTurnCount = 0,
+                            unsavedHistoryCanRetrySave = false,
+                        )
+                    }
+                }
+
+                LiveTurnRecordStatus.PRIVACY_REJECTED -> {
+                    if (pendingTurns.isNotEmpty()) {
+                        applyPendingSnapshotLocked(deliveredBase)
+                    } else {
+                        deliveredBase.copy(
+                            liveHistorySaveStatus = LiveHistorySaveStatus.PRIVACY_SKIPPED,
+                            liveHistorySaveError = "",
+                            unsavedHistoryTurnCount = 0,
+                            unsavedHistoryCanRetrySave = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun retryPendingSaves(
+        controller: InterviewHistoryController,
+        currentState: InterviewState,
+    ): Pair<Boolean, InterviewState> = synchronized(lock) {
+        if (pendingTurns.isEmpty()) {
+            if (currentState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED &&
+                controller.state.value.restoreRecoveryPending
+            ) {
+                val recovery = runCatching { controller.retryInterruptedRestoreRecovery() }
+                    .getOrElse { Result.failure(it) }
+                return@synchronized if (recovery.isSuccess) {
+                    true to currentState.copy(
+                        liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+                        liveHistorySaveError = "",
+                        unsavedHistoryTurnCount = 0,
+                        unsavedHistoryCanRetrySave = false,
+                    )
+                } else {
+                    false to currentState.copy(
+                        liveHistorySaveStatus = LiveHistorySaveStatus.RESTORE_BLOCKED,
+                        liveHistorySaveError = recovery.exceptionOrNull()?.message.orEmpty(),
+                    )
+                }
+            }
+            return@synchronized true to currentState
+        }
+
+        val needsRestoreRecovery = pendingTurns.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } &&
+            controller.state.value.restoreRecoveryPending
+        if (needsRestoreRecovery) {
+            val recovery = runCatching { controller.retryInterruptedRestoreRecovery() }
+                .getOrElse { Result.failure(it) }
+            if (recovery.isFailure) {
+                val err = recovery.exceptionOrNull()?.message.orEmpty()
+                for (idx in pendingTurns.indices) {
+                    if (pendingTurns[idx].status == LiveTurnRecordStatus.RESTORE_BLOCKED) {
+                        pendingTurns[idx] = pendingTurns[idx].copy(errorDetail = err)
+                    }
+                }
+                return@synchronized false to applyPendingSnapshotLocked(currentState)
+            }
+        }
+
+        val remaining = ArrayList<PendingUnsavedLiveTurn>()
+        var savedCount = 0
+        var privacyDroppedCount = 0
+        var clearedNullRestoreBlocked = false
+
+        for (entry in pendingTurns) {
+            if (entry.token == null) {
+                // NEVER mint a replacement token or auto-write a null-token turn.
+                if (controller.state.value.restoreRecoveryPending && controller.isRecordingEnabled()) {
+                    remaining.add(entry)
+                } else {
+                    clearedNullRestoreBlocked = true
+                }
+                continue
+            }
+            val result = runCatching {
+                controller.recordLiveTurnDetailed(
+                    token = entry.token,
+                    turn = entry.turn,
+                    language = entry.language,
+                    resumeName = entry.resumeName,
+                    jdExcerpt = entry.jdExcerpt,
+                )
+            }.getOrElse { error ->
+                LiveTurnRecordResult(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    errorMessage = error.message?.takeIf(String::isNotBlank) ?: "面试记录落盘失败",
+                    sessionId = entry.token.sessionId,
+                )
+            }
+            when (result.status) {
+                LiveTurnRecordStatus.SAVED -> savedCount++
+                LiveTurnRecordStatus.PRIVACY_REJECTED -> privacyDroppedCount++
+                LiveTurnRecordStatus.STORAGE_FAILED,
+                LiveTurnRecordStatus.RESTORE_BLOCKED -> remaining.add(
+                    entry.copy(
+                        status = result.status,
+                        errorDetail = result.errorMessage.orEmpty(),
+                    ),
+                )
+            }
+        }
+
+        pendingTurns.clear()
+        pendingTurns.addAll(remaining)
+
+        if (pendingTurns.isNotEmpty()) {
+            false to applyPendingSnapshotLocked(currentState)
+        } else {
+            val resolvedStatus = when {
+                savedCount > 0 -> LiveHistorySaveStatus.SAVED
+                privacyDroppedCount > 0 -> LiveHistorySaveStatus.PRIVACY_SKIPPED
+                else -> LiveHistorySaveStatus.IDLE
+            }
+            val succeeded = savedCount > 0 || clearedNullRestoreBlocked
+            succeeded to currentState.copy(
+                liveHistorySaveStatus = resolvedStatus,
+                liveHistorySaveError = "",
+                unsavedHistoryTurnCount = 0,
+                unsavedHistoryCanRetrySave = false,
+            )
+        }
+    }
+
+    fun reconcile(
+        controller: InterviewHistoryController,
+        currentState: InterviewState,
+    ): InterviewState = synchronized(lock) {
+        if (pendingTurns.isEmpty()) return@synchronized currentState
+        val beforeSize = pendingTurns.size
+        pendingTurns.retainAll { entry ->
+            if (entry.token != null) {
+                controller.isLiveWriteTokenValid(entry.token)
+            } else {
+                entry.status == LiveTurnRecordStatus.RESTORE_BLOCKED &&
+                    controller.isRecordingEnabled() &&
+                    controller.state.value.restoreRecoveryPending
+            }
+        }
+        if (pendingTurns.size == beforeSize) return@synchronized currentState
+        if (pendingTurns.isNotEmpty()) {
+            applyPendingSnapshotLocked(currentState)
+        } else {
+            val clearedStatus = if (!controller.isRecordingEnabled()) {
+                LiveHistorySaveStatus.PRIVACY_SKIPPED
+            } else {
+                LiveHistorySaveStatus.IDLE
+            }
+            currentState.copy(
+                liveHistorySaveStatus = clearedStatus,
+                liveHistorySaveError = "",
+                unsavedHistoryTurnCount = 0,
+                unsavedHistoryCanRetrySave = false,
+            )
+        }
+    }
+
+    fun clearAll(currentState: InterviewState): InterviewState = synchronized(lock) {
+        pendingTurns.clear()
+        currentState.copy(
+            liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+            liveHistorySaveError = "",
+            unsavedHistoryTurnCount = 0,
+            unsavedHistoryCanRetrySave = false,
+        )
+    }
+
+    internal fun pendingCount(): Int = synchronized(lock) { pendingTurns.size }
+
+    private fun applyPendingSnapshotLocked(state: InterviewState): InterviewState {
+        val hasRestoreBlock = pendingTurns.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
+        val status = if (hasRestoreBlock) {
+            LiveHistorySaveStatus.RESTORE_BLOCKED
+        } else {
+            LiveHistorySaveStatus.STORAGE_FAILED
+        }
+        val latestError = pendingTurns.lastOrNull { it.errorDetail.isNotBlank() }?.errorDetail.orEmpty()
+        return state.copy(
+            liveHistorySaveStatus = status,
+            liveHistorySaveError = latestError,
+            unsavedHistoryTurnCount = pendingTurns.size,
+            unsavedHistoryCanRetrySave = pendingTurns.any { it.token != null },
+        )
+    }
 }
 
 class InterviewViewModel(application: Application) : AndroidViewModel(application) {
@@ -97,9 +405,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var jdOcrJob: kotlinx.coroutines.Job? = null
     private var jdOcrRequestId = 0L
     private var jdAiCall: Call? = null
+    private var historyObserverJob: kotlinx.coroutines.Job? = null
+    private val liveHistorySaveCoordinator = LiveHistorySaveCoordinator()
+    private var historyControllerOverrideForTest: InterviewHistoryController? = null
+    internal var answerRequesterForTest: LiveAnswerRequester? = null
 
     init {
         TranscriptStore.setHistoryTokenProvider { runCatching { historyController().captureTranscriptWriteToken() }.getOrNull() }
+        observeHistoryController()
         syncDynamicHotwords()
         // HIS-01: restore active live session turns across app restarts.
         runCatching {
@@ -371,7 +684,30 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         getApplication<InterviewApplication>().voiceprintController
 
     internal fun historyController(): InterviewHistoryController =
-        getApplication<InterviewApplication>().historyController
+        historyControllerOverrideForTest ?: getApplication<InterviewApplication>().historyController
+
+    internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
+        historyControllerOverrideForTest = controller
+        mutable.value = liveHistorySaveCoordinator.clearAll(mutable.value)
+        observeHistoryController()
+    }
+
+    private fun observeHistoryController() {
+        historyObserverJob?.cancel()
+        val controller = runCatching { historyController() }.getOrNull() ?: return
+        historyObserverJob = viewModelScope.launch {
+            controller.state.collect {
+                mutable.value = liveHistorySaveCoordinator.reconcile(controller, mutable.value)
+            }
+        }
+    }
+
+    internal fun retryUnsavedHistorySaves(): Boolean {
+        val controller = runCatching { historyController() }.getOrNull() ?: return false
+        val (succeeded, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
+        mutable.value = updatedState
+        return succeeded
+    }
 
     internal fun syncDynamicHotwords(projectDocuments: List<ProjectDocument> = loadProjectDocuments()) {
         val current = mutable.value
@@ -766,6 +1102,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun configured(): Boolean {
+        if (answerRequesterForTest != null) return true
         if (mutable.value.resume.isBlank() || mutable.value.jd.isBlank()) {
             notice("请先选择本场简历并填写岗位 JD"); return false
         }
@@ -774,6 +1111,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             notice("请在服务设置中配置并选择文本 AI 服务商和模型"); return false
         }
         return true
+    }
+
+    internal fun enqueueQuestionForTest(question: String) {
+        questions.enqueue(question)
+        mutable.value = mutable.value.copy(queuedQuestions = questions.size)
+        drain()
     }
 
     internal fun submit(transcript: TranscriptState, latestTranscript: Boolean = false) {
@@ -865,7 +1208,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(), notice = "", queuedQuestions = questions.size,
-            pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT)
+            pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT,
+            liveHistorySaveStatus = when (current.liveHistorySaveStatus) {
+                LiveHistorySaveStatus.STORAGE_FAILED,
+                LiveHistorySaveStatus.RESTORE_BLOCKED -> current.liveHistorySaveStatus
+                else -> LiveHistorySaveStatus.IDLE
+            })
         // Reload project documents to ensure fresh retrieval
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
         val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
@@ -885,10 +1233,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             else -> "题库暂不可用或无匹配，使用本地资料继续回答"
                         })
                 }) return@launch
+            val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
+                InterviewNetwork.requestAnswer(creds, prompt, q, onToken = onTok, onDone = onDone)
+            }
             request = runCatching {
-            InterviewNetwork.requestAnswer(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
+            requester(requestCredentials, interviewPrompt(current.resume, current.jd, current.language,
                 current.history, projectContext, remoteContext, followUpNote, requestChineseTranslation), question,
-                onToken = { token -> main.post {
+                { token -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         output += token
                         val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
@@ -900,43 +1251,30 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             )
                         }
                     }
-                } }, onDone = { error -> main.post {
+                } }, { error -> main.post {
                     if (answerRequests.isCurrent(id)) {
                         request = null
                         val completed = mutable.value
-                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
                         if (error == null) {
-                            val finalAnswer = parsed.answerBody.ifBlank { output }
-                            val finalTranslation = parsed.questionTranslation.ifBlank { completed.activeQuestionTranslation }
-                            val completedTurn = InterviewTurn(
-                                question = displayQuestion,
-                                answer = finalAnswer,
-                                rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw),
-                                questionTranslation = finalTranslation,
+                            mutable.value = liveHistorySaveCoordinator.completeAnswerDelivery(
+                                completed = completed,
+                                rawOutput = output,
+                                question = question,
+                                displayQuestion = displayQuestion,
+                                requestChineseTranslation = requestChineseTranslation,
+                                historyWriteToken = historyWriteToken,
+                                turnStartedAt = turnStartedAt,
+                                selectedResumeName = selectedResumeName,
+                                recordTurn = { tok, turn, lang, resumeTitle, jdText ->
+                                    historyController().recordLiveTurnDetailed(
+                                        token = tok,
+                                        turn = turn,
+                                        language = lang,
+                                        resumeName = resumeTitle,
+                                        jdExcerpt = jdText,
+                                    )
+                                },
                             )
-                            runCatching {
-                                historyController().recordLiveTurn(
-                                    token = historyWriteToken,
-                                    turn = HistoryTurnRecord(
-                                        timestampEpochMs = turnStartedAt,
-                                        question = displayQuestion,
-                                        rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(completed.activeQuestionRaw),
-                                        questionTranslation = finalTranslation,
-                                        aiSuggestedAnswer = finalAnswer,
-                                        candidateActualAnswer = "",
-                                        candidateAnswerSource = CandidateAnswerSource.NONE,
-                                    ),
-                                    language = completed.language,
-                                    resumeName = selectedResumeName,
-                                    jdExcerpt = completed.jd,
-                                )
-                            }
-                            mutable.value = completed.copy(generating = false, notice = "",
-                                answer = finalAnswer,
-                                activeQuestionTranslation = finalTranslation,
-                                pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
-                                history = (completed.history + completedTurn).takeLast(30),
-                                question = if (completed.question == question) "" else completed.question)
                             drain()
                         } else {
                             transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
@@ -1030,12 +1368,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 jdExcerpt = current.jd,
             )
         }
-        mutable.value = mutable.value.copy(question = "", answer = "", activeQuestion = "",
-            activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
-            activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
-            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
-            showingOfflinePreview = false, history = emptyList(),
-            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话")
+        mutable.value = liveHistorySaveCoordinator.clearAll(
+            mutable.value.copy(question = "", answer = "", activeQuestion = "",
+                activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
+                activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
+                skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
+                showingOfflinePreview = false, history = emptyList(),
+                remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话"),
+        )
     }
 
     override fun onCleared() {

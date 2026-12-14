@@ -281,6 +281,20 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Checks whether a previously captured live write token is still permitted by privacy/session lifecycle rules.
+     * Does NOT check restore blocking so a valid in-flight token can safely wait for restore recovery without
+     * minting a new token, while disabling recording, switching sessions, or deleting the session immediately
+     * invalidates it.
+     */
+    fun isLiveWriteTokenValid(token: HistoryWriteToken?): Boolean = synchronized(lock) {
+        if (token == null) return false
+        if (!settings.recordingEnabled) return false
+        if (token.recordingGeneration != recordingGeneration) return false
+        if (token.sessionId in settings.deletedSessionTombstones || token.sessionId in pendingCleanup.pendingDeleteSessionIds) return false
+        true
+    }
+
+    /**
      * Captures a generation-bound write token before a mock interview async operation (P1-1).
      * Returns null if recording is OFF, restore recovery is pending, or the mock session is deleted/expired.
      */
@@ -380,15 +394,57 @@ internal class InterviewHistoryController(
         language: String = "zh-CN",
         resumeName: String = "",
         jdExcerpt: String = "",
-    ): Boolean = synchronized(lock) {
-        if (isRestoreBlockedLocked()) return false
-        if (!settings.recordingEnabled) return false
-        val effectiveToken = token ?: return false
-        if (effectiveToken.recordingGeneration != recordingGeneration) return false
-        if (effectiveToken.sessionId in settings.deletedSessionTombstones) return false
+    ): Boolean = recordLiveTurnDetailed(
+        token = token,
+        turn = turn,
+        language = language,
+        resumeName = resumeName,
+        jdExcerpt = jdExcerpt,
+    ).isSaved
+
+    /**
+     * Structured variant of [recordLiveTurn] that explicitly distinguishes privacy/lifecycle rejections
+     * (recording OFF, deleted/switched session, stale/null token) from interrupted-restore blocking and
+     * storage I/O failures so the live screen can surface unsaved warnings and safe retries accurately.
+     */
+    fun recordLiveTurnDetailed(
+        token: HistoryWriteToken?,
+        turn: HistoryTurnRecord,
+        language: String = "zh-CN",
+        resumeName: String = "",
+        jdExcerpt: String = "",
+    ): LiveTurnRecordResult = synchronized(lock) {
+        // 1. Privacy & token lifecycle checks take precedence over storage/restore errors.
+        if (!settings.recordingEnabled) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (token != null) {
+            if (token.recordingGeneration != recordingGeneration) {
+                return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+            }
+            if (token.sessionId in settings.deletedSessionTombstones || token.sessionId in pendingCleanup.pendingDeleteSessionIds) {
+                return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+            }
+        }
+        // 2. Restore recovery blocking: when recording is enabled and the token was not privacy-rejected,
+        //    surface RESTORE_BLOCKED so the live screen warns the user (even if token == null because
+        //    restore was already blocked before the turn started).
+        if (isRestoreBlockedLocked()) {
+            val msg = _state.value.lastError ?: "存在未完成的备份恢复回滚，当前问答未写入历史，请先完成恢复重试"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.RESTORE_BLOCKED,
+                errorMessage = msg,
+                sessionId = token?.sessionId,
+            )
+        }
+        // 3. Empty/null token outside restore blocking is strictly a privacy/lifecycle refusal.
+        val effectiveToken = token ?: return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
 
         val sanitizedQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(turn.question)
-        if (sanitizedQuestion.isBlank()) return false
+        if (sanitizedQuestion.isBlank()) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
         val sanitizedTurn = turn.copy(
             question = sanitizedQuestion,
             rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(turn.rawQuestion),
@@ -431,18 +487,27 @@ internal class InterviewHistoryController(
 
         val saveResult = store.saveSession(updated)
         if (saveResult.isFailure) {
-            publish(lastError = saveResult.exceptionOrNull()?.message ?: "面试记录落盘失败")
-            return false
+            val msg = saveResult.exceptionOrNull()?.message ?: "面试记录落盘失败"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = msg,
+                sessionId = effectiveToken.sessionId,
+            )
         }
         upsertInMemory(updated)
         storeStateVersion++
         pendingLiveSessionId = null
+        var settingsError: String? = null
         if (settings.activeLiveSessionId != updated.id) {
             settings = settings.copy(activeLiveSessionId = updated.id)
-            store.saveSettings(settings)
+            val savedSettings = store.saveSettings(settings)
+            if (savedSettings.isFailure) {
+                settingsError = savedSettings.exceptionOrNull()?.message
+            }
         }
-        publish(lastError = null)
-        true
+        publish(lastError = settingsError)
+        LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = updated.id)
     }
 
     /**

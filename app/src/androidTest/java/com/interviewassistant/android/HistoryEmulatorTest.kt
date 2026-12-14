@@ -13,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.test.core.app.ActivityScenario
@@ -34,6 +36,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * On-emulator end-to-end verification suite for Release 0.0.8 (versionCode 37)
@@ -100,6 +103,13 @@ class HistoryEmulatorTest {
             R.string.history_backup_action_import,
             R.string.history_action_retry_restore_recovery,
             R.string.history_action_retry_pending_cleanup,
+            R.string.history_live_status_saved,
+            R.string.history_live_status_not_recorded,
+            R.string.history_live_save_failed_body,
+            R.string.history_live_action_retry_save,
+            R.string.history_live_restore_blocked_retry_save_body,
+            R.string.history_live_restore_blocked_recover_only_body,
+            R.string.history_live_action_retry_restore_and_save,
         )
         listOf(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE).forEach { locale ->
             val cfg = Configuration(context.resources.configuration).apply { setLocale(locale) }
@@ -114,6 +124,8 @@ class HistoryEmulatorTest {
             assertTrue(localized.getString(R.string.history_export_pdf_success, 3).contains("3"))
             assertTrue(localized.getString(R.string.history_backup_import_preview_body, "0.0.8", 4, 2, 1, 1).contains("0.0.8"))
             assertTrue(localized.getString(R.string.history_retention_purged_notice, 2).contains("2"))
+            assertTrue(localized.getString(R.string.history_live_save_failed_title, 2).contains("2"))
+            assertTrue(localized.getString(R.string.history_live_restore_blocked_title, 1).contains("1"))
         }
     }
 
@@ -941,6 +953,297 @@ class HistoryEmulatorTest {
             }
         } finally {
             runCatching { mockStore.delete(exactMockId) }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit3LiveAnswerDeliveryStorageFailureDrainRetryRestoreBlockAndPrivacyOnDevice() {
+        val dir = File(context.cacheDir, "emu-audit3-live-${System.currentTimeMillis()}").apply { mkdirs() }
+        val app = context.applicationContext as InterviewApplication
+        val viewModel = app.interviewSession
+        try {
+            // Phase 1: Real InterviewViewModel + SchemeBLiveTabContent with atomicFileWriter failure on Q1,
+            // immediate drain() running Q2, visible unsaved alert surviving drain, UI retry without re-requesting model,
+            // and full persistence across restart.
+            val dirStorage = File(dir, "storage").apply { mkdirs() }
+            val failFirstSessionWrite = AtomicBoolean(true)
+            val storageController = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirStorage,
+                    atomicFileWriter = { file, bytes ->
+                        if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR &&
+                            failFirstSessionWrite.compareAndSet(true, false)
+                        ) {
+                            throw IOException("emu live turn write fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+            )
+            val modelRequestCount = AtomicInteger(0)
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var retrySaveLabel: String
+                lateinit var unsavedTitle1: String
+                lateinit var savedStatusLabel: String
+                scenario.onActivity { activity ->
+                    retrySaveLabel = activity.getString(R.string.history_live_action_retry_save)
+                    unsavedTitle1 = activity.getString(R.string.history_live_save_failed_title, 1)
+                    savedStatusLabel = activity.getString(R.string.history_live_status_saved)
+
+                    viewModel.setHistoryControllerForTest(storageController)
+                    viewModel.answerRequesterForTest = { _, _, q, onToken, onDone ->
+                        modelRequestCount.incrementAndGet()
+                        onToken("设备测试回答：$q")
+                        onDone(null)
+                        null
+                    }
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                val session by viewModel.state.collectAsState()
+                                SchemeBLiveTabContent(
+                                    session = session,
+                                    capture = CaptureState(),
+                                    transcript = TranscriptState(),
+                                    interview = viewModel,
+                                    audioSource = "media",
+                                    audioStatus = "",
+                                    overlayEnabled = false,
+                                    overlayError = null,
+                                    assistStarting = false,
+                                    assistStartError = "",
+                                    isLocalAsr = true,
+                                    showDetails = false,
+                                    onToggleDetails = {},
+                                    beginAssist = {},
+                                    pauseAssist = {},
+                                    stopAnswer = {},
+                                    stopCapture = {},
+                                    changeLanguage = {},
+                                    toggleOverlay = {},
+                                    showOverlay = {},
+                                )
+                            }
+                        }
+                    }
+                    // Queue Q1 and Q2: Q1 hits atomicFileWriter failure; drain() immediately runs Q2 and succeeds!
+                    viewModel.enqueueQuestionForTest("设备实战题1：解释 Kotlin 协程结构化并发")
+                    viewModel.enqueueQuestionForTest("设备实战题2：解释 Android Handler 消息机制")
+                }
+
+                waitUntil(8_000L) {
+                    val s = viewModel.state.value
+                    !s.generating &&
+                        modelRequestCount.get() == 2 &&
+                        s.pipelineStage == AssistPipelineStage.ANSWER_DELIVERED &&
+                        s.answerError.isEmpty() &&
+                        s.answer.contains("设备实战题2") &&
+                        s.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED &&
+                        s.unsavedHistoryTurnCount == 1
+                }
+                assertNotNull("Expected unsaved banner title surviving drain()", waitForNodeByExactText(unsavedTitle1))
+                assertTrue("Expected retry save button on live screen", clickNodeByExactText(retrySaveLabel))
+
+                waitUntil(5_000L) {
+                    val s = viewModel.state.value
+                    s.liveHistorySaveStatus == LiveHistorySaveStatus.SAVED &&
+                        s.unsavedHistoryTurnCount == 0 &&
+                        !s.unsavedHistoryCanRetrySave
+                }
+                assertEquals("Retry save MUST NOT re-request the AI model", 2, modelRequestCount.get())
+                assertNotNull("Expected saved status caption after retry", waitForNodeByExactText(savedStatusLabel))
+            }
+
+            // Restart store from disk: BOTH Q1 (saved on retry) and Q2 must be persisted!
+            val restartedStorage = InterviewHistoryController(InterviewHistoryStore(dirStorage))
+            val persistedQuestions = restartedStorage.activeLiveSession()?.turns?.map { it.question }.orEmpty()
+            assertEquals(2, persistedQuestions.size)
+            assertTrue(persistedQuestions.any { it.contains("设备实战题1") })
+            assertTrue(persistedQuestions.any { it.contains("设备实战题2") })
+
+            // Phase 2: Restore-blocked (already pending before question starts -> null token) on real Live UI:
+            // Must show RESTORE_BLOCKED banner & Retry Restore Recovery button, recover journal, and NEVER mint/auto-write!
+            val dirRestore = File(dir, "restore").apply { mkdirs() }
+            val now = 1_750_000_500_000L
+            val orig = InterviewHistorySession(
+                id = "sess-emu-live-orig",
+                kind = InterviewSessionKind.LIVE,
+                company = "原公司-实时",
+                startedAtEpochMs = now - 3_000L,
+                updatedAtEpochMs = now + 2_000L,
+                turns = listOf(HistoryTurnRecord(id = "t-orig", question = "原始已存题")),
+            )
+            InterviewHistoryStore(dirRestore).saveSession(orig).getOrThrow()
+            InterviewHistoryStore(dirRestore).saveSettings(
+                HistorySettings(recordingEnabled = true, activeLiveSessionId = orig.id),
+            ).getOrThrow()
+
+            val blockRestore = AtomicBoolean(false)
+            val restoreWriteCounter = AtomicInteger(0)
+            val restoreCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirRestore,
+                    atomicFileWriter = { file, bytes ->
+                        if (blockRestore.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            if (restoreWriteCounter.incrementAndGet() >= 2) {
+                                throw IOException("emu live restore block")
+                            }
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+                listOf(
+                    orig.copy(company = "受损公司", updatedAtEpochMs = now + 3_000L),
+                    InterviewHistorySession(
+                        id = "sess-emu-live-in2",
+                        kind = InterviewSessionKind.LIVE,
+                        startedAtEpochMs = now,
+                        updatedAtEpochMs = now + 500L,
+                        turns = listOf(HistoryTurnRecord(id = "t-in2", question = "导入题2")),
+                    ),
+                ),
+                appVersion = "0.0.8",
+                exportedAtEpochMs = now + 4_000L,
+            ).toByteArray(StandardCharsets.UTF_8)
+            val preview = restoreCtrl.previewBackupRestore(backupBytes).getOrThrow()
+            blockRestore.set(true)
+            assertTrue(restoreCtrl.applyBackupRestore(preview).isFailure)
+            assertTrue(restoreCtrl.state.value.restoreRecoveryPending)
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var restoreBlockedTitle: String
+                lateinit var retryRestoreBtn: String
+                scenario.onActivity { activity ->
+                    restoreBlockedTitle = activity.getString(R.string.history_live_restore_blocked_title, 1)
+                    retryRestoreBtn = activity.getString(R.string.history_action_retry_restore_recovery)
+                    viewModel.setHistoryControllerForTest(restoreCtrl)
+                    viewModel.answerRequesterForTest = { _, _, q, onToken, onDone ->
+                        onToken("恢复阻塞下交付回答：$q")
+                        onDone(null)
+                        null
+                    }
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                val session by viewModel.state.collectAsState()
+                                SchemeBLiveTabContent(
+                                    session = session,
+                                    capture = CaptureState(),
+                                    transcript = TranscriptState(),
+                                    interview = viewModel,
+                                    audioSource = "media",
+                                    audioStatus = "",
+                                    overlayEnabled = false,
+                                    overlayError = null,
+                                    assistStarting = false,
+                                    assistStartError = "",
+                                    isLocalAsr = true,
+                                    showDetails = false,
+                                    onToggleDetails = {},
+                                    beginAssist = {},
+                                    pauseAssist = {},
+                                    stopAnswer = {},
+                                    stopCapture = {},
+                                    changeLanguage = {},
+                                    toggleOverlay = {},
+                                    showOverlay = {},
+                                )
+                            }
+                        }
+                    }
+                    viewModel.enqueueQuestionForTest("恢复阻塞无令牌题")
+                }
+
+                waitUntil(8_000L) {
+                    val s = viewModel.state.value
+                    !s.generating &&
+                        s.answer.contains("恢复阻塞下交付回答") &&
+                        s.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED &&
+                        !s.unsavedHistoryCanRetrySave
+                }
+                assertNotNull("Expected restore-blocked banner on live screen", waitForNodeByExactText(restoreBlockedTitle))
+                blockRestore.set(false)
+                assertTrue("Expected retry restore recovery button on live screen", clickNodeByExactText(retryRestoreBtn))
+                waitUntil(5_000L) {
+                    !restoreCtrl.state.value.restoreRecoveryPending &&
+                        viewModel.state.value.liveHistorySaveStatus == LiveHistorySaveStatus.IDLE
+                }
+            }
+            val restartedRestore = InterviewHistoryController(InterviewHistoryStore(dirRestore))
+            assertEquals("原公司-实时", restartedRestore.sessionById(orig.id)?.company)
+            assertTrue(
+                "Null-token turn MUST NOT be auto-written after restore recovery",
+                restartedRestore.state.value.sessions.flatMap { it.turns }.none { it.question == "恢复阻塞无令牌题" },
+            )
+
+            // Phase 3: Privacy refusal (recording OFF) -> answer delivered, neutral privacy status, NO error banner or disk write!
+            val dirPrivacy = File(dir, "privacy").apply { mkdirs() }
+            val privacyCtrl = InterviewHistoryController(InterviewHistoryStore(dirPrivacy))
+            assertTrue(privacyCtrl.setRecordingEnabled(false).isSuccess)
+
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var notRecordedLabel: String
+                lateinit var retrySaveLabel: String
+                scenario.onActivity { activity ->
+                    notRecordedLabel = activity.getString(R.string.history_live_status_not_recorded)
+                    retrySaveLabel = activity.getString(R.string.history_live_action_retry_save)
+                    viewModel.setHistoryControllerForTest(privacyCtrl)
+                    viewModel.answerRequesterForTest = { _, _, q, onToken, onDone ->
+                        onToken("隐私关闭下交付回答：$q")
+                        onDone(null)
+                        null
+                    }
+                    activity.setContent {
+                        SchemeBTheme {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                                val session by viewModel.state.collectAsState()
+                                SchemeBLiveTabContent(
+                                    session = session,
+                                    capture = CaptureState(),
+                                    transcript = TranscriptState(),
+                                    interview = viewModel,
+                                    audioSource = "media",
+                                    audioStatus = "",
+                                    overlayEnabled = false,
+                                    overlayError = null,
+                                    assistStarting = false,
+                                    assistStartError = "",
+                                    isLocalAsr = true,
+                                    showDetails = false,
+                                    onToggleDetails = {},
+                                    beginAssist = {},
+                                    pauseAssist = {},
+                                    stopAnswer = {},
+                                    stopCapture = {},
+                                    changeLanguage = {},
+                                    toggleOverlay = {},
+                                    showOverlay = {},
+                                )
+                            }
+                        }
+                    }
+                    viewModel.enqueueQuestionForTest("关闭记录题")
+                }
+
+                waitUntil(8_000L) {
+                    val s = viewModel.state.value
+                    !s.generating &&
+                        s.answer.contains("隐私关闭下交付回答") &&
+                        s.liveHistorySaveStatus == LiveHistorySaveStatus.PRIVACY_SKIPPED &&
+                        s.unsavedHistoryTurnCount == 0
+                }
+                assertNotNull("Expected neutral not-recorded caption", waitForNodeByExactText(notRecordedLabel))
+                assertNull("Must NOT show storage retry button when recording is OFF", waitForNodeByExactText(retrySaveLabel, timeoutMs = 400L))
+            }
+            assertTrue(InterviewHistoryController(InterviewHistoryStore(dirPrivacy)).state.value.sessions.isEmpty())
+        } finally {
+            viewModel.answerRequesterForTest = null
+            viewModel.setHistoryControllerForTest(null)
             dir.deleteRecursively()
         }
     }

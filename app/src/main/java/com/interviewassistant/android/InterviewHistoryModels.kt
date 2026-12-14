@@ -302,3 +302,42 @@ internal data class HistoryWriteToken(
     val recordingGeneration: Long,
     val timelineGeneration: Long = 0L,
 )
+
+/**
+ * Distinguishes normal live-turn persistence, privacy/lifecycle refusal, restore-recovery blocking,
+ * and disk I/O failure so the live interview screen NEVER swallows storage failures AND NEVER
+ * misreports privacy refusals as disk errors or mints replacement tokens.
+ */
+internal enum class LiveTurnRecordStatus {
+    SAVED,
+    PRIVACY_REJECTED,
+    RESTORE_BLOCKED,
+    STORAGE_FAILED,
+}
+
+internal data class LiveTurnRecordResult(
+    val status: LiveTurnRecordStatus,
+    val errorMessage: String? = null,
+    val sessionId: String? = null,
+) {
+    val isSaved: Boolean get() = status == LiveTurnRecordStatus.SAVED
+}
+
+internal enum class LiveHistorySaveStatus {
+    IDLE,
+    SAVED,
+    PRIVACY_SKIPPED,
+    STORAGE_FAILED,
+    RESTORE_BLOCKED,
+}
+
+internal data class PendingUnsavedLiveTurn(
+    val id: String,
+    val token: HistoryWriteToken?,
+    val turn: HistoryTurnRecord,
+    val language: String,
+    val resumeName: String,
+    val jdExcerpt: String,
+    val status: LiveTurnRecordStatus,
+    val errorDetail: String = "",
+)

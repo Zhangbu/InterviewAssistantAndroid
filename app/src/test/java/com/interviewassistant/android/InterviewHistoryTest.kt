@@ -1387,4 +1387,399 @@ class InterviewHistoryTest {
         assertFalse(restartedStillFailing.state.value.hasPendingCleanup)
         assertNull(restartedStillFailing.state.value.lastError)
     }
+
+    @Test
+    fun p1Audit3LiveTurnAtomicWriterFailurePreservesAnswerSurvivesDrainAndRetriesAcrossRestart() = withTempDir { dir ->
+        var failSessionWrite = false
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failSessionWrite && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    throw IOException("Injected live turn disk full")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store = store, nowProvider = { 1_750_000_000_000L })
+        val coordinator = LiveHistorySaveCoordinator()
+
+        // 1. Normal save path: answer delivered AND history saved.
+        val token1 = controller.captureLiveWriteToken()!!
+        var uiState = InterviewState(language = "zh-CN", jd = "Android 架构", activeQuestion = "Q1: 协程取消机制？", generating = true)
+        uiState = coordinator.completeAnswerDelivery(
+            completed = uiState,
+            rawOutput = "A1: 协程取消是协作式的，通过 CancellationException 传播。",
+            question = "Q1: 协程取消机制？",
+            displayQuestion = "Q1: 协程取消机制？",
+            requestChineseTranslation = false,
+            historyWriteToken = token1,
+            turnStartedAt = 1_750_000_001_000L,
+            selectedResumeName = "简历A",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, uiState.pipelineStage)
+        assertEquals("", uiState.answerError)
+        assertEquals("A1: 协程取消是协作式的，通过 CancellationException 传播。", uiState.answer)
+        assertEquals(LiveHistorySaveStatus.SAVED, uiState.liveHistorySaveStatus)
+        assertEquals(0, uiState.unsavedHistoryTurnCount)
+        assertFalse(uiState.unsavedHistoryCanRetrySave)
+
+        // 2. Inject atomicFileWriter failure on Q2: answer MUST still be delivered, history status MUST show STORAGE_FAILED.
+        failSessionWrite = true
+        val token2 = controller.captureLiveWriteToken()!!
+        uiState = coordinator.completeAnswerDelivery(
+            completed = uiState.copy(generating = true, activeQuestion = "Q2: Binder 一次拷贝原理？"),
+            rawOutput = "A2: 通过 mmap 将内核缓冲区映射到接收进程用户空间。",
+            question = "Q2: Binder 一次拷贝原理？",
+            displayQuestion = "Q2: Binder 一次拷贝原理？",
+            requestChineseTranslation = false,
+            historyWriteToken = token2,
+            turnStartedAt = 1_750_000_002_000L,
+            selectedResumeName = "简历A",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, uiState.pipelineStage)
+        assertEquals("", uiState.answerError)
+        assertEquals("A2: 通过 mmap 将内核缓冲区映射到接收进程用户空间。", uiState.answer)
+        assertEquals(2, uiState.history.size)
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertEquals(1, uiState.unsavedHistoryTurnCount)
+        assertTrue(uiState.unsavedHistoryCanRetrySave)
+        assertTrue(uiState.liveHistorySaveError.contains("Injected live turn disk full"))
+
+        // Before retry, restarting sees Q1 only (Q2 missing on disk as expected while write failed).
+        val beforeRetryRestart = InterviewHistoryController(InterviewHistoryStore(dir))
+        assertEquals(listOf("Q1: 协程取消机制？"), beforeRetryRestart.activeLiveSession()?.turns?.map { it.question })
+
+        // 3. Simulate drain() starting and finishing Q3 after disk recovers: MUST NOT wipe Q2's unsaved alert!
+        failSessionWrite = false
+        val token3 = controller.captureLiveWriteToken()!!
+        val drainingState = uiState.copy(
+            generating = true,
+            activeQuestion = "Q3: Compose 重组稳定性？",
+            notice = "",
+            pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT,
+        )
+        uiState = coordinator.completeAnswerDelivery(
+            completed = drainingState,
+            rawOutput = "A3: 使用不可变数据结构并避免不必要的状态读取。",
+            question = "Q3: Compose 重组稳定性？",
+            displayQuestion = "Q3: Compose 重组稳定性？",
+            requestChineseTranslation = false,
+            historyWriteToken = token3,
+            turnStartedAt = 1_750_000_003_000L,
+            selectedResumeName = "简历A",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, uiState.pipelineStage)
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertEquals(1, uiState.unsavedHistoryTurnCount)
+        assertTrue(uiState.unsavedHistoryCanRetrySave)
+
+        // 4. Unexpected exception from recordTurn must ALSO be surfaced as STORAGE_FAILED (never silently swallowed).
+        val token4 = controller.captureLiveWriteToken()!!
+        uiState = coordinator.completeAnswerDelivery(
+            completed = uiState.copy(generating = true, activeQuestion = "Q4: 异常落盘？"),
+            rawOutput = "A4: 异常不能吞掉。",
+            question = "Q4: 异常落盘？",
+            displayQuestion = "Q4: 异常落盘？",
+            requestChineseTranslation = false,
+            historyWriteToken = token4,
+            turnStartedAt = 1_750_000_004_000L,
+            selectedResumeName = "简历A",
+            recordTurn = { _, _, _, _, _ -> throw IllegalStateException("Injected runtime save crash") },
+        )
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertEquals(2, uiState.unsavedHistoryTurnCount)
+        assertTrue(uiState.liveHistorySaveError.contains("Injected runtime save crash"))
+
+        // 5. Retry while fault is active -> remains STORAGE_FAILED; clear fault -> retries BOTH Q2 & Q4 cleanly!
+        failSessionWrite = true
+        val (retryFailOk, stateAfterFailedRetry) = coordinator.retryPendingSaves(controller, uiState)
+        assertFalse(retryFailOk)
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, stateAfterFailedRetry.liveHistorySaveStatus)
+        assertEquals(2, stateAfterFailedRetry.unsavedHistoryTurnCount)
+
+        failSessionWrite = false
+        val (retryOk, stateAfterRetry) = coordinator.retryPendingSaves(controller, stateAfterFailedRetry)
+        assertTrue(retryOk)
+        assertEquals(LiveHistorySaveStatus.SAVED, stateAfterRetry.liveHistorySaveStatus)
+        assertEquals("", stateAfterRetry.liveHistorySaveError)
+        assertEquals(0, stateAfterRetry.unsavedHistoryTurnCount)
+        assertFalse(stateAfterRetry.unsavedHistoryCanRetrySave)
+
+        // Restart from disk: all 4 Q&A turns are persisted with zero duplicates!
+        val afterRetryRestart = InterviewHistoryController(InterviewHistoryStore(dir))
+        val savedQuestions = afterRetryRestart.activeLiveSession()?.turns?.map { it.question }.orEmpty()
+        assertEquals(4, savedQuestions.size)
+        assertTrue(savedQuestions.containsAll(listOf(
+            "Q1: 协程取消机制？",
+            "Q2: Binder 一次拷贝原理？",
+            "Q3: Compose 重组稳定性？",
+            "Q4: 异常落盘？",
+        )))
+    }
+
+    @Test
+    fun p1Audit3LiveTurnRestoreBlockedWithAndWithoutTokenAndSafeRecovery() = withTempDir { dir ->
+        val now = 1_750_000_100_000L
+        val seedStore = InterviewHistoryStore(dir)
+        val existingSession = InterviewHistorySession(
+            id = "sess-live-orig",
+            kind = InterviewSessionKind.LIVE,
+            company = "原公司",
+            startedAtEpochMs = now - 5_000L,
+            updatedAtEpochMs = now + 2_000L,
+            turns = listOf(HistoryTurnRecord(id = "t-orig", question = "原题", aiSuggestedAnswer = "原答")),
+        )
+        seedStore.saveSession(existingSession).getOrThrow()
+        seedStore.saveSettings(HistorySettings(recordingEnabled = true, activeLiveSessionId = existingSession.id)).getOrThrow()
+
+        var failRestoreWrites = false
+        var writeCounter = 0
+        val faultyStore = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failRestoreWrites && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    writeCounter++
+                    if (writeCounter >= 2) throw IOException("Injected mid-restore write/rollback failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store = faultyStore, nowProvider = { now })
+
+        // Part A: Token captured BEFORE restore failed -> mid-flight restore blocks turn -> safe recovery + save!
+        val preBlockToken = controller.captureLiveWriteToken()!!
+        assertEquals(existingSession.id, preBlockToken.sessionId)
+
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupJson(
+            listOf(
+                existingSession.copy(company = "待回滚公司", updatedAtEpochMs = now + 3_000L),
+                InterviewHistorySession(
+                    id = "sess-incoming-2",
+                    kind = InterviewSessionKind.LIVE,
+                    company = "导入2",
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now + 500L,
+                    turns = listOf(HistoryTurnRecord(id = "t-in-2", question = "导入题")),
+                ),
+            ),
+            appVersion = "0.0.8",
+            exportedAtEpochMs = now + 4_000L,
+        ).toByteArray(StandardCharsets.UTF_8)
+        val preview = controller.previewBackupRestore(backupBytes).getOrThrow()
+        failRestoreWrites = true
+        assertTrue(controller.applyBackupRestore(preview).isFailure)
+        assertTrue(controller.state.value.restoreRecoveryPending)
+
+        val coordinatorA = LiveHistorySaveCoordinator()
+        var stateA = coordinatorA.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "恢复阻塞题A"),
+            rawOutput = "回答A",
+            question = "恢复阻塞题A",
+            displayQuestion = "恢复阻塞题A",
+            requestChineseTranslation = false,
+            historyWriteToken = preBlockToken,
+            turnStartedAt = now + 5_000L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, stateA.pipelineStage)
+        assertEquals("回答A", stateA.answer)
+        assertEquals(LiveHistorySaveStatus.RESTORE_BLOCKED, stateA.liveHistorySaveStatus)
+        assertEquals(1, stateA.unsavedHistoryTurnCount)
+        assertTrue(stateA.unsavedHistoryCanRetrySave)
+
+        // Retry while restore fault STILL persists -> stays RESTORE_BLOCKED and keeps journal intact.
+        val (failRetry, stateStillBlocked) = coordinatorA.retryPendingSaves(controller, stateA)
+        assertFalse(failRetry)
+        assertEquals(LiveHistorySaveStatus.RESTORE_BLOCKED, stateStillBlocked.liveHistorySaveStatus)
+        assertTrue(File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR).exists())
+
+        // Clear fault -> retry recovers restore journal AND saves turn A with original token!
+        failRestoreWrites = false
+        val (okRetry, stateRecovered) = coordinatorA.retryPendingSaves(controller, stateStillBlocked)
+        assertTrue(okRetry)
+        assertEquals(LiveHistorySaveStatus.SAVED, stateRecovered.liveHistorySaveStatus)
+        assertEquals(0, stateRecovered.unsavedHistoryTurnCount)
+        assertFalse(controller.state.value.restoreRecoveryPending)
+        assertFalse(File(dir, InterviewHistoryStore.RESTORE_JOURNAL_DIR).exists())
+
+        val reloadedA = InterviewHistoryController(InterviewHistoryStore(dir))
+        assertEquals("原公司", reloadedA.sessionById(existingSession.id)?.company)
+        assertTrue(reloadedA.sessionById(existingSession.id)?.turns?.any { it.question == "恢复阻塞题A" } == true)
+
+        // Part B: Restore ALREADY blocked BEFORE turn starts -> captureLiveWriteToken returns null!
+        // Must still surface RESTORE_BLOCKED warning, and retrying recovers journal ONLY without minting a token or auto-writing!
+        writeCounter = 0
+        val preview2 = controller.previewBackupRestore(backupBytes).getOrThrow()
+        failRestoreWrites = true
+        assertTrue(controller.applyBackupRestore(preview2).isFailure)
+        assertNull(controller.captureLiveWriteToken())
+
+        val coordinatorB = LiveHistorySaveCoordinator()
+        val stateB = coordinatorB.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "无令牌阻塞题B"),
+            rawOutput = "回答B",
+            question = "无令牌阻塞题B",
+            displayQuestion = "无令牌阻塞题B",
+            requestChineseTranslation = false,
+            historyWriteToken = null,
+            turnStartedAt = now + 6_000L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, stateB.pipelineStage)
+        assertEquals(LiveHistorySaveStatus.RESTORE_BLOCKED, stateB.liveHistorySaveStatus)
+        assertEquals(1, stateB.unsavedHistoryTurnCount)
+        assertFalse(stateB.unsavedHistoryCanRetrySave)
+
+        failRestoreWrites = false
+        val (recoveredOnly, stateBAfter) = coordinatorB.retryPendingSaves(controller, stateB)
+        assertTrue(recoveredOnly)
+        assertEquals(LiveHistorySaveStatus.IDLE, stateBAfter.liveHistorySaveStatus)
+        assertEquals(0, stateBAfter.unsavedHistoryTurnCount)
+        assertFalse(controller.state.value.restoreRecoveryPending)
+
+        // Verify null-token turn B was NEVER auto-written or given a minted token!
+        val reloadedB = InterviewHistoryController(InterviewHistoryStore(dir))
+        assertTrue(reloadedB.state.value.sessions.flatMap { it.turns }.none { it.question == "无令牌阻塞题B" })
+    }
+
+    @Test
+    fun p1Audit3LiveTurnPrivacyRejectionsAndConcurrentTokenInvalidationNeverMisreportOrRevive() = withTempDir { dir ->
+        var failWrites = false
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failWrites && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    throw IOException("Injected disk error")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store = store, nowProvider = { 1_750_000_200_000L })
+
+        // 1. Null token outside restore-blocking -> PRIVACY_SKIPPED (never disk error, never writes).
+        val coord1 = LiveHistorySaveCoordinator()
+        val sNull = coord1.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "空令牌题"),
+            rawOutput = "空令牌答",
+            question = "空令牌题",
+            displayQuestion = "空令牌题",
+            requestChineseTranslation = false,
+            historyWriteToken = null,
+            turnStartedAt = 1L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(AssistPipelineStage.ANSWER_DELIVERED, sNull.pipelineStage)
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, sNull.liveHistorySaveStatus)
+        assertEquals(0, sNull.unsavedHistoryTurnCount)
+        assertTrue(controller.state.value.sessions.isEmpty())
+
+        // 2. Recording turned OFF mid-flight -> PRIVACY_SKIPPED (even if disk writer is failing!).
+        val tokOff = controller.captureLiveWriteToken()!!
+        controller.setRecordingEnabled(false)
+        failWrites = true
+        val sOff = coord1.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "关闭记录题"),
+            rawOutput = "关闭记录答",
+            question = "关闭记录题",
+            displayQuestion = "关闭记录题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokOff,
+            turnStartedAt = 2L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, sOff.liveHistorySaveStatus)
+        assertEquals(0, sOff.unsavedHistoryTurnCount)
+
+        // 3. Recording toggled OFF -> ON mid-flight (stale generation token) -> PRIVACY_SKIPPED.
+        failWrites = false
+        controller.setRecordingEnabled(true)
+        val tokToggled = controller.captureLiveWriteToken()!!
+        controller.setRecordingEnabled(false)
+        controller.setRecordingEnabled(true)
+        val sToggled = coord1.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "并发切换令牌题"),
+            rawOutput = "并发切换答",
+            question = "并发切换令牌题",
+            displayQuestion = "并发切换令牌题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokToggled,
+            turnStartedAt = 3L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, sToggled.liveHistorySaveStatus)
+        assertTrue(controller.state.value.sessions.isEmpty())
+
+        // 4. Session deleted mid-flight -> PRIVACY_SKIPPED, never revives.
+        val tokSeed = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(tokSeed, HistoryTurnRecord(id = "t-del-seed", question = "先存一题")))
+        val deletedSessionId = tokSeed.sessionId
+        val tokInFlightDel = controller.captureLiveWriteToken()!!
+        assertTrue(controller.deleteSession(deletedSessionId))
+        val sDeleted = coord1.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "删除后迟到题"),
+            rawOutput = "删除后迟到答",
+            question = "删除后迟到题",
+            displayQuestion = "删除后迟到题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokInFlightDel,
+            turnStartedAt = 4L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, sDeleted.liveHistorySaveStatus)
+        assertNull(controller.sessionById(deletedSessionId))
+
+        // 5. Session switched (startNewLiveSession) mid-flight -> PRIVACY_SKIPPED, never writes across sessions.
+        val tokBeforeSwitch = controller.captureLiveWriteToken()!!
+        controller.startNewLiveSession()
+        val sSwitched = coord1.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "切场迟到题"),
+            rawOutput = "切场迟到答",
+            question = "切场迟到题",
+            displayQuestion = "切场迟到题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokBeforeSwitch,
+            turnStartedAt = 5L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, sSwitched.liveHistorySaveStatus)
+        assertTrue(controller.state.value.sessions.isEmpty())
+
+        // 6. Pending failed save invalidated BEFORE retry (toggle / switch / delete) -> retry drops silently without reviving!
+        val tokPendingFail = controller.captureLiveWriteToken()!!
+        failWrites = true
+        val coordFail = LiveHistorySaveCoordinator()
+        val sFailed = coordFail.completeAnswerDelivery(
+            completed = InterviewState(generating = true, activeQuestion = "待重试后失效题"),
+            rawOutput = "待重试后失效答",
+            question = "待重试后失效题",
+            displayQuestion = "待重试后失效题",
+            requestChineseTranslation = false,
+            historyWriteToken = tokPendingFail,
+            turnStartedAt = 6L,
+            selectedResumeName = "",
+            recordTurn = controller::recordLiveTurnDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, sFailed.liveHistorySaveStatus)
+        assertEquals(1, sFailed.unsavedHistoryTurnCount)
+
+        // Switch session AND clear disk fault -> retrying MUST drop via PRIVACY_REJECTED, NOT write to disk!
+        failWrites = false
+        controller.startNewLiveSession()
+        val (retriedAfterSwitch, stateAfterSwitchRetry) = coordFail.retryPendingSaves(controller, sFailed)
+        assertFalse(retriedAfterSwitch)
+        assertEquals(LiveHistorySaveStatus.PRIVACY_SKIPPED, stateAfterSwitchRetry.liveHistorySaveStatus)
+        assertEquals(0, stateAfterSwitchRetry.unsavedHistoryTurnCount)
+        assertTrue(controller.state.value.sessions.isEmpty())
+        assertTrue(InterviewHistoryController(InterviewHistoryStore(dir)).state.value.sessions.isEmpty())
+    }
 }

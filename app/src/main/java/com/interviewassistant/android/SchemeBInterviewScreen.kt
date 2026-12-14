@@ -752,7 +752,7 @@ internal fun InterviewScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SchemeBLiveTabContent(
+internal fun SchemeBLiveTabContent(
     session: InterviewState,
     capture: CaptureState,
     transcript: TranscriptState,
@@ -879,6 +879,15 @@ private fun SchemeBLiveTabContent(
                     icon = { c -> SchemeBCheckIcon(c, 14.dp) },
                 )
             }
+        }
+
+        if (session.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED ||
+            session.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+        ) {
+            LiveHistorySaveAlertCard(
+                session = session,
+                onRetry = { interview.retryUnsavedHistorySaves() },
+            )
         }
 
         // 2. Scrollable Answer Card (occupies remaining height; never pushes bottom action bar off-screen)
@@ -1009,6 +1018,20 @@ private fun SchemeBLiveTabContent(
                         color = if (session.answerError.isNotBlank()) palette.semanticDangerInk else palette.accentIris,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
+
+                    when (session.liveHistorySaveStatus) {
+                        LiveHistorySaveStatus.SAVED -> Text(
+                            text = stringResource(R.string.history_live_status_saved),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkSecondary,
+                        )
+                        LiveHistorySaveStatus.PRIVACY_SKIPPED -> Text(
+                            text = stringResource(R.string.history_live_status_not_recorded),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted,
+                        )
+                        else -> Unit
+                    }
 
                     if (session.remoteQuestionStatus.isNotBlank()) {
                         Text(
@@ -1530,5 +1553,68 @@ private fun NoticeSurface(text: String) {
             style = MaterialTheme.typography.bodyMedium,
             color = palette.inkPrimary,
         )
+    }
+}
+
+@Composable
+internal fun LiveHistorySaveAlertCard(
+    session: InterviewState,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val isRestoreBlocked = session.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+    val count = session.unsavedHistoryTurnCount.coerceAtLeast(1)
+    val title = if (isRestoreBlocked) {
+        stringResource(R.string.history_live_restore_blocked_title, count)
+    } else {
+        stringResource(R.string.history_live_save_failed_title, count)
+    }
+    val body = when {
+        !isRestoreBlocked -> stringResource(R.string.history_live_save_failed_body)
+        session.unsavedHistoryCanRetrySave -> stringResource(R.string.history_live_restore_blocked_retry_save_body)
+        else -> stringResource(R.string.history_live_restore_blocked_recover_only_body)
+    }
+    val actionLabel = when {
+        !isRestoreBlocked -> stringResource(R.string.history_live_action_retry_save)
+        session.unsavedHistoryCanRetrySave -> stringResource(R.string.history_live_action_retry_restore_and_save)
+        else -> stringResource(R.string.history_action_retry_restore_recovery)
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(14.dp),
+        color = palette.semanticDangerBg,
+        border = BorderStroke(1.dp, palette.semanticDangerBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.semanticDangerInk,
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.semanticDangerInk,
+            )
+            if (session.liveHistorySaveError.isNotBlank()) {
+                Text(
+                    text = session.liveHistorySaveError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.semanticDangerInk,
+                )
+            }
+            SchemeBSecondaryButton(
+                text = actionLabel,
+                onClick = onRetry,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
