@@ -1567,10 +1567,13 @@ internal fun LiveHistorySaveAlertCard(
     val palette = schemeBColors()
     val isRestoreBlocked = session.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
     val count = session.unsavedHistoryTurnCount.coerceAtLeast(1)
-    val title = if (isRestoreBlocked) {
-        stringResource(R.string.history_live_restore_blocked_title, count)
-    } else {
-        stringResource(R.string.history_live_save_failed_title, count)
+    val transcriptOnlyFailed = !isRestoreBlocked &&
+        session.unsavedTranscriptEntryCount > 0 &&
+        session.unsavedTranscriptEntryCount == session.unsavedHistoryTurnCount
+    val title = when {
+        isRestoreBlocked -> stringResource(R.string.history_live_restore_blocked_title, count)
+        transcriptOnlyFailed -> stringResource(R.string.history_live_transcript_save_failed_title, count)
+        else -> stringResource(R.string.history_live_save_failed_title, count)
     }
     val body = when {
         !isRestoreBlocked -> stringResource(R.string.history_live_save_failed_body)

@@ -14,7 +14,11 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class InterviewHistoryTest {
     private fun withTempDir(block: (File) -> Unit) {
@@ -242,12 +246,17 @@ class InterviewHistoryTest {
         assertEquals(CandidateAnswerSource.MANUAL_SUPPLEMENT, afterSupplement.turns[0].candidateAnswerSource)
         assertFalse(afterSupplement.turns[1].hasCandidateAnswerEvidence)
 
-        // Re-run review -> t1 becomes RECORDED while t2 stays NO_EVIDENCE
+        // Re-run review -> t1 becomes RECORDED while t2 stays NO_EVIDENCE.
+        // Under partial evidence, unanchored generic praise ("回答流利准确") MUST be rejected,
+        // while verifiably grounded t1 strengths ("第1题清晰阐述了 G1 Region 划分与 Mixed GC") are preserved!
+        val partialGroundedJson = JSONObject(fakeMisbehavingModelJson).apply {
+            put("strengths", JSONArray(listOf("回答流利准确", "第1题清晰阐述了 G1 Region 划分与 Mixed GC")))
+        }.toString()
         controller.triggerAiReview(
             sessionId = sessionId,
             credentials = testCredentials(),
             runnerOverride = { _, _, _, onResult ->
-                onResult(Result.success(fakeMisbehavingModelJson))
+                onResult(Result.success(partialGroundedJson))
                 object : SessionReviewRequestHandle {
                     override fun cancel() = Unit
                 }
@@ -256,7 +265,7 @@ class InterviewHistoryTest {
         val reviewPartial = controller.sessionById(sessionId)!!.aiReview!!
         assertEquals(AnswerEvidenceStatus.RECORDED, reviewPartial.questionReviews[0].evidenceStatus)
         assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, reviewPartial.questionReviews[1].evidenceStatus)
-        assertEquals(listOf("回答流利准确"), reviewPartial.strengths)
+        assertEquals(listOf("第1题清晰阐述了 G1 Region 划分与 Mixed GC"), reviewPartial.strengths)
     }
 
     @Test
@@ -2374,8 +2383,11 @@ class InterviewHistoryTest {
         }
         assertTrue(zhReview.strengths.isEmpty())
         assertTrue(zhReview.questionReviews.all { it.evidenceStatus == AnswerEvidenceStatus.NO_EVIDENCE })
-        assertTrue(zhReview.questionReviews[0].improvementSuggestions.contains("梳理 RDB 与 AOF 混合持久化触发条件"))
-        assertTrue(zhReview.questionReviews[0].followUpRecommendations.contains("AOF rewrite 期间写放大如何控制？"))
+        // NO_EVIDENCE turns use 100% code-controlled copy across assessment, suggestions, and follow-ups.
+        assertTrue(zhReview.questionReviews[0].improvementSuggestions.any { it.contains("补录本题本人实际回答") })
+        assertTrue(zhReview.questionReviews[0].followUpRecommendations.any { it.contains("补录本题本人实际回答") })
+        assertFalse(zhReview.questionReviews[0].improvementSuggestions.contains("你漏掉了混合持久化细节"))
+        assertFalse(zhReview.questionReviews[0].followUpRecommendations.contains("针对你讲错的 fork 阻塞追问"))
 
         // 2. Zero-evidence English session with malicious EN fake praise/critique
         val enZeroSession = zhZeroSession.copy(
@@ -2412,7 +2424,8 @@ class InterviewHistoryTest {
             assertFalse("Forbidden EN phrase '$bad' leaked into review/export", enMd.contains(bad, ignoreCase = true))
         }
         assertTrue(enReview.strengths.isEmpty())
-        assertTrue(enReview.questionReviews[0].improvementSuggestions.contains("Compare election timeout tuning ranges."))
+        assertTrue(enReview.questionReviews[0].improvementSuggestions.any { it.contains("Record what you actually answered") })
+        assertFalse(enReview.questionReviews[0].improvementSuggestions.contains("You missed pre-vote optimization"))
 
         // 3. Partial-evidence session (t1 recorded, t2 missing): keep valid t1 feedback, strip ALL fabricated t2 & blanket all-questions claims!
         val partialSession = zhZeroSession.copy(
@@ -2960,5 +2973,607 @@ class InterviewHistoryTest {
         val (exportedBytes, exportedCount) = coldStartCtrl.exportBackupPayload().getOrThrow()
         assertEquals(1, exportedCount)
         assertTrue(String(exportedBytes, StandardCharsets.UTF_8).contains("原公司"))
+    }
+
+    @Test
+    fun p1Audit7RestoreRecoveryReloadPreservesUnpersistedPrivacyOffIntentAcrossRetryAndRestart() = withTempDir { dir ->
+        val now = 1_790_000_000_000L
+        val lockdownRecOff = AtomicBoolean(false)
+        val lockdownTimelineOff = AtomicBoolean(false)
+        val failSessionWrites = AtomicBoolean(false)
+        val failSettingsWrite = AtomicBoolean(false)
+        val failLockdownWrite = AtomicBoolean(false)
+
+        fun createController(): InterviewHistoryController = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrites.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Simulated session rollback write failure")
+                    }
+                    if (failSettingsWrite.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                        throw IOException("Simulated settings write failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+            readLockdownRecordingOff = { lockdownRecOff.get() },
+            writeLockdownRecordingOff = { off ->
+                if (failLockdownWrite.get()) false else {
+                    lockdownRecOff.set(off)
+                    true
+                }
+            },
+            readLockdownTimelineOff = { lockdownTimelineOff.get() },
+            writeLockdownTimelineOff = { off ->
+                if (failLockdownWrite.get()) false else {
+                    lockdownTimelineOff.set(off)
+                    true
+                }
+            },
+        )
+
+        // 1. Persist recording=ON and timeline=ON + one session cleanly.
+        val ctrl = createController()
+        assertTrue(ctrl.setRecordingEnabled(true).isSuccess)
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val tok = ctrl.captureLiveWriteToken()!!
+        assertTrue(ctrl.recordLiveTurn(tok, HistoryTurnRecord(id = "t1", question = "原题")))
+        val origId = ctrl.activeLiveSession()!!.id
+
+        // 2. Trigger an interrupted backup restore so restoreRecoveryPending becomes true.
+        val writeCounter = AtomicInteger(0)
+        val failRestoreCtrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && writeCounter.incrementAndGet() >= 2) {
+                        throw IOException("Simulated mid-restore + rollback failure")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now + 1_000L },
+            readLockdownRecordingOff = { lockdownRecOff.get() },
+            writeLockdownRecordingOff = { off -> lockdownRecOff.set(off); true },
+            readLockdownTimelineOff = { lockdownTimelineOff.get() },
+            writeLockdownTimelineOff = { off -> lockdownTimelineOff.set(off); true },
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+            listOf(
+                InterviewHistorySession(
+                    id = origId,
+                    company = "更新公司",
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now + 2_000L,
+                    turns = listOf(HistoryTurnRecord(id = "t1", question = "原题")),
+                ),
+                InterviewHistorySession(
+                    id = "sess-a7-extra",
+                    company = "额外公司",
+                    startedAtEpochMs = now,
+                    updatedAtEpochMs = now + 2_000L,
+                    turns = listOf(HistoryTurnRecord(id = "t2", question = "额外题")),
+                ),
+            ),
+            "0.0.8",
+            now + 2_000L,
+        ).getOrThrow()
+        val preview = failRestoreCtrl.previewBackupRestore(backupBytes).getOrThrow()
+        assertTrue(failRestoreCtrl.applyBackupRestore(preview).isFailure)
+
+        // 3. Cold start into restoreRecoveryPending=true while settings + lockdown writes BOTH fail (dual failure).
+        failSessionWrites.set(true)
+        val pendingCtrl = createController()
+        assertTrue(pendingCtrl.state.value.restoreRecoveryPending)
+        assertTrue(pendingCtrl.isRecordingEnabled())
+        assertTrue(pendingCtrl.isTranscriptTimelineAuthorized())
+
+        failSettingsWrite.set(true)
+        failLockdownWrite.set(true)
+        assertTrue(pendingCtrl.setRecordingEnabled(false).isFailure)
+        assertTrue(pendingCtrl.setTranscriptTimelineAuthorized(false).isFailure)
+        assertFalse(pendingCtrl.isRecordingEnabled())
+        assertFalse(pendingCtrl.isTranscriptTimelineAuthorized())
+        assertTrue(pendingCtrl.state.value.hasPendingPrivacySettingsSync)
+
+        // 4. Subcase A: Restore rollback storage recovers, while settings + lockdown STILL fail.
+        //    retryInterruptedRestoreRecovery() MUST NOT overwrite memory back to ON!
+        failSessionWrites.set(false)
+        assertTrue(pendingCtrl.retryInterruptedRestoreRecovery().isSuccess)
+        assertFalse(pendingCtrl.state.value.restoreRecoveryPending)
+        assertFalse("Reload during recovery MUST preserve unpersisted recording=OFF intent", pendingCtrl.isRecordingEnabled())
+        assertFalse("Reload during recovery MUST preserve unpersisted timeline=OFF intent", pendingCtrl.isTranscriptTimelineAuthorized())
+        assertTrue("Pending privacy sync MUST remain dirty when settings/lockdown still failed", pendingCtrl.state.value.hasPendingPrivacySettingsSync)
+
+        // 5. Once settings + lockdown storage recovers, retry persists BOTH and cold restart stays OFF!
+        failSettingsWrite.set(false)
+        failLockdownWrite.set(false)
+        assertTrue(pendingCtrl.retryPendingPrivacySettingsSync().isSuccess)
+        assertFalse(pendingCtrl.state.value.hasPendingPrivacySettingsSync)
+        assertTrue(lockdownRecOff.get())
+        assertTrue(lockdownTimelineOff.get())
+
+        val restarted = createController()
+        assertFalse("Recording MUST remain OFF after cold restart", restarted.isRecordingEnabled())
+        assertFalse("Timeline auth MUST remain OFF after cold restart", restarted.isTranscriptTimelineAuthorized())
+        assertEquals(1, restarted.state.value.sessions.size)
+    }
+
+    @Test
+    fun p1Audit7MockAsyncNullTokenRejectedAndAtomicPersistEliminatesOffOnAndRecoveryRaces() = withTempDir { dir ->
+        val now = 1_790_000_100_000L
+        val orig = InterviewHistorySession(
+            id = "sess-a7-mock-orig",
+            company = "原公司",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(HistoryTurnRecord(id = "q1", question = "原题")),
+        )
+        InterviewHistoryStore(dir).saveSession(orig).getOrThrow()
+
+        // 1. Force interrupted restore pending while recordingEnabled == true.
+        val writes = AtomicInteger(0)
+        val failCtrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && writes.incrementAndGet() >= 2) {
+                        throw IOException("restore fail")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+        )
+        val backupBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+            listOf(
+                orig.copy(company = "新公司", updatedAtEpochMs = now + 1_000L),
+                InterviewHistorySession(id = "sess-a7-mock-new", startedAtEpochMs = now, updatedAtEpochMs = now + 500L, turns = listOf(HistoryTurnRecord(id = "q2", question = "新题"))),
+            ),
+            "0.0.8",
+            now + 1_000L,
+        ).getOrThrow()
+        val preview = failCtrl.previewBackupRestore(backupBytes).getOrThrow()
+        assertTrue(failCtrl.applyBackupRestore(preview).isFailure)
+
+        val blockSessions = AtomicBoolean(true)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (blockSessions.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("still pending")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now + 2_000L },
+        )
+        assertTrue(ctrl.state.value.restoreRecoveryPending)
+        assertTrue(ctrl.isRecordingEnabled())
+
+        val mockSession = MockInterviewSession(
+            id = "mock-a7-null-token",
+            settings = MockInterviewSettings(role = "Android 工程师", questionCount = 5),
+            stage = MockInterviewStage.ANSWERING,
+            questions = listOf(MockInterviewQuestion("mq1", "描述 Binder 机制", "system")),
+            answers = mapOf("mq1" to "通过内存映射实现一次拷贝。"),
+            updatedAt = now + 3_000L,
+        )
+
+        // Case A: Async op started while restoreRecoveryPending == true -> captureMockWriteToken returns null.
+        val tokenDuringPending = ctrl.captureMockWriteToken(mockSession.id)
+        assertNull(tokenDuringPending)
+        // Recovery completes BEFORE async callback returns!
+        blockSessions.set(false)
+        assertTrue(ctrl.retryInterruptedRestoreRecovery().isSuccess)
+        assertFalse(ctrl.state.value.restoreRecoveryPending)
+
+        val legacyWriteCount = AtomicInteger(0)
+        assertFalse("Async null token MUST be rejected by canPersistMockWrite(requireToken=true)", ctrl.canPersistMockWrite(mockSession.id, tokenDuringPending, requireToken = true))
+        assertFalse("Async null token MUST be rejected by syncMockSession(requireToken=true)", ctrl.syncMockSession(mockSession, tokenDuringPending, requireToken = true))
+        val atomicAfterRecovery = ctrl.persistMockSessionAtomically(
+            mockSession = mockSession,
+            token = tokenDuringPending,
+            requireToken = true,
+            persistLegacy = { legacyWriteCount.incrementAndGet() },
+        )
+        assertEquals(Result.success(false), atomicAfterRecovery)
+        assertEquals("Async null token after recovery MUST NOT touch legacy store", 0, legacyWriteCount.get())
+        assertNull("Async null token after recovery MUST NOT touch unified store", ctrl.sessionById(InterviewHistoryController.mockSessionHistoryId(mockSession.id)))
+
+        // Case B: OFF -> ON interleaving with null token AND stale token.
+        val tokenBeforeOff = ctrl.captureMockWriteToken(mockSession.id)
+        assertNotNull(tokenBeforeOff)
+        assertTrue(ctrl.setRecordingEnabled(false).isSuccess)
+        val tokenWhileOff = ctrl.captureMockWriteToken(mockSession.id)
+        assertNull(tokenWhileOff)
+        assertTrue(ctrl.setRecordingEnabled(true).isSuccess)
+
+        assertEquals(
+            Result.success(false),
+            ctrl.persistMockSessionAtomically(mockSession, tokenWhileOff, requireToken = true) { legacyWriteCount.incrementAndGet() },
+        )
+        assertEquals(
+            Result.success(false),
+            ctrl.persistMockSessionAtomically(mockSession, tokenBeforeOff, requireToken = true) { legacyWriteCount.incrementAndGet() },
+        )
+        assertEquals("OFF->ON stale/null tokens MUST NOT write legacy store", 0, legacyWriteCount.get())
+        assertNull("OFF->ON stale/null tokens MUST NOT write unified store", ctrl.sessionById(InterviewHistoryController.mockSessionHistoryId(mockSession.id)))
+
+        // Case C: Concurrency / atomicity — while persistLegacy runs inside persistMockSessionAtomically,
+        // concurrent setRecordingEnabled(false) MUST block on controller lock instead of splitting legacy vs unified writes!
+        val freshToken = ctrl.captureMockWriteToken(mockSession.id)!!
+        val legacyEntered = CountDownLatch(1)
+        val disableStarted = CountDownLatch(1)
+        val disableFinished = CountDownLatch(1)
+        val legacySawRecordingOff = AtomicBoolean(false)
+        val disableThread = Thread {
+            legacyEntered.await(5, TimeUnit.SECONDS)
+            disableStarted.countDown()
+            ctrl.setRecordingEnabled(false)
+            disableFinished.countDown()
+        }
+        disableThread.start()
+        val atomicRes = ctrl.persistMockSessionAtomically(mockSession, freshToken, requireToken = true) {
+            legacyWriteCount.incrementAndGet()
+            legacyEntered.countDown()
+            disableStarted.await(5, TimeUnit.SECONDS)
+            Thread.sleep(50)
+            // Because controller lock is still held, disableThread MUST NOT have finished yet!
+            legacySawRecordingOff.set(disableFinished.count == 0L)
+        }
+        assertTrue(disableFinished.await(5, TimeUnit.SECONDS))
+        assertEquals(Result.success(true), atomicRes)
+        assertFalse("Concurrent OFF must wait until atomic legacy+unified write completes", legacySawRecordingOff.get())
+        assertEquals(1, legacyWriteCount.get())
+        assertNotNull(ctrl.sessionById(InterviewHistoryController.mockSessionHistoryId(mockSession.id)))
+        assertFalse("Recording is OFF immediately after atomic write finishes", ctrl.isRecordingEnabled())
+    }
+
+    @Test
+    fun p2Audit7TranscriptWriteFailureSurfacesErrorAllowsDeduplicatedRetryAndEnforcesPrivacy() = withTempDir { dir ->
+        val now = 1_790_000_200_000L
+        val failSessionWrite = AtomicBoolean(false)
+        val ctrl = InterviewHistoryController(
+            store = InterviewHistoryStore(
+                storageDir = dir,
+                atomicFileWriter = { file, bytes ->
+                    if (failSessionWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                        throw IOException("Disk full during transcript write")
+                    }
+                    InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                },
+            ),
+            nowProvider = { now },
+        )
+        val coordinator = LiveHistorySaveCoordinator()
+        var uiState = InterviewState(language = "zh-CN", jd = "Android")
+
+        // 1. Unauthorized (timeline OFF by default): returns PRIVACY_REJECTED, NO fake disk error, NO queued retry.
+        val entryUnauth = HistoryTranscriptEntry(
+            id = "tr-1-1000",
+            timestampEpochMs = now,
+            source = TranscriptEntrySource.LOCAL_ASR,
+            speaker = SpeakerIdentity.OTHER,
+            rawText = "未授权语音",
+            correctedText = "未授权语音",
+        )
+        uiState = coordinator.recordTranscriptEntry(
+            currentState = uiState,
+            token = null,
+            entry = entryUnauth,
+            language = uiState.language,
+            resumeName = "",
+            jdExcerpt = uiState.jd,
+            recordEntry = ctrl::recordTranscriptEntryDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.IDLE, uiState.liveHistorySaveStatus)
+        assertEquals(0, uiState.unsavedTranscriptEntryCount)
+        assertEquals(0, coordinator.pendingTranscriptCount())
+
+        // 2. Authorized + storage write failure: NEVER silently dropped! Surfaces clear error + safe retryable state.
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        val token1 = ctrl.captureTranscriptWriteToken()!!
+        val entry1 = HistoryTranscriptEntry(
+            id = "tr-2-2000",
+            timestampEpochMs = now + 1_000L,
+            source = TranscriptEntrySource.LOCAL_ASR,
+            speaker = SpeakerIdentity.OTHER,
+            rawText = "请介绍 OkHttp 拦截器链",
+            correctedText = "请介绍 OkHttp 拦截器链",
+        )
+        failSessionWrite.set(true)
+        uiState = coordinator.recordTranscriptEntry(
+            currentState = uiState,
+            token = token1,
+            entry = entry1,
+            language = uiState.language,
+            resumeName = "林晓",
+            jdExcerpt = uiState.jd,
+            recordEntry = ctrl::recordTranscriptEntryDetailed,
+        )
+        assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, uiState.liveHistorySaveStatus)
+        assertTrue("Must surface clear error detail", uiState.liveHistorySaveError.contains("Disk full"))
+        assertEquals(1, uiState.unsavedHistoryTurnCount)
+        assertEquals(1, uiState.unsavedTranscriptEntryCount)
+        assertTrue(uiState.unsavedHistoryCanRetrySave)
+
+        // 3. Storage recovers -> retry succeeds once; repeated retry NEVER duplicates!
+        failSessionWrite.set(false)
+        val (firstOk, afterFirstRetry) = coordinator.retryPendingSaves(ctrl, uiState)
+        assertTrue(firstOk)
+        uiState = afterFirstRetry
+        assertEquals(LiveHistorySaveStatus.SAVED, uiState.liveHistorySaveStatus)
+        assertEquals(0, uiState.unsavedHistoryTurnCount)
+        assertEquals(0, uiState.unsavedTranscriptEntryCount)
+        assertEquals(1, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+        assertEquals("tr-2-2000", ctrl.activeLiveSession()!!.transcriptTimeline.single().id)
+
+        // Re-recording the exact same entry id or retrying again NEVER creates duplicates!
+        val dupRes = ctrl.recordTranscriptEntryDetailed(token1, entry1, uiState.language, "林晓", uiState.jd)
+        assertEquals(LiveTurnRecordStatus.SAVED, dupRes.status)
+        assertEquals(1, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+
+        // 4. Privacy non-escalation (禁止越权): fail write on tr-3, then revoke timeline auth -> OFF -> ON ->
+        //    reconcile AND direct retry MUST drop tr-3 and NEVER write it to disk!
+        val token2 = ctrl.captureTranscriptWriteToken()!!
+        val entry2 = HistoryTranscriptEntry(
+            id = "tr-3-3000",
+            timestampEpochMs = now + 2_000L,
+            source = TranscriptEntrySource.LOCAL_ASR,
+            speaker = SpeakerIdentity.SELF,
+            rawText = "撤销授权后禁止补写的敏感回答",
+            correctedText = "撤销授权后禁止补写的敏感回答",
+        )
+        failSessionWrite.set(true)
+        uiState = coordinator.recordTranscriptEntry(
+            currentState = uiState,
+            token = token2,
+            entry = entry2,
+            language = uiState.language,
+            resumeName = "林晓",
+            jdExcerpt = uiState.jd,
+            recordEntry = ctrl::recordTranscriptEntryDetailed,
+        )
+        assertEquals(1, uiState.unsavedTranscriptEntryCount)
+
+        failSessionWrite.set(false)
+        // Toggle timeline auth OFF -> ON (bumps timelineGeneration!)
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(false).isSuccess)
+        assertTrue(ctrl.setTranscriptTimelineAuthorized(true).isSuccess)
+        // Direct retry WITHOUT reconcile MUST reject stale token2 (zero privilege escalation)!
+        val (retryAfterRevokeOk, stateAfterRevokeRetry) = coordinator.retryPendingSaves(ctrl, uiState)
+        assertFalse(retryAfterRevokeOk)
+        assertEquals(0, stateAfterRevokeRetry.unsavedTranscriptEntryCount)
+        assertEquals(1, ctrl.activeLiveSession()!!.transcriptTimeline.size)
+        assertFalse(ctrl.activeLiveSession()!!.transcriptTimeline.any { it.id == "tr-3-3000" })
+    }
+
+    @Test
+    fun p2Audit7PartialEvidenceReviewBlocksParaphrasesGenericClaimsAndNoEvidenceSuggestionsAcrossAllFields() {
+        val now = 1_790_000_300_000L
+        val partialSession = InterviewHistorySession(
+            id = "sess-a7-partial-guard",
+            company = "测试公司",
+            position = "后端工程师",
+            round = "二面",
+            language = "zh-CN",
+            startedAtEpochMs = now,
+            updatedAtEpochMs = now,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "t1",
+                    question = "Redis 持久化机制 RDB 和 AOF 的区别？",
+                    aiSuggestedAnswer = "对比 RDB 快照与 AOF 日志。",
+                    candidateActualAnswer = "我在项目中采用 AOF everysec 配合定期 RDB 做灾备。",
+                    candidateAnswerSource = CandidateAnswerSource.MANUAL_SUPPLEMENT,
+                    candidateAnswerUpdatedAtEpochMs = now,
+                ),
+                HistoryTurnRecord(
+                    id = "t2",
+                    question = "MySQL MVCC 与事务隔离级别原理是什么？",
+                    aiSuggestedAnswer = "ReadView 配合 undo log 版本链实现快照读。",
+                    candidateActualAnswer = "",
+                    candidateAnswerSource = CandidateAnswerSource.NONE,
+                ),
+            ),
+        )
+
+        // Adversarial LLM output using:
+        // - Generic / whole-session claims (泛指) without saying "所有题目"
+        // - Paraphrases of t2 (改写) with ZERO keywords from t2 ("MySQL"/"MVCC"/"ReadView"/"隔离级别")
+        // - Subtle/paraphrased critiques inside t2's improvementSuggestions & followUpRecommendations
+        // - Cross-turn contamination inside t1's own assessment/suggestions/follow-ups
+        // - Valid verifiable t1 observations anchored to t1's recorded Redis/AOF/RDB evidence
+        val adversarialJson = JSONObject().apply {
+            put(
+                "overallSummary",
+                "第1题关于 Redis 持久化结合 AOF everysec 的实践说明清晰。整场面试表现非常扎实，技术功底全面。其余题目理解偏浅，缺少深度。关系型数据库多版本并发控制和幻读处理阐述偏弱。",
+            )
+            put("evidenceNotice", "两道题都完成了全面评估。")
+            put(
+                "strengths",
+                JSONArray(
+                    listOf(
+                        "Redis 持久化结合 AOF everysec 与 RDB 灾备实践清晰",
+                        "整体表现稳健，两题都有亮点",
+                        "对关系型存储引擎底层快照并发控制掌握扎实",
+                    ),
+                ),
+            )
+            put(
+                "gapsAndRisks",
+                JSONArray(
+                    listOf(
+                        "RDB fork 期间的内存写时复制开销未量化",
+                        "另一道题逻辑略显混乱且缺乏案例支撑",
+                        "对行锁、间隙锁与幻读防护的剖析不够透彻",
+                    ),
+                ),
+            )
+            put(
+                "actionItems",
+                JSONArray(
+                    listOf(
+                        "补充 Redis AOF rewrite 触发阈值与 RTO 压测数据",
+                        "针对整场薄弱环节加强底层理论复盘",
+                        "补齐数据库并发读写冲突与幻读隔离的细节",
+                    ),
+                ),
+            )
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t1")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "结合 AOF everysec 与 RDB 灾备给出了清晰实践。相比第2题的薄弱发挥，本题答得更好。整体表现非常出色。")
+                            put(
+                                "improvementSuggestions",
+                                JSONArray(
+                                    listOf(
+                                        "补充 RDB bgsave 期间延迟抖动监控指标",
+                                        "整场回答都需要更多量化指标",
+                                        "注意第2题中 MVCC 概念容易混淆",
+                                    ),
+                                ),
+                            )
+                            put(
+                                "followUpRecommendations",
+                                JSONArray(
+                                    listOf(
+                                        "AOF rewrite 期间如何避免磁盘 IO 抖动？",
+                                        "针对其余题目再追问底层实现",
+                                    ),
+                                ),
+                            )
+                        },
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("turnId", "t2")
+                            put("evidenceStatus", "recorded")
+                            put("assessment", "对行锁与快照读的底层实现掌握不深。")
+                            put(
+                                "improvementSuggestions",
+                                JSONArray(
+                                    listOf(
+                                        "在并发读写冲突场景下的方案论证不够充分，需要补齐幻读细节",
+                                        "前面关于多版本并发控制的说明较浅",
+                                    ),
+                                ),
+                            )
+                            put(
+                                "followUpRecommendations",
+                                JSONArray(
+                                    listOf(
+                                        "针对刚才较浅的快照读分析追问间隙锁",
+                                    ),
+                                ),
+                            )
+                        },
+                    )
+                },
+            )
+        }.toString()
+
+        val review = parseSessionAiReview(adversarialJson, partialSession, "DeepSeek", now)
+        val md = InterviewHistoryExporter.exportMarkdown(partialSession.copy(aiReview = review), useChinese = true)
+        val jsonOut = InterviewHistoryExporter.exportSessionJson(partialSession.copy(aiReview = review))
+        val pdfText = InterviewHistoryExporter.buildPdfBlocks(partialSession.copy(aiReview = review), useChinese = true).joinToString("\n") { it.text }
+
+        // Every generic claim, paraphrase of t2, and untrusted t2 suggestion/follow-up MUST be blocked across ALL fields & exports!
+        val forbiddenLeaks = listOf(
+            "整场面试表现非常扎实",
+            "其余题目理解偏浅",
+            "关系型数据库多版本并发控制",
+            "整体表现稳健",
+            "两题都有亮点",
+            "关系型存储引擎底层快照并发控制",
+            "另一道题逻辑略显混乱",
+            "行锁、间隙锁与幻读防护",
+            "整场薄弱环节",
+            "数据库并发读写冲突",
+            "相比第2题的薄弱发挥",
+            "整体表现非常出色",
+            "整场回答都需要更多量化指标",
+            "MVCC 概念容易混淆",
+            "针对其余题目再追问",
+            "并发读写冲突场景下的方案论证不够充分",
+            "多版本并发控制的说明较浅",
+            "针对刚才较浅的快照读分析",
+        )
+        listOf(
+            review.overallSummary,
+            review.evidenceNotice,
+            review.strengths.joinToString("\n"),
+            review.gapsAndRisks.joinToString("\n"),
+            review.actionItems.joinToString("\n"),
+            review.questionReviews.joinToString("\n") { "${it.assessment}\n${it.improvementSuggestions}\n${it.followUpRecommendations}" },
+            md,
+            jsonOut,
+            pdfText,
+        ).forEach { corpus ->
+            forbiddenLeaks.forEach { bad ->
+                assertFalse("Disallowed partial-evidence claim '$bad' leaked into:\n$corpus", corpus.contains(bad))
+            }
+        }
+
+        // Valid verifiable t1 points are preserved with explicit partial scope framing.
+        assertTrue(review.overallSummary.contains("1/2"))
+        assertTrue(review.overallSummary.contains("Redis 持久化"))
+        assertEquals(listOf("Redis 持久化结合 AOF everysec 与 RDB 灾备实践清晰"), review.strengths)
+        assertEquals(listOf("RDB fork 期间的内存写时复制开销未量化"), review.gapsAndRisks)
+        assertEquals(listOf("补充 Redis AOF rewrite 触发阈值与 RTO 压测数据"), review.actionItems)
+        assertEquals(AnswerEvidenceStatus.RECORDED, review.questionReviews[0].evidenceStatus)
+        assertTrue(review.questionReviews[0].assessment.contains("AOF everysec"))
+        assertEquals(listOf("补充 RDB bgsave 期间延迟抖动监控指标"), review.questionReviews[0].improvementSuggestions)
+        assertEquals(listOf("AOF rewrite 期间如何避免磁盘 IO 抖动？"), review.questionReviews[0].followUpRecommendations)
+
+        // t2 (NO_EVIDENCE) uses 100% controlled wording across assessment, improvementSuggestions, and followUpRecommendations.
+        val t2Review = review.questionReviews[1]
+        assertEquals(AnswerEvidenceStatus.NO_EVIDENCE, t2Review.evidenceStatus)
+        assertTrue(t2Review.assessment.contains("无本人作答证据"))
+        assertTrue(t2Review.improvementSuggestions.any { it.contains("补录本题本人实际回答") })
+        assertTrue(t2Review.followUpRecommendations.any { it.contains("补录本题本人实际回答") })
+
+        // Shared-topic ambiguity check: when t1 (recorded) = "Redis 持久化" and t2 (missing) = "Redis 集群分片",
+        // an ambiguous unanchored claim "Redis 答得不够深入" MUST be rejected, while anchored "第1题 Redis 持久化 AOF 清晰" passes!
+        val sharedTopicSession = partialSession.copy(
+            id = "sess-a7-shared-topic",
+            turns = listOf(
+                partialSession.turns[0],
+                HistoryTurnRecord(
+                    id = "t2",
+                    question = "Redis 集群分片与哈希槽迁移原理？",
+                    aiSuggestedAnswer = "16384 个哈希槽在线迁移。",
+                    candidateActualAnswer = "",
+                    candidateAnswerSource = CandidateAnswerSource.NONE,
+                ),
+            ),
+        )
+        val sharedTopicJson = JSONObject().apply {
+            put("overallSummary", "Redis 答得不够深入。第1题关于 AOF everysec 灾备方案清晰。")
+            put("strengths", JSONArray(listOf("Redis 整体扎实", "第1题 AOF everysec 实践清晰")))
+            put("gapsAndRisks", JSONArray(listOf("Redis 回答缺少深度")))
+            put("actionItems", JSONArray(listOf("加强 Redis 理论学习")))
+            put(
+                "questionReviews",
+                JSONArray().apply {
+                    put(JSONObject().put("turnId", "t1").put("evidenceStatus", "recorded").put("assessment", "AOF everysec 清晰。"))
+                    put(JSONObject().put("turnId", "t2").put("evidenceStatus", "no_evidence").put("assessment", "无作答。"))
+                },
+            )
+        }.toString()
+        val sharedReview = parseSessionAiReview(sharedTopicJson, sharedTopicSession, "DeepSeek", now)
+        assertFalse("Ambiguous shared-topic claim must be stripped", sharedReview.overallSummary.contains("Redis 答得不够深入"))
+        assertTrue("Anchored t1 claim must be preserved", sharedReview.overallSummary.contains("AOF everysec"))
+        assertEquals(listOf("第1题 AOF everysec 实践清晰"), sharedReview.strengths)
+        assertFalse("Ambiguous shared-topic gap must be replaced with controlled copy", sharedReview.gapsAndRisks.any { it.contains("Redis 回答缺少深度") })
+        assertTrue(sharedReview.gapsAndRisks.single().contains("暂无本人作答证据"))
     }
 }

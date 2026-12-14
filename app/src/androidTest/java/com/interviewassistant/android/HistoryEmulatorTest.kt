@@ -116,6 +116,7 @@ class HistoryEmulatorTest {
             R.string.history_live_restore_blocked_retry_save_body,
             R.string.history_live_restore_blocked_recover_only_body,
             R.string.history_live_action_retry_restore_and_save,
+            R.string.history_live_transcript_save_failed_title,
             R.string.history_export_session_missing,
             R.string.history_backup_restoring,
         )
@@ -1708,6 +1709,184 @@ class HistoryEmulatorTest {
             val restartedPrivacy = makePrivacyCtrl()
             assertFalse("Recording MUST remain OFF after restart once UI retry persisted", restartedPrivacy.isRecordingEnabled())
         } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audit7MockAsyncNullTokenTranscriptRetryAndRecoveryPreserveOffOnDevice() {
+        val dir = File(context.noBackupFilesDir, "emu-audit7-${System.nanoTime()}").apply { mkdirs() }
+        val app = context.applicationContext as android.app.Application
+        val legacyMockStore = MockInterviewSessionStore(app)
+        val testMockId = "emu-a7-null-${System.nanoTime()}"
+        try {
+            val now = 1_790_000_500_000L
+            // 1. P1 Recovery reload preserves unpersisted recording=OFF & timeline=OFF after dual failure -> retry -> restart.
+            val dirRec = File(dir, "rec-preserve").apply { mkdirs() }
+            val lockdownRec = AtomicBoolean(false)
+            val lockdownTimeline = AtomicBoolean(false)
+            val failSessions = AtomicBoolean(false)
+            val failSettings = AtomicBoolean(false)
+            val failLockdown = AtomicBoolean(false)
+            fun makeRecCtrl() = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirRec,
+                    atomicFileWriter = { file, bytes ->
+                        if (failSessions.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("emu a7 session fail")
+                        }
+                        if (failSettings.get() && file.name == InterviewHistoryStore.SETTINGS_FILE) {
+                            throw IOException("emu a7 settings fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+                readLockdownRecordingOff = { lockdownRec.get() },
+                writeLockdownRecordingOff = { off -> if (failLockdown.get()) false else { lockdownRec.set(off); true } },
+                readLockdownTimelineOff = { lockdownTimeline.get() },
+                writeLockdownTimelineOff = { off -> if (failLockdown.get()) false else { lockdownTimeline.set(off); true } },
+            )
+            val initCtrl = makeRecCtrl()
+            assertTrue(initCtrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            val t0 = initCtrl.captureLiveWriteToken()!!
+            assertTrue(initCtrl.recordLiveTurn(t0, HistoryTurnRecord(id = "q0", question = "初始题")))
+            val origId = initCtrl.activeLiveSession()!!.id
+
+            val restoreWrites = AtomicInteger(0)
+            val failRestore = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirRec,
+                    atomicFileWriter = { file, bytes ->
+                        if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR && restoreWrites.incrementAndGet() >= 2) {
+                            throw IOException("emu a7 mid-restore fail")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now + 500L },
+                readLockdownRecordingOff = { lockdownRec.get() },
+                writeLockdownRecordingOff = { off -> lockdownRec.set(off); true },
+                readLockdownTimelineOff = { lockdownTimeline.get() },
+                writeLockdownTimelineOff = { off -> lockdownTimeline.set(off); true },
+            )
+            val bBytes = InterviewHistoryBackupCodec.exportBackupBytes(
+                listOf(
+                    InterviewHistorySession(id = origId, company = "新", startedAtEpochMs = now, updatedAtEpochMs = now + 1000L, turns = listOf(HistoryTurnRecord(id = "q0", question = "初始题"))),
+                    InterviewHistorySession(id = "sess-emu-a7-extra", startedAtEpochMs = now, updatedAtEpochMs = now + 1000L, turns = listOf(HistoryTurnRecord(id = "q1", question = "新题"))),
+                ),
+                "0.0.8",
+                now + 1000L,
+            ).getOrThrow()
+            assertTrue(failRestore.applyBackupRestore(failRestore.previewBackupRestore(bBytes).getOrThrow()).isFailure)
+
+            failSessions.set(true)
+            val pendingCtrl = makeRecCtrl()
+            assertTrue(pendingCtrl.state.value.restoreRecoveryPending)
+            failSettings.set(true)
+            failLockdown.set(true)
+            assertTrue(pendingCtrl.setRecordingEnabled(false).isFailure)
+            assertTrue(pendingCtrl.setTranscriptTimelineAuthorized(false).isFailure)
+            failSessions.set(false)
+            assertTrue(pendingCtrl.retryInterruptedRestoreRecovery().isSuccess)
+            assertFalse("Recovery reload on device MUST preserve recording=OFF", pendingCtrl.isRecordingEnabled())
+            assertFalse("Recovery reload on device MUST preserve timeline=OFF", pendingCtrl.isTranscriptTimelineAuthorized())
+            assertTrue(pendingCtrl.state.value.hasPendingPrivacySettingsSync)
+
+            failSettings.set(false)
+            failLockdown.set(false)
+            assertTrue(pendingCtrl.retryPendingPrivacySettingsSync().isSuccess)
+            val restarted = makeRecCtrl()
+            assertFalse(restarted.isRecordingEnabled())
+            assertFalse(restarted.isTranscriptTimelineAuthorized())
+
+            // 2. P1 MockInterviewViewModel async null token MUST reject persistence after OFF->ON (both legacy & unified stores!).
+            val dirMock = File(dir, "mock-null").apply { mkdirs() }
+            val mockCtrl = InterviewHistoryController(InterviewHistoryStore(dirMock), nowProvider = { now })
+            val mockVm = MockInterviewViewModel(app).apply { historyControllerOverride = mockCtrl }
+            assertTrue(mockCtrl.setRecordingEnabled(false).isSuccess)
+            val nullTok = mockCtrl.captureMockWriteToken(testMockId)
+            assertNull(nullTok)
+            assertTrue(mockCtrl.setRecordingEnabled(true).isSuccess)
+            val mockSess = MockInterviewSession(
+                id = testMockId,
+                settings = MockInterviewSettings(role = "Android", questionCount = 5),
+                stage = MockInterviewStage.ANSWERING,
+                questions = listOf(MockInterviewQuestion("mq1", "Handler 原理", "system")),
+                answers = mapOf("mq1" to "Looper 轮询 MessageQueue。"),
+                updatedAt = now + 2_000L,
+            )
+            assertFalse("Async null token MUST be rejected on device", mockVm.persistAsyncMockSessionForTest(mockSess, nullTok))
+            assertFalse("Legacy mock store MUST NOT contain rejected async session", legacyMockStore.load().any { it.id == testMockId })
+            assertNull("Unified history MUST NOT contain rejected async session", mockCtrl.sessionById(InterviewHistoryController.mockSessionHistoryId(testMockId)))
+
+            // 3. P2 InterviewViewModel transcript write failure -> visible retry alert -> deduplicated retry -> no escalation on revoke!
+            val dirTr = File(dir, "transcript-retry").apply { mkdirs() }
+            val failTrWrite = AtomicBoolean(true)
+            val trCtrl = InterviewHistoryController(
+                store = InterviewHistoryStore(
+                    storageDir = dirTr,
+                    atomicFileWriter = { file, bytes ->
+                        if (failTrWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                            throw IOException("emu transcript disk full")
+                        }
+                        InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+                    },
+                ),
+                nowProvider = { now },
+            )
+            assertTrue(trCtrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            TranscriptStore.clear()
+            val ivm = InterviewViewModel(app)
+            ivm.setHistoryControllerForTest(trCtrl)
+            val trTok = trCtrl.captureTranscriptWriteToken()!!
+            val nextFinalizedCount = TranscriptStore.state.value.finalizedCount + 1L
+            val incomingTranscript = TranscriptState(
+                active = true,
+                source = TranscriptEntrySource.LOCAL_ASR,
+                finalized = listOf("请讲一下 Coroutines 调度器原理"),
+                finalizedCount = nextFinalizedCount,
+                finalizedSpeakers = listOf(SpeakerIdentity.OTHER),
+                finalizedTimestamps = listOf(now + 1_000L),
+                finalizedHistoryTokens = listOf(trTok),
+            )
+            ivm.processTranscriptTimelineDelta(incomingTranscript)
+            assertEquals(LiveHistorySaveStatus.STORAGE_FAILED, ivm.state.value.liveHistorySaveStatus)
+            assertEquals(1, ivm.state.value.unsavedTranscriptEntryCount)
+            assertTrue(ivm.state.value.liveHistorySaveError.contains("emu transcript disk full"))
+
+            failTrWrite.set(false)
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(LiveHistorySaveStatus.SAVED, ivm.state.value.liveHistorySaveStatus)
+            assertEquals(0, ivm.state.value.unsavedTranscriptEntryCount)
+            assertEquals(1, trCtrl.activeLiveSession()!!.transcriptTimeline.size)
+            // Second retry is idempotent and creates ZERO duplicates.
+            assertTrue(ivm.retryUnsavedHistorySaves())
+            assertEquals(1, trCtrl.activeLiveSession()!!.transcriptTimeline.size)
+
+            // Revoking timeline auth drops pending failed transcript without writing (zero escalation).
+            failTrWrite.set(true)
+            val trTok2 = trCtrl.captureTranscriptWriteToken()!!
+            ivm.processTranscriptTimelineDelta(
+                TranscriptState(
+                    active = true,
+                    source = TranscriptEntrySource.LOCAL_ASR,
+                    finalized = listOf("撤销授权后禁止写入"),
+                    finalizedCount = nextFinalizedCount + 1L,
+                    finalizedSpeakers = listOf(SpeakerIdentity.SELF),
+                    finalizedTimestamps = listOf(now + 2_000L),
+                    finalizedHistoryTokens = listOf(trTok2),
+                ),
+            )
+            assertEquals(1, ivm.state.value.unsavedTranscriptEntryCount)
+            failTrWrite.set(false)
+            assertTrue(trCtrl.setTranscriptTimelineAuthorized(false).isSuccess)
+            assertTrue(trCtrl.setTranscriptTimelineAuthorized(true).isSuccess)
+            ivm.retryUnsavedHistorySaves()
+            assertEquals(0, ivm.state.value.unsavedTranscriptEntryCount)
+            assertEquals(1, trCtrl.activeLiveSession()!!.transcriptTimeline.size)
+        } finally {
+            runCatching { legacyMockStore.delete(testMockId) }
             dir.deleteRecursively()
         }
     }

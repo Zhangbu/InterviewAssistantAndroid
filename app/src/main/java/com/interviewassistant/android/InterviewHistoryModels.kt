@@ -386,3 +386,14 @@ internal data class PendingUnsavedLiveTurn(
     val status: LiveTurnRecordStatus,
     val errorDetail: String = "",
 )
+
+internal data class PendingUnsavedTranscriptEntry(
+    val id: String,
+    val token: HistoryWriteToken?,
+    val entry: HistoryTranscriptEntry,
+    val language: String,
+    val resumeName: String,
+    val jdExcerpt: String,
+    val status: LiveTurnRecordStatus,
+    val errorDetail: String = "",
+)

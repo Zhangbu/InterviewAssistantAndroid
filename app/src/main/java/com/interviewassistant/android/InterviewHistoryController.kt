@@ -316,6 +316,20 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Checks whether a previously captured transcript write token is still permitted by privacy/session lifecycle rules.
+     * Does NOT check restore blocking so a valid in-flight token can safely wait for restore recovery without
+     * minting a new token, while disabling recording, revoking timeline auth, switching sessions, or deleting
+     * the session immediately invalidates it.
+     */
+    fun isTranscriptWriteTokenValid(token: HistoryWriteToken?): Boolean = synchronized(lock) {
+        if (token == null) return false
+        if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return false
+        if (token.recordingGeneration != recordingGeneration || token.timelineGeneration != timelineGeneration) return false
+        if (token.sessionId in settings.deletedSessionTombstones || token.sessionId in pendingCleanup.pendingDeleteSessionIds) return false
+        true
+    }
+
+    /**
      * Captures a generation-bound write token before a mock interview async operation (P1-1).
      * Returns null if recording is OFF, restore recovery is pending, or the mock session is deleted/expired.
      */
@@ -327,21 +341,68 @@ internal class InterviewHistoryController(
         HistoryWriteToken(sessionId = historyId, recordingGeneration = recordingGeneration)
     }
 
-    /**
-     * Checks whether a mock interview write (sync or legacy SharedPreferences) is permitted (P1-1 & P1-2).
-     * If [token] was captured before an async call started, turning recording OFF (even if turned back ON later)
-     * or deleting the session invalidates the token and blocks ALL disk persistence.
-     */
-    fun canPersistMockWrite(mockSessionId: String, token: HistoryWriteToken? = null): Boolean = synchronized(lock) {
+    private fun canPersistMockWriteLocked(
+        mockSessionId: String,
+        token: HistoryWriteToken?,
+        requireToken: Boolean,
+    ): Boolean {
         if (isRestoreBlockedLocked()) return false
         if (!settings.recordingEnabled) return false
         val historyId = mockSessionHistoryId(mockSessionId)
         if (historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds) return false
+        if (requireToken && token == null) return false
         if (token != null) {
             if (token.recordingGeneration != recordingGeneration) return false
             if (token.sessionId != historyId) return false
         }
-        true
+        return true
+    }
+
+    /**
+     * Checks whether a mock interview write (sync or legacy SharedPreferences) is permitted (P1-1 & P1-2).
+     * If [token] was captured before an async call started, turning recording OFF (even if turned back ON later)
+     * or deleting the session invalidates the token and blocks ALL disk persistence.
+     * When [requireToken] is true (all async completions), a `null` token is strictly rejected (fail-closed).
+     */
+    fun canPersistMockWrite(
+        mockSessionId: String,
+        token: HistoryWriteToken? = null,
+        requireToken: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        canPersistMockWriteLocked(mockSessionId, token, requireToken)
+    }
+
+    /**
+     * Atomically verifies permission + token generation, writes legacy mock storage, and syncs unified history
+     * inside a single [lock] critical section so concurrent OFF / OFF->ON / delete / restore operations
+     * can NEVER race between permission check, legacy persistence, and unified persistence.
+     *
+     * Returns:
+     * - `Result.success(false)` when persistence is rejected by privacy/token/restore/tombstone policy (neither store written).
+     * - `Result.success(true)` when persistence succeeded atomically.
+     * - `Result.failure(err)` when storage I/O failed (caller may surface a retryable save error).
+     */
+    fun persistMockSessionAtomically(
+        mockSession: MockInterviewSession,
+        token: HistoryWriteToken? = null,
+        requireToken: Boolean = false,
+        persistLegacy: (MockInterviewSession) -> Unit,
+    ): Result<Boolean> = synchronized(lock) {
+        if (!canPersistMockWriteLocked(mockSession.id, token, requireToken)) {
+            return Result.success(false)
+        }
+        val legacyResult = runCatching { persistLegacy(mockSession) }
+        if (legacyResult.isFailure) {
+            return Result.failure(legacyResult.exceptionOrNull() ?: IllegalStateException("历史保存失败"))
+        }
+        if (mockSession.questions.isEmpty()) {
+            return Result.success(true)
+        }
+        val synced = syncMockSessionLocked(mockSession, token, requireToken)
+        if (!synced) {
+            return Result.failure(IllegalStateException(_state.value.lastError ?: "统一面试历史同步失败"))
+        }
+        Result.success(true)
     }
 
     /**
@@ -541,16 +602,59 @@ internal class InterviewHistoryController(
         language: String = "zh-CN",
         resumeName: String = "",
         jdExcerpt: String = "",
-    ): Boolean = synchronized(lock) {
-        if (isRestoreBlockedLocked()) return false
-        if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return false
-        val effectiveToken = token ?: return false
-        if (effectiveToken.recordingGeneration != recordingGeneration || effectiveToken.timelineGeneration != timelineGeneration) return false
-        if (effectiveToken.sessionId in settings.deletedSessionTombstones) return false
-        if (entry.rawText.isBlank() && entry.correctedText.isBlank()) return false
+    ): Boolean = recordTranscriptEntryDetailed(
+        token = token,
+        entry = entry,
+        language = language,
+        resumeName = resumeName,
+        jdExcerpt = jdExcerpt,
+    ).status == LiveTurnRecordStatus.SAVED
+
+    /**
+     * Persists a timestamped, source-attributed transcript timeline entry with structured status so
+     * callers can surface storage failures / interrupted-restore blocks for safe deduplicated retry
+     * while strictly rejecting revoked/stale/null tokens without silent loss or privilege escalation.
+     */
+    fun recordTranscriptEntryDetailed(
+        token: HistoryWriteToken?,
+        entry: HistoryTranscriptEntry,
+        language: String = "zh-CN",
+        resumeName: String = "",
+        jdExcerpt: String = "",
+    ): LiveTurnRecordResult = synchronized(lock) {
+        if (entry.rawText.isBlank() && entry.correctedText.isBlank()) {
+            return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) {
+            return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (token != null) {
+            if (token.recordingGeneration != recordingGeneration || token.timelineGeneration != timelineGeneration) {
+                return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
+            }
+            if (token.sessionId in settings.deletedSessionTombstones || token.sessionId in pendingCleanup.pendingDeleteSessionIds) {
+                return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
+            }
+        }
+        if (isRestoreBlockedLocked()) {
+            val msg = "存在未完成的备份恢复回滚，转写时间线暂未写入，请先完成恢复重试"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.RESTORE_BLOCKED,
+                errorMessage = msg,
+                sessionId = token?.sessionId,
+            )
+        }
+        val effectiveToken = token
+            ?: return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
 
         val now = nowProvider()
         val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
+        val existingMatch = existing?.transcriptTimeline?.firstOrNull { it.id == entry.id }
+        if (existingMatch != null && existingMatch == entry) {
+            return LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = existing.id)
+        }
+
         val updated = if (existing == null) {
             InterviewHistorySession(
                 id = effectiveToken.sessionId,
@@ -585,27 +689,48 @@ internal class InterviewHistoryController(
 
         val saveResult = store.saveSession(updated)
         if (saveResult.isFailure) {
-            publish(lastError = saveResult.exceptionOrNull()?.message ?: "转写时间线保存失败")
-            return false
+            val msg = saveResult.exceptionOrNull()?.message ?: "转写时间线保存失败"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = msg,
+                sessionId = effectiveToken.sessionId,
+            )
         }
         upsertInMemory(updated)
         storeStateVersion++
         pendingLiveSessionId = null
+        var settingsError: String? = null
         if (settings.activeLiveSessionId != updated.id) {
             settings = settings.copy(activeLiveSessionId = updated.id)
-            store.saveSettings(settings)
+            val savedSettings = store.saveSettings(settings)
+            if (savedSettings.isFailure) {
+                settingsError = savedSettings.exceptionOrNull()?.message
+            }
         }
-        publish(lastError = null)
-        true
+        publish(lastError = settingsError)
+        LiveTurnRecordResult(status = LiveTurnRecordStatus.SAVED, sessionId = updated.id)
     }
 
     /**
      * Mirrors a Mock Interview session into the unified history store, strictly honoring
      * [recordingEnabled], [token] generation, and deletion tombstones (P1-1 & P1-2).
      */
-    fun syncMockSession(mockSession: MockInterviewSession, token: HistoryWriteToken? = null): Boolean = synchronized(lock) {
+    fun syncMockSession(
+        mockSession: MockInterviewSession,
+        token: HistoryWriteToken? = null,
+        requireToken: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        syncMockSessionLocked(mockSession, token, requireToken)
+    }
+
+    private fun syncMockSessionLocked(
+        mockSession: MockInterviewSession,
+        token: HistoryWriteToken?,
+        requireToken: Boolean,
+    ): Boolean {
         if (mockSession.questions.isEmpty()) return false
-        if (!canPersistMockWrite(mockSession.id, token)) return false
+        if (!canPersistMockWriteLocked(mockSession.id, token, requireToken)) return false
         val historyId = mockSessionHistoryId(mockSession.id)
 
         val existing = sessions.firstOrNull { it.id == historyId }
@@ -765,7 +890,7 @@ internal class InterviewHistoryController(
         upsertInMemory(updated)
         storeStateVersion++
         publish(lastError = null)
-        true
+        return true
     }
 
     /**
@@ -1533,15 +1658,32 @@ internal class InterviewHistoryController(
             return Result.failure(IOException(msg))
         }
         restoreRecoveryPending = false
+        // Preserve any unpersisted fail-closed privacy OFF intents (from earlier dual write failures)
+        // so reloading disk settings during recovery NEVER re-enables recording or transcript timeline.
+        val preserveRecordingOff = recordingOffPersistPending
+        val preserveTimelineOff = timelineOffPersistPending
         // Reload post-recovery settings and pendingCleanup so memory matches the committed/rolled-back state.
         val lockdownRecording = runCatching { readLockdownRecordingOff() }.getOrDefault(true)
         val lockdownTimeline = runCatching { readLockdownTimelineOff() }.getOrDefault(true)
         val reloadedSettingsResult = store.loadSettingsResult(
-            lockdownRecordingOff = lockdownRecording,
-            lockdownTimelineOff = lockdownTimeline,
+            lockdownRecordingOff = lockdownRecording || preserveRecordingOff,
+            lockdownTimelineOff = lockdownTimeline || preserveTimelineOff,
         )
         settingsCorruptedOnLoad = reloadedSettingsResult.corrupted
-        settings = reloadedSettingsResult.settings
+        val effectiveRecordingEnabled = if (preserveRecordingOff) false else reloadedSettingsResult.settings.recordingEnabled
+        val effectiveTimelineAuthorized = if (preserveTimelineOff) false else reloadedSettingsResult.settings.transcriptTimelineAuthorized
+        if (preserveRecordingOff) {
+            recordingGeneration++
+            pendingLiveSessionId = null
+        }
+        if (preserveTimelineOff) {
+            timelineGeneration++
+        }
+        settings = reloadedSettingsResult.settings.copy(
+            recordingEnabled = effectiveRecordingEnabled,
+            transcriptTimelineAuthorized = effectiveTimelineAuthorized,
+            activeLiveSessionId = if (!effectiveRecordingEnabled) null else reloadedSettingsResult.settings.activeLiveSessionId,
+        )
         pendingCleanup = runCatching { readPendingCleanup() }.getOrDefault(pendingCleanup)
 
         val reloaded = store.loadAllSessions().toMutableList()
@@ -1594,12 +1736,34 @@ internal class InterviewHistoryController(
         }
 
         val nextSettings = settings.copy(
+            recordingEnabled = effectiveRecordingEnabled,
+            transcriptTimelineAuthorized = effectiveTimelineAuthorized,
             retentionPolicy = effectivePolicy,
-            activeLiveSessionId = settings.activeLiveSessionId?.takeIf { id -> reloaded.any { it.id == id } },
+            activeLiveSessionId = if (!effectiveRecordingEnabled) {
+                null
+            } else {
+                settings.activeLiveSessionId?.takeIf { id -> reloaded.any { it.id == id } }
+            },
             deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
             pendingLegacyMockDeletes = remainingLegacy.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
         )
+        val recLockdownOk = if (preserveRecordingOff) {
+            runCatching { writeLockdownRecordingOff(true) }.getOrDefault(false)
+        } else {
+            true
+        }
+        val timelineLockdownOk = if (preserveTimelineOff) {
+            runCatching { writeLockdownTimelineOff(true) }.getOrDefault(false)
+        } else {
+            true
+        }
         val settingsSaved = if (!settingsCorruptedOnLoad) store.saveSettings(nextSettings).isSuccess else false
+        if (preserveRecordingOff) {
+            recordingOffPersistPending = !(settingsSaved && recLockdownOk)
+        }
+        if (preserveTimelineOff) {
+            timelineOffPersistPending = !(settingsSaved && timelineLockdownOk)
+        }
         settings = nextSettings
         val keepPendingRetention = pendingCleanup.pendingRetentionPolicy != null && !settingsSaved
         pendingCleanup = PendingHistoryCleanupState(
@@ -1612,12 +1776,15 @@ internal class InterviewHistoryController(
 
         sessions = reloaded.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
         storeStateVersion++
-        val remainingError = if (remainingPending.isNotEmpty() || keepPendingRetention) {
-            "历史数据已恢复，但仍有待完成的清理任务，请点击重试清理"
-        } else {
-            null
+        val remainingErrors = buildList {
+            if (remainingPending.isNotEmpty() || keepPendingRetention) {
+                add("历史数据已恢复，但仍有待完成的清理任务，请点击重试清理")
+            }
+            if (recordingOffPersistPending || timelineOffPersistPending) {
+                add("已保留关闭记录/转写时间线设置，但持久化仍未完成，请重试保存隐私关闭设置")
+            }
         }
-        publish(lastError = remainingError)
+        publish(lastError = remainingErrors.takeIf { it.isNotEmpty() }?.joinToString("；"))
         Result.success(sessions.size)
     }
 
