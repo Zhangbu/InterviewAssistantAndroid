@@ -669,6 +669,14 @@ private val englishSemanticQuestion = Regex(
     "(?:^(?:in|when|if|suppose|given|for)\\b.{2,65}\\b(?:how|what|why|which|would you|do you|can you|could you)\\b|" +
         "\\b(?:tell me about|walk me through|talk me through|what's the difference|what is the difference|how does .{1,40} work|any idea how)\\b)",
 )
+private val englishTopicPrompt = Regex(
+    "^(?:the\\s+)?(?:principles|fundamentals|internals|architecture|working|concept|purpose)\\s+of\\s+.{2,}$",
+    RegexOption.IGNORE_CASE,
+)
+private val englishDeclarativePredicate = Regex(
+    "\\b(?:is|are|was|were|has|have|had|works?|uses?|provides?|means?|includes?|supports?|contains?|allows?|requires?)\\b",
+    RegexOption.IGNORE_CASE,
+)
 
 private val incompleteLeadInPrefix = Regex(
     "^(?:如果|假如|假设|要是|万一|关于|对于|针对|比如|比如说|那如果|那关于|还有就是|在你(?:刚才提到|简历里?|这个项目|上个项目))",
@@ -745,6 +753,9 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
     if (Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_AUXILIARY
     if (Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_IMPERATIVE
     if (Regex("^(?:go on|continue|any alternatives|any trade.?offs|for example|an example|more details)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_FOLLOWUP
+    if (englishTopicPrompt.matches(value) && !englishDeclarativePredicate.containsMatchIn(value)) {
+        return QuestionReason.ENGLISH_SEMANTIC_QUESTION
+    }
     if (englishSemanticQuestion.containsMatchIn(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:我们想了解一下|想了解一下|请结合|结合一个实际案例|如果让你|假设让你|你能不能|能不能请你|能否请你)").containsMatchIn(value)) return QuestionReason.MANDARIN_PROMPT
     if (Regex("^(?:那|那么|所以|再|你|您|请|能否|能不能|可以|可否|有没有|是否|为什么|为何|怎么|如何|什么|哪|谁|多少|几)").containsMatchIn(value) &&

@@ -125,6 +125,15 @@ class BilingualTranslationTest {
     }
 
     @Test
+    fun englishTopicPromptUsesEnglishAnswerAndRequestsItsChineseMeaningInAutoMode() {
+        val question = "Principles of HashMap."
+
+        assertEquals(DetectedQuestionLanguage.ENGLISH, BilingualTranslation.classifyQuestionLanguage(question))
+        assertEquals("en-US", BilingualTranslation.resolveEffectiveAnswerLanguage(InterviewLanguageMode.AUTO, question))
+        assertTrue(BilingualTranslation.shouldRequestQuestionChineseTranslation(InterviewLanguageMode.AUTO, question, false))
+    }
+
+    @Test
     fun bil03Bil06Bil09PromptsReflectAllThreeEnglishSpokenStylesGroundingAndTermPreservation() {
         val simplePrompt = interviewPrompt(
             resume = "Reduced p95 latency by 38% to 42ms on Redis.",
