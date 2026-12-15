@@ -10,6 +10,7 @@ internal enum class QuestionReason {
     NONE, QUESTION_MARK, DISCUSSION_PROMPT, DEFINITION, COMPARISON, RELATION_OR_DIFFERENCE,
     ENGLISH_INTERROGATIVE, ENGLISH_AUXILIARY, ENGLISH_IMPERATIVE, ENGLISH_FOLLOWUP, ENGLISH_SEMANTIC_QUESTION,
     MANDARIN_PROMPT, MANDARIN_INTERROGATIVE, MANDARIN_REQUEST, MANDARIN_SEMANTIC_QUESTION, MANDARIN_FOLLOWUP,
+    ENGLISH_TOPIC_PROMPT, MANDARIN_TOPIC_PROMPT,
 }
 
 internal data class SpeechClassification(
@@ -670,9 +671,62 @@ private val englishSemanticQuestion = Regex(
         "\\b(?:tell me about|walk me through|talk me through|what's the difference|what is the difference|how does .{1,40} work|any idea how)\\b)",
 )
 private val englishTopicPrompt = Regex(
-    "^(?:the\\s+)?(?:principles|fundamentals|internals|architecture|working|concept|purpose)\\s+of\\s+.{2,}$",
+    "^(?:the\\s+)?(?:principles|fundamentals|internals|architecture|working|concept|purpose|" +
+        "internal\\s+(?:structure|implementation|mechanism)|underlying\\s+(?:principles?|structure|implementation|mechanism)|" +
+        "implementation|mechanism|data\\s+structure)\\s+of\\s+.{2,}$",
     RegexOption.IGNORE_CASE,
 )
+
+/** "HashMap principles" / "HashMap internal structure": a short technical subject followed by a topic noun. */
+private val englishTrailingTopicPrompt = Regex(
+    "^(?:the\\s+)?(?:[a-z0-9][a-z0-9+#._-]*\\s+){1,4}?" +
+        "(?:principles?|fundamentals|internals|internal\\s+(?:structure|implementation|mechanism|workings?)|" +
+        "underlying\\s+(?:principles?|structure|implementation|mechanism)|implementation(?:\\s+details)?|" +
+        "mechanism|architecture|data\\s+structure|working\\s+principles?)$",
+)
+
+/** Pronouns, possessives, courtesy and function words that make a short noun phrase a statement, not a topic prompt. */
+private val englishTopicSubjectBlocker = Regex(
+    "\\b(?:i|we|you|he|she|they|it|my|our|your|his|her|their|its|this|that|these|those|thanks?|please|" +
+        "for|with|about|from|to|by|and|or|but|so|very|really|just|good|great|nice|bad|not|no|" +
+        "discussed|explained|mentioned|covered|learned|studied|read|said|talked|know|knew)\\b",
+)
+
+private val repeatedLatinLetters = Regex("([a-z])\\1+")
+
+/**
+ * Collapses ASR letter stutter ("princiipples" -> "principles") for cue matching ONLY. Callers always try the
+ * original text first, so legitimate double letters ("tell", "commit") never lose a match; the transcript itself
+ * is never rewritten.
+ */
+private fun squeezeRepeatedLetters(value: String): String = value.replace(repeatedLatinLetters, "$1")
+
+private fun isEnglishTopicPrompt(value: String): Boolean {
+    if (englishTopicSubjectBlocker.containsMatchIn(value)) return false
+    if (englishDeclarativePredicate.containsMatchIn(value)) return false
+    if (englishTopicPrompt.matches(value)) return true
+    if (value.split(Regex("\\s+")).size > 6) return false
+    return englishTrailingTopicPrompt.matches(value)
+}
+
+/** "HashMap 的底层原理" / "Redis 持久化的实现原理": a short (mixed) technical subject followed by a topic noun. */
+private val chineseTopicNounPrompt = Regex(
+    "^(?:那么|那|再|请|然后)?\\s*([\\p{IsHan}a-z0-9+#._-][\\p{IsHan}a-z0-9+#._ -]{0,29}?)\\s*的?\\s*" +
+        "(?:底层实现原理|底层原理|实现原理|工作原理|核心原理|设计原理|底层实现|底层数据结构|底层结构|内部结构|数据结构|" +
+        "实现机制|底层机制|工作机制|原理|机制)$",
+)
+
+/** Statement markers only (function words), so technical terms containing 用/会/在 (应用层, 会话, ...) are not rejected. */
+private val chineseTopicSubjectBlocker = Regex(
+    "^(?:这|它|他|她)|是|了|我|咱们|你们|已经|刚才|之前|其实|所以|因为|总之",
+)
+
+private fun isChineseTopicNounPrompt(value: String): Boolean {
+    if (value.none { it in '\u4E00'..'\u9FFF' }) return false
+    val match = chineseTopicNounPrompt.matchEntire(value) ?: return false
+    val subject = match.groupValues[1].trim()
+    return subject.isNotEmpty() && !chineseTopicSubjectBlocker.containsMatchIn(subject)
+}
 private val englishDeclarativePredicate = Regex(
     "\\b(?:is|are|was|were|has|have|had|works?|uses?|provides?|means?|includes?|supports?|contains?|allows?|requires?)\\b",
     RegexOption.IGNORE_CASE,
@@ -749,12 +803,18 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
     if (chineseDefinitionQuestion.matches(value) && !reportedSpeech.containsMatchIn(value)) return QuestionReason.DEFINITION
     if (containsChineseComparisonQuestion(value)) return QuestionReason.COMPARISON
     if (containsRelationOrDifferenceQuestion(value)) return QuestionReason.RELATION_OR_DIFFERENCE
-    if (Regex("^(?:(?:and|but|so|then|also|okay|ok)[, ]+)*(?:what|why|how|when|where|which|who|whose|whom)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_INTERROGATIVE
-    if (Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_AUXILIARY
-    if (Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_IMPERATIVE
+    val squeezed = squeezeRepeatedLetters(value)
+    fun cue(regex: Regex) = regex.containsMatchIn(value) || (squeezed != value && regex.containsMatchIn(squeezed))
+    if (cue(englishInterrogativeCue)) return QuestionReason.ENGLISH_INTERROGATIVE
+    if (cue(englishAuxiliaryCue)) return QuestionReason.ENGLISH_AUXILIARY
+    if (cue(englishImperativeCue)) return QuestionReason.ENGLISH_IMPERATIVE
     if (Regex("^(?:go on|continue|any alternatives|any trade.?offs|for example|an example|more details)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_FOLLOWUP
-    if (englishTopicPrompt.matches(value) && !englishDeclarativePredicate.containsMatchIn(value)) {
+    val blockedEnglishTopic = englishTopicSubjectBlocker.containsMatchIn(value)
+    if (!blockedEnglishTopic && englishTopicPrompt.matches(value) && !englishDeclarativePredicate.containsMatchIn(value)) {
         return QuestionReason.ENGLISH_SEMANTIC_QUESTION
+    }
+    if (!blockedEnglishTopic && (isEnglishTopicPrompt(value) || (squeezed != value && isEnglishTopicPrompt(squeezed)))) {
+        return QuestionReason.ENGLISH_TOPIC_PROMPT
     }
     if (englishSemanticQuestion.containsMatchIn(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:我们想了解一下|想了解一下|请结合|结合一个实际案例|如果让你|假设让你|你能不能|能不能请你|能否请你)").containsMatchIn(value)) return QuestionReason.MANDARIN_PROMPT
@@ -768,9 +828,14 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
         ) {
             return QuestionReason.MANDARIN_SEMANTIC_QUESTION
         }
+        if (isChineseTopicNounPrompt(value)) return QuestionReason.MANDARIN_TOPIC_PROMPT
     }
     return QuestionReason.NONE
 }
+
+private val englishInterrogativeCue = Regex("^(?:(?:and|but|so|then|also|okay|ok)[, ]+)*(?:what|why|how|when|where|which|who|whose|whom)\\b")
+private val englishAuxiliaryCue = Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b")
+private val englishImperativeCue = Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b")
 
 private val comparisonEntity = "[\\p{IsHan}A-Za-z0-9+#._-]+(?:\\s+[A-Za-z0-9+#._-]+){0,3}"
 private val comparisonReportedSpeech = Regex(
