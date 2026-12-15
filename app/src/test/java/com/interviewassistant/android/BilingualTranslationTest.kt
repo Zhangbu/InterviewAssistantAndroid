@@ -1124,4 +1124,53 @@ class BilingualTranslationTest {
             )
         }
     }
+
+    @Test
+    fun bilAuditArticleDoesNotCancelUnrelatedQuantitiesCrossClauseAndSameClause() {
+        val shouldPass = listOf(
+            "We deployed a cache." to "我们部署了一个缓存。",
+            "We deployed a cache." to "我们部署了缓存。",
+            "We designed a tiered strategy." to "我们设计了一种分层策略。",
+            "We built a monitoring suite." to "我们搭建了一套监控方案。",
+            "We deployed a cache, and we had one outage." to "我们部署了一个缓存，发生了一次中断。",
+            "We deployed a cache, and we had one outage." to "我们部署了缓存，发生了一次中断。",
+            "We deployed one cache." to "我们部署了一个缓存。",
+            "We deployed 1 cache." to "我们部署了 1 个缓存。",
+        )
+        shouldPass.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertTrue(
+                "Expected PASS for EN='$en' <-> ZH='$zh', got missing=${res.missingInChinese}, unexpected=${res.unexpectedInChinese}",
+                res.isConsistent,
+            )
+        }
+
+        val shouldReject = listOf(
+            // Exact audit case: a/an MUST NOT cancel fabricated "一次中断"
+            "We deployed a cache." to "我们部署了缓存，发生了一次中断。",
+            // Same-clause unrelated quantitative classifiers (event / headcount / duration / incident)
+            "We deployed a cache." to "我们部署缓存时发生了一次中断。",
+            "We deployed a cache." to "一名工程师部署了缓存。",
+            "We deployed a cache." to "我们花了一年部署缓存。",
+            "We deployed a cache." to "我们部署了缓存，出现了一个故障。",
+            "We deployed a cache." to "我们仅一个缓存就部署完了。",
+            // Arabic explicit "1" vs indefinite "a" & excess generic "一个"
+            "We deployed a cache." to "我们部署了 1 个缓存。",
+            "We deployed a cache." to "我们部署了一个缓存，新增了一个队列。",
+            // Cross-clause & cross-sentence: earlier "a" MUST NOT license unrelated "一个" in a later clause/sentence
+            "We deployed a cache, and latency dropped." to "我们部署了缓存，新增了一个模块。",
+            "We deployed a cache. Latency dropped." to "我们部署了缓存。新增了一个模块。",
+            // Cross-clause explicit "one" MUST NOT be masked by an earlier clause's generic "一个"
+            "We deployed a cache, and we had one outage." to "我们部署了一个缓存，发生了中断。",
+            // Explicit "one" omitted
+            "We deployed one cache." to "我们部署了缓存。",
+        )
+        shouldReject.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertFalse(
+                "Expected REJECT for EN='$en' <-> ZH='$zh', but consistency check passed!",
+                res.isConsistent,
+            )
+        }
+    }
 }

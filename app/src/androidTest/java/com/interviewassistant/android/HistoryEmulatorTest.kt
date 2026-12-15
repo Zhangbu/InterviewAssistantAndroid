@@ -3546,6 +3546,91 @@ class HistoryEmulatorTest {
             }
             assertEquals(validZh, ivm.state.value.answerChinese)
             assertEquals(validZh, ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 6. Streaming path: "We deployed a cache." -> "我们部署了缓存，发生了一次中断。" MUST FAIL & NOT persist!
+            val cacheEn = "We deployed a cache."
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们部署了缓存，发生了一次中断。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(cacheEn)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What did you deploy? (case 6 streaming unrelated 一次中断)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == cacheEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 6
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 7. Streaming path: "We deployed a cache." -> "我们部署了一个缓存。" MUST PASS & persist!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们部署了一个缓存。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What did you deploy? (case 7 streaming valid 一个缓存)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 7 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "我们部署了一个缓存。"
+            }
+            assertEquals("我们部署了一个缓存。", ivm.state.value.answerChinese)
+
+            // 8. Streaming path: "We deployed a cache." -> "我们部署了缓存。" MUST PASS & persist!
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们部署了缓存。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What did you deploy? (case 8 streaming valid 缓存)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 8 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "我们部署了缓存。"
+            }
+
+            // 9. Embedded [中文回答] path: "We deployed a cache." -> "我们部署了缓存，发生了一次中断。" MUST FAIL & NOT persist!
+            ivm.translationRequesterForTest = { _, _, _, _, _ -> null }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$cacheEn\n\n[中文回答]\n我们部署了缓存，发生了一次中断。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What did you deploy? (case 9 embedded unrelated 一次中断)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == cacheEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 9
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 10. Embedded [中文回答] path: "We deployed a cache." -> "我们部署了一个缓存。" MUST PASS & persist!
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$cacheEn\n\n[中文回答]\n我们部署了一个缓存。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("What did you deploy? (case 10 embedded valid 一个缓存)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 10
+            }
+            assertEquals("我们部署了一个缓存。", ivm.state.value.answerChinese)
+            assertEquals("我们部署了一个缓存。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()
