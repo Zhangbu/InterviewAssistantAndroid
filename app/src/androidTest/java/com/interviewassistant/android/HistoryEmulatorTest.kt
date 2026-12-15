@@ -3631,6 +3631,50 @@ class HistoryEmulatorTest {
             }
             assertEquals("我们部署了一个缓存。", ivm.state.value.answerChinese)
             assertEquals("我们部署了一个缓存。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 11. Multi-sentence intra-clause omitted "one" MUST FAIL & NOT persist!
+            val multiSentEn = "We deployed a cache, and we had one outage. Latency dropped."
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们部署了一个缓存，发生了中断。延迟下降了。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(multiSentEn)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Multi-sentence intra-clause check (case 11 omitted 一次)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == multiSentEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 11
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 12. Decimal 1.5 seconds with reordered Chinese comma clause MUST PASS & persist!
+            val decimalEn = "A cache reduced latency by 1.5 seconds."
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("延迟减少了 1.5 秒，得益于一个缓存。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(decimalEn)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Decimal latency reduction check (case 12 1.5 seconds)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 12 &&
+                    ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "延迟减少了 1.5 秒，得益于一个缓存。"
+            }
+            assertEquals("延迟减少了 1.5 秒，得益于一个缓存。", ivm.state.value.answerChinese)
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()

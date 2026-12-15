@@ -1173,4 +1173,86 @@ class BilingualTranslationTest {
             )
         }
     }
+
+    @Test
+    fun bilAuditUnifiedSentenceClauseAlignmentProtectsDecimalsThousandsAndAbbreviations() {
+        // Audit item 1: multi-sentence + intra-sentence comma clauses MUST catch omitted "one" (missing 1)
+        val multiSentMissing = BilingualTranslation.checkNumericConsistency(
+            "We deployed a cache, and we had one outage. Latency dropped.",
+            "我们部署了一个缓存，发生了中断。延迟下降了。",
+        )
+        assertFalse("Multi-sentence intra-clause omitted 'one' MUST fail", multiSentMissing.isConsistent)
+        assertEquals(listOf("1"), multiSentMissing.missingInChinese)
+
+        // Audit item 1 positive: restoring "一次" MUST pass
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "We deployed a cache, and we had one outage. Latency dropped.",
+                "我们部署了一个缓存，发生了一次中断。延迟下降了。",
+            ).isConsistent,
+        )
+
+        // Audit item 1 controls preserved: single-sentence comma-clause & split two-sentence forms still report missing 1
+        val singleSentControl = BilingualTranslation.checkNumericConsistency(
+            "We deployed a cache, and we had one outage.",
+            "我们部署了一个缓存，发生了中断。",
+        )
+        assertFalse(singleSentControl.isConsistent)
+        assertEquals(listOf("1"), singleSentControl.missingInChinese)
+
+        val twoSentControl = BilingualTranslation.checkNumericConsistency(
+            "We deployed a cache. We had one outage.",
+            "我们部署了一个缓存。发生了中断。",
+        )
+        assertFalse(twoSentControl.isConsistent)
+        assertEquals(listOf("1"), twoSentControl.missingInChinese)
+
+        // Audit item 2: decimals (1.5 seconds) MUST NOT break sentence splitting & cause false unexpected 1
+        val decimalPass = BilingualTranslation.checkNumericConsistency(
+            "A cache reduced latency by 1.5 seconds.",
+            "延迟减少了 1.5 秒，得益于一个缓存。",
+        )
+        assertTrue(
+            "Decimal 1.5 seconds MUST pass without unexpected 1, got missing=${decimalPass.missingInChinese}, unexpected=${decimalPass.unexpectedInChinese}",
+            decimalPass.isConsistent,
+        )
+        assertTrue(
+            BilingualTranslation.checkNumericConsistency(
+                "A cache reduced latency by 2 seconds.",
+                "延迟减少了 2 秒，得益于一个缓存。",
+            ).isConsistent,
+        )
+
+        // Combined regressions: decimals + versions + thousands commas + spelled large commas + abbreviations + multi-sentence
+        val combinedPass = listOf(
+            "We used e.g. Redis v2.1 for 1,200 QPS, and a cache cut latency by 1.5 seconds. Throughput rose." to
+                "我们用 Redis v2.1 支撑 1200 QPS，一个缓存将延迟降低了 1.5 秒。吞吐提升了。",
+            "We processed two thousand, five hundred events with a queue, and we had one outage. Latency stayed at 1.5 seconds." to
+                "我们用一个队列处理了 2500 条事件，发生了一次中断。延迟保持在 1.5 秒。",
+            "Dr. Lin compared Redis vs. Memcached for a cache, cutting p95 by 1.5 seconds." to
+                "Lin 博士对比了 Redis 与 Memcached 作为一个缓存，将 p95 降低了 1.5 秒。",
+        )
+        combinedPass.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertTrue(
+                "Expected PASS for EN='$en' <-> ZH='$zh', got missing=${res.missingInChinese}, unexpected=${res.unexpectedInChinese}",
+                res.isConsistent,
+            )
+        }
+
+        // Combined negative regressions: omitted explicit "one" & unrelated cross-clause "一个" inside multi-sentence text
+        val combinedMissingOne = BilingualTranslation.checkNumericConsistency(
+            "We processed two thousand, five hundred events with a queue, and we had one outage. Latency stayed at 1.5 seconds.",
+            "我们用一个队列处理了 2500 条事件，发生了中断。延迟保持在 1.5 秒。",
+        )
+        assertFalse(combinedMissingOne.isConsistent)
+        assertEquals(listOf("1"), combinedMissingOne.missingInChinese)
+
+        val combinedUnexpectedOne = BilingualTranslation.checkNumericConsistency(
+            "We deployed a cache, and latency dropped by 1.5 seconds. Throughput hit 1,200 QPS.",
+            "我们部署了缓存，新增了一个模块使延迟降低了 1.5 秒。吞吐达到 1200 QPS。",
+        )
+        assertFalse(combinedUnexpectedOne.isConsistent)
+        assertEquals(listOf("1"), combinedUnexpectedOne.unexpectedInChinese)
+    }
 }

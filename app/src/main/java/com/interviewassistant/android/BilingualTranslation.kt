@@ -146,8 +146,16 @@ internal object BilingualTranslation {
     private val chineseSingleMultiWithClassifierRegex = Regex(
         "(?<!第)(?<![零〇一二两三四五六七八九十百千万亿点])([二两三四五六七八九十])(?=[人]|$chineseClassifierTailPattern)",
     )
-    private val sentenceSplitRegex = Regex("[.。!！?？;；\\r\\n]+")
-    private val clauseSplitRegex = Regex("[,，]+")
+    private val commonEnglishAbbreviations = setOf(
+        "e.g", "i.e", "vs", "etc", "dr", "mr", "mrs", "ms", "prof", "sr", "jr",
+        "inc", "ltd", "corp", "co", "no", "fig", "vol", "approx", "est", "st",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "u.s", "u.k", "a.m", "p.m",
+    )
+    private val commaLargeScaleContinuationRegex = Regex(
+        "^(?:and[ \\t]+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?![A-Za-z0-9_])",
+        RegexOption.IGNORE_CASE,
+    )
     private val englishUnitTokens = setOf(
         "%", "percent", "ms", "millisecond", "milliseconds",
         "us", "μs", "µs", "microsecond", "microseconds",
@@ -1074,68 +1082,137 @@ internal object BilingualTranslation {
     fun extractNumbersAndMetrics(text: String): Set<String> =
         extractNumericMetricTokens(text).toCollection(LinkedHashSet())
 
-    private fun splitNonBlankSegments(text: String, regex: Regex): List<String> =
-        regex.split(text).map(String::trim).filter(String::isNotBlank)
-
-    /**
-     * Computes how many generic Chinese indefinite "一 + classifier" occurrences (e.g. "一个缓存") are
-     * legitimately licensed by English indefinite articles ("a/an") WITHOUT ever allowing paragraph-level
-     * "a/an" to cancel strict quantitative counts ("一次中断", "一名工程师", "一年", "一个故障") OR
-     * cross-sentence / cross-clause unrelated "一个".
-     */
-    private fun computeLicensedGenericIndefiniteOnes(
-        english: String,
-        chinese: String,
-        enExtracted: ExtractedNumericMetrics,
-        zhExtracted: ExtractedNumericMetrics,
-    ): Int {
-        if (zhExtracted.chineseIndefiniteOneCount == 0 || enExtracted.englishIndefiniteArticleCount == 0) {
-            return 0
-        }
-        val enSentences = splitNonBlankSegments(english, sentenceSplitRegex)
-        val zhSentences = splitNonBlankSegments(chinese, sentenceSplitRegex)
-        if (enSentences.size > 1 && enSentences.size == zhSentences.size) {
-            var licensed = 0
-            for (idx in enSentences.indices) {
-                val enSeg = extractNumericMetricTokensDetailed(enSentences[idx])
-                val zhSeg = extractNumericMetricTokensDetailed(zhSentences[idx])
-                licensed += computeClauseLicensedGenericIndefiniteOnes(enSentences[idx], zhSentences[idx], enSeg, zhSeg)
+    private fun splitSentencesSafely(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        val result = ArrayList<String>()
+        var start = 0
+        var idx = 0
+        val len = text.length
+        while (idx < len) {
+            val ch = text[idx]
+            val isUnconditionalBreak = ch == '。' || ch == '！' || ch == '？' || ch == '；' ||
+                ch == '!' || ch == '?' || ch == ';' || ch == '\r' || ch == '\n'
+            val isPeriodBreak = if (ch == '.') {
+                val prev = if (idx > 0) text[idx - 1] else null
+                val next = if (idx + 1 < len) text[idx + 1] else null
+                val betweenDigits = prev != null && next != null && prev.isDigit() && next.isDigit()
+                val partOfEllipsis = prev == '.' || next == '.'
+                val gluedToWordOrDigit = next != null &&
+                    !next.isWhitespace() &&
+                    next !in setOf('"', '\'', ')', ']', '”', '’', '）', '》')
+                if (betweenDigits || partOfEllipsis || gluedToWordOrDigit) {
+                    false
+                } else {
+                    // Extract preceding alphabetic/dotted abbreviation token (e.g. "e.g", "i.e", "vs", "Dr")
+                    var tokStart = idx - 1
+                    while (tokStart >= start && (text[tokStart].isLetter() || text[tokStart] == '.')) {
+                        tokStart--
+                    }
+                    val prevToken = text.substring(tokStart + 1, idx).trim('.').lowercase()
+                    if (prevToken == "etc") {
+                        // Treat "etc." as mid-sentence when followed by lowercase; allow sentence break before uppercase/CJK
+                        var k = idx + 1
+                        while (k < len && text[k].isWhitespace()) k++
+                        k < len && !text[k].isLowerCase()
+                    } else {
+                        prevToken !in commonEnglishAbbreviations
+                    }
+                }
+            } else {
+                false
             }
-            return licensed
+            if (isUnconditionalBreak || isPeriodBreak) {
+                val seg = text.substring(start, idx).trim()
+                if (seg.isNotEmpty()) result.add(seg)
+                start = idx + 1
+            }
+            idx++
         }
-        return computeClauseLicensedGenericIndefiniteOnes(english, chinese, enExtracted, zhExtracted)
+        val tail = text.substring(start).trim()
+        if (tail.isNotEmpty()) result.add(tail)
+        return result
     }
 
-    private fun computeClauseLicensedGenericIndefiniteOnes(
-        english: String,
-        chinese: String,
-        enExtracted: ExtractedNumericMetrics,
-        zhExtracted: ExtractedNumericMetrics,
-    ): Int {
-        if (zhExtracted.chineseIndefiniteOneCount == 0 || enExtracted.englishIndefiniteArticleCount == 0) {
-            return 0
-        }
-        val enClauses = splitNonBlankSegments(english, clauseSplitRegex)
-        val zhClauses = splitNonBlankSegments(chinese, clauseSplitRegex)
-        if (enClauses.size > 1 && enClauses.size == zhClauses.size) {
-            var licensed = 0
-            for (idx in enClauses.indices) {
-                val enC = extractNumericMetricTokensDetailed(enClauses[idx])
-                val zhC = extractNumericMetricTokensDetailed(zhClauses[idx])
-                licensed += minOf(zhC.chineseIndefiniteOneCount, enC.englishIndefiniteArticleCount)
+    private fun splitClausesSafely(sentence: String): List<String> {
+        if (sentence.isBlank()) return emptyList()
+        val result = ArrayList<String>()
+        var start = 0
+        var idx = 0
+        val len = sentence.length
+        while (idx < len) {
+            val ch = sentence[idx]
+            val isBreak = when (ch) {
+                '，' -> true
+                ',' -> {
+                    val prev = if (idx > 0) sentence[idx - 1] else null
+                    val next = if (idx + 1 < len) sentence[idx + 1] else null
+                    val thousandsSeparator = prev != null && next != null && prev.isDigit() && next.isDigit()
+                    if (thousandsSeparator) {
+                        false
+                    } else {
+                        // Protect "e.g.," / "i.e.," and comma-grouped English large numbers ("two thousand, five hundred")
+                        var wordEnd = idx
+                        while (wordEnd > start && sentence[wordEnd - 1].isWhitespace()) wordEnd--
+                        var wordStart = wordEnd - 1
+                        while (wordStart >= start && (sentence[wordStart].isLetter() || sentence[wordStart] == '.')) {
+                            wordStart--
+                        }
+                        val prevWord = sentence.substring(wordStart + 1, wordEnd).lowercase()
+                        val afterComma = sentence.substring(idx + 1).trimStart(' ', '\t')
+                        val isAbbrevComma = prevWord == "e.g." || prevWord == "i.e."
+                        val isLargeScaleComma = prevWord in setOf("thousand", "million", "billion") &&
+                            commaLargeScaleContinuationRegex.containsMatchIn(afterComma)
+                        !isAbbrevComma && !isLargeScaleComma
+                    }
+                }
+                else -> false
             }
-            return licensed
+            if (isBreak) {
+                val seg = sentence.substring(start, idx).trim()
+                if (seg.isNotEmpty()) result.add(seg)
+                start = idx + 1
+            }
+            idx++
         }
-        return minOf(zhExtracted.chineseIndefiniteOneCount, enExtracted.englishIndefiniteArticleCount)
+        val tail = sentence.substring(start).trim()
+        if (tail.isNotEmpty()) result.add(tail)
+        return result
+    }
+
+    /**
+     * Unified hierarchical alignment: splits safely into sentences (protecting decimals like 1.5,
+     * versions like v2.1, and common abbreviations like e.g./i.e./vs./Dr.), and inside each aligned
+     * sentence further aligns comma-clauses (protecting thousands separators like 1,200 and
+     * comma-grouped large numbers like "two thousand, five hundred").
+     */
+    private fun collectAlignedClausePairs(english: String, chinese: String): List<Pair<String, String>> {
+        val enSentences = splitSentencesSafely(english)
+        val zhSentences = splitSentencesSafely(chinese)
+        val sentencePairs = if (enSentences.size > 1 && enSentences.size == zhSentences.size) {
+            enSentences.zip(zhSentences)
+        } else {
+            listOf(english to chinese)
+        }
+        val leafPairs = ArrayList<Pair<String, String>>(sentencePairs.size)
+        for ((enSent, zhSent) in sentencePairs) {
+            val enClauses = splitClausesSafely(enSent)
+            val zhClauses = splitClausesSafely(zhSent)
+            if (enClauses.size > 1 && enClauses.size == zhClauses.size) {
+                leafPairs.addAll(enClauses.zip(zhClauses))
+            } else {
+                leafPairs.add(enSent to zhSent)
+            }
+        }
+        return leafPairs
     }
 
     /**
      * BIL-04 & BIL-05: Verifies multiset consistency of numbers, percentages, percentiles, versions,
-     * years, multipliers, and units between [english] and [chinese]. Catches omissions (e.g. missing 38%
-     * or missing "one outage"), substitutions (e.g. 38% -> 83%, one outage -> 零次中断), unit/multiplier
-     * mismatches (320 ms -> 320 s, three times as fast -> 三次), and hallucinated quantities (e.g.
-     * "We deployed a cache." -> "我们部署了缓存，发生了一次中断。"), while allowing generic Chinese
-     * indefinite articles ("一个缓存" for "a cache") ONLY when licensed within matching sentence/clause scope.
+     * years, multipliers, and units between [english] and [chinese]. Uses unified sentence -> intra-sentence
+     * comma-clause alignment (protecting decimals, thousands separators, and abbreviations) so:
+     * - Generic Chinese indefinite articles ("一个缓存" for "a cache") are licensed ONLY within matching scope.
+     * - Strict quantitative counts ("一次中断", "一名工程师", "一年", "一个故障") are NEVER cancelled by a/an.
+     * - A generic "一个" in one clause/sentence can NEVER mask an omitted explicit "one" in another clause/sentence.
      */
     fun checkNumericConsistency(english: String, chinese: String): NumericConsistencyResult {
         val enExtracted = extractNumericMetricTokensDetailed(english)
@@ -1150,6 +1227,15 @@ internal object BilingualTranslation {
         val zhCounts = LinkedHashMap<String, Int>()
         zhTokens.forEach { tok -> zhCounts[tok] = (zhCounts[tok] ?: 0) + 1 }
 
+        val alignedPairs = collectAlignedClausePairs(english, chinese)
+        val alignedMetrics = if (alignedPairs.size > 1) {
+            alignedPairs.map { (enSeg, zhSeg) ->
+                extractNumericMetricTokensDetailed(enSeg) to extractNumericMetricTokensDetailed(zhSeg)
+            }
+        } else {
+            listOf(enExtracted to zhExtracted)
+        }
+
         val missing = ArrayList<String>()
         for ((tok, count) in enCounts) {
             val diff = count - (zhCounts[tok] ?: 0)
@@ -1159,33 +1245,18 @@ internal object BilingualTranslation {
         for ((tok, count) in zhCounts) {
             var diff = count - (enCounts[tok] ?: 0)
             if (diff > 0 && tok == "1") {
-                val licensedIndefiniteOnes = computeLicensedGenericIndefiniteOnes(
-                    english = english,
-                    chinese = chinese,
-                    enExtracted = enExtracted,
-                    zhExtracted = zhExtracted,
-                )
+                val licensedIndefiniteOnes = alignedMetrics.sumOf { (enSeg, zhSeg) ->
+                    minOf(zhSeg.chineseIndefiniteOneCount, enSeg.englishIndefiniteArticleCount)
+                }
                 diff = (diff - licensedIndefiniteOnes).coerceAtLeast(0)
             }
             if (diff > 0) repeat(diff) { unexpected.add(tok) }
         }
-        // Prevent a generic indefinite "一个" in one clause/sentence from masking an omitted explicit "one"
-        // in another clause/sentence when sentences/clauses align (e.g. "We deployed a cache, and we had one outage."
-        // -> "我们部署了一个缓存，发生了中断。").
-        if (missing.isEmpty() && unexpected.isEmpty() && (enCounts["1"] ?: 0) > 0 && zhExtracted.chineseIndefiniteOneCount > 0) {
-            val enSentences = splitNonBlankSegments(english, sentenceSplitRegex)
-            val zhSentences = splitNonBlankSegments(chinese, sentenceSplitRegex)
-            val alignedPairs: List<Pair<String, String>> = when {
-                enSentences.size > 1 && enSentences.size == zhSentences.size -> enSentences.zip(zhSentences)
-                else -> {
-                    val enClauses = splitNonBlankSegments(english, clauseSplitRegex)
-                    val zhClauses = splitNonBlankSegments(chinese, clauseSplitRegex)
-                    if (enClauses.size > 1 && enClauses.size == zhClauses.size) enClauses.zip(zhClauses) else emptyList()
-                }
-            }
-            for ((enPart, zhPart) in alignedPairs) {
-                val enSeg = extractNumericMetricTokensDetailed(enPart)
-                val zhSeg = extractNumericMetricTokensDetailed(zhPart)
+        // Prevent a generic indefinite "一个" in one aligned sentence/clause from masking an omitted
+        // explicit "one" in another aligned sentence/clause (including intra-sentence comma clauses
+        // inside multi-sentence text!).
+        if (missing.isEmpty() && alignedMetrics.size > 1 && (enCounts["1"] ?: 0) > 0 && zhExtracted.chineseIndefiniteOneCount > 0) {
+            for ((enSeg, zhSeg) in alignedMetrics) {
                 val enSegOnes = enSeg.tokens.count { it == "1" }
                 val zhSegOnes = zhSeg.tokens.count { it == "1" }
                 if (enSegOnes > zhSegOnes) {
