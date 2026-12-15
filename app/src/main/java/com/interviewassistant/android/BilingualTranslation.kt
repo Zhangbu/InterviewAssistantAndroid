@@ -103,6 +103,15 @@ internal object BilingualTranslation {
         "sided", "party", "shot", "off", "time", "pager", "liner", "click", "step", "pass", "hop",
     )
     private val uncountableZeroIdioms = setOf("copy", "downtime", "trust", "overhead")
+    private val englishStrictOneNouns = setOf(
+        // Strictly symmetric with Chinese strict event/incident/occurrence/duration classifiers
+        // (一次/一轮/一场/一年/一天/一周/一个故障/一个中断/一个事故/一个错误/一个超时/一个异常/一个重试)
+        "outage", "outages", "incident", "incidents", "failure", "failures", "error", "errors",
+        "fault", "faults", "crash", "crashes", "timeout", "timeouts",
+        "retry", "retries", "attempt", "attempts", "rollback", "rollbacks",
+        "round", "rounds", "iteration", "iterations", "time", "times",
+        "year", "years", "day", "days", "week", "weeks",
+    )
     private val yearPrepositions = setOf("in", "since", "until", "before", "after", "by", "from", "around", "during", "through")
     private val englishNonNounAfterOne = setOf(
         "of", "in", "on", "at", "to", "for", "with", "from", "by", "as", "into", "over", "under",
@@ -542,15 +551,18 @@ internal object BilingualTranslation {
     private data class NormalizedChineseResult(
         val text: String,
         val indefiniteOneCount: Int,
+        val strictOneCount: Int,
     )
 
     private data class NormalizedEnglishResult(
         val text: String,
         val indefiniteArticleCount: Int,
+        val strictOneCount: Int,
     )
 
     private fun normalizeChineseSpelledNumbers(text: String): NormalizedChineseResult {
         var indefiniteOneCount = 0
+        var strictOneCount = 0
         var result = chineseHundredPercentRegex.replace(text, " 100% ")
         result = chinesePercentPrefixRegex.replace(result) { match ->
             val rawNum = match.groupValues[1]
@@ -581,13 +593,20 @@ internal object BilingualTranslation {
             indefiniteOneCount++
             " 1 "
         }
-        result = chineseStrictOneWithClassifierRegex.replace(result, " 1 ")
+        result = chineseStrictOneWithClassifierRegex.replace(result) {
+            strictOneCount++
+            " 1 "
+        }
         result = chineseSingleMultiWithClassifierRegex.replace(result) { match ->
             val rawNum = match.groupValues[1]
             val parsed = parseChineseNumeral(rawNum, allowBareScaleUnit = false)
             if (parsed != null) " $parsed " else match.value
         }
-        return NormalizedChineseResult(text = result, indefiniteOneCount = indefiniteOneCount)
+        return NormalizedChineseResult(
+            text = result,
+            indefiniteOneCount = indefiniteOneCount,
+            strictOneCount = strictOneCount,
+        )
     }
 
     private fun normalizeEnglishSpelledNumbers(text: String): NormalizedEnglishResult {
@@ -614,7 +633,7 @@ internal object BilingualTranslation {
         }
 
         val matches = englishWordTokenRegex.findAll(result).toList()
-        if (matches.isEmpty()) return NormalizedEnglishResult(result, 0)
+        if (matches.isEmpty()) return NormalizedEnglishResult(result, 0, 0)
 
         fun isHorizontalSpaceOrHyphen(between: String): Boolean =
             between.isNotEmpty() && between.all { it == ' ' || it == '\t' || it == '-' }
@@ -716,11 +735,26 @@ internal object BilingualTranslation {
         var cursor = 0
         var i = 0
         var indefiniteArticleCount = 0
+        var englishStrictOneCount = 0
         while (i < matches.size) {
             val firstMatch = matches[i]
             val firstWord = firstMatch.value.lowercase()
             if (firstWord == "an") {
                 indefiniteArticleCount++
+                i++
+                continue
+            }
+            // Track Arabic "1" modifying a strict event/incident/duration/headcount/infra noun (e.g. "1 outage")
+            if (firstWord == "1") {
+                val next = matches.getOrNull(i + 1)
+                val next2 = matches.getOrNull(i + 2)
+                val gap1 = if (next != null) result.substring(firstMatch.range.last + 1, next.range.first) else ""
+                val gap2 = if (next != null && next2 != null) result.substring(next.range.last + 1, next2.range.first) else ""
+                val isStrictAfterArabicOne = (next != null && isHorizontalSpace(gap1) && next.value.lowercase() in englishStrictOneNouns) ||
+                    (next != null && next2 != null && isHorizontalSpace(gap1) && isHorizontalSpace(gap2) && next2.value.lowercase() in englishStrictOneNouns)
+                if (isStrictAfterArabicOne) {
+                    englishStrictOneCount++
+                }
                 i++
                 continue
             }
@@ -994,6 +1028,7 @@ internal object BilingualTranslation {
 
             val hasDecimal = fracBuilder != null
             val hasUnitOrPercent = unitSuffix.isNotEmpty()
+            var isEnglishStrictOne = false
             if (!attachedToIdiomaticContext && wordCount == 1 && !hasScale && !hasDecimal && !hasUnitOrPercent) {
                 if (firstWord == "one") {
                     val followedByCountableNoun = follower != null &&
@@ -1003,6 +1038,18 @@ internal object BilingualTranslation {
                         !(prevWord == "at" && fw == "point")
                     if (!followedByCountableNoun) {
                         attachedToIdiomaticContext = true
+                    } else {
+                        val follower2 = matches.getOrNull(j + 1)
+                        val follower2Gap = if (follower != null && follower2 != null) {
+                            result.substring(follower.range.last + 1, follower2.range.first)
+                        } else {
+                            ""
+                        }
+                        if (fw in englishStrictOneNouns ||
+                            (follower2 != null && isHorizontalSpace(follower2Gap) && follower2.value.lowercase() in englishStrictOneNouns)
+                        ) {
+                            isEnglishStrictOne = true
+                        }
                     }
                 } else if (firstWord == "zero") {
                     if (follower != null && isHorizontalSpaceOrHyphen(followerGap) && fw in uncountableZeroIdioms) {
@@ -1014,6 +1061,9 @@ internal object BilingualTranslation {
             if (attachedToIdiomaticContext) {
                 i = j
                 continue
+            }
+            if (isEnglishStrictOne) {
+                englishStrictOneCount++
             }
 
             val intTotal = total + current
@@ -1035,17 +1085,23 @@ internal object BilingualTranslation {
         if (cursor < result.length) {
             out.append(result, cursor, result.length)
         }
-        return NormalizedEnglishResult(text = out.toString(), indefiniteArticleCount = indefiniteArticleCount)
+        return NormalizedEnglishResult(
+            text = out.toString(),
+            indefiniteArticleCount = indefiniteArticleCount,
+            strictOneCount = englishStrictOneCount,
+        )
     }
 
     private data class ExtractedNumericMetrics(
         val tokens: List<String>,
         val chineseIndefiniteOneCount: Int,
+        val chineseStrictOneCount: Int,
         val englishIndefiniteArticleCount: Int,
+        val englishStrictOneCount: Int,
     )
 
     private fun extractNumericMetricTokensDetailed(text: String): ExtractedNumericMetrics {
-        if (text.isBlank()) return ExtractedNumericMetrics(emptyList(), 0, 0)
+        if (text.isBlank()) return ExtractedNumericMetrics(emptyList(), 0, 0, 0, 0)
         val zhNormalized = normalizeChineseSpelledNumbers(text)
         val enNormalized = normalizeEnglishSpelledNumbers(zhNormalized.text)
         val tokens = numericMetricRegex.findAll(enNormalized.text).map { match ->
@@ -1062,10 +1118,16 @@ internal object BilingualTranslation {
                 }
             }
         }.toList()
+        val totalBareOnes = tokens.count { it == "1" }
+        // Any bare "1" in Chinese that did NOT come from chineseGenericIndefiniteOneRegex is a strict quantitative "1"
+        // (including Arabic "1" and strict Chinese "一次"/"一名"/"一年"/"一个故障"/"仅一个").
+        val derivedChineseStrictOnes = (totalBareOnes - zhNormalized.indefiniteOneCount).coerceAtLeast(zhNormalized.strictOneCount)
         return ExtractedNumericMetrics(
             tokens = tokens,
             chineseIndefiniteOneCount = zhNormalized.indefiniteOneCount,
+            chineseStrictOneCount = derivedChineseStrictOnes,
             englishIndefiniteArticleCount = enNormalized.indefiniteArticleCount,
+            englishStrictOneCount = enNormalized.strictOneCount,
         )
     }
 
@@ -1090,27 +1152,61 @@ internal object BilingualTranslation {
         val len = text.length
         while (idx < len) {
             val ch = text[idx]
-            val isUnconditionalBreak = ch == '。' || ch == '！' || ch == '？' || ch == '；' ||
-                ch == '!' || ch == '?' || ch == ';' || ch == '\r' || ch == '\n'
-            val isPeriodBreak = if (ch == '.') {
+            // Unconditional sentence/segment breaks (including Unicode ellipsis '…')
+            if (ch == '。' || ch == '！' || ch == '？' || ch == '；' ||
+                ch == '!' || ch == '?' || ch == ';' || ch == '\r' || ch == '\n' || ch == '…'
+            ) {
+                val seg = text.substring(start, idx).trim()
+                if (seg.isNotEmpty()) result.add(seg)
+                while (idx + 1 < len && text[idx + 1] == '…') idx++
+                start = idx + 1
+                idx++
+                continue
+            }
+            // Em-dash ('—' / '——') or double hyphen ('--') as segment break when NOT inside a numeric range (e.g. 10—20)
+            if (ch == '—' || (ch == '-' && idx + 1 < len && text[idx + 1] == '-')) {
+                var endDash = idx
+                while (endDash + 1 < len && text[endDash + 1] == ch) endDash++
+                val prev = if (idx > 0) text[idx - 1] else null
+                val next = if (endDash + 1 < len) text[endDash + 1] else null
+                val betweenDigits = prev != null && next != null && prev.isDigit() && next.isDigit()
+                if (!betweenDigits) {
+                    val seg = text.substring(start, idx).trim()
+                    if (seg.isNotEmpty()) result.add(seg)
+                    start = endDash + 1
+                    idx = endDash + 1
+                    continue
+                }
+                idx = endDash + 1
+                continue
+            }
+            // ASCII '.' — either ellipsis ('..' / '...') segment break, or sentence-ending period
+            // while protecting decimals (1.5), versions (v2.1), dotted identifiers (Node.js), and abbreviations (e.g., vs., Dr.)
+            if (ch == '.') {
+                if (idx + 1 < len && text[idx + 1] == '.') {
+                    var endDots = idx + 1
+                    while (endDots + 1 < len && text[endDots + 1] == '.') endDots++
+                    val seg = text.substring(start, idx).trim()
+                    if (seg.isNotEmpty()) result.add(seg)
+                    start = endDots + 1
+                    idx = endDots + 1
+                    continue
+                }
                 val prev = if (idx > 0) text[idx - 1] else null
                 val next = if (idx + 1 < len) text[idx + 1] else null
                 val betweenDigits = prev != null && next != null && prev.isDigit() && next.isDigit()
-                val partOfEllipsis = prev == '.' || next == '.'
                 val gluedToWordOrDigit = next != null &&
                     !next.isWhitespace() &&
                     next !in setOf('"', '\'', ')', ']', '”', '’', '）', '》')
-                if (betweenDigits || partOfEllipsis || gluedToWordOrDigit) {
+                val isPeriodBreak = if (betweenDigits || gluedToWordOrDigit) {
                     false
                 } else {
-                    // Extract preceding alphabetic/dotted abbreviation token (e.g. "e.g", "i.e", "vs", "Dr")
                     var tokStart = idx - 1
                     while (tokStart >= start && (text[tokStart].isLetter() || text[tokStart] == '.')) {
                         tokStart--
                     }
                     val prevToken = text.substring(tokStart + 1, idx).trim('.').lowercase()
                     if (prevToken == "etc") {
-                        // Treat "etc." as mid-sentence when followed by lowercase; allow sentence break before uppercase/CJK
                         var k = idx + 1
                         while (k < len && text[k].isWhitespace()) k++
                         k < len && !text[k].isLowerCase()
@@ -1118,13 +1214,11 @@ internal object BilingualTranslation {
                         prevToken !in commonEnglishAbbreviations
                     }
                 }
-            } else {
-                false
-            }
-            if (isUnconditionalBreak || isPeriodBreak) {
-                val seg = text.substring(start, idx).trim()
-                if (seg.isNotEmpty()) result.add(seg)
-                start = idx + 1
+                if (isPeriodBreak) {
+                    val seg = text.substring(start, idx).trim()
+                    if (seg.isNotEmpty()) result.add(seg)
+                    start = idx + 1
+                }
             }
             idx++
         }
@@ -1252,10 +1346,31 @@ internal object BilingualTranslation {
             }
             if (diff > 0) repeat(diff) { unexpected.add(tok) }
         }
-        // Prevent a generic indefinite "一个" in one aligned sentence/clause from masking an omitted
-        // explicit "one" in another aligned sentence/clause (including intra-sentence comma clauses
-        // inside multi-sentence text!).
-        if (missing.isEmpty() && alignedMetrics.size > 1 && (enCounts["1"] ?: 0) > 0 && zhExtracted.chineseIndefiniteOneCount > 0) {
+        // Principled invariant (independent of punctuation alignment!):
+        // An explicit strict quantitative "one" (e.g. "one outage", "one engineer", "one year", "1 outage")
+        // MUST be satisfied by a strict quantitative "1" in Chinese (e.g. "一次中断", "一名工程师", "一年", "1"),
+        // NEVER masked by an unrelated generic indefinite "一个" (e.g. "一个缓存") regardless of punctuation
+        // (... / …… / … / — / —— / mismatched sentence counts / no punctuation).
+        val enTotalOnes = enCounts["1"] ?: 0
+        if (enExtracted.englishStrictOneCount > zhExtracted.chineseStrictOneCount) {
+            val alreadyMissingOnes = missing.count { it == "1" }
+            val requiredMissingStrictOnes = enExtracted.englishStrictOneCount - zhExtracted.chineseStrictOneCount
+            if (requiredMissingStrictOnes > alreadyMissingOnes) {
+                repeat(requiredMissingStrictOnes - alreadyMissingOnes) { missing.add("1") }
+            }
+        }
+        // Conversely, strict quantitative Chinese "1"s (e.g. "一次中断", "一名工程师", "1") can NEVER exceed
+        // total explicit English "1"s (never cancelled by English "a/an").
+        if (zhExtracted.chineseStrictOneCount > enTotalOnes) {
+            val alreadyUnexpectedOnes = unexpected.count { it == "1" }
+            val excessStrictOnes = zhExtracted.chineseStrictOneCount - enTotalOnes
+            if (excessStrictOnes > alreadyUnexpectedOnes) {
+                repeat(excessStrictOnes - alreadyUnexpectedOnes) { unexpected.add("1") }
+            }
+        }
+        // Also enforce per-aligned-segment explicit-"1" anti-masking when both nouns are generic
+        // (e.g. "We deployed a queue... We deployed one cache." -> "我们部署了一个队列……部署了缓存。").
+        if (missing.isEmpty() && alignedMetrics.size > 1 && enTotalOnes > 0 && zhExtracted.chineseIndefiniteOneCount > 0) {
             for ((enSeg, zhSeg) in alignedMetrics) {
                 val enSegOnes = enSeg.tokens.count { it == "1" }
                 val zhSegOnes = zhSeg.tokens.count { it == "1" }

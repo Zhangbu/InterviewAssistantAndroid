@@ -3675,6 +3675,63 @@ class HistoryEmulatorTest {
                     ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese == "延迟减少了 1.5 秒，得益于一个缓存。"
             }
             assertEquals("延迟减少了 1.5 秒，得益于一个缓存。", ivm.state.value.answerChinese)
+
+            // 13. Streaming path: ellipsis-separated omitted "one outage" MUST FAIL & NOT persist!
+            val ellipsisEn = "We deployed a cache... We had one outage."
+            ivm.translationRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("我们部署了一个缓存……发生了中断。")
+                onDone(null)
+                null
+            }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok(ellipsisEn)
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Ellipsis omitted one check (case 13 streaming)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == ellipsisEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 13
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 14. Embedded [中文回答] path: dash-separated omitted "one outage" MUST FAIL & NOT persist!
+            val dashEn = "We deployed a cache — we had one outage."
+            ivm.translationRequesterForTest = { _, _, _, _, _ -> null }
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$dashEn\n\n[中文回答]\n我们部署了一个缓存——发生了中断。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Dash omitted one check (case 14 embedded)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answer == dashEn &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.FAILED &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 14
+            }
+            assertEquals("", ivm.state.value.answerError)
+            assertEquals("", ivm.state.value.answerChinese)
+            assertEquals("", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
+
+            // 15. Embedded [中文回答] path: ellipsis-separated with "一次" restored MUST PASS & persist!
+            ivm.answerRequesterForTest = { _, _, _, onTok, onDone ->
+                onTok("$ellipsisEn\n\n[中文回答]\n我们部署了一个缓存……发生了一次中断。")
+                onDone(null)
+                null
+            }
+            ivm.enqueueQuestionForTest("Ellipsis valid one check (case 15 embedded)")
+            waitUntil(5_000L) {
+                !ivm.state.value.generating &&
+                    ivm.state.value.answerTranslationStatus == BilingualTranslationStatus.READY &&
+                    ctrl.sessionById(sess.id)!!.turns.size == 15
+            }
+            assertEquals("我们部署了一个缓存……发生了一次中断。", ivm.state.value.answerChinese)
+            assertEquals("我们部署了一个缓存……发生了一次中断。", ctrl.sessionById(sess.id)!!.turns.last().aiSuggestedAnswerChinese)
         } finally {
             TranscriptStore.setHistoryTokenProvider(null)
             TranscriptStore.clear()

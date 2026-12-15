@@ -1255,4 +1255,57 @@ class BilingualTranslationTest {
         assertFalse(combinedUnexpectedOne.isConsistent)
         assertEquals(listOf("1"), combinedUnexpectedOne.unexpectedInChinese)
     }
+
+    @Test
+    fun bilAuditPunctuationAgnosticExplicitQuantityTableDriven() {
+        // Table-driven negative cases: ellipsis (.../……, …/…), mismatched punctuation (.../。),
+        // dashes (—/——), no punctuation, mismatched segment counts, generic cross-segment,
+        // omitted explicit "one cache", and quantity-range distortions MUST all fail.
+        val mustReject = listOf(
+            "We deployed a cache... We had one outage." to "我们部署了一个缓存……发生了中断。",
+            "We deployed a cache… We had one outage." to "我们部署了一个缓存…发生了中断。",
+            "We deployed a cache... We had one outage." to "我们部署了一个缓存。发生了中断。",
+            "We deployed a cache — we had one outage." to "我们部署了一个缓存——发生了中断。",
+            "We deployed a cache. We had one outage." to "我们部署了一个缓存。发生了中断。",
+            "We deployed a cache and we had one outage." to "我们部署了一个缓存并发生了中断。",
+            "We deployed a cache... We had one outage." to "我们部署了一个缓存并发生了中断。",
+            "We deployed a queue... We deployed one cache." to "我们部署了一个队列……部署了缓存。",
+            "We deployed a cache — latency dropped by 1.5 seconds." to "我们部署了缓存——新增了一个模块使延迟降低了 1.5 秒。",
+            "We deployed one cache." to "我们部署了缓存。",
+            "Latency was 10–20 ms across 1,200 QPS." to "在 1200 QPS 下延迟为 10–30 ms。",
+            "We had 1–2 outages in e.g. Q3." to "例如 Q3 我们发生了 1–3 次中断。",
+        )
+        mustReject.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertFalse(
+                "Expected REJECT for EN='$en' <-> ZH='$zh', but passed!",
+                res.isConsistent,
+            )
+        }
+
+        // Table-driven positive cases: restored "一次" across every punctuation pair, legitimate "一个缓存"/"缓存",
+        // explicit "one cache", symmetric "one node", quantity ranges, decimals, abbreviations, and thousands.
+        val mustPass = listOf(
+            "We deployed a cache... We had one outage." to "我们部署了一个缓存……发生了一次中断。",
+            "We deployed a cache… We had one outage." to "我们部署了一个缓存…发生了一次中断。",
+            "We deployed a cache... We had one outage." to "我们部署了一个缓存。发生了一次中断。",
+            "We deployed a cache — we had one outage." to "我们部署了一个缓存——发生了一次中断。",
+            "We deployed a cache and we had one outage." to "我们部署了一个缓存并发生了一次中断。",
+            "We deployed a cache." to "我们部署了一个缓存。",
+            "We deployed a cache." to "我们部署了缓存。",
+            "We deployed one cache." to "我们部署了一个缓存。",
+            "We deployed one cache." to "我们部署了 1 个缓存。",
+            "We deployed a cluster and one node." to "我们部署了一个集群和一个节点。",
+            "A cache reduced latency by 1.5 seconds." to "延迟减少了 1.5 秒，得益于一个缓存。",
+            "Latency was 10–20 ms across 1,200 QPS, e.g. Redis v2.1." to "例如 Redis v2.1 在 1200 QPS 下延迟为 10~20 毫秒。",
+            "We had 1–2 outages over two thousand, five hundred runs." to "在 2500 次运行中我们发生了 1 到 2 次中断。",
+        )
+        mustPass.forEach { (en, zh) ->
+            val res = BilingualTranslation.checkNumericConsistency(en, zh)
+            assertTrue(
+                "Expected PASS for EN='$en' <-> ZH='$zh', got missing=${res.missingInChinese}, unexpected=${res.unexpectedInChinese}",
+                res.isConsistent,
+            )
+        }
+    }
 }
