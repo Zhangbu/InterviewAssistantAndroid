@@ -110,6 +110,10 @@ internal object SpokenTermNormalizer {
         "Spring Boot", "Kubernetes", "Docker", "Nginx", "MyBatis", "ThreadLocal", "InnoDB",
     )
 
+    // Protect components of recognized multi-word terms from a second fuzzy correction.
+    private val compoundWords = aliases.map { it.second }.filter { ' ' in it }
+        .flatMap { it.lowercase().split(' ') }.toSet()
+
     fun normalize(text: String, contextHints: String = ""): Pair<String, List<SpokenTermCorrection>> {
         if (text.isBlank()) return text to emptyList()
         var working = text
@@ -128,7 +132,7 @@ internal object SpokenTermNormalizer {
             val original = match.value
             val lower = original.lowercase()
             val exact = nearSoundLexicon.firstOrNull { it.equals(original, ignoreCase = true) }
-            val target = if (exact != null) {
+            val target = if (lower in compoundWords) original else if (exact != null) {
                 exact
             } else {
                 val best = nearSoundLexicon
@@ -216,8 +220,27 @@ internal object OralQuestionAnalyzer {
         classLoading.containsMatchIn(first) && !delegation.containsMatchIn(first) &&
             delegation.containsMatchIn(next) && !classLoading.containsMatchIn(next)
 
+    // An aspect and its subject form a complete interview prompt in either order.
+    // Subjects need not be in the vocabulary (e.g. a project or an unfamiliar library).
+    private const val aspect = """(?:advantages?|disadvantages?|benefits?|drawbacks?|limitations?|strengths?|weaknesses|pros and cons|trade[ -]?offs?|use cases?|purposes?|features?|applications?|roles?|functions?|architecture|principles?|mechanisms?)"""
+    private const val subject = """[a-z0-9][a-z0-9+#._-]*(?: [a-z0-9][a-z0-9+#._-]*){0,6}"""
+    private val aspectPrompt = Regex(
+        """(?:the )?(?:(?:main |key |underlying )?$aspect (?:of|for|in) ($subject)|($subject) $aspect)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val nonSubject = Regex(
+        """(?i)\b(?:i|we|he|she|they|it|you|am|can|could|would|will|should|must|do|does|did|include[sd]?|provide[sd]?|contain[sd]?|depend[sd]?|seem[sd]?|make[sd]?|discuss|explain|mention)\b|(?:^| )(?:a|an|the|of|for|in|and|or|to)$""",
+    )
+
+    private fun isAspectPrompt(text: String): Boolean {
+        val core = text.trimEnd('.', '。', '?', '？', '!', '！')
+        val match = aspectPrompt.matchEntire(core) ?: return false
+        val topic = match.groupValues[1].ifEmpty { match.groupValues[2] }
+        return !topicPromptBlocker.containsMatchIn(topic) && !nonSubject.containsMatchIn(topic)
+    }
+
     fun isEnglishInterviewPrompt(text: String): Boolean =
-        standaloneTopic.matches(text) || modifiedRequest.containsMatchIn(text)
+        standaloneTopic.matches(text) || modifiedRequest.containsMatchIn(text) || isAspectPrompt(text)
 
     private val fillerLead = Regex(
         "^(?:(?:嗯+|啊+|呃+|额+|哦+|那个|就是|然后|好吧|这样吧|well|um+|uh+|you know|okay|ok|so)[,，\\s]*)+",
@@ -648,7 +671,10 @@ internal object OralQuestionAnalyzer {
     ): String {
         // ASR may repeat the complete prompt with different casing/punctuation after two finals.
         // Do not collapse its two parts just because both contain the same technical term.
-        if (modifiedRequest.containsMatchIn(compact) || delegation.containsMatchIn(compact)) {
+        // Without a subject, a generic action such as "underlying" cannot identify a question.
+        if (modifiedRequest.containsMatchIn(compact) || delegation.containsMatchIn(compact) ||
+            isAspectPrompt(compact) || (topics.isEmpty() && primaryTopic.isBlank() && compact.any { it in 'a'..'z' || it in 'A'..'Z' })
+        ) {
             return compact.lowercase().replace(Regex("""[\s,，。.!?！？、]"""), "")
         }
         val topicPart = (if (primaryTopic.isNotBlank()) listOf(primaryTopic) else emptyList())

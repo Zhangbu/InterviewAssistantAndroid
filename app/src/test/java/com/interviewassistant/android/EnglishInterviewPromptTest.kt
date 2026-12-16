@@ -58,4 +58,24 @@ class EnglishInterviewPromptTest {
         val next = "Is it possible to prevent a deadlock."
         assertEquals(listOf(prompt, next), dispatched(prompt, next))
     }
+
+    @Test fun repeatedAspectPromptDispatchesOnceAfterDifferentQuestion() {
+        val previous = "What is the underlying reception of education."
+        val next = "What is the underlying principle of annotations."
+        val prompt = "Advantages of Spring MVC."
+        assertEquals(listOf(previous, next, prompt), dispatched(previous, next, "Advantages of spring MVC.", prompt))
+    }
+
+    @Test fun nounPromptsKeepAspectAndSubjectDistinct() {
+        val prompts = listOf("advantages of distributed tracing", "disadvantages of distributed tracing",
+            "benefits of event sourcing", "event sourcing limitations", "purpose of annotations",
+            "pros and cons of dependency injection", "use cases for distributed tracing")
+        assertEquals(prompts, dispatched(*prompts.toTypedArray()))
+    }
+
+    @Test fun aspectStatementsDoNotTriggerAnswers() {
+        assertEquals(emptyList<String>(), dispatched("I covered the advantages of Spring MVC.",
+            "Benefits of caching include lower latency.", "Advantages of caching are obvious.",
+            "We discussed the disadvantages of distributed tracing.", "my project benefits"))
+    }
 }
