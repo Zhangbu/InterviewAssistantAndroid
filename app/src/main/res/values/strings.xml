@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Interview Assistant</string>
 
@@ -675,4 +675,22 @@
     <string name="bil_section_short_chinese_answer">Chinese matching short answer</string>
     <string name="bil_action_show_full_answer">Show full answer</string>
     <string name="bil_action_collapse_full_answer">Collapse to short answer</string>
+    <!-- LIVE-19 Spoken trigger -->
+    <string name="live_trigger_section_title">Spoken trigger &amp; immediate answer</string>
+    <string name="live_trigger_mode_auto">Auto</string>
+    <string name="live_trigger_mode_spoken">Trigger only</string>
+    <string name="live_trigger_mode_hybrid">Hybrid</string>
+    <string name="live_trigger_words_label">Trigger words (comma separated)</string>
+    <string name="live_trigger_immediate_answer">Answer latest question now</string>
+    <string name="live_trigger_local_mic">Local mic trigger (default off)</string>
+    <string name="live_trigger_local_mic_on">Local mic trigger: on</string>
+    <string name="live_trigger_local_mic_off">Local mic trigger: off</string>
+    <string name="live_trigger_local_mic_hint">Requires explicit consent. Audio is processed only on this device, never uploaded or saved; it stops on conflict and falls back to the button.</string>
+    <string name="live_trigger_pending_prefix">Pending interviewer question: </string>
+    <!-- LIVE-20 compact adaptive overlay -->
+    <string name="overlay_action_more">More</string>
+    <string name="overlay_label_font_size">Font size</string>
+    <string name="overlay_action_show_chinese">Show Chinese</string>
+    <string name="overlay_action_hide_chinese">Hide Chinese</string>
+    <string name="overlay_action_history">History</string>
 </resources>

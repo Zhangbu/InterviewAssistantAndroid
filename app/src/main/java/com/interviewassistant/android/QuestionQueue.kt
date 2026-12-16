@@ -479,6 +479,7 @@ internal class TranscriptQuestionDispatcher(
     private val diagnostics: (AutoQuestionEvent) -> Unit = {},
     private val oralSession: SpokenQuestionSession? = null,
     private val onOralAction: (OralSessionAction) -> Unit = {},
+    private val triggerCoordinator: SpokenTriggerCoordinator = SpokenTriggerCoordinator(),
     private val liveDiagnostics: (
         kind: LiveDiagnosticEventKind,
         finalIndex: Long?,
@@ -512,6 +513,7 @@ internal class TranscriptQuestionDispatcher(
         oralConsumed = count
         processedFinalTexts.clear()
         recordByFinalIndex.clear()
+        triggerCoordinator.reset()
     }
 
     fun resetOralSession() {
@@ -520,7 +522,32 @@ internal class TranscriptQuestionDispatcher(
         lastDispatchedQuestion = null
         processedFinalTexts.clear()
         recordByFinalIndex.clear()
+        triggerCoordinator.reset()
     }
+
+    /** Standalone immediate-answer fallback (LIVE-19): answers the latest complete fragment. */
+    fun triggerImmediateAnswer(
+        mode: SpokenTriggerMode,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+    ): TriggerDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
+
+    /** Local microphone trigger channel entry (audio already transcribed locally, never uploaded/stored). */
+    fun onVerifiedUserTrigger(
+        text: String,
+        mode: SpokenTriggerMode,
+        triggerWords: List<String>,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+    ): TriggerDecision = triggerCoordinator.onVerifiedUserTrigger(
+        text = text, mode = mode, triggerWords = triggerWords, inFlight = inFlight,
+        topicKey = topicKey, nowMs = nowMs,
+    )
+
+    fun pendingTriggerText(nowMs: Long = nowMs()): String? = triggerCoordinator.latestPendingText(nowMs)
+    fun pendingTriggerCount(nowMs: Long = nowMs()): Int = triggerCoordinator.pendingCount(nowMs)
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
     fun recentEvents(): List<AutoQuestionEvent> = events.toList()
@@ -544,6 +571,9 @@ internal class TranscriptQuestionDispatcher(
         hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
         topicContextKey: String = "",
         skipSelfSpeaker: Boolean = false,
+        triggerMode: SpokenTriggerMode = SpokenTriggerMode.AUTO,
+        triggerWords: List<String> = SpokenTriggerWords.defaults,
+        onTriggerDecision: (TriggerDecision) -> Unit = {},
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
@@ -567,6 +597,10 @@ internal class TranscriptQuestionDispatcher(
                 skipSelfSpeaker,
                 isGenerating,
                 canSubmit,
+                topicContextKey,
+                triggerMode,
+                triggerWords,
+                onTriggerDecision,
                 submitAnswer,
             )
         }
@@ -601,10 +635,15 @@ internal class TranscriptQuestionDispatcher(
         skipSelfSpeaker: Boolean,
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean,
+        topicContextKey: String,
+        triggerMode: SpokenTriggerMode,
+        triggerWords: List<String>,
+        onTriggerDecision: (TriggerDecision) -> Unit,
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         val session = oralSession ?: return emptyList()
         val results = ArrayList<SpeechClassification>()
+        var triggerSubmitted = false
         val added = (transcript.finalizedCount - oralConsumed)
             .coerceIn(0, transcript.finalized.size.toLong()).toInt()
         oralConsumed = transcript.finalizedCount
@@ -629,6 +668,35 @@ internal class TranscriptQuestionDispatcher(
             }
             val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
             val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
+            val triggerDecision = triggerCoordinator.onFinalizedUtterance(
+                text = corrected,
+                finalIndex = finalIndex,
+                speaker = speaker,
+                mode = triggerMode,
+                triggerWords = triggerWords,
+                inFlight = isGenerating() || triggerSubmitted,
+                topicKey = topicContextKey,
+                nowMs = nowMs(),
+                verifiedUser = false,
+            )
+            if (!triggerDecision.submitted &&
+                triggerDecision.reason != TriggerRejectReason.NONE &&
+                triggerDecision.reason != TriggerRejectReason.MODE_AUTO &&
+                triggerDecision.reason != TriggerRejectReason.NOT_TRIGGER) {
+                onTriggerDecision(triggerDecision)
+            }
+            if (triggerDecision.submitted) {
+                onTriggerDecision(triggerDecision)
+                triggerSubmitted = true
+                triggerCoordinator.onAnswerStarted(finalIndex)
+                results += SpeechClassification(finalIndex, SpeechDecision.QUESTION,
+                    QuestionReason.MANDARIN_SEMANTIC_QUESTION, triggerDecision.question.length)
+                submitAnswer(triggerDecision.question)
+                continue
+            }
+            // Trigger utterances (e.g. "OK", "OK next") must never enter the automatic question pipeline.
+            if (triggerDecision.triggerText.isNotEmpty()) continue
+            if (!triggerMode.usesAutomaticQuestions) continue
             val actions = session.ingest(
                 text = corrected,
                 nowMs = nowMs(),
@@ -654,7 +722,7 @@ internal class TranscriptQuestionDispatcher(
             handleOralActions(actions, finalIndex)
         }
         // In-place online corrections for already-collected finals: re-judge once without raising finalizedCount.
-        for (index in transcript.finalized.indices.reversed()) {
+        if (triggerMode.usesAutomaticQuestions) for (index in transcript.finalized.indices.reversed()) {
             val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
             if (finalIndex in newFinalIndices) continue
             val previousProcessed = processedFinalTexts[finalIndex] ?: continue
@@ -693,7 +761,9 @@ internal class TranscriptQuestionDispatcher(
             results += SpeechClassification(finalIndex, decision, reason, corrected.length)
             handleOralActions(actions, finalIndex)
         }
-        dispatchOral(isGenerating, canSubmit, submitAnswer)
+        if (triggerMode.usesAutomaticQuestions && !triggerSubmitted) {
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+        }
         return results
     }
 
@@ -752,6 +822,7 @@ internal class TranscriptQuestionDispatcher(
         val item = questions.nextQueued() ?: return
         lastDispatchedDedupKey = item.dedupKey
         lastDispatchedQuestion = item
+        triggerCoordinator.onAnswerStarted(item.finalIndex)
         val now = nowMs()
         val failedAt = answerFailedAtMs
         emit(AutoQuestionEvent(

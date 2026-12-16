@@ -167,3 +167,17 @@ Before downloading, review the version, plain-text release notes, package type, 
 Older releases may omit the Android version code. The app marks the version as unconfirmed. If an asset has a verifiable checksum, you can choose to download it and let the app assess the APK's actual version code. If a checksum is unavailable, open the GitHub release page. When GitHub is unreachable or rate-limited, you can retry manually later. Interrupted downloads start again from the beginning.
 
 The app makes installation available after verifying the APK's checksum, package name, version and signing certificate. If permission is needed, Android opens its **Install unknown apps** settings. Return to the app, tap Install again, and confirm in the Android installer. An incompatible certificate or a version code that has not increased prevents installation. Save your work and end any active capture, transcription, or answer generation before installing.
+
+## Spoken trigger (LIVE-19)
+
+- The Live tab's **Spoken trigger & immediate answer** section supports three modes: Auto (existing automatic Q&A only), Trigger only, and Hybrid (default: automatic Q&A plus spoken triggers).
+- Trigger words are editable (defaults include OK / Okay / Sure / Well / Let me think / 好的 / 好 / 嗯 / 行 / 我想一下 / 让我想一下). On a trigger the words are stripped and the latest complete unanswered interviewer fragment is sent to the existing answer model; topics ignored by Auto mode are still retained for a later trigger.
+- Interviewer acknowledgements such as OK / OK next never trigger. Stale, cross-topic, empty, duplicate and concurrent requests are rejected.
+- **Answer latest question now** is a standalone fallback button that needs no trigger word.
+- **Local mic trigger** is off by default and requires explicit consent. Audio is recognized only in local memory, never uploaded or saved. On meeting-capture conflict, microphone mute, missing permission/offline model or device capability it warns, stops, and falls back to the button.
+
+## Compact adaptive overlay (LIVE-20)
+
+- English interviews default to the brief natural spoken English answer only. Use **Show Chinese** / **Hide Chinese** to toggle the Chinese reference, and expand/collapse the full answer; Chinese interviews are unaffected.
+- The answer area grows with streaming content up to 82% of available height (>75%), widens when needed within manual size, screen bounds and rotation, and scrolls internally when content overflows.
+- The **More** menu holds pause/resume answer updates, stop generation, history review, raw transcript and adjustment controls. Adjustments keep font size, background opacity, width/height, auto height and reset.

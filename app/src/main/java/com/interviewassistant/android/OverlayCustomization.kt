@@ -1,7 +1,8 @@
 package com.interviewassistant.android
 
 internal object OverlayCustomization {
-    private const val AUTOMATIC_HEIGHT_RATIO = 0.55f
+    /** LIVE-20: adaptive overlay may grow up to 82% of available height (>75% answer focus). */
+    private const val AUTOMATIC_HEIGHT_RATIO = 0.82f
 
     internal data class OralOverlayLayout(
         val answerViewportBottom: Int,
@@ -30,6 +31,18 @@ internal object OverlayCustomization {
     fun automaticHeightLimit(availableHeight: Int): Int =
         (availableHeight * AUTOMATIC_HEIGHT_RATIO).toInt().coerceAtLeast(1)
 
+    /** LIVE-20: widens beyond the manual baseline only when content requires it, clamped to bounds. */
+    fun automaticWidth(
+        baselineWidth: Int,
+        desiredContentWidth: Int,
+        availableWidth: Int,
+        minimumWidth: Int = 0,
+    ): Int {
+        val max = availableWidth.coerceAtLeast(1)
+        val min = minimumWidth.coerceIn(0, max)
+        return maxOf(baselineWidth, desiredContentWidth).coerceIn(min, max)
+    }
+
     fun automaticHeight(
         baselineHeight: Int,
         renderedAnswerHeight: Int,
@@ -54,4 +67,32 @@ internal object OverlayCustomization {
         value.coerceIn(0, (availableSize - panelSize).coerceAtLeast(0))
 
     fun clampTransparency(value: Float): Float = value.coerceIn(0f, 0.75f)
+}
+
+/** LIVE-20 pure display policy: brief spoken English by default, Chinese reference opt-in, Chinese interviews unchanged. */
+internal object OverlayDisplayPolicy {
+    fun normalizedShortAnswer(fullAnswer: String, shortAnswer: String): String =
+        shortAnswer.ifBlank { fullAnswer }
+
+    fun displayAnswer(fullAnswer: String, shortAnswer: String, showFullAnswer: Boolean): String {
+        val short = normalizedShortAnswer(fullAnswer, shortAnswer)
+        return if (showFullAnswer) fullAnswer.ifBlank { short } else short
+    }
+
+    fun revealChinese(effectiveLanguage: String, chineseVisible: Boolean): Boolean =
+        effectiveLanguage != "en-US" || chineseVisible
+
+    fun showChineseSection(
+        effectiveLanguage: String,
+        hasChinese: Boolean,
+        chineseVisible: Boolean,
+    ): Boolean = hasChinese && revealChinese(effectiveLanguage, chineseVisible)
+
+    fun showChineseToggle(effectiveLanguage: String, hasChinese: Boolean, isReviewing: Boolean): Boolean =
+        hasChinese && !isReviewing && effectiveLanguage == "en-US"
+
+    fun showFullAnswerToggle(fullAnswer: String, shortAnswer: String, showFullAnswer: Boolean): Boolean {
+        val short = normalizedShortAnswer(fullAnswer, shortAnswer)
+        return fullAnswer.isNotBlank() && (fullAnswer != short || showFullAnswer)
+    }
 }

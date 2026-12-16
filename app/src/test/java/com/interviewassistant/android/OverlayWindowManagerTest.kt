@@ -29,17 +29,29 @@ class OverlayWindowManagerTest {
 
     @Test
     fun automaticHeight_growsFromBaselineAndResetsForShortAnswers() {
-        assertEquals(495, OverlayCustomization.automaticHeight(500, 400, 200, 900))
-        assertEquals(495, OverlayCustomization.automaticHeight(500, 100, 200, 900))
+        // LIVE-20: auto height cap is 82% of available height, so long answers can expand further.
+        assertEquals(700, OverlayCustomization.automaticHeight(500, 400, 200, 900))
+        assertEquals(500, OverlayCustomization.automaticHeight(500, 100, 200, 900))
     }
 
     @Test
     fun automaticHeight_respectsScreenCapManualModeAndCollapse() {
-        assertEquals(357, OverlayCustomization.automaticHeight(500, 600, 200, 650))
+        // 82% of 650 = 533
+        assertEquals(533, OverlayCustomization.automaticHeight(500, 600, 200, 650))
         assertEquals(500, OverlayCustomization.automaticHeight(500, 600, 200, 900, enabled = false))
         assertEquals(52, OverlayCustomization.automaticHeight(
             500, 600, 200, 900, collapsed = true, collapsedHeight = 52,
         ))
+    }
+
+    @Test
+    fun automaticWidth_widensOnlyWhenNeededAndStaysWithinBounds() {
+        assertEquals(380, OverlayCustomization.automaticWidth(380, 300, 900))
+        assertEquals(520, OverlayCustomization.automaticWidth(380, 520, 900))
+        assertEquals(900, OverlayCustomization.automaticWidth(380, 1200, 900))
+        // Manual baseline is never shrunk and rotation to a narrower available width is respected.
+        assertEquals(360, OverlayCustomization.automaticWidth(380, 200, 360))
+        assertEquals(240, OverlayCustomization.automaticWidth(240, 200, 360, minimumWidth = 240))
     }
 
     @Test
@@ -94,8 +106,37 @@ class OverlayWindowManagerTest {
     }
 
     @Test
-    fun automaticHeight_isCappedAtAbout55PercentOfAvailableScreen() {
-        assertEquals(550, OverlayCustomization.automaticHeightLimit(1_000))
-        assertEquals(440, OverlayCustomization.automaticHeightLimit(800))
+    fun automaticHeight_isCappedAbove75PercentOfAvailableScreen() {
+        assertEquals(820, OverlayCustomization.automaticHeightLimit(1_000))
+        assertEquals(656, OverlayCustomization.automaticHeightLimit(800))
+        assertTrue(OverlayCustomization.automaticHeightLimit(1_200) * 100 >= 1_200 * 75)
+    }
+
+    @Test
+    fun englishDefaultsToShortAnswerAndChineseReferenceToggleWhileChineseInterviewIsUnaffected() {
+        val full = "I would start with the access flags and object header, then explain compressed oops."
+        val short = "I'd start with the object header access flags and compressed oops."
+        assertEquals(short, OverlayDisplayPolicy.displayAnswer(full, short, showFullAnswer = false))
+        assertEquals(full, OverlayDisplayPolicy.displayAnswer(full, short, showFullAnswer = true))
+        // English: Chinese reference stays hidden until the user toggles it.
+        assertFalse(OverlayDisplayPolicy.showChineseSection("en-US", hasChinese = true, chineseVisible = false))
+        assertFalse(OverlayDisplayPolicy.revealChinese("en-US", chineseVisible = false))
+        assertTrue(OverlayDisplayPolicy.showChineseSection("en-US", hasChinese = true, chineseVisible = true))
+        assertTrue(OverlayDisplayPolicy.showChineseToggle("en-US", hasChinese = true, isReviewing = false))
+        assertFalse(OverlayDisplayPolicy.showChineseToggle("zh-CN", hasChinese = true, isReviewing = false))
+        // Chinese interviews keep their existing behavior regardless of the English toggle.
+        assertTrue(OverlayDisplayPolicy.revealChinese("zh-CN", chineseVisible = false))
+        assertTrue(OverlayDisplayPolicy.showFullAnswerToggle(full, short, showFullAnswer = false))
+        assertFalse(OverlayDisplayPolicy.showFullAnswerToggle(short, short, showFullAnswer = false))
+    }
+
+    @Test
+    fun smallScreenAndRotationClampExpandedOverlayWithinBounds() {
+        // Long answer expands up to 82% but never beyond a small landscape viewport.
+        assertEquals(246, OverlayCustomization.automaticHeight(220, 800, 180, 300))
+        // Rotation to a narrower width clamps the widened panel without shrinking below the 240dp floor.
+        assertEquals(300, OverlayCustomization.automaticWidth(380, 520, 300, minimumWidth = 240))
+        assertEquals(240, OverlayCustomization.automaticWidth(240, 180, 280, minimumWidth = 240))
+        assertEquals(0, OverlayCustomization.clampPosition(-50, 300, 300))
     }
 }

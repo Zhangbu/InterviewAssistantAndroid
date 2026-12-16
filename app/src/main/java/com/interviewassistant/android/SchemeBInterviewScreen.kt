@@ -1,6 +1,10 @@
 package com.interviewassistant.android
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -797,6 +801,12 @@ internal fun SchemeBLiveTabContent(
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
+    val uiContext = LocalContext.current
+    val localMicPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        interview.setLocalMicTriggerEnabled(true)
+    }
     val scope = rememberCoroutineScope()
     val answerScrollState = rememberScrollState()
 
@@ -1292,6 +1302,34 @@ internal fun SchemeBLiveTabContent(
                         )
                     }
 
+                    if (session.spokenTriggerMode != SpokenTriggerMode.AUTO) {
+                        SchemeBSecondaryButton(
+                            text = stringResource(R.string.live_trigger_immediate_answer),
+                            enabled = session.autoAssist && !session.generating,
+                            irisTint = true,
+                            onClick = interview::triggerImmediateAnswer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        )
+                        if (session.localMicTriggerStatus.isNotBlank()) {
+                            Text(
+                                text = session.localMicTriggerStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                        if (session.spokenTriggerStatus.isNotBlank()) {
+                            Text(
+                                text = session.spokenTriggerStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.accentIris,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    }
+
                     if (session.remoteQuestionSources.isNotEmpty()) {
                         HorizontalDivider(color = palette.borderHairline)
                         Text(
@@ -1496,6 +1534,100 @@ internal fun SchemeBLiveTabContent(
                                         text = transcript.partial,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = palette.inkSecondary,
+                                    )
+                                }
+
+                                HorizontalDivider(color = palette.borderHairline)
+                                Text(
+                                    text = stringResource(R.string.live_trigger_section_title),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.inkPrimary,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SpokenTriggerMode.entries.forEach { mode ->
+                                        val selected = session.spokenTriggerMode == mode
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { interview.setSpokenTriggerMode(mode) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) palette.accentIrisSoft else palette.surfaceCard,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) palette.accentIrisBorder else palette.borderHairline,
+                                            ),
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    when (mode) {
+                                                        SpokenTriggerMode.AUTO -> R.string.live_trigger_mode_auto
+                                                        SpokenTriggerMode.SPOKEN_TRIGGER -> R.string.live_trigger_mode_spoken
+                                                        SpokenTriggerMode.HYBRID -> R.string.live_trigger_mode_hybrid
+                                                    },
+                                                ),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) palette.accentIris else palette.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                var triggerWordsDraft by rememberSaveable(session.spokenTriggerMode) {
+                                    mutableStateOf(SpokenTriggerWords.format(session.spokenTriggerWords))
+                                }
+                                OutlinedTextField(
+                                    value = triggerWordsDraft,
+                                    onValueChange = {
+                                        triggerWordsDraft = it
+                                        interview.setSpokenTriggerWords(it)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text(stringResource(R.string.live_trigger_words_label)) },
+                                    singleLine = true,
+                                    enabled = session.spokenTriggerMode != SpokenTriggerMode.AUTO,
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (session.localMicTriggerConsent) {
+                                                interview.setLocalMicTriggerEnabled(false)
+                                            } else if (uiContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                                PackageManager.PERMISSION_GRANTED) {
+                                                interview.setLocalMicTriggerEnabled(true)
+                                            } else {
+                                                localMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (session.localMicTriggerConsent) palette.accentIrisSoft else palette.surfaceCard,
+                                    border = BorderStroke(1.dp, palette.borderHairline),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (session.localMicTriggerConsent) R.string.live_trigger_local_mic_on
+                                            else R.string.live_trigger_local_mic_off,
+                                        ),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.inkPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    )
+                                }
+                                Text(
+                                    text = stringResource(R.string.live_trigger_local_mic_hint),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkSecondary,
+                                )
+                                if (session.pendingTriggerQuestion.isNotBlank()) {
+                                    Text(
+                                        text = stringResource(R.string.live_trigger_pending_prefix) + session.pendingTriggerQuestion,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkPrimary,
                                     )
                                 }
 

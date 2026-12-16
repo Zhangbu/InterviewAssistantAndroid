@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">面试助手</string>
 
@@ -675,4 +675,22 @@
     <string name="bil_section_short_chinese_answer">对应中文简答</string>
     <string name="bil_action_show_full_answer">显示全文</string>
     <string name="bil_action_collapse_full_answer">收起全文</string>
+    <!-- LIVE-19 Spoken trigger -->
+    <string name="live_trigger_section_title">语音触发与立即回答</string>
+    <string name="live_trigger_mode_auto">自动</string>
+    <string name="live_trigger_mode_spoken">仅触发</string>
+    <string name="live_trigger_mode_hybrid">混合</string>
+    <string name="live_trigger_words_label">触发词（逗号分隔）</string>
+    <string name="live_trigger_immediate_answer">立即回答最新问题</string>
+    <string name="live_trigger_local_mic">本地麦克风触发（默认关闭）</string>
+    <string name="live_trigger_local_mic_on">本地麦克风触发：已开启</string>
+    <string name="live_trigger_local_mic_off">本地麦克风触发：已关闭</string>
+    <string name="live_trigger_local_mic_hint">需明确授权。音频仅在本机处理，不上传、不保存；冲突时自动停止并降级为按钮。</string>
+    <string name="live_trigger_pending_prefix">待触发的最新面试官问题：</string>
+    <!-- LIVE-20 compact adaptive overlay -->
+    <string name="overlay_action_more">更多</string>
+    <string name="overlay_label_font_size">字号</string>
+    <string name="overlay_action_show_chinese">查看中文</string>
+    <string name="overlay_action_hide_chinese">隐藏中文</string>
+    <string name="overlay_action_history">历史</string>
 </resources>

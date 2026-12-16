@@ -60,6 +60,13 @@ internal data class InterviewState(
     val remoteQuestionStatus: String = "",
     val remoteHealthStatus: String = "",
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
+    val spokenTriggerMode: SpokenTriggerMode = SpokenTriggerMode.HYBRID,
+    val spokenTriggerWords: List<String> = SpokenTriggerWords.defaults,
+    val spokenTriggerStatus: String = "",
+    val pendingTriggerQuestion: String = "",
+    val localMicTriggerConsent: Boolean = false,
+    val localMicTriggerActive: Boolean = false,
+    val localMicTriggerStatus: String = "",
     val jdOcr: JdOcrState = JdOcrState.Hidden,
     val liveHistorySaveStatus: LiveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
     val answerChinese: String = "",
@@ -1007,6 +1014,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         remoteQuestionEnabled = contextPrefs.getBoolean("remote_question_enabled", false),
         remoteQuestionBaseUrl = RemoteQuestionLibrary.savedBaseUrl(
             contextPrefs.getString("remote_question_base_url", null), RemoteQuestionLibrary.configuredBaseUrl),
+        spokenTriggerMode = SpokenTriggerMode.parse(contextPrefs.getString("spoken_trigger_mode", null)),
+        spokenTriggerWords = SpokenTriggerWords.parse(contextPrefs.getString("spoken_trigger_words", null)),
+        localMicTriggerConsent = contextPrefs.getBoolean("local_mic_trigger_consent", false),
     ))
     internal val state = mutable.asStateFlow()
     private val settings = CredentialStore(application)
@@ -1218,11 +1228,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         hasConversationContext = mutable.value.history.isNotEmpty(),
                         topicContextKey = "turn:${mutable.value.history.size}",
                         skipSelfSpeaker = voiceprint().shouldSkipSelfSpeech(),
+                        triggerMode = mutable.value.spokenTriggerMode,
+                        triggerWords = mutable.value.spokenTriggerWords,
+                        onTriggerDecision = ::handleTriggerDecision,
                         submitAnswer = ::startAnswer,
                     )
                     scheduleFragmentFlushIfNeeded()
                     val updated = mutable.value
                     mutable.value = updated.copy(
+                        pendingTriggerQuestion = transcriptQuestionDispatcher.pendingTriggerText().orEmpty(),
                         queuedQuestions = questions.size,
                         skippedSelfCandidates = questions.skippedSelfCandidates(),
                         skippedSelfOverflowCount = questions.skippedSelfOverflowCount(),
@@ -2286,9 +2300,182 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
         if (enabled) transcriptQuestionDispatcher.resetOralSession()
-        mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
-            skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
-            notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
+        if (!enabled) stopLocalMicTrigger()
+        mutable.value = mutable.value.copy(
+            autoAssist = enabled,
+            queuedQuestions = 0,
+            pendingTriggerQuestion = "",
+            localMicTriggerActive = if (enabled) mutable.value.localMicTriggerActive else false,
+            localMicTriggerStatus = if (enabled) mutable.value.localMicTriggerStatus else "本地麦克风触发已关闭",
+            skippedSelfCandidates = emptyList(),
+            skippedSelfOverflowCount = 0,
+            notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停",
+        )
+        if (enabled && mutable.value.localMicTriggerConsent &&
+            mutable.value.spokenTriggerMode != SpokenTriggerMode.AUTO) {
+            startLocalMicTriggerIfReady()
+        }
+    }
+
+    /** LIVE-19: selects AUTO / SPOKEN_TRIGGER / HYBRID; persisted locally. Default HYBRID. */
+    internal fun setSpokenTriggerMode(mode: SpokenTriggerMode) {
+        contextPrefs.edit().putString("spoken_trigger_mode", mode.wire).apply()
+        mutable.value = mutable.value.copy(spokenTriggerMode = mode, spokenTriggerStatus = "")
+        if (mode == SpokenTriggerMode.AUTO) {
+            stopLocalMicTrigger()
+            mutable.value = mutable.value.copy(localMicTriggerActive = false, localMicTriggerStatus = "")
+        } else if (mutable.value.localMicTriggerConsent && mutable.value.autoAssist) {
+            startLocalMicTriggerIfReady()
+        }
+    }
+
+    fun setSpokenTriggerWords(raw: String) {
+        val words = SpokenTriggerWords.parse(raw)
+        contextPrefs.edit().putString("spoken_trigger_words", SpokenTriggerWords.format(words)).apply()
+        mutable.value = mutable.value.copy(spokenTriggerWords = words)
+    }
+
+    /** Standalone immediate-answer fallback button (no trigger word required, no microphone access). */
+    fun triggerImmediateAnswer() {
+        if (!configured()) return
+        val current = mutable.value
+        val decision = transcriptQuestionDispatcher.triggerImmediateAnswer(
+            mode = current.spokenTriggerMode,
+            inFlight = current.generating,
+            topicKey = "turn:${current.history.size}",
+        )
+        handleTriggerDecision(decision)
+        if (decision.submitted) {
+            startAnswer(decision.question, preservePartial = false, dispatchedDedupKey = null)
+        } else {
+            mutable.value = mutable.value.copy(pendingTriggerQuestion =
+                transcriptQuestionDispatcher.pendingTriggerText().orEmpty())
+        }
+    }
+
+    /** Explicit consent toggle for the optional local-mic trigger channel (default OFF). */
+    fun setLocalMicTriggerEnabled(enabled: Boolean) {
+        contextPrefs.edit().putBoolean("local_mic_trigger_consent", enabled).apply()
+        mutable.value = mutable.value.copy(localMicTriggerConsent = enabled)
+        if (!enabled) {
+            stopLocalMicTrigger()
+            mutable.value = mutable.value.copy(localMicTriggerActive = false,
+                localMicTriggerStatus = "本地麦克风触发已关闭")
+            return
+        }
+        startLocalMicTriggerIfReady()
+    }
+
+    fun refreshLocalMicTriggerStatus() {
+        if (mutable.value.localMicTriggerConsent) startLocalMicTriggerIfReady()
+    }
+
+    private var localMicTrigger: LocalMicTriggerChannel? = null
+
+    private fun startLocalMicTriggerIfReady() {
+        val current = mutable.value
+        if (!current.autoAssist) {
+            stopLocalMicTrigger()
+            mutable.value = mutable.value.copy(
+                localMicTriggerActive = false,
+                localMicTriggerStatus = "自动辅助暂停中，本地麦克风触发未启动",
+            )
+            return
+        }
+        val app = getApplication<Application>()
+        val store = OfflineAsrModelStore.get(app)
+        val warning = LocalMicTriggerChannel.readinessWarning(
+            context = app,
+            mode = current.spokenTriggerMode,
+            consent = current.localMicTriggerConsent,
+            modelInstalled = store.state.value.installed,
+            meetingCaptureRunning = PlaybackCaptureService.state.value.running,
+        )
+        if (warning != null) {
+            stopLocalMicTrigger()
+            mutable.value = mutable.value.copy(localMicTriggerActive = false,
+                localMicTriggerStatus = "$warning；可继续使用立即回答按钮")
+            return
+        }
+        stopLocalMicTrigger()
+        var created: LocalMicTriggerChannel? = null
+        val channel = LocalMicTriggerChannel(
+            context = app,
+            openDecoder = {
+                val resolved = store.resolveActiveModel()
+                SenseVoiceDecoder(resolved.modelFile, resolved.tokensFile, "auto")
+            },
+            onStatus = { status ->
+                main.post {
+                    if (localMicTrigger === created) {
+                        mutable.value = mutable.value.copy(
+                            localMicTriggerStatus = status,
+                            localMicTriggerActive = created?.isRunning() == true,
+                        )
+                    }
+                }
+            },
+            onUtterance = { text ->
+                main.post {
+                    if (localMicTrigger === created && created?.isRunning() == true) {
+                        handleLocalMicUtterance(text)
+                    }
+                }
+            },
+        )
+        created = channel
+        localMicTrigger = channel
+        val started = channel.start()
+        mutable.value = mutable.value.copy(
+            localMicTriggerActive = started && channel.isRunning(),
+            localMicTriggerStatus = if (started) {
+                "本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存"
+            } else {
+                mutable.value.localMicTriggerStatus.ifBlank { "本地麦克风触发不可用，请使用立即回答按钮" }
+            },
+        )
+    }
+
+    private fun stopLocalMicTrigger() {
+        val channel = localMicTrigger
+        localMicTrigger = null
+        channel?.stop(notify = false)
+    }
+
+    private fun handleLocalMicUtterance(text: String) {
+        if (!configured()) return
+        val current = mutable.value
+        if (!current.localMicTriggerConsent || current.spokenTriggerMode == SpokenTriggerMode.AUTO) return
+        val decision = transcriptQuestionDispatcher.onVerifiedUserTrigger(
+            text = text,
+            mode = current.spokenTriggerMode,
+            triggerWords = current.spokenTriggerWords,
+            inFlight = current.generating,
+            topicKey = "turn:${current.history.size}",
+        )
+        handleTriggerDecision(decision)
+        if (decision.submitted) {
+            startAnswer(decision.question, preservePartial = false, dispatchedDedupKey = null)
+        }
+    }
+
+    private fun handleTriggerDecision(decision: TriggerDecision) {
+        val status = when {
+            decision.submitted -> "语音触发已发送：${decision.question.take(48)}"
+            decision.reason == TriggerRejectReason.CONCURRENT -> "正在生成回答，已忽略重复触发"
+            decision.reason == TriggerRejectReason.DUPLICATE -> "重复触发已忽略"
+            decision.reason == TriggerRejectReason.STALE -> "该问题已回答，未重复发送"
+            decision.reason == TriggerRejectReason.NO_PENDING_FRAGMENT -> "暂无可回答的完整面试官问题"
+            decision.reason == TriggerRejectReason.EMPTY_REQUEST -> "问题为空，未发送"
+            decision.reason == TriggerRejectReason.FALSE_TRIGGER -> "识别到面试官确认语，未触发回答"
+            decision.reason == TriggerRejectReason.NOT_USER -> "未确认为本人触发，已忽略（可使用立即回答按钮）"
+            decision.reason == TriggerRejectReason.MODE_AUTO -> ""
+            else -> ""
+        }
+        mutable.value = mutable.value.copy(
+            spokenTriggerStatus = status,
+            pendingTriggerQuestion = transcriptQuestionDispatcher.pendingTriggerText().orEmpty(),
+        )
     }
 
     /** Manually confirms a specific locally held SELF-skipped question so misclassification never drops questions. */
@@ -3384,6 +3571,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        stopLocalMicTrigger()
         cancelActiveTranslations()
         TranscriptStore.unregisterTimelineConsumer(timelineConsumerId)
         resumeRequestId++
