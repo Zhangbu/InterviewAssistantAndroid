@@ -55,6 +55,8 @@ internal data class SpokenQuestionFrame(
     val asksAboutComparisonOfCaches: Boolean,
     val fingerprint: String,
     val corrections: List<SpokenTermCorrection>,
+    val isConversationNoise: Boolean = false,
+    val requiresSemanticCheck: Boolean = false,
 ) {
     val hasConcreteQuestion: Boolean
         get() = isQuestion && missing.isEmpty() && !isIncomplete && !isStatement && !isEvaluation && !isSelfAnswer && !isReported
@@ -203,8 +205,12 @@ internal object SpokenTermNormalizer {
 
 internal object OralQuestionAnalyzer {
     // ASR often omits punctuation. Match whole technical noun phrases, never mentions in prose.
+    private const val standaloneTopicCore =
+        """(?:object (?:creation|allocation|initialization|lifecycle)|class (?:loading|loaders?|initialization)|memory (?:allocation|management)|thread (?:creation|synchronization)|garbage collection|parent delegation model)"""
     private val standaloneTopic = Regex(
-        """(?:the\s+)?(?:(?:java|jvm)\s+)?(?:object (?:creation|allocation|initialization|lifecycle)|class (?:loading|loaders?|initialization)|memory (?:allocation|management)|thread (?:creation|synchronization)|garbage collection|parent delegation model)[.。?!？！]?""",
+        """(?:the\s+)?(?:(?:java|jvm)\s+)?(?:$standaloneTopicCore)""" +
+            """(?:\s+(?:in|on|for|with|under|using|inside)\s+(?:the\s+)?[A-Za-z0-9+#._-]+(?:\s+[A-Za-z0-9+#._-]+){0,2})?""" +
+            """[.。?!？！]?""",
         RegexOption.IGNORE_CASE,
     )
     private val modifiedRequest = Regex(
@@ -239,8 +245,94 @@ internal object OralQuestionAnalyzer {
         return !topicPromptBlocker.containsMatchIn(topic) && !nonSubject.containsMatchIn(topic)
     }
 
+    fun isStandaloneComparisonPromptText(text: String): Boolean =
+        isStandaloneComparisonPrompt(text.trim().trimEnd('.', '!', '。', '！', '?', '？'))
+
     fun isEnglishInterviewPrompt(text: String): Boolean =
-        standaloneTopic.matches(text) || modifiedRequest.containsMatchIn(text) || isAspectPrompt(text)
+        isStandaloneTopicText(text) || modifiedRequest.containsMatchIn(text) || isAspectPrompt(text) ||
+            isStandaloneComparisonPromptText(text)
+
+    private fun isStandaloneTopicText(text: String): Boolean {
+        val core = text.trim().trimEnd('.', '!', '。', '！', '?', '？')
+        // Do not treat a personal/statement mention ("Object creation in my project.") as a bare topic.
+        return standaloneTopic.matches(core) &&
+            !personalOrStopWord.containsMatchIn(core) &&
+            !finitePredicate.containsMatchIn(core)
+    }
+
+    private fun isStandaloneComparisonPrompt(core: String): Boolean {
+        val match = standaloneComparison.matchEntire(core) ?: return false
+        val left = match.groupValues[1].trim()
+        val right = match.groupValues[2].trim()
+        if (left.length < 2 || right.length < 2) return false
+        if (personalOrStopWord.containsMatchIn(left) || personalOrStopWord.containsMatchIn(right)) return false
+        if (finitePredicate.containsMatchIn(core)) return false
+        val techLeft = topicLooksTechnical(left)
+        val techRight = topicLooksTechnical(right)
+        // Both sides must look technical; a single generic word ("stream") must not turn a
+        // near-sound statement fragment into a comparison question.
+        return techLeft && techRight
+    }
+
+    private fun topicLooksTechnical(part: String): Boolean {
+        if (technicalConcept.containsMatchIn(part)) return true
+        if (technicalTopics.any { Regex("(?i)(?<![A-Za-z0-9_])${Regex.escape(it)}(?![A-Za-z0-9_])").containsMatchIn(part) }) return true
+        if (genericTopics.any { part.contains(it) }) return true
+        val tokens = part.split(Regex("\\s+")).filter(String::isNotBlank)
+        val hasCamelCase = tokens.any { token ->
+            token.length >= 3 && token.first().isLowerCase() && token.drop(1).any(Char::isUpperCase)
+        }
+        return hasCamelCase || part.any { it in "+#._" } || part.any(Char::isDigit)
+    }
+
+    private fun isConversationNoiseText(text: String, stripped: String): Boolean =
+        conversationNoise.matches(text.trim()) || conversationNoise.matches(stripped.trim()) ||
+            Regex("^(?:good\\s+(?:morning|afternoon|evening)|nice\\s+to\\s+meet\\s+you|thank(?:s|\\s+you)|hello|hi\\b|hey\\b)",
+                RegexOption.IGNORE_CASE).containsMatchIn(text.trim())
+
+    private fun detectGeneralTopicCandidate(
+        analysis: String,
+        analysisCore: String,
+        topics: List<String>,
+        reported: Boolean,
+        self: Boolean,
+        eval: Boolean,
+        declarative: Boolean,
+        noise: Boolean,
+        hasQuestionMark: Boolean,
+    ): Boolean {
+        if (reported || self || eval || declarative || noise || hasQuestionMark) return false
+        val core = analysisCore.trim().trimEnd('?', '？', '.', '。', '!', '！').trim()
+        if (core.isBlank()) return false
+        if (Regex("[,;:，；：]").containsMatchIn(core)) return false
+        // Comparison-shaped utterances must pass the strict technical comparison rule above;
+        // otherwise "X and Y" statements/near-sound fragments are never guessed as topics.
+        if (Regex("\\b(?:and|or|vs\\.?|versus|with)\\b|和|与|跟|同", RegexOption.IGNORE_CASE).containsMatchIn(core)) return false
+        if (personalOrStopWord.containsMatchIn(core)) return false
+        if (topicPromptBlocker.containsMatchIn(core) || finitePredicate.containsMatchIn(core)) return false
+        val words = core.split(Regex("\\s+")).filter(String::isNotBlank)
+        if (words.size !in 2..7) return false
+        if (!words.first().first().isLetter()) return false
+        val knownTopic = topics.any { topic ->
+            technicalTopics.any { term -> topic.equals(term, true) || topic.contains(term, true) } ||
+                genericTopics.any { topic.contains(it) }
+        }
+        val concept = technicalConcept.containsMatchIn(core)
+        val internalCapitalized = words.drop(1).any { rawWord ->
+            val word = rawWord.trim('.', '?', '？', '!', '！', ',')
+            word.length >= 2 && word.first().isUpperCase() &&
+                word.lowercase() !in commonNonTechnicalWords && word.lowercase() !in setOf(
+                "the", "and", "or", "what", "how", "why", "this", "that", "these", "those", "in", "on", "for", "with",
+            )
+        }
+        // Unknown technical topics often arrive as a capitalized noun phrase ("Quantum computing.")
+        // without any interrogative or vocabulary term; let the authorized answer model confirm/answer it.
+        val leadingCapitalized = words.size >= 2 &&
+            words.first().trim('.', '?', '？', '!', '！').let { it.length >= 2 && it.first().isUpperCase() } &&
+            words.first().lowercase() !in commonNonTechnicalWords
+        if (!knownTopic && !concept && !internalCapitalized && !leadingCapitalized) return false
+        return true
+    }
 
     private val fillerLead = Regex(
         "^(?:(?:嗯+|啊+|呃+|额+|哦+|那个|就是|然后|好吧|这样吧|well|um+|uh+|you know|okay|ok|so)[,，\\s]*)+",
@@ -306,6 +398,32 @@ internal object OralQuestionAnalyzer {
         "\\b(?:discussed|explained|mentioned|covered|learned|studied|read|said|talked|know|knew|is|are|was|were|has|have|had|uses?|used|provides?|good|great|nice|my|our|your|their|its|this|that|these|those|thanks?|please)\\b|这|那|我|我们|刚才|之前|已经|其实|就是|是",
         RegexOption.IGNORE_CASE,
     )
+    // LIVE-14: conservative standalone-topic and topic-comparison candidates without interrogatives.
+    private const val topicPhrase = """[A-Za-z0-9+#._-]+(?:\s+[A-Za-z0-9+#._-]+){0,2}"""
+    private val standaloneComparison = Regex(
+        """^\s*(?:compare\s+)?(?:the\s+)?($topicPhrase)\s+(?:and|vs\.?|versus|with)\s+($topicPhrase)\s*[.。?？!！]?\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val personalOrStopWord = Regex(
+        "\\b(?:i|me|my|mine|we|us|our|you|your|yours|he|him|his|she|her|hers|it|its|they|them|their|theirs|this|that|these|those|who|whom|whose|what|which|where|when|why|how|thanks|thank|please|hello|hi|hey|good\\s+morning|good\\s+afternoon|good\\s+evening|nice\\s+to\\s+meet\\s+you|okay|ok|next|continue)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val conversationNoise = Regex(
+        "^(?:ok(?:ay)?[\\s,]*(?:next|continue|go\\s+on|then)?|next|continue|go\\s+on|good\\s+(?:morning|afternoon|evening|night)(?:,\\s*nice\\s+to\\s+meet\\s+you)?|nice\\s+to\\s+meet\\s+you|(?:thanks|thank\\s+you)(?:\\s+very\\s+much)?|hello(?:\\s+there)?|hi(?:\\s+there)?|hey|yeah|yes|right|sure|alright|all\\s+right|嗯+|好的|下一个|继续|行|可以)[.!。！,，\\s]*$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val technicalConcept = Regex(
+        "\\b(?:object|creation|allocation|initialization|lifecycle|class(?:es)?|loading|loaders?|memory|heap|stack|threads?|garbage|collection|gc|jvm|bytecode|compil(?:e|er|ation)|runtime|interpreter|pointer|reference|immutable|mutation|generics?|lambda|closure|coroutine|stream|buffer|channel|pool|scheduler|scheduling|concurrency|concurrent|parallel|lock|locks|deadlock|synchronization|atomic|transactions?|acid|isolation|mvcc|index(?:es)?|b-?tree|lsm|cache|caching|lru|ttl|eviction|sharding|shard|partition|replication|replica|consistency|consensus|quorum|raft|paxos|availability|scalability|throughput|latency|performance|protocol|network|tcp|udp|http|https|dns|load\\s+balanc(?:er|ing)|gateway|proxy|rate\\s+limit(?:ing)?|circuit\\s+breaker|retry|timeout|idempotency|saga|outbox|webhook|rest|graphql|grpc|rpc|orm|sql|nosql|database|schema|migration|normalization|dependency|injection|inversion\\s+of\\s+control|bean|component|annotation|reflection|serialization|deserialization|model|pattern|architecture|design|structure|algorithm|complexity|system|service|microservices?|mesh|observability|monitoring|tracing|logging|metrics|deployment|orchestration|container|kubernetes|docker|pipeline|queue|pub/?sub|events?|sourcing|streaming|batch|reactive|async|asynchronous|await|promise|future|callback|virtual\\s+machine|ownership|borrow|checker|copy|zero\\s+copy|hashing|bloom\\s+filter|map|set|list|array|tree|graph|sort|search|token|oauth|jwt|tls|ssl|certificate|authentication|authorization|encryption|firewall|cdn|storage|disk|file\\s+system|kernel|process|operating\\s+system|linux|java|kotlin|python|golang|rust|javascript|typescript|c\\+\\+|spring|react|vue|android|ios|computing|quantum|llms?|ai|distributed|feature\\s+flags?|resilien(?:ce|t))\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val finitePredicate = Regex(
+        "\\b(?:is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|would|will|should|must|may|might|include[sd]?|provide[sd]?|contain[sd]?|depend[sd]?|make[sd]?|mean[sd]?|work[sd]?|use[sd]?|used|handle[sd]?|support[sd]?|allow[sd]?|require[sd]?|consist[sd]?|explain(?:ed|s)?|discuss(?:ed|es)?|mention(?:ed|s)?|cover(?:ed|s)?|learn(?:ed|s)?|stud(?:y|ied|ies)|read|said|talk(?:ed|s)?|think|believe|feel|know|want|need)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val commonNonTechnicalWords = setOf(
+        "good", "great", "nice", "okay", "ok", "thank", "thanks", "hello", "morning", "afternoon", "evening",
+        "meet", "please", "sorry", "well", "yeah", "yes", "sure", "right", "fine", "cool", "awesome",
+    )
     private val comparisonConnector = Regex("(?:\\bbetween\\b|\\bversus\\b|\\bvs\\.?\\b|\\band\\b|和|与|跟|同|对比|比较)", RegexOption.IGNORE_CASE)
     private val cacheTopicCue = Regex("redis|memcached|缓存|cache|guava|ehcache|caffeine", RegexOption.IGNORE_CASE)
     private val technicalTopics = listOf(
@@ -364,27 +482,50 @@ internal object OralQuestionAnalyzer {
         val isShortObjectFollowUp = detectShortObjectFollowUp(analysis, topics)
         val aspectFollowUp = detectAspectFollowUp(analysis)
         val negated = Regex("(?i)(?:不是|没有|不会|不能|无法|并不|并非|从不|\\bnot\\b|\\bno\\b|\\bnever\\b|\\bwithout\\b|\\bcannot\\b)").containsMatchIn(analysis)
-        val relation = detectRelation(analysisLower)
+        val conversationNoise = isConversationNoiseText(analysis, stripped)
+        val standaloneComparisonPrompt = isStandaloneComparisonPrompt(analysisCore) && !reported && !self && !eval && !declarative && !conversationNoise
+        val generalTopicCandidate = detectGeneralTopicCandidate(
+            analysis = analysis,
+            analysisCore = analysisCore,
+            topics = topics,
+            reported = reported,
+            self = self,
+            eval = eval,
+            declarative = declarative,
+            noise = conversationNoise,
+            hasQuestionMark = Regex("\\?|？").containsMatchIn(analysisCore),
+        )
+        val rawRelation = detectRelation(analysisLower)
+        val relation = if (standaloneComparisonPrompt) "difference" else rawRelation
         val actions = extractActions(analysisLower)
-        val intent = detectIntent(analysisLower, reanswer, relation, actions)
+        val rawIntent = detectIntent(analysisLower, reanswer, relation, actions)
+        val intent = if (standaloneComparisonPrompt) OralIntent.DIFFERENCE else rawIntent
         val topicPrompt = (topicPromptZh.containsMatchIn(analysisLower) ||
             topicPromptEn.containsMatchIn(analysisLower) || topicPromptEn.containsMatchIn(squeezedLower)) &&
             topics.isNotEmpty() && !topicPromptBlocker.containsMatchIn(analysis) &&
             !isDeclarative(analysis) && !reported && !self && !eval
         val hasCue = isEnglishInterviewPrompt(analysisCore) || hasQuestionCue(analysisCore, squeezedLower) || topicPrompt
-        val isQuestion = reanswer || implicitQuestion || (hasCue && !declarative && !reported && !self && !eval) ||
-            (correction != null && (hasCue || correction.replacement.isNotBlank())) ||
-            (isShortObjectFollowUp && topics.isNotEmpty())
-        val isStatement = !isQuestion && (eval || self || reported || declarative)
-        val incomplete = missing.isNotEmpty() ||
-            (detectIncomplete(analysis) && !declarative && !reported && !self && !eval)
         val needsContext = ((isShortObjectFollowUp && topics.isEmpty()) || aspectFollowUp) &&
-            missing.isEmpty() && !reanswer
+            missing.isEmpty() && !reanswer && !conversationNoise
+        val isQuestion = reanswer || implicitQuestion || (hasCue && !declarative && !reported && !self && !eval && !conversationNoise) ||
+            (correction != null && (hasCue || correction.replacement.isNotBlank())) ||
+            (isShortObjectFollowUp && topics.isNotEmpty()) ||
+            ((standaloneComparisonPrompt || generalTopicCandidate) && !declarative && !reported && !self && !eval && !conversationNoise) ||
+            (needsContext && !declarative && !reported && !self && !eval && !conversationNoise)
+        val isStatement = !isQuestion && (eval || self || reported || declarative || conversationNoise)
+        val incomplete = missing.isNotEmpty() ||
+            (detectIncomplete(analysis) && !declarative && !reported && !self && !eval && !conversationNoise)
+        val requiresSemanticCheck = generalTopicCandidate && !standaloneComparisonPrompt &&
+            !isEnglishInterviewPrompt(analysisCore) && !topicPrompt
         val asksCaches = (intent == OralIntent.DIFFERENCE || relation == "difference") &&
             cacheTopicCue.containsMatchIn(analysis) &&
             (comparisonContext + topics).count { cacheTopicCue.containsMatchIn(it) } >= 2
         val effectiveTopic = primaryTopic.ifBlank { topics.firstOrNull().orEmpty() }
-        val fp = buildFingerprint(effectiveTopic, topics, intent, actions, relation, compact)
+        val fp = if (requiresSemanticCheck) {
+            compact.lowercase().replace(Regex("[\\s,，。.!?！？、]"), "")
+        } else {
+            buildFingerprint(effectiveTopic, topics, intent, actions, relation, compact)
+        }
         return SpokenQuestionFrame(
             rawText = raw,
             canonicalText = correctedText,
@@ -410,6 +551,8 @@ internal object OralQuestionAnalyzer {
             asksAboutComparisonOfCaches = asksCaches,
             fingerprint = fp,
             corrections = termCorrections,
+            isConversationNoise = conversationNoise,
+            requiresSemanticCheck = requiresSemanticCheck,
         )
     }
 
@@ -465,10 +608,13 @@ internal object OralQuestionAnalyzer {
 
     private fun detectAspectFollowUp(text: String): Boolean {
         val clean = text.trim().trimEnd('.', '!', '。', '！')
-        if (clean.length > 32) return false
+        if (clean.length > 48) return false
         return Regex(
             "^(?:and|so|what\\s+about|how\\s+about|那|那么|还有|另外)?\\s*" +
-                "(?:性能|原理|底层|实现|细节|复杂度|优缺点|why|how|what\\s+else|elaborate|continue|tell\\s+me\\s+more|more\\s+details)" +
+                "(?:for\\s+example|for\\s+instance|examples?|performance|latency|throughput|trade-?offs?|" +
+                "advantages?|disadvantages?|benefits?|drawbacks?|limitations?|complexity|principles?|mechanism|" +
+                "internals?|implementation|use\\s+cases?|性能|原理|底层|实现|细节|复杂度|优缺点|why|how|" +
+                "what\\s+else|elaborate|continue|tell\\s+me\\s+more|more\\s+details)" +
                 "\\s*(?:呢|吗|\\?|？)?$",
             RegexOption.IGNORE_CASE,
         ).matches(clean)
@@ -597,7 +743,16 @@ internal object OralQuestionAnalyzer {
         // Also capture capitalized / technical Latin tokens not in the lexicon (e.g., "Spring", "Kubernetes").
         Regex("\\b[A-Z][A-Za-z0-9+#._-]{1,24}\\b").findAll(text).forEach { m ->
             val token = m.value
-            if (token.lowercase() !in setOf("briefly", "quickly", "concisely", "what", "how", "why", "the", "and", "or", "is", "are", "do", "does", "can", "you", "your", "please", "explain", "compare", "tell", "me", "about", "between", "difference", "sorry", "mean", "kafka", "redis") &&
+            val stopTokens = setOf(
+                "briefly", "quickly", "concisely", "what", "how", "why", "the", "and", "or", "is", "are", "do", "does",
+                "can", "you", "your", "please", "explain", "compare", "tell", "me", "about", "between", "difference",
+                "sorry", "mean", "kafka", "redis", "for", "in", "on", "with", "at", "to", "of", "from", "by", "as",
+                "if", "so", "but", "then", "when", "where", "which", "who", "whom", "whose", "there", "here", "this",
+                "that", "these", "those", "it", "we", "they", "he", "she", "him", "her", "them", "his", "its", "our",
+                "my", "have", "has", "had", "was", "were", "will", "would", "should", "could", "may", "might", "must",
+                "not", "no", "yes", "ok", "okay", "well", "next", "example", "performance", "why", "how",
+            )
+            if (token.lowercase() !in stopTokens &&
                 token !in found && found.none { it.equals(token, ignoreCase = true) }
             ) found += token
         }

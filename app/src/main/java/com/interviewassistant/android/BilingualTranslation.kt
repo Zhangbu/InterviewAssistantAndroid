@@ -70,6 +70,8 @@ internal data class BilingualAnswerSplit(
     val shortAnswer: String = answerBody,
     val shortChineseAnswer: String = "",
     val hasStructuredShort: Boolean = false,
+    val isNonQuestion: Boolean = false,
+    val awaitingMarker: Boolean = false,
 )
 
 /**
@@ -91,7 +93,10 @@ internal object BilingualTranslation {
     const val ENGLISH_SHORT_ANSWER_TAG: String = "[英文简答]"
     const val CHINESE_SHORT_ANSWER_TAG: String = "[中文简答]"
     const val FULL_ANSWER_TAG: String = "[完整回答]"
+    /** LIVE-14: model semantic fallback marker used only when an oral message is clearly not a question. */
+    const val NON_QUESTION_TAG: String = "[非问题]"
 
+    private val nonQuestionTags = listOf(NON_QUESTION_TAG, "【非问题】", "[跳过]", "[SKIP]", "[skipped]")
     private val spokenAnswerTags = listOf(
         SHORT_ANSWER_TAG,
         ENGLISH_SHORT_ANSWER_TAG,
@@ -1428,6 +1433,38 @@ internal object BilingualTranslation {
         if (rawOutput.isEmpty()) {
             return BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "")
         }
+        // LIVE-14: a model semantic-fallback skip starts with the non-question marker and nothing else.
+        // While the marker is still streaming (or complete but potentially followed by more tokens),
+        // suppress display so partial "[非问题]" never flickers into the answer area.
+        val trimmedLeading = rawOutput.trimStart('\r', '\n', ' ', '\t')
+        val markerLength = nonQuestionTagLength(trimmedLeading)
+        if (markerLength > 0) {
+            // Once the skip marker is recognised, never leak any following model explanation as an
+            // answer and never wait for more tokens to decide: the whole utterance is skipped.
+            return if (isFinal) {
+                BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", isNonQuestion = true)
+            } else {
+                BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", awaitingMarker = true)
+            }
+        }
+        if (!isFinal && trimmedLeading.isNotEmpty() && nonQuestionTags.any { it.startsWith(trimmedLeading, ignoreCase = true) }) {
+            return BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", awaitingMarker = true)
+        }
+        return parseStructuredAnswer(rawOutput, expectTranslationHeader, isFinal)
+    }
+
+    private fun nonQuestionTagLength(text: String): Int {
+        for (tag in nonQuestionTags) {
+            if (text.startsWith(tag, ignoreCase = true)) return tag.length
+        }
+        return 0
+    }
+
+    private fun parseStructuredAnswer(
+        rawOutput: String,
+        expectTranslationHeader: Boolean,
+        isFinal: Boolean,
+    ): BilingualAnswerSplit {
         if (!expectTranslationHeader) {
             val parsedBody = parseStructuredBody(rawOutput)
             return BilingualAnswerSplit(
@@ -1454,6 +1491,18 @@ internal object BilingualTranslation {
                 trimmedStart.substring(newlineIndex + 1).trimStart('\r', '\n')
             } else {
                 ""
+            }
+            val bodyTrimmed = rawBody.trimStart(' ', '\t', '\r', '\n')
+            val bodyMarker = nonQuestionTagLength(bodyTrimmed)
+            if (bodyMarker > 0) {
+                return if (isFinal) {
+                    BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", isNonQuestion = true)
+                } else {
+                    BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", awaitingMarker = true)
+                }
+            }
+            if (!isFinal && bodyTrimmed.isNotEmpty() && nonQuestionTags.any { it.startsWith(bodyTrimmed, ignoreCase = true) }) {
+                return BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "", awaitingMarker = true)
             }
             val parsedBody = parseStructuredBody(rawBody)
             return BilingualAnswerSplit(

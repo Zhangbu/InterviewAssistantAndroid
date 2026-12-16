@@ -498,6 +498,7 @@
 <string name="overlay_phase_answering">Answering…</string>
 <string name="overlay_phase_completed">Completed</string>
 <string name="overlay_phase_failed">Answer failed</string>
+    <string name="overlay_phase_skipped">Ignored (not a question)</string>
     <string name="overlay_action_adjust">Adjust</string>
     <string name="overlay_action_collapse">Hide</string>
     <string name="overlay_label_width">Width</string>

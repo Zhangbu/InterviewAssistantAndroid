@@ -115,6 +115,25 @@ internal class SpokenAnswerRequestCoordinator(
     }
 
     /**
+     * LIVE-14: completes the single authorized answer request with a model "not a question" marker.
+     * The current record is marked SKIPPED (no answer/history is kept); stale results are rejected.
+     */
+    fun skip(
+        gateId: Long,
+        requestId: Long?,
+        reason: String = "model_non_question",
+    ): Boolean {
+        if (!gate.isCurrent(gateId)) return false
+        val accepted = if (requestId == null) {
+            activeQuestionId?.let { session.skipActiveQuestion(it, nowMs(), reason) } ?: true
+        } else {
+            session.skipAnswerRequest(requestId = requestId, nowMs = nowMs(), reason = reason)
+        }
+        activeRequestId = null
+        return accepted
+    }
+
+    /**
      * Propagates a real network timeout/failure into the spoken question state. Only the current
      * gate may fail; a late failure from an older question is ignored.
      */

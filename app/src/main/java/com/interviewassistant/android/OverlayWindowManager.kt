@@ -616,6 +616,7 @@ class OverlayWindowManager(
             OralQuestionStatus.COMPLETED -> R.string.overlay_phase_completed
             OralQuestionStatus.FAILED -> R.string.overlay_phase_failed
             OralQuestionStatus.SUPERSEDED -> R.string.overlay_phase_completed
+            OralQuestionStatus.SKIPPED -> R.string.overlay_phase_skipped
         },
     )
 
@@ -639,6 +640,7 @@ class OverlayWindowManager(
                 OralQuestionStatus.NEEDS_DETAIL -> context.getString(R.string.overlay_phase_needs_detail)
                 OralQuestionStatus.ANSWERING -> context.getString(R.string.overlay_generating_answer)
                 OralQuestionStatus.FAILED -> context.getString(R.string.overlay_phase_failed)
+                OralQuestionStatus.SKIPPED -> context.getString(R.string.overlay_phase_skipped)
                 else -> context.getString(if (content.generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
             }
         }

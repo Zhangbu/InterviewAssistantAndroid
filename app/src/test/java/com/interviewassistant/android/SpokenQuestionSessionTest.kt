@@ -482,6 +482,110 @@ class SpokenQuestionSessionTest {
         assertTrue(layout.buttonWidth > 0)
         assertTrue(layout.backgroundOverlayAlpha >= 150)
     }
+    @Test
+    fun live14AnalyzerHandlesStandaloneTopicsComparisonsFollowUpsAndNoise() {
+        val objectCreation = analyze("Object creation in Java.")
+        assertTrue(objectCreation.isQuestion)
+        assertFalse(objectCreation.isStatement)
+        assertFalse(objectCreation.needsContext)
+        assertFalse(objectCreation.requiresSemanticCheck)
+        assertEquals("Object creation in Java", objectCreation.primaryTopic)
+
+        val spring = analyze("Advantages of Spring MVC.")
+        assertTrue(spring.isQuestion)
+        assertFalse(spring.requiresSemanticCheck)
+
+        val dependency = analyze("How does dependency injection work?")
+        assertTrue(dependency.isQuestion)
+        assertFalse(dependency.needsContext)
+        assertFalse(dependency.requiresSemanticCheck)
+
+        val comparison = analyze("HashMap and ConcurrentHashMap.")
+        assertTrue(comparison.isQuestion)
+        assertEquals(OralIntent.DIFFERENCE, comparison.intent)
+        assertTrue(comparison.topics.containsAll(listOf("HashMap", "ConcurrentHashMap")))
+        assertFalse(comparison.requiresSemanticCheck)
+
+        assertTrue(analyze("And performance?").needsContext)
+        assertTrue(analyze("For example?").needsContext)
+
+        val noise = analyze("OK, next.")
+        assertTrue(noise.isConversationNoise)
+        assertFalse(noise.isQuestion)
+        assertTrue(noise.isStatement)
+
+        val unknownNonTech = analyze("Team building activities.")
+        assertTrue(unknownNonTech.isQuestion)
+        assertTrue(unknownNonTech.requiresSemanticCheck)
+        val unknownTech = analyze("Quantum computing.")
+        assertTrue(unknownTech.isQuestion)
+        assertTrue(unknownTech.requiresSemanticCheck)
+
+        // Statements, personal mentions and near-sound fragments are never guessed as topics.
+        listOf(
+            "Object creation in my project.",
+            "We discussed object creation in Java.",
+            "I explained dependency injection.",
+            "Good morning, nice to meet you.",
+            "Thank you.",
+            "Kafka",
+            "Next.",
+        ).forEach { text ->
+            assertFalse("expected non-question: $text", analyze(text).isQuestion)
+        }
+    }
+
+    @Test
+    fun live14SkipAnswerRequestIsCurrentOnlyAndBlocksLateWrites() {
+        val session = SpokenQuestionSession()
+        val t0 = 110_000L
+        val a = session.ingest("Quantum computing.", t0).filterIsInstance<OralSessionAction.Submit>().single().record
+        assertTrue(a.frame.requiresSemanticCheck)
+        val req = session.beginAnswerRequest(a.id, a.revision, t0 + 10)!!
+        val tr = session.beginQuestionTranslationRequest(a.id, a.revision, t0 + 11)!!
+        assertTrue(session.appendAnswerChunk(a.id, a.revision, "partial"))
+        assertTrue(session.skipAnswerRequest(req.id, t0 + 20, "model_non_question"))
+        assertEquals(OralQuestionStatus.SKIPPED, a.status)
+        assertEquals(OralRequestStatus.SKIPPED, req.status)
+        assertEquals(OralRequestStatus.CANCELLED, tr.status)
+        assertEquals("", a.answer)
+        assertEquals("", a.answerChinese)
+        assertEquals("", a.questionTranslation)
+        assertEquals("", a.answerError)
+        assertNull(session.activeRecord)
+        assertNull(session.activeQuestionId())
+        assertNull(session.beginAnswerRequest(a.id, a.revision, t0 + 30))
+        assertNull(session.beginQuestionTranslationRequest(a.id, a.revision, t0 + 31))
+        assertFalse(session.appendAnswerChunk(a.id, a.revision, "late chunk"))
+        assertFalse(session.updateAnswerChinese(a.id, a.revision, "迟到中文"))
+        assertFalse(session.updateQuestionTranslation(a.id, a.revision, "迟到问题翻译"))
+        assertFalse(session.completeQuestionTranslation(tr.id, "迟到问题翻译", t0 + 40))
+        assertFalse(session.completeAnswerRequest(req.id, "late answer", t0 + 50))
+        assertFalse(session.failAnswerRequest(req.id, "late failure", t0 + 51))
+        assertFalse(session.skipAnswerRequest(req.id, t0 + 52))
+        assertEquals(OralQuestionStatus.SKIPPED, session.history.single().status)
+
+        // A delayed skip for an older in-flight request is STALE and cannot touch the newer active request.
+        val b = session.ingest("How does GC work?", t0 + 100).filterIsInstance<OralSessionAction.Submit>().single().record
+        val reqB = session.beginAnswerRequest(b.id, b.revision, t0 + 110)!!
+        val c = session.ingest("What is JVM?", t0 + 200).filterIsInstance<OralSessionAction.Submit>().single().record
+        val reqC = session.beginAnswerRequest(c.id, c.revision, t0 + 210)!!
+        assertFalse(session.skipAnswerRequest(reqB.id, t0 + 220))
+        assertEquals(OralRequestStatus.STALE, reqB.status)
+        assertEquals(OralRequestStatus.PENDING, reqC.status)
+        assertTrue(session.completeAnswerRequest(reqC.id, "JVM answer", t0 + 230))
+        assertEquals("JVM answer", session.activeRecord!!.answer)
+        assertEquals(OralQuestionStatus.COMPLETED, session.activeStatus())
+
+        // No request id bound (e.g. pre-gate failure): marks the active question skipped and pending requests skipped.
+        val d = session.ingest("Team building activities.", t0 + 300).filterIsInstance<OralSessionAction.Submit>().single().record
+        val reqD = session.beginAnswerRequest(d.id, d.revision, t0 + 310)!!
+        assertTrue(session.skipActiveQuestion(d.id, t0 + 320, "model_non_question"))
+        assertEquals(OralQuestionStatus.SKIPPED, d.status)
+        assertEquals(OralRequestStatus.SKIPPED, reqD.status)
+        assertEquals("model_non_question", reqD.error)
+        assertNull(session.activeQuestionId())
+    }
 }
 
 private val OralStatusSet = object {

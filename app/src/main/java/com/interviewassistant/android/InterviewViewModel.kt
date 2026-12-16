@@ -2054,6 +2054,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             is OralSessionAction.Wait -> {
                 liveDiagnostics?.record(LiveDiagnosticEventKind.SUBMIT_BLOCKED, source = "ORAL_SESSION",
                     questionId = action.record.id, revision = action.record.revision, outcome = "wait_fragment",
+                    errorClass = action.missing.joinToString("|").take(32),
                     chars = action.record.rawText.length)
                 cancelInFlightForOralChange(action.record.id, action.record.revision, now)
                 oralAnswers.setActiveQuestion(action.record.id, action.record.revision)
@@ -2109,7 +2110,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is OralSessionAction.Submit -> {
                 liveDiagnostics?.record(LiveDiagnosticEventKind.QUESTION_JUDGED, source = "ORAL_SESSION",
-                    questionId = action.record.id, revision = action.record.revision, outcome = "submit",
+                    questionId = action.record.id, revision = action.record.revision,
+                    outcome = if (action.followUp) "submit_followup" else "submit",
+                    errorClass = if (action.record.frame.requiresSemanticCheck) "semantic_check" else "",
                     chars = action.record.rawText.length)
                 if (action.record.id != oralAnswers.activeQuestionId) {
                     cancelInFlightForOralChange(action.record.id, action.record.revision, now)
@@ -2637,6 +2640,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 requestChineseTranslation,
                 spokenStyleSnapshot,
                 preserveTerms,
+                semanticNonQuestionGuard = oralRecord?.frame?.requiresSemanticCheck == true,
             )
             // BIL-05 & BIL-10: Incremental paragraph-by-paragraph Chinese follow-up coordinator for English turns.
             // Streams English first with zero blocking; translation failures NEVER block or overwrite English.
@@ -2936,6 +2940,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     if (answerRequests.isCurrent(id) && !revokedWhileStreaming) {
                         output += token
                         val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
+                        // LIVE-14: while a semantic-fallback skip marker is streaming, suppress all display
+                        // updates so partial marker text never flickers into the answer area.
+                        if (parsed.awaitingMarker || parsed.isNonQuestion) return@post
                         if (parsed.embeddedChineseAnswer.isNotBlank()) {
                             synchronized(translationScope.lock) { translationScope.embeddedChineseDetected = true }
                         }
@@ -2986,6 +2993,48 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         val completed = mutable.value
                         if (error == null) {
                             val finalParsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
+                            if (finalParsed.isNonQuestion) {
+                                // LIVE-14: the single authorized answer request also judged the uncertain
+                                // candidate. Non-question markers are filtered here: no answer/history/UI
+                                // leakage, no translation call, bounded diagnostics, stale-safe.
+                                cancelTurnTranslationScope(translationScope)
+                                val skippedAccepted = oralAnswers.skip(id, startedOralRequestId, "model_non_question")
+                                if (!skippedAccepted) {
+                                    oralAnswers.clearActiveRequest()
+                                    mutable.value = syncOralHistory(mutable.value.copy(generating = false))
+                                    return@post
+                                }
+                                oralAnswers.clearActiveRequest()
+                                liveDiagnostics?.record(LiveDiagnosticEventKind.ANSWER_SKIPPED, source = "ANSWER",
+                                    questionId = effectiveOralQuestionId, requestId = id, revision = boundOralRevision,
+                                    elapsedMs = System.currentTimeMillis() - turnStartedAt,
+                                    outcome = "model_non_question", chars = output.length)
+                                mutable.value = syncOralHistory(completed.copy(
+                                    generating = false,
+                                    answer = "",
+                                    answerShort = "",
+                                    answerShortChinese = "",
+                                    answerChinese = "",
+                                    showFullAnswer = false,
+                                    answerError = "",
+                                    answerTranslationStatus = if (isBilingualEnglishTurn) {
+                                        BilingualTranslationStatus.IDLE
+                                    } else {
+                                        BilingualTranslationStatus.NOT_NEEDED
+                                    },
+                                    answerTranslationError = "",
+                                    activeQuestionTranslation = "",
+                                    oralStatus = if (effectiveOralQuestionId != null) {
+                                        OralQuestionStatus.SKIPPED
+                                    } else {
+                                        completed.oralStatus
+                                    },
+                                    pipelineStage = AssistPipelineStage.NOT_QUESTION,
+                                    notice = "已过滤非问题片段",
+                                ))
+                                drain()
+                                return@post
+                            }
                             val finalBody = finalParsed.answerBody.ifBlank { output }
                             val rawEmbedded = finalParsed.embeddedChineseAnswer.trim()
                             var persistedInitialChinese = ""

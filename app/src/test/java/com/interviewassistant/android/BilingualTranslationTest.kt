@@ -1317,4 +1317,66 @@ class BilingualTranslationTest {
             )
         }
     }
+
+    @Test
+    fun live14NonQuestionMarkerIsFilteredInStreamingHeaderAndFinalOutput() {
+        val half = BilingualTranslation.parseStreamingResponse("[非", expectTranslationHeader = false, isFinal = false)
+        assertTrue(half.awaitingMarker)
+        assertFalse(half.isNonQuestion)
+        assertEquals("", half.answerBody)
+
+        val fullFinal = BilingualTranslation.parseStreamingResponse("[非问题]", expectTranslationHeader = false, isFinal = true)
+        assertTrue(fullFinal.isNonQuestion)
+        assertEquals("", fullFinal.answerBody)
+        assertEquals("", fullFinal.shortAnswer)
+
+        val variant = BilingualTranslation.parseStreamingResponse("  【非问题】\n多余解释", expectTranslationHeader = false, isFinal = true)
+        assertTrue(variant.isNonQuestion)
+        assertEquals("", variant.answerBody)
+        val skipped = BilingualTranslation.parseStreamingResponse("[SKIP]", expectTranslationHeader = false, isFinal = true)
+        assertTrue(skipped.isNonQuestion)
+
+        val headerFinal = BilingualTranslation.parseStreamingResponse(
+            "[中文释义] 团队建设活动\n[非问题]",
+            expectTranslationHeader = true,
+            isFinal = true,
+        )
+        assertTrue(headerFinal.isNonQuestion)
+        assertEquals("", headerFinal.questionTranslation)
+
+        val headerPartial = BilingualTranslation.parseStreamingResponse(
+            "[中文释义] 团队建设活动\n[非",
+            expectTranslationHeader = true,
+            isFinal = false,
+        )
+        assertTrue(headerPartial.awaitingMarker)
+        assertFalse(headerPartial.isNonQuestion)
+        assertEquals("", headerPartial.answerBody)
+        assertEquals("", headerPartial.questionTranslation)
+
+        val headerPartialComplete = BilingualTranslation.parseStreamingResponse(
+            "[中文释义] 团队建设活动\n[非问题]",
+            expectTranslationHeader = true,
+            isFinal = false,
+        )
+        assertTrue(headerPartialComplete.awaitingMarker)
+        assertEquals("", headerPartialComplete.answerBody)
+
+        val normal = BilingualTranslation.parseStreamingResponse(
+            "[中文释义] Spring MVC 的优势\n[英文简答]Spring MVC uses a front controller.\n[完整回答]Full answer\n[中文回答]完整回答",
+            expectTranslationHeader = true,
+            isFinal = true,
+        )
+        assertFalse(normal.isNonQuestion)
+        assertFalse(normal.awaitingMarker)
+        assertTrue(normal.answerBody.contains("Full answer"))
+        assertTrue(normal.shortAnswer.contains("front controller"))
+        val inline = BilingualTranslation.parseStreamingResponse(
+            "Explain how [非问题] would be used as a marker.",
+            expectTranslationHeader = false,
+            isFinal = true,
+        )
+        assertFalse(inline.isNonQuestion)
+        assertTrue(inline.answerBody.contains("[非问题]"))
+    }
 }

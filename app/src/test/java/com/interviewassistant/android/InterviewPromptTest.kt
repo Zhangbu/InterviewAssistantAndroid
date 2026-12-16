@@ -336,4 +336,24 @@ class InterviewPromptTest {
             assertFalse(error.message.orEmpty().contains("Synthetic private provider detail"))
         }
     }
+
+    @Test
+    fun live14SemanticNonQuestionGuardIsOptInAndUsesSingleRequestMarker() {
+        val normal = interviewPrompt("Synthetic résumé", "Synthetic JD", "en-US", emptyList())
+        assertFalse(normal.contains(BilingualTranslation.NON_QUESTION_TAG))
+        val guarded = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "en-US",
+            emptyList(),
+            semanticNonQuestionGuard = true,
+        )
+        assertTrue(guarded.contains(BilingualTranslation.NON_QUESTION_TAG))
+        assertTrue(guarded.contains("ONLY ${BilingualTranslation.NON_QUESTION_TAG}"))
+        assertTrue(guarded.contains("Otherwise answer normally using the exact output format below"))
+        // Guard adds instructions only; it never changes the answer format or adds a second request.
+        assertTrue(guarded.contains("[英文简答]"))
+        assertTrue(guarded.contains("[完整回答]"))
+        assertTrue(guarded.contains("Use English"))
+    }
 }

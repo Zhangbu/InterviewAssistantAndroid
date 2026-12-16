@@ -1047,6 +1047,7 @@ internal fun SchemeBLiveTabContent(
                                 OralQuestionStatus.COMPLETED -> R.string.overlay_phase_completed
                                 OralQuestionStatus.FAILED -> R.string.overlay_phase_failed
                                 OralQuestionStatus.SUPERSEDED -> R.string.overlay_phase_completed
+                                OralQuestionStatus.SKIPPED -> R.string.overlay_phase_skipped
                             },
                         )
                         val detailSuffix = session.activeQuestionNeedsDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()

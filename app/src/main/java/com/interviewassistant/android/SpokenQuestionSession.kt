@@ -1,7 +1,9 @@
 package com.interviewassistant.android
 
 /** LIVE-10 four visible phases, shared by the overlay, live screen and tests. */
-internal enum class OralQuestionStatus { LISTENING, NEEDS_DETAIL, ANSWERING, COMPLETED, FAILED, SUPERSEDED }
+internal enum class OralQuestionStatus { LISTENING, NEEDS_DETAIL, ANSWERING, COMPLETED, FAILED, SUPERSEDED, SKIPPED }
+// LIVE-14: a SKIPPED record (model semantic fallback judged non-question) must never act as an
+// inherited context for later follow-ups, while it stays available in session diagnostics/review.
 
 internal data class OralTimingPolicy(
     val comparisonWaitMs: Long = 5_000L,
@@ -20,7 +22,7 @@ internal data class OralTimingPolicy(
 }
 
 internal enum class OralRequestKind { ANSWER, QUESTION_TRANSLATION, ANSWER_TRANSLATION }
-internal enum class OralRequestStatus { PENDING, COMPLETED, FAILED, STALE, CANCELLED }
+internal enum class OralRequestStatus { PENDING, COMPLETED, FAILED, STALE, CANCELLED, SKIPPED }
 
 internal data class OralUsage(
     val inputTokens: Int = 0,
@@ -174,7 +176,8 @@ internal class SpokenQuestionSession(
     private var inheritedTopic = ""
 
     val history: List<OralQuestionRecord> get() = records.toList()
-    val activeRecord: OralQuestionRecord? get() = activeId?.let { id -> records.firstOrNull { it.id == id } }
+    val activeRecord: OralQuestionRecord?
+        get() = activeId?.let { id -> records.firstOrNull { it.id == id && it.status != OralQuestionStatus.SKIPPED } }
     val pendingDeadlineMs: Long? get() = pending?.deadlineMs
     val hasPending: Boolean get() = pending != null
 
@@ -201,7 +204,7 @@ internal class SpokenQuestionSession(
 
     fun activeStatus(): OralQuestionStatus? = activeRecord?.status
 
-    fun activeQuestionId(): Long? = activeId
+    fun activeQuestionId(): Long? = activeRecord?.id
 
     fun ingest(
         text: String,
@@ -310,7 +313,13 @@ internal class SpokenQuestionSession(
         }
 
         if (!frame.isQuestion && frame.correction == null) {
-            actions += OralSessionAction.Ignore(trimmed, if (frame.isEvaluation) "evaluation" else if (frame.isSelfAnswer) "self_answer" else if (frame.isReported) "reported" else "statement")
+            actions += OralSessionAction.Ignore(trimmed, when {
+                frame.isConversationNoise -> "conversation_noise"
+                frame.isEvaluation -> "evaluation"
+                frame.isSelfAnswer -> "self_answer"
+                frame.isReported -> "reported"
+                else -> "statement"
+            })
             return actions
         }
 
@@ -616,8 +625,12 @@ internal class SpokenQuestionSession(
         val pendingTopic = p.frame.primaryTopic
         val startsConnector = Regex("^(?:and|or|but|和|与|跟|同|、|,|，|以及|还有)\\b", RegexOption.IGNORE_CASE)
             .containsMatchIn(raw.trim())
-        if (OralQuestionAnalyzer.isEnglishInterviewPrompt(raw) && frame.hasConcreteQuestion &&
-            OralMissing.OBJECT !in p.missing && !startsConnector
+        // A pending comparison/list fragment may be completed by another bare comparison segment
+        // ("What's the difference between String," + "StringBuilder and StringBuffer?").
+        val standaloneComparisonContinuation = OralQuestionAnalyzer.isStandaloneComparisonPromptText(raw) &&
+            (p.missing.contains(OralMissing.COMPARISON_TARGET) || p.missing.contains(OralMissing.LIST_ITEM))
+        if (!standaloneComparisonContinuation && OralQuestionAnalyzer.isEnglishInterviewPrompt(raw) &&
+            frame.hasConcreteQuestion && OralMissing.OBJECT !in p.missing && !startsConnector
         ) return false
         val startsNewQuestion = startsExplicitNewQuestion(raw)
         if (p.missing.contains(OralMissing.COMPARISON_TARGET)) {
@@ -699,10 +712,33 @@ internal class SpokenQuestionSession(
         if (frame.topics.isNotEmpty()) return false
         val clean = raw.trim().trimEnd('.', '!', '?', '。', '！', '？')
         if (clean.length > 40) return false
+        // A complete English question with its own explicit subject ("How does dependency
+        // injection work?") is independent, even when the subject is outside the seed lexicon.
+        // Only demonstrative/pronoun subjects ("How does it work?") depend on the previous turn.
+        if (hasExplicitEnglishSubjectQuestion(clean)) return false
         if (Regex("^(?:and|so|what\\s+about|how\\s+about|那|那么|还有|另外|为什么|为何|怎么|如何|具体|详细|展开|继续|然后呢|还有吗|性能呢|原理呢|底层呢|实现呢|细节呢|缺点呢|优点呢|复杂度呢|what\\s+else|why|how|elaborate|continue|tell\\s+me\\s+more|for\\s+example)", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
             return true
         }
         return FollowUpContextResolver.isShortFollowUp(raw, hasConversationContext = true)
+    }
+
+    private fun hasExplicitEnglishSubjectQuestion(clean: String): Boolean {
+        val words = clean.split(Regex("\\s+")).filter(String::isNotBlank)
+        if (words.size < 3) return false
+        val first = words[0].lowercase()
+        val second = words[1].lowercase()
+        val third = words[2].lowercase()
+        val demonstrative = setOf("it", "this", "that", "they", "them", "these", "those")
+        if (first == "how" && second == "to") return true
+        if (first !in setOf("how", "why", "what", "when", "where", "which")) return false
+        val hasAuxOrCopula = second in setOf(
+            "is", "are", "was", "were", "does", "do", "did", "can", "could", "would", "should",
+            "will", "has", "have", "had",
+        )
+        if (!hasAuxOrCopula) return false
+        if (third in demonstrative) return false
+        // "What?" / "Why?" / "How?" remain bare follow-ups (fewer than 3 words above).
+        return third.any(Char::isLetter)
     }
 
     private fun questionTextFor(frame: SpokenQuestionFrame): String {
@@ -854,6 +890,7 @@ internal class SpokenQuestionSession(
         val record = findRecord(questionId) ?: return null
         if (record.revision != revision) return null
         if (activeId != questionId) return null
+        if (record.status == OralQuestionStatus.SKIPPED) return null
         record.requests.forEach { old ->
             if (old.kind == OralRequestKind.ANSWER && old.status == OralRequestStatus.PENDING) {
                 old.status = OralRequestStatus.CANCELLED
@@ -876,6 +913,7 @@ internal class SpokenQuestionSession(
     fun beginQuestionTranslationRequest(questionId: Long, revision: Int, nowMs: Long): OralRequestRecord? {
         val record = findRecord(questionId) ?: return null
         if (record.revision != revision) return null
+        if (record.status == OralQuestionStatus.SKIPPED) return null
         val req = OralRequestRecord(
             id = nextRequestId++,
             questionId = questionId,
@@ -917,6 +955,70 @@ internal class SpokenQuestionSession(
         record.answerError = ""
         record.status = OralQuestionStatus.COMPLETED
         record.updatedAtMs = nowMs
+        return true
+    }
+
+    /**
+     * LIVE-14: the existing authorized answer model judged an uncertain candidate as non-question
+     * (small talk/statement/transition) and returned the skip marker instead of an answer.
+     * Only the current question revision/latest request may transition to SKIPPED; stale results
+     * stay STALE and never touch a newer question.
+     */
+    fun skipAnswerRequest(requestId: Long, nowMs: Long, reason: String = "model_non_question"): Boolean {
+        val req = findRequest(requestId) ?: return false
+        if (req.kind != OralRequestKind.ANSWER || req.status != OralRequestStatus.PENDING) return false
+        val record = findRecord(req.questionId) ?: return false
+        val latestAnswerReq = record.requests.lastOrNull { it.kind == OralRequestKind.ANSWER && it.revision == req.revision }
+        val current = record.revision == req.revision && activeId == record.id && latestAnswerReq?.id == req.id
+        req.elapsedMs = (nowMs - req.startedAtMs).coerceAtLeast(0)
+        req.completionChars = 0
+        req.error = reason
+        if (!current) {
+            req.status = OralRequestStatus.STALE
+            return false
+        }
+        req.status = OralRequestStatus.SKIPPED
+        record.answer = ""
+        record.answerChinese = ""
+        record.questionTranslation = ""
+        record.answerError = ""
+        record.status = OralQuestionStatus.SKIPPED
+        record.updatedAtMs = nowMs
+        record.requests.forEach { other ->
+            if (other.kind == OralRequestKind.QUESTION_TRANSLATION && other.status == OralRequestStatus.PENDING) {
+                other.status = OralRequestStatus.CANCELLED
+                other.elapsedMs = (nowMs - other.startedAtMs).coerceAtLeast(0)
+            }
+        }
+        if (inheritedTopic.isNotBlank() && inheritedTopic.equals(record.frame.primaryTopic, ignoreCase = true)) {
+            inheritedTopic = ""
+        }
+        return true
+    }
+
+    /** Marks the active question as skipped when no answer request id was bound. */
+    fun skipActiveQuestion(questionId: Long, nowMs: Long, reason: String = "model_non_question"): Boolean {
+        val record = findRecord(questionId) ?: return false
+        val current = activeId == record.id && record.status != OralQuestionStatus.SKIPPED
+        if (!current) return false
+        record.answer = ""
+        record.answerChinese = ""
+        record.questionTranslation = ""
+        record.answerError = ""
+        record.status = OralQuestionStatus.SKIPPED
+        record.updatedAtMs = nowMs
+        record.requests.forEach { req ->
+            if (req.kind == OralRequestKind.ANSWER && req.status == OralRequestStatus.PENDING) {
+                req.status = OralRequestStatus.SKIPPED
+                req.error = reason
+            } else if (req.kind == OralRequestKind.QUESTION_TRANSLATION && req.status == OralRequestStatus.PENDING) {
+                req.status = OralRequestStatus.CANCELLED
+                req.elapsedMs = (nowMs - req.startedAtMs).coerceAtLeast(0)
+            }
+        }
+        if (inheritedTopic.isNotBlank() && inheritedTopic.equals(record.frame.primaryTopic, ignoreCase = true)) {
+            inheritedTopic = ""
+        }
         return true
     }
 
@@ -964,7 +1066,7 @@ internal class SpokenQuestionSession(
         val record = findRecord(req.questionId) ?: return false
         req.elapsedMs = (nowMs - req.startedAtMs).coerceAtLeast(0)
         req.completionChars = translation.length
-        if (record.revision != req.revision) {
+        if (record.revision != req.revision || record.status == OralQuestionStatus.SKIPPED) {
             req.status = OralRequestStatus.STALE
             return false
         }
@@ -980,7 +1082,11 @@ internal class SpokenQuestionSession(
         req.elapsedMs = (nowMs - req.startedAtMs).coerceAtLeast(0)
         req.error = error
         val record = findRecord(req.questionId) ?: return false
-        req.status = if (record.revision == req.revision) OralRequestStatus.FAILED else OralRequestStatus.STALE
+        req.status = if (record.revision == req.revision && record.status != OralQuestionStatus.SKIPPED) {
+            OralRequestStatus.FAILED
+        } else {
+            OralRequestStatus.STALE
+        }
         return true
     }
 
@@ -994,7 +1100,7 @@ internal class SpokenQuestionSession(
     /** Streams answer text into the record only for the active question revision. */
     fun appendAnswerChunk(questionId: Long, revision: Int, text: String): Boolean {
         val record = findRecord(questionId) ?: return false
-        if (record.revision != revision || activeId != questionId) return false
+        if (record.revision != revision || activeId != questionId || record.status == OralQuestionStatus.SKIPPED) return false
         record.answer = text
         record.status = OralQuestionStatus.ANSWERING
         return true
@@ -1002,14 +1108,14 @@ internal class SpokenQuestionSession(
 
     fun updateAnswerChinese(questionId: Long, revision: Int, text: String): Boolean {
         val record = findRecord(questionId) ?: return false
-        if (record.revision != revision || activeId != questionId) return false
+        if (record.revision != revision || activeId != questionId || record.status == OralQuestionStatus.SKIPPED) return false
         record.answerChinese = text
         return true
     }
 
     fun updateQuestionTranslation(questionId: Long, revision: Int, translation: String): Boolean {
         val record = findRecord(questionId) ?: return false
-        if (record.revision != revision || activeId != questionId) return false
+        if (record.revision != revision || activeId != questionId || record.status == OralQuestionStatus.SKIPPED) return false
         record.questionTranslation = translation
         return true
     }

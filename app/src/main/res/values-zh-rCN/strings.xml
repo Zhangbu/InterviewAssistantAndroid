@@ -498,6 +498,7 @@
 <string name="overlay_phase_answering">正在回答…</string>
 <string name="overlay_phase_completed">已完成</string>
 <string name="overlay_phase_failed">回答失败</string>
+    <string name="overlay_phase_skipped">已忽略非问题</string>
     <string name="overlay_action_adjust">调整</string>
     <string name="overlay_action_collapse">收起</string>
     <string name="overlay_label_width">宽度</string>

@@ -84,6 +84,46 @@ class LiveDiagnosticsSpeechCoordinationTest {
         assertFalse(dir.exists())
     }
 
+    @Test
+    fun live14AnswerSkippedDiagnosticIsBoundedAndContentFree() {
+        val dir = tempDir()
+        val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 20_000)
+        assertTrue(recorder.start("MEDIA"))
+        recorder.record(
+            LiveDiagnosticEventKind.ANSWER_SKIPPED,
+            source = "ANSWER",
+            questionId = 2,
+            requestId = 7,
+            revision = 1,
+            elapsedMs = 42,
+            outcome = "model_non_question",
+            chars = 5,
+        )
+        recorder.stop("user_stop")
+        val event = recorder.recentEvents().single { it.kind == LiveDiagnosticEventKind.ANSWER_SKIPPED }
+        assertEquals("model_non_question", event.outcome)
+        assertEquals(2L, event.questionId)
+        assertEquals(7L, event.requestId)
+        assertEquals(1, event.revision)
+        assertEquals(42L, event.elapsedMs)
+        assertEquals(5, event.chars)
+        assertEquals("", event.rawText)
+        assertEquals("", event.correctedText)
+        val logLine = event.toLogLine()
+        assertTrue(logLine.contains("ANSWER_SKIPPED"))
+        assertTrue(logLine.contains("outcome=model_non_question"))
+        assertTrue(logLine.contains("qid=2"))
+        assertTrue(logLine.contains("rid=7"))
+        assertTrue(logLine.contains("chars=5"))
+        assertFalse(logLine.contains("[非问题]"))
+        val sessionDir = recorder.snapshot().sessionDirectory!!
+        val eventsFile = File(sessionDir, "events.jsonl").readText()
+        assertTrue(eventsFile.contains("ANSWER_SKIPPED"))
+        assertTrue(eventsFile.contains("outcome=model_non_question"))
+        assertFalse(eventsFile.contains("[非问题]"))
+        recorder.deleteAll()
+    }
+
     private fun ByteBufferHeaderData(header: ByteArray): Long =
         (header[40].toLong() and 0xff) or ((header[41].toLong() and 0xff) shl 8) or
             ((header[42].toLong() and 0xff) shl 16) or ((header[43].toLong() and 0xff) shl 24)
