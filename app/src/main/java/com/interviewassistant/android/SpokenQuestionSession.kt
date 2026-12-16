@@ -850,7 +850,9 @@ internal class SpokenQuestionSession(
         req.elapsedMs = (nowMs - req.startedAtMs).coerceAtLeast(0)
         req.status = OralRequestStatus.CANCELLED
         val record = findRecord(req.questionId) ?: return false
-        if (record.revision == req.revision && activeId == record.id) {
+        // The session may already have switched activeId to a newer question before the UI cancels
+        // the older in-flight request; the older record must not stay ANSWERING forever.
+        if (record.revision == req.revision && record.status == OralQuestionStatus.ANSWERING) {
             record.status = OralQuestionStatus.SUPERSEDED
             record.updatedAtMs = nowMs
         }
