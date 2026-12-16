@@ -363,6 +363,15 @@ internal object TranscriptStore {
         )
     }
 
+    /** LIVE-13: append an online-review rescue only when the local realtime path produced no text. */
+    @Synchronized fun appendRescuedFinalized(text: String, source: TranscriptEntrySource): Boolean {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return false
+        appendFinalized(generation, listOf(cleaned), SpeakerIdentity.UNCERTAIN, source, "",
+            AssistPipelineStage.TRANSCRIPT_FINALIZED, "在线复核已补回转写")
+        return true
+    }
+
     @Synchronized fun update(id: Long, transform: (TranscriptState) -> TranscriptState) {
         if (id == generation) {
             val previous = transcript.value

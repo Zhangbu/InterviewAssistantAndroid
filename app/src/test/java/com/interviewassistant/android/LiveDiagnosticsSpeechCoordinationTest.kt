@@ -1,0 +1,386 @@
+package com.interviewassistant.android
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.json.JSONObject
+import java.io.File
+import java.nio.file.Files
+import java.util.zip.ZipInputStream
+
+class LiveDiagnosticsSpeechCoordinationTest {
+    private fun tempDir(): File = Files.createTempDirectory("live-diag-test").toFile()
+
+    @Test
+    fun live11DiagnosticsIsExplicitBoundedAndContainsNoContent() {
+        val dir = tempDir()
+        val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 20_000,
+            maxSegments = 4, maxSegmentBytes = 6_400, maxQueuedFrames = 8)
+        assertFalse(recorder.isRecording())
+        // Explicit start required; recording stays off until start() is invoked.
+        recorder.offerPcm(ShortArray(1600) { 100 }, 1600, "MEDIA")
+        assertEquals(0L, recorder.snapshot().pcmBytes)
+
+        assertTrue(recorder.start("MEDIA"))
+        assertTrue(recorder.isRecording())
+        val block = ShortArray(1600) { index -> (index % 100).toShort() }
+        repeat(20) { recorder.offerPcm(block, block.size, if (it < 10) "MEDIA" else "BRIDGE") }
+        recorder.record(LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED, source = "ORAL", questionId = 1,
+            chars = 11, outcome = "finalized", rawText = "spring mvc", correctedText = "Spring MVC")
+        recorder.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ORAL", questionId = 1,
+            chars = 1, outcome = "conservative", elapsedMs = 12, rawText = "spring mvc", correctedText = "Spring MVC")
+        recorder.stop("user_stop")
+        assertFalse(recorder.isRecording())
+        // After stop neither audio nor events are recorded/exported as new writes.
+        recorder.record(LiveDiagnosticEventKind.ERROR, outcome = "after_stop_should_be_ignored")
+        val stopped = recorder.snapshot()
+        assertTrue(stopped.pcmBytes <= 20_000)
+        assertTrue("bytes=${stopped.pcmBytes} reason=${stopped.limitReason}",
+            stopped.pcmBytes > 0 && stopped.pcmBytes <= 20_000)
+        // After stop, further audio is rejected.
+        recorder.offerPcm(block, block.size, "MEDIA")
+        assertEquals(stopped.pcmBytes, recorder.snapshot().pcmBytes)
+        assertTrue(stopped.segmentCount in 1..4)
+        assertTrue(stopped.eventCount >= 3)
+
+        val sessionDir = stopped.sessionDirectory!!
+        val wav = sessionDir.listFiles { f -> f.name.endsWith(".wav") }!!.sortedBy { it.name }.first()
+        val header = wav.readBytes()
+        assertEquals("RIFF", String(header.copyOfRange(0, 4), Charsets.US_ASCII))
+        assertEquals("WAVE", String(header.copyOfRange(8, 12), Charsets.US_ASCII))
+        assertEquals(44 + ByteBufferHeaderData(header).toInt(), header.size)
+        assertTrue(header.size > 44)
+
+        val manifest = File(sessionDir, "manifest.json").readText()
+        assertTrue(manifest.contains("live-diagnostics-v1"))
+        assertTrue(manifest.contains("schema"))
+        val eventLines = recorder.recentEvents().joinToString("\n") { it.toLogLine() }
+        assertTrue(eventLines.contains("CORRECTION_APPLIED"))
+        assertTrue(eventLines.contains("chars=1"))
+        assertFalse(eventLines.contains("after_stop_should_be_ignored"))
+        // Normal/debug log representation stays content-free: no transcript / question / key text.
+        assertFalse(eventLines.contains("Spring"))
+        assertFalse(eventLines.contains("spring"))
+        assertFalse(eventLines.contains("Bearer"))
+        // Local opt-in diagnostic file allows side-by-side comparison of raw vs corrected transcript,
+        // while still never storing credentials or raw error bodies.
+        val eventsFile = File(sessionDir, "events.jsonl").readText()
+        assertTrue(eventsFile.contains("raw=\"spring mvc\""))
+        assertTrue(eventsFile.contains("corrected=\"Spring MVC\""))
+        assertFalse(eventsFile.contains("after_stop_should_be_ignored"))
+        assertFalse(eventsFile.contains("Bearer"))
+
+        val zipBytes = recorder.exportZipBytes()
+        val entries = ZipInputStream(zipBytes.inputStream()).use { zip ->
+            generateSequence { zip.nextEntry?.name }.toList()
+        }
+        assertTrue(entries.contains("manifest.json"))
+        assertTrue(entries.contains("events.jsonl"))
+        assertTrue(entries.any { it.startsWith("segment-") && it.endsWith(".wav") })
+        recorder.deleteAll()
+        assertFalse(dir.exists())
+    }
+
+    private fun ByteBufferHeaderData(header: ByteArray): Long =
+        (header[40].toLong() and 0xff) or ((header[41].toLong() and 0xff) shl 8) or
+            ((header[42].toLong() and 0xff) shl 16) or ((header[43].toLong() and 0xff) shl 24)
+
+    @Test
+    fun live11ContinuousSourceSwitchReconnectAndErrorRecovery() {
+        val dir = tempDir()
+        val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000,
+            maxSegments = 20, maxSegmentBytes = 3_200)
+        // Continuous audio alternating real capture sources creates bounded segments without dropping recording.
+        assertTrue(recorder.start("MEDIA"))
+        val block = ShortArray(800) { 7 }
+        repeat(8) { recorder.offerPcm(block, block.size, if (it % 2 == 0) "MEDIA" else "BRIDGE") }
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (System.currentTimeMillis() < deadline &&
+            (recorder.snapshot().segmentCount < 2 ||
+                recorder.recentEvents().none { it.kind == LiveDiagnosticEventKind.SOURCE_CHANGED && it.source == "BRIDGE" } ||
+                recorder.recentEvents().none { it.kind == LiveDiagnosticEventKind.SOURCE_CHANGED && it.source == "MEDIA" })) {
+            Thread.sleep(20)
+        }
+        assertTrue(recorder.isRecording())
+        val switched = recorder.snapshot()
+        assertTrue("segments=${switched.segmentCount}", switched.segmentCount >= 2)
+        assertTrue(recorder.recentEvents().any { it.kind == LiveDiagnosticEventKind.SOURCE_CHANGED && it.source == "BRIDGE" })
+        assertTrue(recorder.recentEvents().any { it.kind == LiveDiagnosticEventKind.SOURCE_CHANGED && it.source == "MEDIA" })
+
+        // Capture disconnect/release stops diagnostics and flushes a manifest; restart recovers a fresh session.
+        recorder.stop("capture_released")
+        assertFalse(recorder.isRecording())
+        val firstDir = recorder.snapshot().sessionDirectory
+        assertTrue(File(firstDir, "manifest.json").exists())
+        assertTrue(File(firstDir, "events.jsonl").readText().contains("capture_released"))
+        val firstBytes = recorder.snapshot().pcmBytes
+
+        assertTrue(recorder.start("MEDIA"))
+        repeat(2) { recorder.offerPcm(block, block.size, "MEDIA") }
+        Thread.sleep(100)
+        recorder.stop("reconnect_stop")
+        assertTrue(recorder.snapshot().pcmBytes > 0)
+        assertTrue(recorder.snapshot().pcmBytes <= firstBytes + 3_200)
+        recorder.deleteAll()
+        assertFalse(dir.exists())
+        // Unwritable root fails cleanly and does not leave the recorder stuck in a recording state.
+        val fileAsRoot = File(dir.parentFile, "not-a-directory-${System.nanoTime()}").apply { writeText("x") }
+        val broken = LiveDiagnosticsRecorder(fileAsRoot)
+        assertFalse(broken.start("MEDIA"))
+        assertFalse(broken.isRecording())
+        broken.deleteAll()
+        fileAsRoot.delete()
+    }
+
+    @Test
+    fun live11RecorderEnforcesMaxDurationLimit() {
+        var now = 1_000L
+        val dir = tempDir()
+        val recorder = LiveDiagnosticsRecorder(dir, clock = { now }, maxDurationMs = 500,
+            maxBytes = 10_000_000, maxSegments = 20, maxSegmentBytes = 1_000_000)
+        assertTrue(recorder.start("MEDIA"))
+        recorder.offerPcm(ShortArray(800) { 1 }, 800, "MEDIA")
+        Thread.sleep(80)
+        now += 700
+        recorder.offerPcm(ShortArray(800) { 1 }, 800, "MEDIA")
+        Thread.sleep(140)
+        assertFalse(recorder.isRecording())
+        assertEquals("max_duration", recorder.snapshot().limitReason)
+        recorder.stop("test_cleanup")
+    }
+
+    @Test
+    fun live13CredentialsPreserveLegacyAndExplicitRouting() {
+        val legacyLocal = Credentials(speechProviderId = LOCAL_ASR_ID)
+        assertEquals(SpeechRouteMode.LOCAL_ONLY, selectedSpeechRouteMode(legacyLocal))
+        assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(legacyLocal))
+        assertNull(asrConfigurationError(legacyLocal))
+
+        val legacyOnline = Credentials(deepSeekAsrKey = "fake-asr")
+        assertEquals(SpeechRouteMode.ONLINE_ONLY, selectedSpeechRouteMode(legacyOnline))
+        assertEquals(DEEPSEEK_ASR_ID, selectedSpeechProvider(legacyOnline))
+        assertNull(asrConfigurationError(legacyOnline))
+        assertNotNull(asrConfigurationError(Credentials().copy(deepSeekKey = "fake-text-only")))
+
+        val hybrid = selectSpeechRoute(Credentials(deepSeekAsrKey = "fake-asr"), SpeechRouteMode.SMART_HYBRID)
+        assertEquals(SpeechRouteMode.SMART_HYBRID, selectedSpeechRouteMode(hybrid))
+        assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(hybrid))
+        assertNull(asrConfigurationError(hybrid))
+        // Filling/changing the text model key must not switch the explicit speech route.
+        val afterTextEdit = selectTextModel(hybrid, DEEPSEEK_PROVIDER_ID, DEFAULT_DEEPSEEK_MODEL)
+        assertEquals(SpeechRouteMode.SMART_HYBRID, selectedSpeechRouteMode(afterTextEdit))
+        val restored = credentialsFromJson(credentialsToJson(hybrid))
+        assertEquals(SpeechRouteMode.SMART_HYBRID, selectedSpeechRouteMode(restored))
+        assertEquals(hybrid.speechProviderId, restored.speechProviderId)
+        val dual = selectSpeechRoute(restored, SpeechRouteMode.DUAL_COMPARE)
+        assertEquals(SpeechRouteMode.DUAL_COMPARE, selectedSpeechRouteMode(credentialsFromJson(credentialsToJson(dual))))
+        assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(dual))
+        // Text-only key without dedicated ASR key is allowed in hybrid (local primary) with fallback notice.
+        val hybridNoOnline = selectSpeechRoute(Credentials().copy(deepSeekKey = "fake-text-only"),
+            SpeechRouteMode.SMART_HYBRID)
+        assertNull(asrConfigurationError(hybridNoOnline))
+        assertNotNull(onlineAsrConfigurationError(hybridNoOnline))
+        val onlineOnlyNoAsr = selectSpeechRoute(Credentials().copy(deepSeekKey = "fake-text-only"),
+            SpeechRouteMode.ONLINE_ONLY)
+        assertNotNull(asrConfigurationError(onlineOnlyNoAsr))
+    }
+
+    private class FakeScheduler : SpeechTimeoutScheduler {
+        val blocks = ArrayList<() -> Unit>()
+        var cancelCount = 0
+        override fun schedule(delayMs: Long, block: () -> Unit): SpeechReviewCancellation {
+            blocks += block
+            return object : SpeechReviewCancellation {
+                override fun cancel() { cancelCount++ }
+            }
+        }
+    }
+
+    private class FakeEngine : SpeechReviewEngine {
+        data class Call(val callback: (SpeechReviewOutcome) -> Unit)
+        val calls = ArrayList<Call>()
+        var cancelCount = 0
+        override fun review(
+            credentials: Credentials,
+            pcm: ByteArray,
+            language: String,
+            callback: (SpeechReviewOutcome) -> Unit,
+        ): SpeechReviewCancellation {
+            calls += Call(callback)
+            return object : SpeechReviewCancellation {
+                override fun cancel() { cancelCount++ }
+            }
+        }
+    }
+
+    private val fakeCreds = Credentials(deepSeekAsrKey = "fake-asr")
+
+    @Test
+    fun live13SmartHybridReviewsOnlySuspiciousFragmentsAndFallsBackWithNotice() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = SpeechRouteMode.SMART_HYBRID,
+            engine = engine,
+            scheduler = scheduler,
+            onState = {},
+        )
+        coordinator.beginQuestion(1, 1, "Spring MVC")
+        val decisions = ArrayList<SpeechComparisonView>()
+        // Clear normal fragment: no online request is made (no extra billing).
+        val requested = coordinator.submitReview(SpeechBinding(1, 1, 1), ByteArray(64) { 1 },
+            "Spring MVC", fakeCreds) { decisions += it }
+        assertFalse(requested)
+        assertTrue(engine.calls.isEmpty())
+        assertEquals(SpeechReviewSelection.NOT_REVIEWED, decisions.single().selection)
+
+        // Suspicious trailing fragment: one bounded online review on the same PCM segment.
+        val binding = SpeechBinding(1, 2, 1)
+        assertTrue(coordinator.submitReview(binding, ByteArray(64) { 2 }, "Spring MVC 的", fakeCreds) { decisions += it })
+        assertEquals(1, engine.calls.size)
+        engine.calls.single().callback(SpeechReviewOutcome(text = "Spring MVC 的", latencyMs = 30))
+        assertEquals(SpeechReviewSelection.BOTH_AGREE, decisions.last().selection)
+        assertEquals("Spring MVC 的", decisions.last().selectedText)
+
+        // 429/rate-limit: local result is kept and a visible fallback notice is produced.
+        coordinator.beginQuestion(2, 1, "接口和抽象类")
+        assertTrue(coordinator.submitReview(SpeechBinding(2, 3, 1), ByteArray(64) { 3 },
+            "接口和抽象类，", fakeCreds) { decisions += it })
+        engine.calls.last().callback(SpeechReviewOutcome(errorClass = "HTTP_429", httpCode = 429, rateLimited = true))
+        val fallback = decisions.last()
+        assertEquals(SpeechReviewSelection.LOCAL_FALLBACK, fallback.selection)
+        assertEquals("接口和抽象类，", fallback.selectedText)
+        assertTrue(fallback.notice.contains("429"))
+        assertEquals(SpeechRouteState.LOCAL_FALLBACK, coordinator.currentState.status)
+    }
+
+    @Test
+    fun live13DualCompareShowsBothPathsAndBoundsConcurrency() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = SpeechRouteMode.DUAL_COMPARE,
+            engine = engine,
+            scheduler = scheduler,
+            maxConcurrent = 1,
+            onState = {},
+        )
+        coordinator.beginQuestion(1, 1, "principle and pricing")
+        val decisions = ArrayList<SpeechComparisonView>()
+        assertTrue(coordinator.submitReview(SpeechBinding(1, 1, 1), ByteArray(32) { 4 },
+            "principle and pricing", fakeCreds) { decisions += it })
+        // Bounded concurrency: second concurrent request immediately falls back to the local path.
+        assertFalse(coordinator.submitReview(SpeechBinding(1, 2, 1), ByteArray(32) { 5 },
+            "principle and pricing", fakeCreds) { decisions += it })
+        assertEquals(1, engine.calls.size)
+        assertEquals(SpeechReviewSelection.LOCAL_FALLBACK, decisions.last().selection)
+        assertTrue(decisions.last().notice.contains("并发"))
+
+        engine.calls.single().callback(SpeechReviewOutcome(text = "principle and pricing", latencyMs = 20))
+        val view = decisions.last()
+        assertEquals("principle and pricing", view.localText)
+        assertEquals("principle and pricing", view.onlineText)
+        assertEquals(SpeechReviewSelection.BOTH_AGREE, view.selection)
+        // Same question has at most one final review decision; a duplicate late callback cannot publish again.
+        val countBefore = decisions.size
+        engine.calls.single().callback(SpeechReviewOutcome(text = "principle and pricing"))
+        assertEquals(countBefore, decisions.size)
+    }
+
+    @Test
+    fun live13NewQuestionCancelsInFlightAndDropsLateReview() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = SpeechRouteMode.DUAL_COMPARE,
+            engine = engine,
+            scheduler = scheduler,
+            onState = {},
+        )
+        coordinator.beginQuestion(10, 1, "Spring MVC")
+        val decisions = ArrayList<SpeechComparisonView>()
+        assertTrue(coordinator.submitReview(SpeechBinding(10, 1, 1), ByteArray(16) { 1 },
+            "Spring MVC", fakeCreds) { decisions += it })
+        coordinator.beginQuestion(11, 1, "HashMap")
+        assertTrue(engine.cancelCount >= 1)
+        // Cancelled in-flight review: late callback is dropped (no decision) and never overwrites current state.
+        engine.calls.single().callback(SpeechReviewOutcome(text = "Spring MVC 原理"))
+        assertTrue(decisions.isEmpty())
+        assertTrue(coordinator.currentState.comparisons.isEmpty())
+        assertEquals(SpeechRouteState.LOCAL_REALTIME, coordinator.currentState.status)
+    }
+
+    @Test
+    fun live13TimeoutFallsBackLocalOnceAndLateOnlineCannotOverride() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = SpeechRouteMode.SMART_HYBRID,
+            engine = engine,
+            scheduler = scheduler,
+            timeoutMs = 1_000,
+            onState = {},
+        )
+        coordinator.beginQuestion(20, 1, "超时片段，")
+        val decisions = ArrayList<SpeechComparisonView>()
+        assertTrue(coordinator.submitReview(SpeechBinding(20, 1, 1), ByteArray(16) { 1 },
+            "超时片段，", fakeCreds) { decisions += it })
+        assertEquals(1, scheduler.blocks.size)
+        scheduler.blocks.single().invoke()
+        assertEquals(1, decisions.size)
+        assertEquals(SpeechReviewSelection.LOCAL_FALLBACK, decisions.single().selection)
+        assertEquals("TIMEOUT", decisions.single().errorClass)
+        assertTrue("engine should be cancelled on timeout", engine.cancelCount >= 1)
+        // The network response arriving after timeout is ignored (no second decision / no overwrite).
+        engine.calls.single().callback(SpeechReviewOutcome(text = "迟到的在线结果"))
+        assertEquals(1, decisions.size)
+        assertEquals("超时片段，", coordinator.currentState.comparisons.single().selectedText)
+    }
+
+    @Test
+    fun live13OnlineOnlyUnavailableConfigurationIsExplicit() {
+        val onlineOnly = selectSpeechRoute(Credentials().copy(deepSeekKey = "fake-text-only"), SpeechRouteMode.ONLINE_ONLY)
+        assertEquals(SpeechRouteMode.ONLINE_ONLY, selectedSpeechRouteMode(onlineOnly))
+        assertNotNull(asrConfigurationError(onlineOnly))
+        // Local fallback keeps working when online is missing in hybrid mode.
+        val hybrid = selectSpeechRoute(onlineOnly, SpeechRouteMode.SMART_HYBRID)
+        assertNull(asrConfigurationError(hybrid))
+        assertFalse(selectedSpeechProvider(hybrid) == DEEPSEEK_ASR_ID)
+    }
+
+    @Test
+    fun live12StructuredShortChineseAndEnglishStreamFallback() {
+        val zh = "[口语简答]我先说核心：优先保证实时性。再说明取舍。\n[完整回答]第一段完整说明。\n- 要点一\n- 要点二\n- 要点三"
+        val zhParsed = BilingualTranslation.parseStreamingResponse(zh, expectTranslationHeader = false, isFinal = true)
+        assertTrue(zhParsed.hasStructuredShort)
+        assertEquals("我先说核心：优先保证实时性。再说明取舍。", zhParsed.shortAnswer)
+        assertTrue(zhParsed.answerBody.startsWith("第一段完整说明"))
+        assertEquals("", zhParsed.shortChineseAnswer)
+
+        val enRaw = "[中文释义] 解释 Spring MVC\n[英文简答] Spring MVC uses a front controller. Then it dispatches handlers.\n" +
+            "[中文简答] Spring MVC 先由前端控制器接收请求，再分发给处理器。\n" +
+            "[完整回答] Full English explanation.\n- One\n- Two\n- Three\n[中文回答] 完整中文回答"
+        val enParsed = BilingualTranslation.parseStreamingResponse(enRaw, expectTranslationHeader = true, isFinal = true)
+        assertEquals("解释 Spring MVC", enParsed.questionTranslation)
+        assertTrue(enParsed.hasStructuredShort)
+        assertEquals("Spring MVC uses a front controller. Then it dispatches handlers.", enParsed.shortAnswer)
+        assertEquals("Spring MVC 先由前端控制器接收请求，再分发给处理器。", enParsed.shortChineseAnswer)
+        assertEquals("Full English explanation.\n- One\n- Two\n- Three", enParsed.answerBody)
+        assertEquals("完整中文回答", enParsed.embeddedChineseAnswer)
+
+        // Streaming half-packet must never leak an incomplete internal tag into visible short answer/full body.
+        val half = "[中文释义] 解释 JVM\n[英文简答] JVM GC tracks objects.\n[完整回答] JVM GC 完[英文简"
+        val halfParsed = BilingualTranslation.parseStreamingResponse(half, expectTranslationHeader = true, isFinal = false)
+        assertEquals("JVM GC tracks objects.", halfParsed.shortAnswer)
+        assertFalse(halfParsed.answerBody.contains("[英文简"))
+        // Missing markers falls back to the full content untouched (no hard character slicing).
+        val plain = "Plain answer without any marker. Second sentence. Third sentence."
+        val plainParsed = BilingualTranslation.parseStreamingResponse(plain, expectTranslationHeader = false, isFinal = true)
+        assertFalse(plainParsed.hasStructuredShort)
+        assertEquals(plain, plainParsed.shortAnswer)
+        assertEquals(plain, plainParsed.answerBody)
+    }
+}

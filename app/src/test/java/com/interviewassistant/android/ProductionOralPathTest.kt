@@ -629,7 +629,6 @@ class ProductionOralPathTest {
                     }
                 },
                 onDone = { error ->
-                    onDoneSeen(gateId)
                     synchronized(lock) {
                         if (coordinator.isCurrent(gateId)) {
                             activeCall = null
@@ -652,6 +651,7 @@ class ProductionOralPathTest {
                             }
                         }
                     }
+                    onDoneSeen(gateId)
                 },
                 requestClient = transport.client,
             )

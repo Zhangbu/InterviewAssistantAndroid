@@ -47,11 +47,16 @@ class OverlayService : Service() {
             ACTION_SHOW -> showOverlay()
             ACTION_HIDE -> hideOverlay()
             ACTION_STOP -> stopOverlay()
-            ACTION_UPDATE -> updateContent(interviewSession.state.value.copy(
-                activeQuestion = intent.getStringExtra("question").orEmpty(),
-                answer = intent.getStringExtra("answer").orEmpty(),
-                generating = intent.getBooleanExtra("generating", false),
-            ), intent.getStringExtra("status").orEmpty())
+            ACTION_UPDATE -> {
+                val updatedAnswer = intent.getStringExtra("answer").orEmpty()
+                updateContent(interviewSession.state.value.copy(
+                    activeQuestion = intent.getStringExtra("question").orEmpty(),
+                    answer = updatedAnswer,
+                    answerShort = updatedAnswer,
+                    showFullAnswer = false,
+                    generating = intent.getBooleanExtra("generating", false),
+                ), intent.getStringExtra("status").orEmpty())
+            }
             ACTION_STOP_GENERATION -> interviewSession.stopAnswerGeneration()
             ACTION_REFRESH_LOCALE -> refreshLocale()
             else -> stopSelf()
@@ -62,7 +67,7 @@ class OverlayService : Service() {
     private fun showOverlay() {
         runCatching {
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
-            val window = overlayWindow ?: OverlayWindowManager(this, ::refreshLocale).apply {
+            val window = overlayWindow ?: OverlayWindowManager(this, ::refreshLocale, ::toggleFullAnswer).apply {
                 onCloseCallback = { stopOverlay() }
                 onPauseCallback = ::toggleAnswerUpdates
                 onStopGenerationCallback = ::stopAnswerGeneration
@@ -94,6 +99,9 @@ class OverlayService : Service() {
             state.oralStatus.name,
             state.activeQuestionRaw,
             state.activeQuestionNeedsDetail,
+            state.answerShort,
+            state.answerShortChinese,
+            state.showFullAnswer,
         )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
@@ -117,6 +125,9 @@ class OverlayService : Service() {
             rawQuestion = state.activeQuestionRaw,
             questionId = state.activeQuestionId,
             oralHistory = state.oralHistory,
+            answerShort = state.answerShort,
+            answerShortChinese = state.answerShortChinese,
+            showFullAnswer = state.showFullAnswer,
         )
         publishOverlayState()
     }
@@ -141,6 +152,9 @@ class OverlayService : Service() {
                 rawQuestion = state.activeQuestionRaw,
                 questionId = state.activeQuestionId,
                 oralHistory = state.oralHistory,
+                answerShort = state.answerShort,
+                answerShortChinese = state.answerShortChinese,
+                showFullAnswer = state.showFullAnswer,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -182,6 +196,10 @@ class OverlayService : Service() {
         interviewSession.stopAnswerGeneration()
     }
 
+    private fun toggleFullAnswer() {
+        interviewSession.toggleFullAnswer()
+    }
+
     private fun contentKey(
         question: String,
         questionTranslation: String,
@@ -197,6 +215,9 @@ class OverlayService : Service() {
         oralStatus: String = "",
         rawQuestion: String = "",
         needsDetail: String = "",
+        answerShort: String = "",
+        answerShortChinese: String = "",
+        showFullAnswer: Boolean = false,
     ) = listOf(
         question,
         questionTranslation,
@@ -212,6 +233,9 @@ class OverlayService : Service() {
         oralStatus,
         rawQuestion,
         needsDetail,
+        answerShort,
+        answerShortChinese,
+        showFullAnswer,
     ).joinToString("\u0000")
 
     private fun publishOverlayState() {

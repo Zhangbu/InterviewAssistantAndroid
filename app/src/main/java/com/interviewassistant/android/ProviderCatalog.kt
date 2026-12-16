@@ -135,14 +135,11 @@ internal fun searchProviderModels(query: String, credentials: Credentials): List
     }
 }
 
-internal fun selectedSpeechProvider(credentials: Credentials): String = credentials.speechProviderId
-
-internal fun asrConfigurationError(credentials: Credentials): String? = when (credentials.speechProviderId) {
-    LOCAL_ASR_ID -> null
-    DOUBAO_ASR_ID -> if (credentials.doubaoAppId.isNotBlank() && credentials.doubaoToken.isNotBlank() &&
-        credentials.doubaoResource.isNotBlank()) null else "请配置豆包语音识别 App ID、Token 和资源 ID"
-    DEEPSEEK_ASR_ID -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
-    else -> "不支持的语音转写服务"
+internal fun asrConfigurationError(credentials: Credentials): String? = when (selectedSpeechRouteMode(credentials)) {
+    SpeechRouteMode.LOCAL_ONLY -> null
+    SpeechRouteMode.ONLINE_ONLY -> onlineAsrConfigurationError(credentials)
+    // Hybrid modes keep local realtime primary; missing online credentials fall back with a notice.
+    SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE -> null
 }
 
 internal fun modelDiscoveryProtocol(profile: ProviderProfile): ModelDiscoveryProtocol? {

@@ -67,6 +67,9 @@ internal data class BilingualAnswerSplit(
     val answerBody: String,
     val waitingForHeaderLine: Boolean = false,
     val embeddedChineseAnswer: String = "",
+    val shortAnswer: String = answerBody,
+    val shortChineseAnswer: String = "",
+    val hasStructuredShort: Boolean = false,
 )
 
 /**
@@ -84,6 +87,27 @@ internal data class NumericConsistencyResult(
 internal object BilingualTranslation {
     const val HEADER_TAG: String = "[中文释义]"
     const val CHINESE_ANSWER_TAG: String = "[中文回答]"
+    const val SHORT_ANSWER_TAG: String = "[口语简答]"
+    const val ENGLISH_SHORT_ANSWER_TAG: String = "[英文简答]"
+    const val CHINESE_SHORT_ANSWER_TAG: String = "[中文简答]"
+    const val FULL_ANSWER_TAG: String = "[完整回答]"
+
+    private val spokenAnswerTags = listOf(
+        SHORT_ANSWER_TAG,
+        ENGLISH_SHORT_ANSWER_TAG,
+        CHINESE_SHORT_ANSWER_TAG,
+        FULL_ANSWER_TAG,
+        CHINESE_ANSWER_TAG,
+    )
+    private val trailingAnswerTagPrefixes = spokenAnswerTags + HEADER_TAG
+
+    private data class StructuredBodySplit(
+        val fullBody: String,
+        val embeddedChinese: String,
+        val shortAnswer: String,
+        val shortChineseAnswer: String,
+        val hasStructuredShort: Boolean,
+    )
 
     private val latinWordRegex = Regex("[A-Za-z]{2,}")
     private val hanRegex = Regex("\\p{IsHan}")
@@ -1402,19 +1426,22 @@ internal object BilingualTranslation {
         isFinal: Boolean = false,
     ): BilingualAnswerSplit {
         if (rawOutput.isEmpty()) {
-            return BilingualAnswerSplit(questionTranslation = "", answerBody = "")
+            return BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "")
         }
         if (!expectTranslationHeader) {
-            val (mainBody, embeddedZh) = splitEmbeddedChineseAnswer(rawOutput)
+            val parsedBody = parseStructuredBody(rawOutput)
             return BilingualAnswerSplit(
                 questionTranslation = "",
-                answerBody = mainBody,
-                embeddedChineseAnswer = embeddedZh,
+                answerBody = parsedBody.fullBody,
+                embeddedChineseAnswer = parsedBody.embeddedChinese,
+                shortAnswer = parsedBody.shortAnswer,
+                shortChineseAnswer = parsedBody.shortChineseAnswer,
+                hasStructuredShort = parsedBody.hasStructuredShort,
             )
         }
         val trimmedStart = rawOutput.trimStart('\r', '\n', ' ', '\t')
         if (trimmedStart.isEmpty()) {
-            return BilingualAnswerSplit(questionTranslation = "", answerBody = "", waitingForHeaderLine = !isFinal)
+            return BilingualAnswerSplit(questionTranslation = "", answerBody = "", waitingForHeaderLine = !isFinal, shortAnswer = "")
         }
 
         val newlineIndex = trimmedStart.indexOf('\n')
@@ -1428,12 +1455,15 @@ internal object BilingualTranslation {
             } else {
                 ""
             }
-            val (mainBody, embeddedZh) = splitEmbeddedChineseAnswer(rawBody)
+            val parsedBody = parseStructuredBody(rawBody)
             return BilingualAnswerSplit(
                 questionTranslation = translation,
-                answerBody = mainBody,
+                answerBody = parsedBody.fullBody,
                 waitingForHeaderLine = newlineIndex < 0 && !isFinal,
-                embeddedChineseAnswer = embeddedZh,
+                embeddedChineseAnswer = parsedBody.embeddedChinese,
+                shortAnswer = parsedBody.shortAnswer,
+                shortChineseAnswer = parsedBody.shortChineseAnswer,
+                hasStructuredShort = parsedBody.hasStructuredShort,
             )
         }
 
@@ -1444,17 +1474,109 @@ internal object BilingualTranslation {
                 prefix.startsWith(lower) || lower.startsWith(prefix)
             }
             if (mightBeHeader) {
-                return BilingualAnswerSplit(questionTranslation = "", answerBody = "", waitingForHeaderLine = true)
+                return BilingualAnswerSplit(questionTranslation = "", answerBody = "", waitingForHeaderLine = true, shortAnswer = "")
             }
         }
 
         // Fallback: model returned a normal answer without the header tag -> show everything intact.
-        val (mainBody, embeddedZh) = splitEmbeddedChineseAnswer(rawOutput)
+        val parsedBody = parseStructuredBody(rawOutput)
         return BilingualAnswerSplit(
             questionTranslation = "",
-            answerBody = mainBody,
-            embeddedChineseAnswer = embeddedZh,
+            answerBody = parsedBody.fullBody,
+            embeddedChineseAnswer = parsedBody.embeddedChinese,
+            shortAnswer = parsedBody.shortAnswer,
+            shortChineseAnswer = parsedBody.shortChineseAnswer,
+            hasStructuredShort = parsedBody.hasStructuredShort,
         )
+    }
+
+    /**
+     * Parses the single-request structured answer with optional short-answer markers:
+     * [口语简答]/[完整回答] for Chinese, [英文简答]/[中文简答]/[完整回答]/[中文回答] for English.
+     * Missing markers, streaming half-packets and malformed order fall back safely without
+     * character slicing and never leak internal markers into visible text.
+     */
+    private fun parseStructuredBody(rawBody: String): StructuredBodySplit {
+        val normalized = stripTrailingPartialTag(rawBody.replace("\r\n", "\n").replace('\r', '\n'))
+        if (normalized.isBlank()) {
+            return StructuredBodySplit("", "", "", "", false)
+        }
+        val positions = ArrayList<Pair<String, IntRange>>()
+        for (tag in spokenAnswerTags) {
+            var index = normalized.indexOf(tag)
+            while (index >= 0) {
+                positions.add(tag to (index until index + tag.length))
+                index = normalized.indexOf(tag, index + tag.length)
+            }
+        }
+        positions.sortBy { it.second.first }
+        if (positions.isEmpty()) {
+            val plain = stripKnownAnswerTags(normalized).trim()
+            return StructuredBodySplit(plain, "", plain, "", false)
+        }
+        val sections = LinkedHashMap<String, String>()
+        for ((i, entry) in positions.withIndex()) {
+            val (tag, range) = entry
+            val start = range.last + 1
+            val end = if (i + 1 < positions.size) positions[i + 1].second.first else normalized.length
+            val content = stripKnownAnswerTags(normalized.substring(start, end)).trim()
+            val existing = sections[tag]
+            sections[tag] = when {
+                existing == null -> content
+                existing.isBlank() -> content
+                content.isBlank() -> existing
+                else -> "$existing\n$content"
+            }
+        }
+        val primaryBeforeTags = stripKnownAnswerTags(normalized.substring(0, positions.first().second.first)).trim()
+        val shortTag = when {
+            sections.containsKey(ENGLISH_SHORT_ANSWER_TAG) -> ENGLISH_SHORT_ANSWER_TAG
+            sections.containsKey(SHORT_ANSWER_TAG) -> SHORT_ANSWER_TAG
+            else -> null
+        }
+        val shortSection = shortTag?.let { sections[it].orEmpty() }.orEmpty().trim()
+        val fullSection = sections[FULL_ANSWER_TAG].orEmpty().trim()
+        val chineseShortSection = sections[CHINESE_SHORT_ANSWER_TAG].orEmpty().trim()
+        val chineseFullSection = sections[CHINESE_ANSWER_TAG].orEmpty().trim()
+
+        val fullBody = when {
+            fullSection.isNotBlank() -> fullSection
+            shortSection.isNotBlank() -> shortSection
+            else -> primaryBeforeTags
+        }
+        val shortAnswer = shortSection.ifBlank { fullBody }
+        val shortChinese = if (shortTag != null) {
+            chineseShortSection.ifBlank { chineseFullSection }
+        } else {
+            ""
+        }
+        val hasStructuredShort = shortTag != null && fullSection.isNotBlank() && shortAnswer != fullBody
+        return StructuredBodySplit(
+            fullBody = fullBody,
+            embeddedChinese = chineseFullSection,
+            shortAnswer = shortAnswer,
+            shortChineseAnswer = shortChinese,
+            hasStructuredShort = hasStructuredShort,
+        )
+    }
+
+    private fun stripTrailingPartialTag(text: String): String {
+        val lastOpen = text.lastIndexOf('[')
+        if (lastOpen < 0) return text
+        val suffix = text.substring(lastOpen)
+        if (suffix.length >= 24) return text
+        val isPartialTag = trailingAnswerTagPrefixes.any { tag ->
+            suffix.length < tag.length && tag.startsWith(suffix)
+        }
+        return if (isPartialTag) text.substring(0, lastOpen) else text
+    }
+
+    private fun stripKnownAnswerTags(text: String): String {
+        var result = text
+        for (tag in trailingAnswerTagPrefixes) {
+            result = result.replace(tag, "")
+        }
+        return result
     }
 
     private fun splitEmbeddedChineseAnswer(body: String): Pair<String, String> {

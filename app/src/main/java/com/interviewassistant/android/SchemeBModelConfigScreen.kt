@@ -561,6 +561,51 @@ internal fun SchemeBModelConfigScreen(
                             color = palette.inkSecondary,
                         )
 
+                        // LIVE-13 explicit speech route (only local / only online / smart hybrid / dual compare)
+                        val routeMode = selectedSpeechRouteMode(credentials)
+                        SchemeBCard(title = stringResource(R.string.speech_route_title)) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(
+                                    SpeechRouteMode.LOCAL_ONLY to stringResource(R.string.speech_route_local),
+                                    SpeechRouteMode.ONLINE_ONLY to stringResource(R.string.speech_route_online),
+                                    SpeechRouteMode.SMART_HYBRID to stringResource(R.string.speech_route_smart),
+                                    SpeechRouteMode.DUAL_COMPARE to stringResource(R.string.speech_route_dual),
+                                ).forEach { (mode, label) ->
+                                    FilterChip(
+                                        selected = routeMode == mode,
+                                        onClick = { credentials = selectSpeechRoute(credentials, mode) },
+                                        label = { Text(label) },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = stringResource(R.string.speech_route_privacy_note),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                            )
+                            if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE) &&
+                                onlineAsrConfigurationError(credentials) != null) {
+                                Text(
+                                    text = stringResource(R.string.speech_route_missing_online),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.semanticWarning,
+                                )
+                            }
+                            if ((routeMode == SpeechRouteMode.LOCAL_ONLY || routeMode == SpeechRouteMode.SMART_HYBRID ||
+                                    routeMode == SpeechRouteMode.DUAL_COMPARE) && !offlineModel.installed) {
+                                Text(
+                                    text = stringResource(R.string.ui_b_model_asr_local_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.semanticWarning,
+                                )
+                            }
+                        }
+
                         // Local Offline ASR card
                         val isLocal = credentials.speechProviderId == LOCAL_ASR_ID
                         SchemeBCard(
@@ -574,7 +619,7 @@ internal fun SchemeBModelConfigScreen(
                                     .selectable(
                                         selected = isLocal,
                                         role = Role.RadioButton,
-                                        onClick = { credentials = credentials.copy(speechProviderId = LOCAL_ASR_ID) },
+                                        onClick = { credentials = selectSpeechRoute(credentials, SpeechRouteMode.LOCAL_ONLY) },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -678,7 +723,10 @@ internal fun SchemeBModelConfigScreen(
                                     .selectable(
                                         selected = isDoubao,
                                         role = Role.RadioButton,
-                                        onClick = { credentials = credentials.copy(speechProviderId = DOUBAO_ASR_ID) },
+                                        onClick = {
+                                        credentials = selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                            .copy(speechProviderId = DOUBAO_ASR_ID)
+                                    },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -727,7 +775,10 @@ internal fun SchemeBModelConfigScreen(
                                     .selectable(
                                         selected = isDeepSeekAsr,
                                         role = Role.RadioButton,
-                                        onClick = { credentials = credentials.copy(speechProviderId = DEEPSEEK_ASR_ID) },
+                                        onClick = {
+                                        credentials = selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                            .copy(speechProviderId = DEEPSEEK_ASR_ID)
+                                    },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),

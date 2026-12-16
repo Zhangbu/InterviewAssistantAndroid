@@ -2,8 +2,15 @@ package com.interviewassistant.android
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.MediaPlayer
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -446,6 +453,77 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     } else true
     val hasOverlay = OverlayPermissionHelper.canDrawOverlays(context)
+    val diagnostics = (context.applicationContext as InterviewApplication).liveDiagnostics
+    var diagSnapshot by remember { mutableStateOf(diagnostics.snapshot()) }
+    var showStartDiagConfirm by remember { mutableStateOf(false) }
+    var showDeleteDiagConfirm by remember { mutableStateOf(false) }
+    var playingSegment by remember { mutableStateOf<String?>(null) }
+    var localPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    LaunchedEffect(diagSnapshot.recording, assistStarting) {
+        if (diagSnapshot.recording) {
+            while (true) {
+                delay(400)
+                diagSnapshot = diagnostics.snapshot()
+                if (!diagSnapshot.recording) break
+            }
+        } else {
+            diagSnapshot = diagnostics.snapshot()
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { runCatching { localPlayer?.release() } }
+    }
+    val exportDiagLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { output -> diagnostics.exportZip(output) }
+                    ?: error("no output stream")
+            }.isSuccess
+            Toast.makeText(context, context.getString(if (ok) R.string.diag_rec_export_done else R.string.diag_rec_export_failed), Toast.LENGTH_SHORT).show()
+        }
+    }
+    if (showStartDiagConfirm) {
+        AlertDialog(
+            onDismissRequest = { showStartDiagConfirm = false },
+            title = { Text(stringResource(R.string.diag_rec_start_confirm_title)) },
+            text = { Text(stringResource(R.string.diag_rec_start_confirm_body)) },
+            confirmButton = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = {
+                    showStartDiagConfirm = false
+                    if (capture.running) {
+                        diagnostics.start(capture.source.ifBlank { "MEDIA" })
+                        diagSnapshot = diagnostics.snapshot()
+                    }
+                }) { Text(stringResource(R.string.diag_rec_start)) }
+            },
+            dismissButton = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = { showStartDiagConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+    if (showDeleteDiagConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDiagConfirm = false },
+            title = { Text(stringResource(R.string.diag_rec_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.diag_rec_delete_confirm_body)) },
+            confirmButton = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = {
+                    showDeleteDiagConfirm = false
+                    runCatching { localPlayer?.release() }
+                    localPlayer = null
+                    diagnostics.deleteAll()
+                    diagSnapshot = diagnostics.snapshot()
+                }) { Text(stringResource(R.string.diag_rec_delete), color = palette.semanticDangerInk) }
+            },
+            dismissButton = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = { showDeleteDiagConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -619,6 +697,115 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
+            }
+
+            // LIVE-11: explicit, local-only spoken diagnostics (default off, bounded, export/delete/playback)
+            SchemeBCard(
+                title = stringResource(R.string.diag_rec_title),
+                subtitle = if (diagSnapshot.recording) stringResource(R.string.diag_rec_active) else "",
+            ) {
+                Text(
+                    text = stringResource(R.string.diag_rec_privacy),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.diag_rec_status,
+                        diagSnapshot.segmentCount,
+                        diagSnapshot.pcmBytes,
+                        diagSnapshot.droppedFrames,
+                        diagSnapshot.eventCount,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (diagSnapshot.recording) palette.semanticDanger else palette.inkSecondary,
+                )
+                if (diagSnapshot.limitReason.isNotBlank()) {
+                    Text(
+                        text = diagSnapshot.limitReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticWarning,
+                    )
+                }
+                SchemeBResponsiveTwoButtons(
+                    first = { mod ->
+                        SchemeBPrimaryButton(
+                            text = stringResource(if (diagSnapshot.recording) R.string.diag_rec_stop else R.string.diag_rec_start),
+                            enabled = diagSnapshot.recording || capture.running,
+                            onClick = {
+                                if (diagSnapshot.recording) {
+                                    diagnostics.stop("user_stop")
+                                    diagSnapshot = diagnostics.snapshot()
+                                } else {
+                                    showStartDiagConfirm = true
+                                }
+                            },
+                            modifier = mod,
+                        )
+                    },
+                    second = { mod ->
+                        SchemeBSecondaryButton(
+                            text = stringResource(R.string.diag_rec_export),
+                            enabled = diagSnapshot.segmentCount > 0 || diagSnapshot.eventCount > 0,
+                            onClick = { exportDiagLauncher.launch("live-diagnostics.zip") },
+                            modifier = mod,
+                        )
+                    },
+                )
+                if (!capture.running && !diagSnapshot.recording) {
+                    Text(
+                        text = stringResource(R.string.diag_rec_capture_required),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+                SchemeBSecondaryButton(
+                    text = stringResource(R.string.diag_rec_delete),
+                    enabled = !diagSnapshot.recording && (diagSnapshot.segmentCount > 0 || diagSnapshot.eventCount > 0 || diagSnapshot.sessionDirectory != null),
+                    irisTint = false,
+                    onClick = { showDeleteDiagConfirm = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val segments = diagSnapshot.sessionDirectory?.listFiles { file ->
+                    file.name.startsWith("segment-") && file.extension == "wav"
+                }?.sortedBy { it.name }.orEmpty()
+                segments.forEachIndexed { index, file ->
+                    TextButton(
+                        enabled = !diagSnapshot.recording,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = {
+                            runCatching { localPlayer?.release() }
+                            localPlayer = null
+                            playingSegment = file.name
+                            runCatching {
+                                val player = MediaPlayer()
+                                player.setDataSource(file.absolutePath)
+                                player.setOnCompletionListener { playingSegment = null }
+                                player.prepare()
+                                player.start()
+                                localPlayer = player
+                            }.onFailure { playingSegment = null }
+                        },
+                    ) {
+                        Text(
+                            text = (if (playingSegment == file.name) "■ " else "▶ ") +
+                                "segment-${index + 1} · ${file.length()} B",
+                        )
+                    }
+                }
+                diagSnapshot.sessionDirectory?.let { dir ->
+                    val eventFile = java.io.File(dir, "events.jsonl")
+                    val eventLines = remember(diagSnapshot.eventCount, diagSnapshot.recording) {
+                        runCatching { eventFile.readLines().takeLast(12) }.getOrDefault(emptyList())
+                    }
+                    eventLines.forEach { line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(16.dp))

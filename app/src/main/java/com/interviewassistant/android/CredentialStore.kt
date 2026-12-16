@@ -168,6 +168,8 @@ internal data class Credentials(
     val visionCustomProviderId: String = "",
     val visionModel: String = "",
     val visionSupportsImages: Boolean = false,
+    /** LIVE-13 explicit route mode; blank preserves the legacy single-provider selection. */
+    val speechRouteMode: String = "",
 ) {
     override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
@@ -201,6 +203,7 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optString("visionCustomProviderId"),
     json.optString("visionModel"),
     json.optBoolean("visionSupportsImages", false),
+    SpeechRouteMode.parse(json.optString("speechRouteMode"))?.wire.orEmpty(),
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -224,6 +227,7 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     .put("visionModel", value.visionModel)
     .put("visionSupportsImages", value.visionSupportsImages &&
         (value.visionProviderId != DEEPSEEK_PROVIDER_ID || supportsDeepSeekVision(value.visionModel)))
+    .put("speechRouteMode", SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty())
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)

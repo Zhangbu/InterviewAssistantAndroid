@@ -31,6 +31,7 @@ import androidx.core.view.marginTop
 class OverlayWindowManager(
     private var context: Context,
     private val onLocaleChanged: () -> Unit,
+    private val onToggleFullAnswer: () -> Unit = {},
 ) {
     private val windowManager = context.getSystemService(WindowManager::class.java)
     private var overlayView: View? = null
@@ -58,6 +59,7 @@ class OverlayWindowManager(
     private var latestContent: OverlayContent? = null
     private var rawQuestionControl: TextView? = null
     private var reviewControl: TextView? = null
+    private var fullAnswerToggleControl: TextView? = null
 
     private data class OverlayContent(
         val question: String,
@@ -71,6 +73,9 @@ class OverlayWindowManager(
         val effectiveLanguage: String,
         val oralStatus: OralQuestionStatus,
         val rawQuestion: String,
+        val answerShort: String = answer,
+        val answerShortChinese: String = "",
+        val showFullAnswer: Boolean = false,
     )
 
     private var questionText: TextView? = null
@@ -350,6 +355,13 @@ class OverlayWindowManager(
             }
             answerCard.addView(answerViewport)
             addView(answerCard)
+            fullAnswerToggleControl = control(context.getString(R.string.bil_action_show_full_answer), 0) {
+                onToggleFullAnswer()
+            }.apply {
+                minHeight = dp(44)
+                isVisible = false
+            }
+            addView(fullAnswerToggleControl, LinearLayout.LayoutParams(-1, -2))
             val actionRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -555,6 +567,9 @@ class OverlayWindowManager(
         rawQuestion: String = "",
         questionId: Long? = null,
         oralHistory: List<OralHistoryItem> = emptyList(),
+        answerShort: String = answer,
+        answerShortChinese: String = "",
+        showFullAnswer: Boolean = false,
     ) {
         val content = OverlayContent(
             question = question,
@@ -568,6 +583,9 @@ class OverlayWindowManager(
             effectiveLanguage = effectiveLanguage,
             oralStatus = oralStatus,
             rawQuestion = rawQuestion,
+            answerShort = answerShort,
+            answerShortChinese = answerShortChinese,
+            showFullAnswer = showFullAnswer,
         )
         latestContent = content
         this.oralHistory = oralHistory
@@ -614,7 +632,8 @@ class OverlayWindowManager(
         } else ""
         val questionChanged = questionText?.text != displayQuestion
         val oldAnswer = answerText?.text?.toString().orEmpty()
-        val displayAnswer = content.answer.ifBlank {
+        val shortAnswer = content.answerShort.ifBlank { content.answer }
+        val displayAnswer = (if (content.showFullAnswer) content.answer else shortAnswer).ifBlank {
             when (content.oralStatus) {
                 OralQuestionStatus.LISTENING -> context.getString(R.string.overlay_phase_listening)
                 OralQuestionStatus.NEEDS_DETAIL -> context.getString(R.string.overlay_phase_needs_detail)
@@ -623,12 +642,17 @@ class OverlayWindowManager(
                 else -> context.getString(if (content.generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
             }
         }
-        val showBilingual = (content.effectiveLanguage == "en-US" || content.answerChinese.isNotBlank()) &&
+        val showBilingual = (content.effectiveLanguage == "en-US" || content.answerChinese.isNotBlank() ||
+            content.answerShortChinese.isNotBlank()) &&
             (content.answer.isNotBlank() || content.generating || content.answerChinese.isNotBlank() ||
+                content.answerShortChinese.isNotBlank() ||
                 content.translationStatus == BilingualTranslationStatus.STREAMING ||
                 content.translationStatus == BilingualTranslationStatus.FAILED)
         lastBilingualVisible = showBilingual
+        val showingShortChinese = !content.showFullAnswer && content.answerShortChinese.isNotBlank()
+        val baseChinese = if (showingShortChinese) content.answerShortChinese else content.answerChinese
         val displayChinese = when {
+            showingShortChinese -> baseChinese
             content.answerChinese.isNotBlank() && content.translationStatus == BilingualTranslationStatus.STREAMING ->
                 "${content.answerChinese}\n${context.getString(R.string.bil_translation_streaming)}"
             content.answerChinese.isNotBlank() && content.translationStatus == BilingualTranslationStatus.FAILED ->
@@ -664,9 +688,22 @@ class OverlayWindowManager(
         chineseToggleControl?.text = chineseToggleLabel()
         chineseAnswerText?.text = styledAnswer(displayChinese)
         chineseAnswerText?.isVisible = !chineseAnswerCollapsed && displayChinese.isNotBlank()
+        fullAnswerToggleControl?.text = context.getString(
+            if (content.showFullAnswer) R.string.bil_action_collapse_full_answer
+            else R.string.bil_action_show_full_answer,
+        )
+        fullAnswerToggleControl?.isVisible = viewedQuestionId == null && content.answer.isNotBlank()
         val phase = phaseLabel(content.oralStatus)
-        val statusLine = if (content.status.isBlank()) phase else
-            "$phase · ${UiMessageLocalizer.render(context, content.status)}"
+        val reviewLabel = when (SpeechRouteRuntime.state.value.status) {
+            SpeechRouteState.WAITING_REVIEW -> context.getString(R.string.overlay_review_waiting)
+            SpeechRouteState.LOCAL_FALLBACK -> context.getString(R.string.overlay_review_fallback)
+            else -> ""
+        }
+        val statusLine = listOf(
+            phase,
+            UiMessageLocalizer.render(context, content.status),
+            if (viewedQuestionId == null) reviewLabel else "",
+        ).filter { it.isNotBlank() }.joinToString(" · ")
         statusText?.text = statusLine
         statusText?.isVisible = statusLine.isNotBlank()
         rawQuestionControl?.text = context.getString(
@@ -688,6 +725,9 @@ class OverlayWindowManager(
         effectiveLanguage = latestContent?.effectiveLanguage ?: "zh-CN",
         oralStatus = item.status,
         rawQuestion = item.rawText,
+        answerShort = item.answer,
+        answerShortChinese = item.answerChinese,
+        showFullAnswer = true,
     )
 
     private fun toggleRawQuestion() {
@@ -775,6 +815,9 @@ class OverlayWindowManager(
         rawQuestion: String = "",
         questionId: Long? = null,
         oralHistory: List<OralHistoryItem> = emptyList(),
+        answerShort: String = answer,
+        answerShortChinese: String = "",
+        showFullAnswer: Boolean = false,
     ) {
         if (!isVisible) {
             context = newContext
@@ -810,6 +853,9 @@ class OverlayWindowManager(
             rawQuestion = rawQuestion,
             questionId = questionId,
             oralHistory = oralHistory,
+            answerShort = answerShort,
+            answerShortChinese = answerShortChinese,
+            showFullAnswer = showFullAnswer,
         )
     }
 

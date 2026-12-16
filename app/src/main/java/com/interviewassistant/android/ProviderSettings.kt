@@ -136,9 +136,37 @@ internal fun ProviderSettingsDialog(
                             LOCAL_ASR_ID to stringResource(R.string.asr_option_local),
                         ).forEach { entry ->
                             FilterChip(selected = credentials.speechProviderId == entry.first,
-                                onClick = { credentials = credentials.copy(speechProviderId = entry.first) },
+                                onClick = {
+                                    credentials = if (entry.first == LOCAL_ASR_ID) {
+                                        selectSpeechRoute(credentials, SpeechRouteMode.LOCAL_ONLY)
+                                    } else {
+                                        selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                            .copy(speechProviderId = entry.first)
+                                    }
+                                },
                                 label = { Text(entry.second) })
                         }
+                    }
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            SpeechRouteMode.LOCAL_ONLY to stringResource(R.string.speech_route_local),
+                            SpeechRouteMode.ONLINE_ONLY to stringResource(R.string.speech_route_online),
+                            SpeechRouteMode.SMART_HYBRID to stringResource(R.string.speech_route_smart),
+                            SpeechRouteMode.DUAL_COMPARE to stringResource(R.string.speech_route_dual),
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = selectedSpeechRouteMode(credentials) == mode,
+                                onClick = { credentials = selectSpeechRoute(credentials, mode) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Text(stringResource(R.string.speech_route_privacy_note), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (selectedSpeechRouteMode(credentials) in setOf(SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE) &&
+                        onlineAsrConfigurationError(credentials) != null) {
+                        Text(stringResource(R.string.speech_route_missing_online), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error)
                     }
                     if (credentials.speechProviderId == LOCAL_ASR_ID) {
                         Text(stringResource(R.string.settings_local_asr_privacy),

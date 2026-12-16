@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -55,6 +56,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -399,10 +401,14 @@ internal fun InterviewScreen(
             InterviewLanguageMode.AUTO -> R.string.bil_lang_mode_auto
         },
     )
-    val asrModeLabel = when (credentials.speechProviderId) {
-        LOCAL_ASR_ID -> stringResource(R.string.asr_option_local)
-        DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
-        else -> "DeepSeek ASR"
+    val asrModeLabel = when (selectedSpeechRouteMode(credentials)) {
+        SpeechRouteMode.LOCAL_ONLY -> stringResource(R.string.asr_option_local)
+        SpeechRouteMode.SMART_HYBRID -> stringResource(R.string.speech_route_smart)
+        SpeechRouteMode.DUAL_COMPARE -> stringResource(R.string.speech_route_dual)
+        SpeechRouteMode.ONLINE_ONLY -> when (onlineSpeechProviderId(credentials)) {
+            DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
+            else -> "DeepSeek ASR"
+        }
     }
 
     Column(
@@ -486,7 +492,14 @@ internal fun InterviewScreen(
                 ) {
                     // Single Hero Start Card (01-home: only ONE primary start CTA)
                     SchemeBCard {
-                        val readyForAssist = captureSetupReady && (credentials.speechProviderId != LOCAL_ASR_ID || offlineModelInstalled)
+                        val speechRoute = selectedSpeechRouteMode(credentials)
+                        val speechReady = when (speechRoute) {
+                            SpeechRouteMode.LOCAL_ONLY -> offlineModelInstalled
+                            SpeechRouteMode.ONLINE_ONLY -> onlineAsrConfigurationError(credentials) == null
+                            SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE ->
+                                offlineModelInstalled || onlineAsrConfigurationError(credentials) == null
+                        }
+                        val readyForAssist = captureSetupReady && speechReady
                         when {
                             session.autoAssist -> SchemeBStatusPill(
                                 label = stringResource(R.string.ui_b_home_live_active_badge),
@@ -702,7 +715,7 @@ internal fun InterviewScreen(
                     overlayError = overlayError,
                     assistStarting = assistStarting,
                     assistStartError = assistStartError,
-                    isLocalAsr = credentials.speechProviderId == LOCAL_ASR_ID,
+                    isLocalAsr = selectedSpeechProvider(credentials) == LOCAL_ASR_ID,
                     showDetails = showDetails,
                     onToggleDetails = { showDetails = !showDetails },
                     beginAssist = ::beginAssist,
@@ -827,6 +840,95 @@ internal fun SchemeBLiveTabContent(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val liveContext = LocalContext.current
+        val liveDiagnostics = (liveContext.applicationContext as? InterviewApplication)?.liveDiagnostics
+        var showsDiagnosticsIndicator by remember { mutableStateOf(liveDiagnostics?.isRecording() == true) }
+        LaunchedEffect(liveDiagnostics) {
+            while (true) {
+                delay(500)
+                showsDiagnosticsIndicator = liveDiagnostics?.isRecording() == true
+            }
+        }
+        if (showsDiagnosticsIndicator) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.semanticDangerBg,
+                border = BorderStroke(1.dp, palette.semanticDangerBorder),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "● " + stringResource(R.string.diag_rec_active),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.semanticDanger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    TextButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = {
+                            liveDiagnostics?.stop("live_page_stop")
+                            showsDiagnosticsIndicator = false
+                        },
+                    ) { Text(stringResource(R.string.diag_rec_stop)) }
+                }
+            }
+        }
+        val speechRouteState by SpeechRouteRuntime.state.collectAsState()
+        if (speechRouteState.mode == SpeechRouteMode.SMART_HYBRID || speechRouteState.mode == SpeechRouteMode.DUAL_COMPARE ||
+            speechRouteState.fallbackNotice.isNotBlank()) {
+            val latestComparison = speechRouteState.comparisons.lastOrNull()
+            SchemeBCard(
+                title = stringResource(R.string.speech_route_live_title),
+                subtitle = speechRouteState.providerLabel.ifBlank {
+                    stringResource(when (speechRouteState.mode) {
+                        SpeechRouteMode.SMART_HYBRID -> R.string.speech_route_smart
+                        SpeechRouteMode.DUAL_COMPARE -> R.string.speech_route_dual
+                        SpeechRouteMode.LOCAL_ONLY -> R.string.speech_route_local
+                        SpeechRouteMode.ONLINE_ONLY -> R.string.speech_route_online
+                    })
+                },
+            ) {
+                if (speechRouteState.fallbackNotice.isNotBlank()) {
+                    Text(
+                        text = speechRouteState.fallbackNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticWarning,
+                    )
+                }
+                if (latestComparison != null) {
+                    Text(
+                        text = stringResource(R.string.speech_route_local_label) + "：" + latestComparison.localText.ifBlank { "—" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    if (latestComparison.onlineText.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.speech_route_online_label) + "：" + latestComparison.onlineText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.speech_route_selected_label) + "：" +
+                            latestComparison.selectedText.ifBlank { "—" } +
+                            if (latestComparison.notice.isNotBlank()) " · " + latestComparison.notice else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkPrimary,
+                    )
+                } else if (speechRouteState.fallbackNotice.isBlank()) {
+                    Text(
+                        text = runtimeMessage(transcript.status),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+        }
+
         // 1. Parallel 3-Pipeline Status Row (triple-encoded: icon + text + solid/dashed border)
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
@@ -1078,14 +1180,18 @@ internal fun SchemeBLiveTabContent(
 
                     val isBilingualAnswerView = (
                         session.activeAnswerEffectiveLanguage == "en-US" ||
-                            session.answerChinese.isNotBlank()
+                            session.answerChinese.isNotBlank() ||
+                            session.answerShortChinese.isNotBlank()
                         ) && (
                         session.answer.isNotBlank() ||
+                            session.answerShort.isNotBlank() ||
                             session.generating ||
                             session.answerChinese.isNotBlank() ||
                             session.answerTranslationStatus == BilingualTranslationStatus.STREAMING ||
                             session.answerTranslationStatus == BilingualTranslationStatus.FAILED
                         )
+                    val showingFullAnswer = session.showFullAnswer
+                    val visibleShortAnswer = session.answerShort.ifBlank { session.answer }
                     if (isBilingualAnswerView) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1106,7 +1212,10 @@ internal fun SchemeBLiveTabContent(
                             )
                         }
                         Text(
-                            text = stringResource(R.string.bil_section_english_answer),
+                            text = stringResource(
+                                if (showingFullAnswer) R.string.bil_section_full_english_answer
+                                else R.string.bil_section_short_english_answer,
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.accentIris,
@@ -1114,15 +1223,58 @@ internal fun SchemeBLiveTabContent(
                     }
 
                     SchemeBFormattedAnswer(
-                        text = session.answer,
+                        text = when {
+                            showingFullAnswer -> session.answer
+                            isBilingualAnswerView -> visibleShortAnswer
+                            else -> visibleShortAnswer
+                        },
                         placeholder = stringResource(R.string.placeholder_answer_empty),
                     )
 
-                    if (isBilingualAnswerView) {
+                    if (isBilingualAnswerView && !showingFullAnswer) {
+                        val shortChinese = session.answerShortChinese.ifBlank {
+                            if (session.answerShortChinese.isBlank() && session.answerChinese.isNotBlank()) session.answerChinese else ""
+                        }
+                        if (shortChinese.isNotBlank()) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.surfaceSubtle,
+                                border = BorderStroke(1.dp, palette.borderHairline),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.bil_section_short_chinese_answer),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accentIris,
+                                    )
+                                    SchemeBFormattedAnswer(text = shortChinese)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isBilingualAnswerView && showingFullAnswer) {
                         BilingualChineseReferenceCard(
                             chineseAnswer = session.answerChinese,
                             status = session.answerTranslationStatus,
                             errorDetail = session.answerTranslationError,
+                        )
+                    }
+
+                    if (session.answer.isNotBlank()) {
+                        SchemeBSecondaryButton(
+                            text = stringResource(
+                                if (showingFullAnswer) R.string.bil_action_collapse_full_answer
+                                else R.string.bil_action_show_full_answer,
+                            ),
+                            onClick = interview::toggleFullAnswer,
+                            modifier = Modifier.fillMaxWidth(),
+                            irisTint = !showingFullAnswer,
                         )
                     }
 

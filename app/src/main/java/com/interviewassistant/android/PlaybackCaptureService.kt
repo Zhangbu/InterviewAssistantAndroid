@@ -83,6 +83,13 @@ class PlaybackCaptureService : Service() {
     @Volatile private var deepSeekTranscription: DeepSeekTranscription? = null
     @Volatile private var offlineAsrTranscription: OfflineAsrTranscription? = null
     @Volatile private var activeSpeechProviderId: String = DEEPSEEK_ASR_ID
+    @Volatile private var collaboration: SpeechCollaborationCoordinator? = null
+    @Volatile private var reviewSegmenter: SpeechSegmenter? = null
+    @Volatile private var reviewCredentials: Credentials? = null
+    private val reviewSegmentCounter = java.util.concurrent.atomic.AtomicLong(0)
+    private val reviewHandler = Handler(Looper.getMainLooper())
+    private val liveDiagnostics: LiveDiagnosticsRecorder?
+        get() = (applicationContext as? InterviewApplication)?.liveDiagnostics
     private var userServiceBinder: IBinder? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
     private var userServiceBound = false
@@ -496,11 +503,15 @@ class PlaybackCaptureService : Service() {
     @Volatile private var activeTranscription: DoubaoSession? = null
 
     private fun sendToSelectedAsr(samples: ShortArray, count: Int) {
+        // LIVE-11: same PCM stream, non-blocking bounded queue; never opens another microphone.
+        runCatching { liveDiagnostics?.offerPcm(samples, count, captureState.value.source.ifBlank { "MEDIA" }) }
         when (activeSpeechProviderId) {
             LOCAL_ASR_ID -> offlineAsrTranscription?.sendAudio(samples, count)
             DOUBAO_ASR_ID -> activeTranscription?.sendAudio(samples, count)
             DEEPSEEK_ASR_ID -> deepSeekTranscription?.sendAudio(samples, count)
         }
+        // LIVE-13 hybrid/dual: same segment PCM feeds the bounded online reviewer.
+        runCatching { reviewSegmenter?.accept(samples, count) }
     }
 
     private fun requestTranscription(language: String, source: String?, reply: ResultReceiver?) {
@@ -563,10 +574,31 @@ class PlaybackCaptureService : Service() {
         TranscriptStore.invalidate()
         releaseAsr()
         transcriptionStarts++
-        activeSpeechProviderId = selectedSpeechProvider(secrets)
+        val routeMode = selectedSpeechRouteMode(secrets)
+        var primaryProvider = selectedSpeechProvider(secrets)
+        if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE) &&
+            primaryProvider == LOCAL_ASR_ID) {
+            val modelStore = OfflineAsrModelStore.get(this)
+            val localModel = runCatching { modelStore.resolveActiveModel() }.getOrNull()
+            if (localModel == null) {
+                if (onlineAsrConfigurationError(secrets) != null) {
+                    return reject("本地离线模型不可用，且在线语音转写未配置；请配置模型或在线转写后重试")
+                }
+                primaryProvider = onlineSpeechProviderId(secrets)
+                SpeechRouteRuntime.reset(routeMode, "本地离线模型不可用，已回退在线")
+            }
+        }
+        if (routeMode == SpeechRouteMode.LOCAL_ONLY || routeMode == SpeechRouteMode.ONLINE_ONLY) {
+            SpeechRouteRuntime.reset(routeMode)
+        }
+        activeSpeechProviderId = primaryProvider
+        liveDiagnostics?.record(LiveDiagnosticEventKind.PROVIDER_CHANGED, source = activeSpeechProviderId, outcome = routeMode.wire)
         val voiceprint = (applicationContext as InterviewApplication).voiceprintController
         when (activeSpeechProviderId) {
             DOUBAO_ASR_ID -> {
+                if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
+                    setupCollaboration(secrets, routeMode, language, localPrimary = false)
+                }
                 val session = DoubaoSession(secrets, language, complete) { samples ->
                     voiceprint.classifySamples(samples).identity
                 }
@@ -575,12 +607,18 @@ class PlaybackCaptureService : Service() {
                 session.connect()
             }
             DEEPSEEK_ASR_ID -> {
+                if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
+                    setupCollaboration(secrets, routeMode, language, localPrimary = false)
+                }
                 deepSeekTranscription = DeepSeekTranscription(secrets) { pcm ->
                     voiceprint.classifySegment(pcm).identity
                 }
                 complete(null)
             }
             LOCAL_ASR_ID -> {
+                if (routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE) {
+                    setupCollaboration(secrets, routeMode, language, localPrimary = true)
+                }
                 val modelStore = OfflineAsrModelStore.get(this)
                 val resolvedModel = runCatching { modelStore.resolveActiveModel() }
                     .getOrElse { return reject("请先在服务设置中导入并验证 SenseVoice 离线模型") }
@@ -596,12 +634,71 @@ class PlaybackCaptureService : Service() {
         }
     }
 
+    private fun setupCollaboration(secrets: Credentials, mode: SpeechRouteMode, language: String, localPrimary: Boolean) {
+        reviewCredentials = secrets
+        val diagnostics = liveDiagnostics
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = mode,
+            language = language,
+            engine = OnlineAsrReviewEngine(),
+            diagnostics = { kind, binding, elapsed, outcome, errorClass, localText, onlineText ->
+                diagnostics?.record(kind, source = mode.wire, questionId = binding?.questionId,
+                    segmentId = binding?.segmentId, revision = binding?.revision,
+                    elapsedMs = elapsed, outcome = outcome, errorClass = errorClass,
+                    rawText = localText, correctedText = onlineText)
+            },
+        )
+        collaboration = coordinator
+        if (!localPrimary) {
+            coordinator.setMode(mode, if (mode == SpeechRouteMode.SMART_HYBRID) "在线回退（本地模型不可用）" else "在线回退（本地模型不可用）")
+            return
+        }
+        coordinator.setMode(mode, if (mode == SpeechRouteMode.SMART_HYBRID) "智能协同" else "双路对照")
+        reviewSegmenter = SpeechSegmenter { segment ->
+            if (segment.continuation) return@SpeechSegmenter
+            val pcm = segment.pcm
+            if (pcm.isEmpty()) return@SpeechSegmenter
+            val segmentId = reviewSegmentCounter.incrementAndGet()
+            val baseline = TranscriptStore.state.value.finalizedCount
+            val questionId = baseline + 1
+            // Wait briefly for the local realtime decoder; only suspicious/blank fragments are reviewed.
+            reviewHandler.postDelayed({
+                if (collaboration !== coordinator || !ownsCapture) return@postDelayed
+                val current = TranscriptStore.state.value
+                val localText = if (current.finalizedCount > baseline) {
+                    current.finalized.takeLast((current.finalizedCount - baseline).toInt().coerceAtLeast(1)).joinToString(" ")
+                } else current.partial.trim()
+                val creds = reviewCredentials ?: return@postDelayed
+                val binding = SpeechBinding(questionId, segmentId, 1)
+                coordinator.beginQuestion(questionId, 1, localText)
+                coordinator.submitReview(binding, pcm, localText, creds) { decision ->
+                    if (decision.selection == SpeechReviewSelection.ONLINE && localText.isBlank() &&
+                        decision.selectedText.isNotBlank() && ownsCapture) {
+                        TranscriptStore.appendRescuedFinalized(decision.selectedText,
+                            if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
+                            else TranscriptEntrySource.DEEPSEEK_ASR)
+                    }
+                    if (decision.selection == SpeechReviewSelection.ONLINE && localText.isNotBlank()) {
+                        liveDiagnostics?.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ONLINE_REVIEW",
+                            questionId = binding.questionId, segmentId = binding.segmentId,
+                            elapsedMs = decision.elapsedMs, outcome = decision.selection.name,
+                            chars = decision.selectedText.length)
+                    }
+                }
+            }, 700L)
+        }
+    }
+
     private fun stopTranscription(message: String) {
         TranscriptStore.status(message)
         releaseAsr()
     }
 
     private fun releaseAsr() {
+        reviewSegmenter = null
+        collaboration?.cancelAll("asr_released")
+        collaboration = null
+        reviewCredentials = null
         activeTranscription = null
         deepSeekTranscription?.stop()
         deepSeekTranscription = null
@@ -627,6 +724,7 @@ class PlaybackCaptureService : Service() {
         if (TranscriptStore.state.value.active) interviewSession.notice(transcriptStatus)
         interviewSession.setAutoAssist(false)
         stopTranscription(transcriptStatus)
+        runCatching { liveDiagnostics?.stop("capture_released") }
         recording.set(false)
         phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
         phoneStartupTimeout = null
@@ -700,6 +798,7 @@ class PlaybackCaptureService : Service() {
             releaseCapture("采集服务已结束")
             captureState.value = captureState.value.copy(running = false, message = "采集服务已结束", level = 0)
         }
+        runCatching { liveDiagnostics?.stop("service_destroyed") }
         Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
         super.onDestroy()
     }

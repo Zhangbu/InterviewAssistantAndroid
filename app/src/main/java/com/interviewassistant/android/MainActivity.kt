@@ -642,7 +642,9 @@ class MainActivity : ComponentActivity() {
                          modelStore = modelStore,
                          offlineModelInstalled = offlineModel.installed,
                          captureSetupReady = isCaptureSetupReady(),
-                         localAsrSelected = remember(localModeRevision, settingsRevision) { interview.credentials().speechProviderId == LOCAL_ASR_ID },
+                         localAsrSelected = remember(localModeRevision, settingsRevision) {
+                             selectedSpeechRouteMode(interview.credentials()) == SpeechRouteMode.LOCAL_ONLY
+                         },
                          selectLocalAsr = { if (interview.selectLocalTranscription()) localModeRevision++ },
                          requestMicPermission = {
                              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -850,7 +852,9 @@ class MainActivity : ComponentActivity() {
         val needsAttention by EmbeddedAdbControls.needsAttention.collectAsState()
         val connected by EmbeddedAdbRuntime.session(this).connected.collectAsState()
         val setupReady = remember(settingsRevision, busy, message, connected, phoneSource) { isCaptureSetupReady() }
-        val localSelected = remember(localModeRevision) { interview.credentials().speechProviderId == LOCAL_ASR_ID }
+        val localSelected = remember(localModeRevision, settingsRevision) {
+            selectedSpeechRouteMode(interview.credentials()) == SpeechRouteMode.LOCAL_ONLY
+        }
         FirstRunSetupDialog(
             captureReady = setupReady && (phoneSource != "EMBEDDED_ADB" || !needsAttention),
             captureBusy = busy || (capture.running && capture.source == phoneSource && capture.frames == 0L),
@@ -1131,7 +1135,13 @@ class MainActivity : ComponentActivity() {
     private fun startAssist(source: String): List<String>? {
         if (assistStartup.isPending || interview.state.value.autoAssist) return emptyList()
         val capture = PlaybackCaptureService.state.value
-        val missingModel = interview.credentials().speechProviderId == LOCAL_ASR_ID && !modelStore.state.value.installed
+        val credentials = interview.credentials()
+        val missingModel = when (selectedSpeechRouteMode(credentials)) {
+            SpeechRouteMode.LOCAL_ONLY -> !modelStore.state.value.installed
+            SpeechRouteMode.ONLINE_ONLY -> asrConfigurationError(credentials) != null
+            SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE ->
+                !modelStore.state.value.installed && onlineAsrConfigurationError(credentials) != null
+        }
         val missingCapture = source != "MEDIA" && !capture.hasFramesFrom(source) && !isCaptureSetupReady()
         if (missingCapture || missingModel) {
             showSetup = true

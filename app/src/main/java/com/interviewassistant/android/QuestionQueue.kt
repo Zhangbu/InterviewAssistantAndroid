@@ -479,6 +479,14 @@ internal class TranscriptQuestionDispatcher(
     private val diagnostics: (AutoQuestionEvent) -> Unit = {},
     private val oralSession: SpokenQuestionSession? = null,
     private val onOralAction: (OralSessionAction) -> Unit = {},
+    private val liveDiagnostics: (
+        kind: LiveDiagnosticEventKind,
+        finalIndex: Long?,
+        chars: Int,
+        outcome: String,
+        rawText: String,
+        correctedText: String,
+    ) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     val size get() = questions.size
     private val events = ArrayDeque<AutoQuestionEvent>()
@@ -601,6 +609,12 @@ internal class TranscriptQuestionDispatcher(
             val corrected = runCatching {
                 normalizeTechnicalTerms(rawText, contextHints, vocabularyEntries, recentConversationContext)
             }.getOrDefault(rawText).trim()
+            liveDiagnostics(LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED, finalIndex, rawText.length, "finalized",
+                rawText, corrected)
+            if (corrected != rawText) {
+                liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                    kotlin.math.abs(corrected.length - rawText.length), "local_conservative", rawText, corrected)
+            }
             val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
             val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
             val actions = session.ingest(
