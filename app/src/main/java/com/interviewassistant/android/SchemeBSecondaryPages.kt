@@ -462,19 +462,17 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     var diagSnapshot by remember { mutableStateOf(diagnostics.snapshot()) }
     var showStartDiagConfirm by remember { mutableStateOf(false) }
     var showDeleteDiagConfirm by remember { mutableStateOf(false) }
-    var diagBusy by remember { mutableStateOf(false) }
+    var diagLocalBusy by remember { mutableStateOf(false) }
+    val diagBusy = diagLocalBusy || diagSnapshot.busy || diagSnapshot.recovering || diagSnapshot.finalizing
     var diagActionError by remember { mutableStateOf("") }
     var playingSegment by remember { mutableStateOf<String?>(null) }
     var localPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
-    LaunchedEffect(diagSnapshot.recording, assistStarting) {
-        if (diagSnapshot.recording) {
-            while (true) {
-                delay(400)
-                diagSnapshot = diagnostics.snapshot()
-                if (!diagSnapshot.recording) break
-            }
-        } else {
+    // Shared recorder busy/finalizing state survives page recreation, and continued polling refreshes
+    // export readiness after a service-initiated asynchronous stop finishes flushing to disk.
+    LaunchedEffect(diagnostics) {
+        while (true) {
             diagSnapshot = diagnostics.snapshot()
+            delay(400)
         }
     }
     DisposableEffect(Unit) {
@@ -482,7 +480,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     }
     val exportDiagLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null && !diagBusy) {
-            diagBusy = true
+            diagLocalBusy = true
             diagScope.launch {
                 try {
                     val ok = withContext(Dispatchers.IO) {
@@ -496,7 +494,8 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                     diagActionError = if (ok) "" else context.getString(R.string.diag_rec_export_failed)
                     Toast.makeText(context, context.getString(if (ok) R.string.diag_rec_export_done else R.string.diag_rec_export_failed), Toast.LENGTH_SHORT).show()
                 } finally {
-                    diagBusy = false
+                    diagLocalBusy = false
+                    diagSnapshot = diagnostics.snapshot()
                 }
             }
         }
@@ -510,11 +509,22 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                 TextButton(modifier = Modifier.heightIn(min = 48.dp), enabled = !diagBusy, onClick = {
                     showStartDiagConfirm = false
                     if (capture.running && !diagBusy) {
-                        diagBusy = true
-                        val started = runCatching { diagnostics.start(capture.source.ifBlank { "MEDIA" }) }.getOrDefault(false)
-                        diagBusy = false
-                        diagSnapshot = diagnostics.snapshot()
-                        if (!started) diagActionError = context.getString(R.string.diag_rec_export_failed)
+                        diagLocalBusy = true
+                        diagScope.launch {
+                            try {
+                                val started = withContext(Dispatchers.IO) {
+                                    runCatching { diagnostics.start(capture.source.ifBlank { "MEDIA" }) }.getOrDefault(false)
+                                }
+                                diagSnapshot = diagnostics.snapshot()
+                                diagActionError = if (started) "" else context.getString(R.string.diag_rec_start_failed)
+                                if (!started) {
+                                    Toast.makeText(context, context.getString(R.string.diag_rec_start_failed), Toast.LENGTH_SHORT).show()
+                                }
+                            } finally {
+                                diagLocalBusy = false
+                                diagSnapshot = diagnostics.snapshot()
+                            }
+                        }
                     }
                 }) { Text(stringResource(R.string.diag_rec_start)) }
             },
@@ -534,7 +544,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                 TextButton(modifier = Modifier.heightIn(min = 48.dp), enabled = !diagBusy, onClick = {
                     showDeleteDiagConfirm = false
                     if (!diagBusy) {
-                        diagBusy = true
+                        diagLocalBusy = true
                         runCatching { localPlayer?.release() }
                         localPlayer = null
                         playingSegment = null
@@ -547,7 +557,8 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                                 diagActionError = if (removed) "" else context.getString(R.string.diag_rec_delete_failed)
                                 Toast.makeText(context, context.getString(if (removed) R.string.diag_rec_delete_done else R.string.diag_rec_delete_failed), Toast.LENGTH_SHORT).show()
                             } finally {
-                                diagBusy = false
+                                diagLocalBusy = false
+                                diagSnapshot = diagnostics.snapshot()
                             }
                         }
                     }
@@ -763,7 +774,19 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                         color = palette.semanticWarning,
                     )
                 }
-                if (diagSnapshot.incomplete) {
+                if (diagSnapshot.recoveryFailed) {
+                    Text(
+                        text = stringResource(R.string.diag_rec_recovery_failed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDanger,
+                    )
+                } else if (diagSnapshot.partiallyDeleted) {
+                    Text(
+                        text = stringResource(R.string.diag_rec_partial_delete),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticWarning,
+                    )
+                } else if (diagSnapshot.incomplete) {
                     Text(
                         text = stringResource(R.string.diag_rec_incomplete),
                         style = MaterialTheme.typography.bodySmall,
@@ -792,7 +815,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                             onClick = {
                                 if (diagSnapshot.recording) {
                                     if (!diagBusy) {
-                                        diagBusy = true
+                                        diagLocalBusy = true
                                         diagScope.launch {
                                             try {
                                                 val stopped = withContext(Dispatchers.IO) {
@@ -800,13 +823,14 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                                                 }
                                                 val snapshot = diagnostics.snapshot()
                                                 diagSnapshot = snapshot
-                                                val ok = stopped && !snapshot.recording && snapshot.exportReady
+                                                val ok = stopped && !snapshot.recording && (snapshot.exportReady || snapshot.finalizing)
                                                 diagActionError = if (ok) "" else context.getString(R.string.diag_rec_stop_failed)
                                                 if (!ok) {
                                                     Toast.makeText(context, context.getString(R.string.diag_rec_stop_failed), Toast.LENGTH_SHORT).show()
                                                 }
                                             } finally {
-                                                diagBusy = false
+                                                diagLocalBusy = false
+                                                diagSnapshot = diagnostics.snapshot()
                                             }
                                         }
                                     }

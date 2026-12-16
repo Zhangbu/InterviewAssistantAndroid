@@ -879,7 +879,8 @@ internal fun SchemeBLiveTabContent(
                                 }
                                 val snapshot = liveDiagnostics?.snapshot()
                                 showsDiagnosticsIndicator = snapshot?.recording == true
-                                val ok = succeeded && snapshot != null && !snapshot.recording && snapshot.exportReady
+                                val ok = succeeded && snapshot != null && !snapshot.recording &&
+                                    (snapshot.exportReady || snapshot.finalizing)
                                 if (!ok) {
                                     Toast.makeText(liveContext, liveContext.getString(R.string.diag_rec_stop_failed), Toast.LENGTH_SHORT).show()
                                 }

@@ -52,9 +52,22 @@ class LiveAuditFixRegressionTest {
         return condition()
     }
 
+    private fun awaitRecovery(recorder: LiveDiagnosticsRecorder, timeoutMs: Long = 4_000L) {
+        assertTrue("initial recovery must finish asynchronously", awaitCondition(timeoutMs) { !recorder.snapshot().recovering })
+    }
+
     private fun ByteBufferHeaderData(header: ByteArray): Long =
         (header[40].toLong() and 0xff) or ((header[41].toLong() and 0xff) shl 8) or
             ((header[42].toLong() and 0xff) shl 16) or ((header[43].toLong() and 0xff) shl 24)
+
+    private fun finalizedWav(pcm: ByteArray): ByteArray {
+        val header = ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36 + pcm.size)
+        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000)
+        header.putShort(2).putShort(16).put("data".toByteArray(Charsets.US_ASCII)).putInt(pcm.size)
+        return header.array() + pcm
+    }
 
     private fun unfinalizedWav(pcm: ByteArray): ByteArray {
         val header = ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -89,6 +102,7 @@ class LiveAuditFixRegressionTest {
                 maxSegments = 8,
                 maxSegmentBytes = 64_000,
             )
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             val block = ShortArray(800) { index -> (index % 50).toShort() }
             recorder.offerPcm(block, block.size, "MEDIA")
@@ -162,6 +176,7 @@ class LiveAuditFixRegressionTest {
         val dir = tempDir()
         try {
             val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             val block = ShortArray(1_600) { 5 }
             recorder.offerPcm(block, block.size, "MEDIA")
@@ -224,6 +239,7 @@ class LiveAuditFixRegressionTest {
                     }
                 },
             )
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             val block = ShortArray(800) { 2 }
             recorder.offerPcm(block, block.size, "MEDIA")
@@ -272,6 +288,7 @@ class LiveAuditFixRegressionTest {
         val dir = tempDir()
         try {
             val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             val trickyRaw = "他说：\"带引号\"\\路径\n第二行\t制表\u0001控制😀"
             val trickyCorrected = "Corrected: \"quoted\" \\ backslash\r\nline2"
@@ -352,6 +369,7 @@ class LiveAuditFixRegressionTest {
             File(sessionDir, "events.jsonl").writeText(validLine + "\n" + truncatedLine, Charsets.UTF_8)
 
             val recorder = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recorder)
             val snap = recorder.snapshot()
             assertFalse("recovery must never auto-start recording", snap.recording)
             assertTrue(snap.incomplete)
@@ -404,6 +422,7 @@ class LiveAuditFixRegressionTest {
             val manifestBefore = manifestFile.readText(Charsets.UTF_8)
             val eventsBefore = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
             val second = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(second)
             assertTrue(second.snapshot().incomplete)
             assertEquals(2, second.snapshot().eventCount)
             assertEquals(manifestBefore, manifestFile.readText(Charsets.UTF_8))
@@ -413,6 +432,7 @@ class LiveAuditFixRegressionTest {
             assertFalse(root.exists())
             // Deletion is respected across restart; construction never recreates deleted files or starts recording.
             val third = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(third)
             assertFalse(root.exists())
             assertFalse(third.isRecording())
             assertNull(third.snapshot().sessionDirectory)
@@ -429,6 +449,7 @@ class LiveAuditFixRegressionTest {
             val truncatedDir = File(root, "session-1700000000100").apply { mkdirs() }
             File(truncatedDir, "segment-0000.wav").writeBytes(ByteArray(20) { 1 })
             val recovered = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recovered)
             assertTrue(recovered.snapshot().incomplete)
             val repaired = File(truncatedDir, "segment-0000.wav").readBytes()
             assertEquals(44, repaired.size)
@@ -439,6 +460,7 @@ class LiveAuditFixRegressionTest {
             assertFalse(root.exists())
 
             val normal = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(normal)
             assertTrue(normal.start("MEDIA"))
             normal.offerPcm(ShortArray(800) { 3 }, 800, "MEDIA")
             assertTrue(awaitCondition { normal.snapshot().pcmBytes > 0 })
@@ -449,6 +471,7 @@ class LiveAuditFixRegressionTest {
             assertFalse(JSONObject(manifestBefore).getBoolean("incomplete"))
 
             val second = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(second)
             assertFalse(second.isRecording())
             assertFalse(second.snapshot().incomplete)
             assertFalse(second.snapshot().recovered)
@@ -470,6 +493,7 @@ class LiveAuditFixRegressionTest {
         val recoveredRoot = tempDir()
         try {
             val recorder = LiveDiagnosticsRecorder(liveRoot, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             recorder.offerPcm(ShortArray(1_000) { index -> (index % 200).toShort() }, 1_000, "MEDIA")
             recorder.record(
@@ -497,6 +521,7 @@ class LiveAuditFixRegressionTest {
             File(crashedDir, "events.jsonl").writeBytes(liveEvents.readBytes())
 
             val recovered = LiveDiagnosticsRecorder(recoveredRoot, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recovered)
             val snap = recovered.snapshot()
             assertTrue(snap.incomplete)
             assertTrue(snap.recovered)
@@ -542,6 +567,7 @@ class LiveAuditFixRegressionTest {
         val dir = tempDir()
         try {
             val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             recorder.offerPcm(ShortArray(800) { 7 }, 800, "MEDIA")
             assertTrue(awaitCondition { recorder.snapshot().pcmBytes == 1_600L })
@@ -591,6 +617,7 @@ class LiveAuditFixRegressionTest {
                     }
                 },
             )
+            awaitRecovery(recorder)
             assertTrue(recorder.start("MEDIA"))
             recorder.offerPcm(ShortArray(1_600) { 9 }, 1_600, "MEDIA")
             assertTrue(awaitCondition { recorder.snapshot().pcmBytes > 0 })

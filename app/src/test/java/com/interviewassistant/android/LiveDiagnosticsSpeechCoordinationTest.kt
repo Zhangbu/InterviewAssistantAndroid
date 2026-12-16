@@ -14,11 +14,20 @@ import java.util.zip.ZipInputStream
 class LiveDiagnosticsSpeechCoordinationTest {
     private fun tempDir(): File = Files.createTempDirectory("live-diag-test").toFile()
 
+    private fun awaitRecovery(recorder: LiveDiagnosticsRecorder) {
+        val deadline = System.currentTimeMillis() + 4_000L
+        while (System.currentTimeMillis() < deadline && recorder.snapshot().recovering) {
+            Thread.sleep(20L)
+        }
+        assertFalse("initial recovery must finish", recorder.snapshot().recovering)
+    }
+
     @Test
     fun live11DiagnosticsIsExplicitBoundedAndContainsNoContent() {
         val dir = tempDir()
         val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 20_000,
             maxSegments = 4, maxSegmentBytes = 6_400, maxQueuedFrames = 8)
+        awaitRecovery(recorder)
         assertFalse(recorder.isRecording())
         // Explicit start required; recording stays off until start() is invoked.
         recorder.offerPcm(ShortArray(1600) { 100 }, 1600, "MEDIA")
@@ -98,6 +107,7 @@ class LiveDiagnosticsSpeechCoordinationTest {
     fun live14AnswerSkippedDiagnosticIsBoundedAndContentFree() {
         val dir = tempDir()
         val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 20_000)
+        awaitRecovery(recorder)
         assertTrue(recorder.start("MEDIA"))
         recorder.record(
             LiveDiagnosticEventKind.ANSWER_SKIPPED,
@@ -149,6 +159,7 @@ class LiveDiagnosticsSpeechCoordinationTest {
         val dir = tempDir()
         val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000,
             maxSegments = 20, maxSegmentBytes = 3_200)
+        awaitRecovery(recorder)
         // Continuous audio alternating real capture sources creates bounded segments without dropping recording.
         assertTrue(recorder.start("MEDIA"))
         val block = ShortArray(800) { 7 }
@@ -185,6 +196,7 @@ class LiveDiagnosticsSpeechCoordinationTest {
         // Unwritable root fails cleanly and does not leave the recorder stuck in a recording state.
         val fileAsRoot = File(dir.parentFile, "not-a-directory-${System.nanoTime()}").apply { writeText("x") }
         val broken = LiveDiagnosticsRecorder(fileAsRoot)
+        awaitRecovery(broken)
         assertFalse(broken.start("MEDIA"))
         assertFalse(broken.isRecording())
         broken.deleteAll()
@@ -197,6 +209,7 @@ class LiveDiagnosticsSpeechCoordinationTest {
         val dir = tempDir()
         val recorder = LiveDiagnosticsRecorder(dir, clock = { now }, maxDurationMs = 500,
             maxBytes = 10_000_000, maxSegments = 20, maxSegmentBytes = 1_000_000)
+        awaitRecovery(recorder)
         assertTrue(recorder.start("MEDIA"))
         recorder.offerPcm(ShortArray(800) { 1 }, 800, "MEDIA")
         Thread.sleep(80)
