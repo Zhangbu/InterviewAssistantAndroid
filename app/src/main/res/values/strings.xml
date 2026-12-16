@@ -376,6 +376,8 @@
     <string name="diag_rec_export_requires_stop">Stop diagnostics before exporting. Wait for WAV headers, manifest and events to finish saving; export is disabled while recording.</string>
     <string name="diag_rec_delete_failed">Delete failed. Local diagnostic records are kept; you can retry.</string>
     <string name="diag_rec_delete_done">Diagnostic records deleted.</string>
+    <string name="diag_rec_stop_failed">Stop failed or files could not be finalized; diagnostics may still be recording. Please retry.</string>
+    <string name="diag_rec_incomplete">Recovered an interrupted recording after an abnormal exit. WAV lengths, manifest and events were repaired locally and marked incomplete.</string>
     <string name="speech_route_fallback_failed">Online review failed; local realtime result is used when available.</string>
     <string name="asr_lang_auto">Auto</string>
     <string name="asr_lang_zh">Chinese</string>

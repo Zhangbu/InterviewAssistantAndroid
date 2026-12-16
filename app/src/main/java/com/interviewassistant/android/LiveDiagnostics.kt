@@ -1,11 +1,16 @@
 package com.interviewassistant.android
 
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
@@ -20,13 +25,19 @@ import java.util.zip.ZipOutputStream
  *   fields are the current spoken segment's raw transcript and conservative correction so the
  *   timeline can be compared side by side. They are written only to the local opt-in session files
  *   (never to normal logcat, never uploaded) and are removed by deleteAll().
+ * - events.jsonl is strict JSON Lines (one escaped JSON object per line); normal/debug logs use
+ *   toLogLine() which never contains transcript content.
  * - Audio comes only from PlaybackCaptureService's existing PCM entry (never opens a second microphone)
  *   and is dropped when the bounded queue is full; the audio thread never blocks on disk or network.
  * - Default OFF. Starting requires an explicit user action and stops at duration/size/segment limits
  *   or on stop/capture release/exception/service destroy. Nothing is written after stop().
+ * - On construction, prior unfinished local sessions are repaired safely: WAV headers are backfilled
+ *   from actual data length, manifest.json/events.jsonl are rewritten as valid JSON marked
+ *   incomplete, and no new recording is started and nothing is uploaded. deleteAll() still removes all
+ *   local diagnostic files, including recovered ones.
  */
 internal enum class LiveDiagnosticEventKind {
-    RECORDING_STARTED, RECORDING_STOPPED, LIMIT_REACHED,
+    RECORDING_STARTED, RECORDING_STOPPED, RECORDING_RECOVERED, LIMIT_REACHED,
     SOURCE_CHANGED, PROVIDER_CHANGED, AUDIO_SEGMENT,
     TRANSCRIPTION_FINALIZED, CORRECTION_APPLIED, QUESTION_JUDGED, SUBMIT_BLOCKED,
     ANSWER_REQUESTED, ANSWER_COMPLETED, ANSWER_FAILED, ANSWER_CANCELLED, ANSWER_LATE_DROPPED, ANSWER_SKIPPED,
@@ -68,44 +79,87 @@ internal data class LiveDiagnosticEvent(
     /** Content-free single-line representation for normal/debug logs: enums/counters/timings only. */
     fun toLogLine(): String = buildString {
         append("t=").append(offsetMs).append(" event=").append(kind.name)
-        if (source.isNotBlank()) append(" source=").append(source.take(32))
+        if (source.isNotBlank()) append(" source=").append(logSafe(source, 32))
         questionId?.let { append(" qid=").append(it) }
         requestId?.let { append(" rid=").append(it) }
         segmentId?.let { append(" seg=").append(it) }
         revision?.let { append(" rev=").append(it) }
         elapsedMs?.let { append(" ms=").append(it) }
-        if (outcome.isNotBlank()) append(" outcome=").append(outcome.take(64))
-        if (errorClass.isNotBlank()) append(" error=").append(errorClass.take(32))
+        if (outcome.isNotBlank()) append(" outcome=").append(logSafe(outcome, 64))
+        if (errorClass.isNotBlank()) append(" error=").append(logSafe(errorClass, 32))
         chars?.let { append(" chars=").append(it) }
         count?.let { append(" count=").append(it) }
         droppedFrames?.let { append(" dropped=").append(it) }
     }
 
     /**
-     * Local diagnostic-file representation (events.jsonl / export only). Includes optional raw and
-     * corrected transcript excerpts for the same segment so they can be compared side by side.
-     * Never used for logcat or network transport.
+     * Local diagnostic-file representation (events.jsonl / export only). Strict single-line JSON.
+     * Includes optional raw and corrected transcript excerpts for the same segment so they can be
+     * compared side by side. Never used for logcat or network transport.
      */
     fun toFileLine(): String = buildString {
-        append(toLogLine())
-        if (rawText.isNotBlank()) append(" raw=").append(quoteField(rawText.take(240)))
-        if (correctedText.isNotBlank()) append(" corrected=").append(quoteField(correctedText.take(240)))
+        append("{\"offsetMs\":").append(offsetMs)
+        append(",\"event\":").append(jsonString(kind.name))
+        if (source.isNotBlank()) append(",\"source\":").append(jsonString(source.take(64)))
+        questionId?.let { append(",\"questionId\":").append(it) }
+        requestId?.let { append(",\"requestId\":").append(it) }
+        segmentId?.let { append(",\"segmentId\":").append(it) }
+        revision?.let { append(",\"revision\":").append(it) }
+        elapsedMs?.let { append(",\"elapsedMs\":").append(it) }
+        if (outcome.isNotBlank()) append(",\"outcome\":").append(jsonString(outcome.take(128)))
+        if (errorClass.isNotBlank()) append(",\"errorClass\":").append(jsonString(errorClass.take(64)))
+        chars?.let { append(",\"chars\":").append(it) }
+        count?.let { append(",\"count\":").append(it) }
+        droppedFrames?.let { append(",\"droppedFrames\":").append(it) }
+        if (rawText.isNotBlank()) append(",\"rawText\":").append(jsonString(rawText.take(240)))
+        if (correctedText.isNotBlank()) append(",\"correctedText\":").append(jsonString(correctedText.take(240)))
+        append('}')
     }
+}
 
-    private fun quoteField(value: String): String = buildString {
-        append('"')
-        value.forEach { ch ->
-            when (ch) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (ch.code < 0x20) append("?") else append(ch)
-            }
-        }
-        append('"')
+private fun logSafe(value: String, maxLength: Int): String = buildString {
+    var count = 0
+    for (ch in value) {
+        if (count >= maxLength) break
+        append(if (ch.code < 0x20 || ch.code == 0x7f || ch == '\u2028' || ch == '\u2029') ' ' else ch)
+        count++
     }
+}
+
+private fun jsonString(value: String): String = buildString(value.length + 2) {
+    append('"')
+    var index = 0
+    while (index < value.length) {
+        val ch = value[index]
+        when {
+            ch == '"' -> append("\\\"")
+            ch == '\\' -> append("\\\\")
+            ch == '\b' -> append("\\b")
+            ch == '\u000C' -> append("\\f")
+            ch == '\n' -> append("\\n")
+            ch == '\r' -> append("\\r")
+            ch == '\t' -> append("\\t")
+            ch == '\u2028' -> append("\\u2028")
+            ch == '\u2029' -> append("\\u2029")
+            ch.code < 0x20 -> {
+                append("\\u")
+                append(ch.code.toString(16).padStart(4, '0'))
+            }
+            Character.isHighSurrogate(ch) -> {
+                if (index + 1 < value.length && Character.isLowSurrogate(value[index + 1])) {
+                    append(ch)
+                    append(value[index + 1])
+                    index++
+                } else {
+                    append("\\ufffd")
+                }
+            }
+            Character.isLowSurrogate(ch) -> append("\\ufffd")
+            else -> append(ch)
+        }
+        index++
+    }
+    append('"')
 }
 
 internal data class LiveDiagnosticsSnapshot(
@@ -119,6 +173,8 @@ internal data class LiveDiagnosticsSnapshot(
     val limitReason: String = "",
     val sessionDirectory: File? = null,
     val exportReady: Boolean = false,
+    val incomplete: Boolean = false,
+    val recovered: Boolean = false,
 )
 
 internal class LiveDiagnosticsRecorder(
@@ -134,12 +190,32 @@ internal class LiveDiagnosticsRecorder(
 ) {
     private class PendingFrame(val samples: ShortArray, val source: String)
 
+    private data class SessionSummary(
+        val dir: File,
+        val startedAt: Long,
+        val stopReason: String,
+        val incomplete: Boolean,
+        val recovered: Boolean,
+        val pcmBytes: Long,
+        val segmentCount: Int,
+        val eventCount: Int,
+        val droppedFrames: Long,
+        val events: List<LiveDiagnosticEvent>,
+    )
+
+    private data class ParsedEvents(
+        val rawLines: List<String>,
+        val events: List<LiveDiagnosticEvent>,
+        val invalidCount: Int,
+    )
+
     private val gateLock = Any()
     private val bufferLock = java.lang.Object()
     private val queue = ArrayDeque<PendingFrame>()
     private val recording = AtomicBoolean(false)
     private val droppedFrames = AtomicLong(0)
     private val events = ArrayDeque<LiveDiagnosticEvent>()
+    private val pendingEvents = ArrayDeque<LiveDiagnosticEvent>()
 
     @Volatile private var sessionStartedAt: Long = 0L
     @Volatile private var sessionDirectory: File? = null
@@ -152,6 +228,12 @@ internal class LiveDiagnosticsRecorder(
     @Volatile private var writer: Thread? = null
     @Volatile private var writerCompleted = false
     @Volatile private var writerFlushed = false
+    @Volatile private var incompleteSession = false
+    @Volatile private var recoveredSession = false
+
+    init {
+        recoverExistingSessions()
+    }
 
     fun isRecording(): Boolean = recording.get()
 
@@ -163,13 +245,19 @@ internal class LiveDiagnosticsRecorder(
             val previousWriter = synchronized(bufferLock) { writer }
             if (previousWriter != null && previousWriter.isAlive && !writerCompleted) return false
             val started = clock()
-            val dir = File(rootDirectory, "session-$started").apply { mkdirs() }
+            var dir = File(rootDirectory, "session-$started")
+            var suffix = 1
+            while (dir.exists()) {
+                dir = File(rootDirectory, "session-$started-${suffix++}")
+            }
+            if (dir.exists() || !dir.mkdirs()) return false
             if (!dir.isDirectory) return false
             val newWriter: Thread
             synchronized(bufferLock) {
                 queue.clear()
                 droppedFrames.set(0)
                 events.clear()
+                pendingEvents.clear()
                 sessionStartedAt = started
                 sessionDirectory = dir
                 limitReason = ""
@@ -180,6 +268,8 @@ internal class LiveDiagnosticsRecorder(
                 stopRequested = false
                 writerCompleted = false
                 writerFlushed = false
+                incompleteSession = false
+                recoveredSession = false
                 recording.set(true)
                 recordInternal(LiveDiagnosticEventKind.RECORDING_STARTED, source = source)
                 newWriter = Thread({ writerLoop(dir, started) }, "LiveDiagnosticsWriter")
@@ -252,13 +342,18 @@ internal class LiveDiagnosticsRecorder(
             rawText = rawText.take(240), correctedText = correctedText.take(240),
         )
         events.addLast(event)
+        pendingEvents.addLast(event)
         while (events.size > maxEvents) events.removeFirst()
+        while (pendingEvents.size > maxEvents) pendingEvents.removeFirst()
     }
 
-    /** Stop and flush on explicit user stop, capture stop, error or service destroy. */
-    fun stop(reason: String = "user_stop") {
+    /**
+     * Request stop without waiting for the writer thread. Safe for Android main-thread service
+     * callbacks: the writer thread asynchronously closes WAV headers and flushes manifest/events.
+     */
+    fun requestStop(reason: String = "user_stop"): Boolean {
         synchronized(bufferLock) {
-            if (!recording.get() && !stopRequested) return
+            if (!recording.get() && !stopRequested) return false
             if (recording.get()) {
                 recordInternal(LiveDiagnosticEventKind.RECORDING_STOPPED, outcome = reason)
                 stopReason = reason
@@ -267,15 +362,36 @@ internal class LiveDiagnosticsRecorder(
             stopRequested = true
             bufferLock.notifyAll()
         }
+        return true
+    }
+
+    /** Stop and flush on explicit user stop, capture stop, error or service destroy. */
+    fun stop(reason: String = "user_stop") {
+        requestStop(reason)
         val thread = synchronized(gateLock) { writer }
-        if (thread != null && thread !== Thread.currentThread()) {
+        if (thread != null && thread !== Thread.currentThread() && thread.isAlive) {
             // Wait until the writer has closed WAV headers, synced, and written manifest.json/events.jsonl.
+            // Callers on the Android main thread must invoke this on a background dispatcher (or use requestStop).
             val deadline = System.currentTimeMillis() + 10_000L
             while (thread.isAlive && System.currentTimeMillis() < deadline) {
                 runCatching { thread.join(100L) }
             }
         }
-        savedSource = ""
+    }
+
+    private fun flushPendingEvents(dir: File) {
+        val batch = synchronized(bufferLock) {
+            if (pendingEvents.isEmpty()) return
+            ArrayList(pendingEvents).also { pendingEvents.clear() }
+        }
+        runCatching {
+            val text = batch.joinToString("\n", postfix = "\n") { it.toFileLine() }
+            FileOutputStream(File(dir, "events.jsonl"), true).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+        }
     }
 
     fun recentEvents(): List<LiveDiagnosticEvent> = synchronized(bufferLock) { events.toList() }
@@ -299,6 +415,8 @@ internal class LiveDiagnosticsRecorder(
             limitReason = limitReason,
             sessionDirectory = sessionDirectory,
             exportReady = exportReady,
+            incomplete = incompleteSession,
+            recovered = recoveredSession,
         )
     }
 
@@ -330,6 +448,7 @@ internal class LiveDiagnosticsRecorder(
         }
         try {
             while (true) {
+                flushPendingEvents(dir)
                 val frame: PendingFrame? = synchronized(bufferLock) {
                     while (queue.isEmpty() && recording.get() && !stopRequested) {
                         bufferLock.wait(20)
@@ -372,8 +491,11 @@ internal class LiveDiagnosticsRecorder(
                 }
             }
             runCatching { segment?.close("error") }
-            recording.set(false)
-            stopRequested = true
+            synchronized(bufferLock) {
+                recording.set(false)
+                stopRequested = true
+                queue.clear()
+            }
         } finally {
             writerFlushed = writeManifest(dir, "writer_exit", started)
             writerCompleted = true
@@ -392,41 +514,81 @@ internal class LiveDiagnosticsRecorder(
     }
 
     private fun writeManifest(dir: File, reason: String, started: Long): Boolean = runCatching {
-        val manifest = buildManifest(reason, started)
+        val eventsSnapshot = recentEvents()
+        val stopReasonText = limitReason.ifBlank { stopReason.ifBlank { reason } }
+        val segments = wavFiles(dir)
+        val manifest = buildManifest(
+            startedAt = started,
+            stoppedAt = clock(),
+            stopReason = stopReasonText,
+            droppedFrames = droppedFrames.get(),
+            pcmBytes = pcmBytes,
+            segments = segments,
+            eventCount = eventsSnapshot.size,
+            incomplete = false,
+            recovered = false,
+            recoveredAt = null,
+            droppedEventLines = 0,
+        )
         val manifestFile = File(dir, "manifest.json")
         val eventsFile = File(dir, "events.jsonl")
-        manifestFile.writeText(manifest, Charsets.UTF_8)
-        eventsFile.writeText(recentEvents().joinToString("\n") { it.toFileLine() }, Charsets.UTF_8)
+        // Write events before the manifest that references them, so a crash during finalization leaves
+        // a repairable session rather than a manifest that claims completion before events exist.
+        writeTextFileAtomically(eventsFile, eventsSnapshot.joinToString("\n") { it.toFileLine() })
+        writeTextFileAtomically(manifestFile, manifest)
         manifestFile.isFile && eventsFile.isFile
     }.getOrDefault(false)
 
-    private fun buildManifest(reason: String, started: Long): String = buildString {
-        val dir = sessionDirectory
-        val segments = dir?.listFiles { file -> file.name.startsWith("segment-") && file.extension == "wav" }
-            ?.sortedBy { it.name }.orEmpty()
+    private fun buildManifest(
+        startedAt: Long,
+        stoppedAt: Long,
+        stopReason: String,
+        droppedFrames: Long,
+        pcmBytes: Long,
+        segments: List<File>,
+        eventCount: Int,
+        incomplete: Boolean,
+        recovered: Boolean,
+        recoveredAt: Long?,
+        droppedEventLines: Int,
+    ): String = buildString {
         append("{\n")
         append("  \"schema\": \"live-diagnostics-v1\",\n")
-        append("  \"startedAtEpochMs\": ").append(started).append(",\n")
-        append("  \"stoppedAtEpochMs\": ").append(clock()).append(",\n")
+        append("  \"startedAtEpochMs\": ").append(startedAt).append(",\n")
+        append("  \"stoppedAtEpochMs\": ").append(stoppedAt).append(",\n")
         append("  \"sampleRate\": 16000,\n  \"channels\": 1,\n  \"bitsPerSample\": 16,\n")
-        append("  \"stopReason\": \"").append(jsonEscape(limitReason.ifBlank { stopReason.ifBlank { reason } })).append("\",\n")
-        append("  \"droppedFrames\": ").append(droppedFrames.get()).append(",\n")
+        append("  \"incomplete\": ").append(incomplete).append(",\n")
+        append("  \"recovered\": ").append(recovered).append(",\n")
+        if (recoveredAt != null) {
+            append("  \"recoveredAtEpochMs\": ").append(recoveredAt).append(",\n")
+        }
+        if (droppedEventLines > 0) {
+            append("  \"droppedEventLines\": ").append(droppedEventLines).append(",\n")
+        }
+        append("  \"stopReason\": ").append(jsonString(stopReason)).append(",\n")
+        append("  \"droppedFrames\": ").append(droppedFrames).append(",\n")
         append("  \"pcmBytes\": ").append(pcmBytes).append(",\n")
         append("  \"segments\": [")
         segments.forEachIndexed { index, file ->
             if (index > 0) append(",")
-            append("{\"name\":\"").append(file.name).append("\",\"bytes\":").append(file.length()).append("}")
+            append("{\"name\":").append(jsonString(file.name))
+                .append(",\"bytes\":").append(file.length()).append("}")
         }
         append("],\n")
-        append("  \"events\": ").append(events.size).append(",\n")
-        append("  \"privacy\": \"No keys, résumé profile text, prompts or raw error bodies are stored. Optional raw/corrected transcript excerpts for the current spoken segment are kept only in this local opt-in session and are never written to normal logs or uploaded.\"\n")
+        append("  \"events\": ").append(eventCount).append(",\n")
+        append("  \"privacy\": ").append(jsonString(
+            "No keys, résumé profile text, prompts or raw error bodies are stored. " +
+                "Optional raw/corrected transcript excerpts for the current spoken segment are kept only " +
+                "in this local opt-in session and are never written to normal logs or uploaded."
+        )).append("\n")
         append("}\n")
     }
 
     /**
-     * Export the completed session (on-disk manifest, events and WAV segments) to a zip stream.
+     * Export the completed session (on disk manifest, events and WAV segments) to a zip stream.
      * Only allowed after recording has stopped and the writer has closed every WAV header and flushed
      * manifest.json/events.jsonl; concurrent start/export/delete are serialized by gateLock.
+     * Callers on the Android main thread must invoke this on a background dispatcher.
      */
     fun exportZip(output: OutputStream) {
         synchronized(gateLock) {
@@ -438,8 +600,7 @@ internal class LiveDiagnosticsRecorder(
             val manifestFile = File(dir, "manifest.json")
             val eventsFile = File(dir, "events.jsonl")
             check(manifestFile.isFile && eventsFile.isFile) { "诊断清单或事件文件不存在，无法导出" }
-            val segments = dir.listFiles { file -> file.name.startsWith("segment-") && file.extension == "wav" }
-                ?.sortedBy { it.name }.orEmpty()
+            val segments = wavFiles(dir)
             // Verify all WAV headers were backfilled before creating the archive.
             for (segment in segments) {
                 val length = segment.length()
@@ -454,10 +615,7 @@ internal class LiveDiagnosticsRecorder(
                     }
                     check(read == 44) { "诊断 WAV 片段头未写入完成" }
                 }
-                val dataBytes = (header[40].toLong() and 0xff) or
-                    ((header[41].toLong() and 0xff) shl 8) or
-                    ((header[42].toLong() and 0xff) shl 16) or
-                    ((header[43].toLong() and 0xff) shl 24)
+                val dataBytes = littleEndianInt(header, 40).toLong() and 0xffffffffL
                 check(44L + dataBytes == length) { "诊断 WAV 片段头与实际数据长度不一致" }
             }
             val zip = ZipOutputStream(BufferedOutputStream(output))
@@ -480,8 +638,10 @@ internal class LiveDiagnosticsRecorder(
     fun exportZipBytes(): ByteArray = ByteArrayOutputStream().also { exportZip(it) }.toByteArray()
 
     /**
-     * Permanently remove all locally saved diagnostics (audio, events, manifest). Returns false and
-     * keeps every visible record/state untouched when deletion fails, so callers can offer retry.
+     * Permanently remove all locally saved diagnostics (audio, events, manifest), including any
+     * previous/crash-recovered sessions under rootDirectory. Returns false and keeps every visible
+     * record/state untouched when deletion fails, so callers can offer retry.
+     * Callers on the Android main thread must invoke this on a background dispatcher.
      */
     fun deleteAll(): Boolean {
         synchronized(gateLock) {
@@ -496,6 +656,7 @@ internal class LiveDiagnosticsRecorder(
             }
             synchronized(bufferLock) {
                 events.clear()
+                pendingEvents.clear()
                 droppedFrames.set(0)
                 segmentCount = 0
                 pcmBytes = 0
@@ -508,8 +669,317 @@ internal class LiveDiagnosticsRecorder(
                 writerCompleted = false
                 writerFlushed = false
                 writer = null
+                incompleteSession = false
+                recoveredSession = false
             }
             return true
+        }
+    }
+
+    private fun recoverExistingSessions() {
+        val root = rootDirectory ?: return
+        if (!root.isDirectory) return
+        val dirs = root.listFiles { file -> file.isDirectory && file.name.startsWith("session-") } ?: return
+        if (dirs.isEmpty()) return
+        val summaries = dirs.sortedWith(compareBy<File>({ sessionTimestamp(it) }, { it.name }))
+            .mapNotNull { dir -> runCatching { recoverSessionDirectory(dir) }.getOrNull() }
+        val latest = summaries.lastOrNull() ?: return
+        synchronized(bufferLock) {
+            events.clear()
+            pendingEvents.clear()
+            latest.events.forEach { events.addLast(it) }
+            droppedFrames.set(latest.droppedFrames)
+            sessionStartedAt = latest.startedAt
+            sessionDirectory = latest.dir
+            limitReason = ""
+            stopReason = latest.stopReason
+            segmentCount = latest.segmentCount
+            pcmBytes = latest.pcmBytes
+            savedSource = ""
+            recording.set(false)
+            stopRequested = false
+            writer = null
+            writerCompleted = true
+            writerFlushed = true
+            incompleteSession = latest.incomplete
+            recoveredSession = latest.recovered
+        }
+    }
+
+    private fun recoverSessionDirectory(dir: File): SessionSummary? {
+        val manifestFile = File(dir, "manifest.json")
+        val eventsFile = File(dir, "events.jsonl")
+        val existingManifest = readJsonObject(manifestFile)
+        val wavs = wavFiles(dir)
+        val eventLines = if (eventsFile.isFile) {
+            runCatching { eventsFile.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val parsedEvents = parseEventLines(eventLines)
+        val manifestHealthy = existingManifest != null &&
+            existingManifest.optString("schema") == "live-diagnostics-v1" &&
+            existingManifest.has("startedAtEpochMs") &&
+            existingManifest.has("incomplete") &&
+            existingManifest.has("segments") &&
+            existingManifest.has("events")
+        val manifestIncomplete = existingManifest?.optBoolean("incomplete", false) == true
+        val manifestRecovered = existingManifest?.optBoolean("recovered", false) == true
+        val eventsHealthy = eventsFile.isFile && parsedEvents.rawLines.isNotEmpty() &&
+            parsedEvents.invalidCount == 0
+        val wavsHealthy = wavs.all { isWavFinalized(it) }
+        if (manifestHealthy && !manifestIncomplete && wavsHealthy && eventsHealthy) {
+            val pcm = existingManifest!!.optLong("pcmBytes", -1L).takeIf { it >= 0 }
+                ?: wavs.sumOf { wavDataBytes(it) }
+            val eventCount = if (parsedEvents.rawLines.isNotEmpty()) {
+                parsedEvents.rawLines.size
+            } else {
+                existingManifest.optInt("events", 0)
+            }
+            return SessionSummary(
+                dir = dir,
+                startedAt = existingManifest.optLong("startedAtEpochMs", 0L).takeIf { it > 0 }
+                    ?: sessionTimestamp(dir),
+                stopReason = existingManifest.optString("stopReason", ""),
+                incomplete = false,
+                recovered = false,
+                pcmBytes = pcm,
+                segmentCount = wavs.size,
+                eventCount = eventCount,
+                droppedFrames = existingManifest.optLong("droppedFrames", 0L),
+                events = parsedEvents.events,
+            )
+        }
+        if (manifestHealthy && manifestIncomplete && manifestRecovered && wavsHealthy && eventsHealthy) {
+            val pcm = existingManifest!!.optLong("pcmBytes", -1L).takeIf { it >= 0 }
+                ?: wavs.sumOf { wavDataBytes(it) }
+            val eventCount = if (parsedEvents.rawLines.isNotEmpty()) {
+                parsedEvents.rawLines.size
+            } else {
+                existingManifest.optInt("events", 0)
+            }
+            return SessionSummary(
+                dir = dir,
+                startedAt = existingManifest.optLong("startedAtEpochMs", 0L).takeIf { it > 0 }
+                    ?: sessionTimestamp(dir),
+                stopReason = existingManifest.optString("stopReason", "recovered_after_abnormal_exit"),
+                incomplete = true,
+                recovered = true,
+                pcmBytes = pcm,
+                segmentCount = wavs.size,
+                eventCount = eventCount,
+                droppedFrames = existingManifest.optLong("droppedFrames", 0L),
+                events = parsedEvents.events,
+            )
+        }
+
+        // Unfinished/partial session after process termination (or interrupted recovery): repair
+        // WAV headers from actual file length, keep only valid JSON event lines, append a bounded
+        // recovery marker once, and write a valid manifest clearly marked incomplete.
+        for (wav in wavs) {
+            repairWav(wav)
+        }
+        val repairedWavs = wavFiles(dir)
+        val repairedPcmBytes = repairedWavs.sumOf { wavDataBytes(it) }
+        val recordedDurationMs = repairedPcmBytes * 1_000L / 32_000L
+        val lastEventOffsetMs = parsedEvents.events.maxOfOrNull { it.offsetMs } ?: 0L
+        // Re-serialize only recognized event fields so crash repair drops any unknown/truncated data.
+        val validEvents = ArrayList<LiveDiagnosticEvent>(parsedEvents.events)
+        val droppedEventLines = parsedEvents.invalidCount
+        val alreadyMarkedRecovered = validEvents.any { it.kind == LiveDiagnosticEventKind.RECORDING_RECOVERED }
+        val startedAt = existingManifest?.optLong("startedAtEpochMs", 0L)?.takeIf { it > 0 }
+            ?: sessionTimestamp(dir)
+        val droppedFrames = existingManifest?.optLong("droppedFrames", 0L) ?: 0L
+        if (!alreadyMarkedRecovered) {
+            val recoveryEvent = LiveDiagnosticEvent(
+                offsetMs = maxOf(recordedDurationMs, lastEventOffsetMs),
+                kind = LiveDiagnosticEventKind.RECORDING_RECOVERED,
+                source = "RECOVERY",
+                outcome = "incomplete_recovered",
+                errorClass = "abnormal_exit",
+                count = droppedEventLines.takeIf { it > 0 },
+            )
+            validEvents.add(recoveryEvent)
+        }
+        val validLines = validEvents.map { it.toFileLine() }
+        val recoveredAt = clock()
+        val manifestText = buildManifest(
+            startedAt = startedAt,
+            stoppedAt = recoveredAt.coerceAtLeast(startedAt),
+            stopReason = "recovered_after_abnormal_exit",
+            droppedFrames = droppedFrames,
+            pcmBytes = repairedPcmBytes,
+            segments = repairedWavs,
+            eventCount = validLines.size,
+            incomplete = true,
+            recovered = true,
+            recoveredAt = recoveredAt,
+            droppedEventLines = droppedEventLines,
+        )
+        writeTextFileAtomically(File(dir, "events.jsonl"), validLines.joinToString("\n"))
+        writeTextFileAtomically(manifestFile, manifestText)
+        return SessionSummary(
+            dir = dir,
+            startedAt = startedAt,
+            stopReason = "recovered_after_abnormal_exit",
+            incomplete = true,
+            recovered = true,
+            pcmBytes = repairedPcmBytes,
+            segmentCount = repairedWavs.size,
+            eventCount = validLines.size,
+            droppedFrames = droppedFrames,
+            events = validEvents,
+        )
+    }
+
+    private fun readJsonObject(file: File): JSONObject? {
+        if (!file.isFile) return null
+        return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
+    private fun parseEventLines(lines: List<String>): ParsedEvents {
+        val rawLines = ArrayList<String>()
+        val parsed = ArrayList<LiveDiagnosticEvent>()
+        var invalidCount = 0
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val json = runCatching { JSONObject(trimmed) }.getOrNull()
+            if (json == null) {
+                invalidCount++
+                continue
+            }
+            val event = eventFromJson(json)
+            if (event == null) {
+                invalidCount++
+                continue
+            }
+            rawLines.add(trimmed)
+            parsed.add(event)
+        }
+        return ParsedEvents(rawLines, parsed, invalidCount)
+    }
+
+    private fun eventFromJson(json: JSONObject): LiveDiagnosticEvent? {
+        val kind = LiveDiagnosticEventKind.values().firstOrNull { it.name == json.optString("event") } ?: return null
+        return LiveDiagnosticEvent(
+            offsetMs = json.optLong("offsetMs", 0L).coerceAtLeast(0L),
+            kind = kind,
+            source = json.optString("source", "").take(64),
+            questionId = json.optionalLong("questionId"),
+            requestId = json.optionalLong("requestId"),
+            segmentId = json.optionalLong("segmentId"),
+            revision = json.optionalInt("revision"),
+            elapsedMs = json.optionalLong("elapsedMs"),
+            outcome = json.optString("outcome", "").take(128),
+            errorClass = json.optString("errorClass", "").take(64),
+            chars = json.optionalInt("chars"),
+            count = json.optionalInt("count"),
+            droppedFrames = json.optionalLong("droppedFrames"),
+            rawText = json.optString("rawText", "").take(240),
+            correctedText = json.optString("correctedText", "").take(240),
+        )
+    }
+
+    private fun JSONObject.optionalLong(key: String): Long? =
+        if (has(key) && !isNull(key)) optLong(key) else null
+
+    private fun JSONObject.optionalInt(key: String): Int? =
+        if (has(key) && !isNull(key)) optInt(key) else null
+
+    private fun wavFiles(dir: File): List<File> =
+        dir.listFiles { file -> file.isFile && file.name.startsWith("segment-") && file.extension == "wav" }
+            ?.sortedBy { it.name }.orEmpty()
+
+    private fun sessionTimestamp(dir: File): Long =
+        dir.name.removePrefix("session-").substringBefore('-').toLongOrNull()
+            ?: dir.lastModified().takeIf { it > 0 } ?: clock()
+
+    private fun readHeader(file: File): ByteArray? {
+        if (!file.isFile || file.length() < 44L) return null
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(44)
+                raf.readFully(header)
+                header
+            }
+        }.getOrNull()
+    }
+
+    private fun isWavFinalized(file: File): Boolean {
+        val length = file.length()
+        if (length < 44L) return false
+        val header = readHeader(file) ?: return false
+        if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF") return false
+        if (String(header, 8, 4, Charsets.US_ASCII) != "WAVE") return false
+        if (String(header, 36, 4, Charsets.US_ASCII) != "data") return false
+        val riffSize = littleEndianInt(header, 4).toLong() and 0xffffffffL
+        val dataSize = littleEndianInt(header, 40).toLong() and 0xffffffffL
+        return dataSize == length - 44L && riffSize == 36L + dataSize
+    }
+
+    private fun wavDataBytes(file: File): Long {
+        val length = file.length()
+        return if (length >= 44L) (length - 44L).coerceAtLeast(0L) else 0L
+    }
+
+    private fun repairWav(file: File) {
+        val length = file.length()
+        val dataBytes = if (length > 44L) {
+            (length - 44L).coerceAtMost(Int.MAX_VALUE.toLong() - 36L).toInt()
+        } else {
+            0
+        }
+        RandomAccessFile(file, "rw").use { raf ->
+            if (length in 1L..43L) raf.setLength(0L)
+            if (length > 44L && length - 44L > dataBytes.toLong()) {
+                raf.setLength(44L + dataBytes.toLong())
+            }
+            raf.seek(0L)
+            raf.write(buildWavHeader(dataBytes))
+            raf.fd.sync()
+        }
+    }
+
+    private fun buildWavHeader(dataBytes: Int): ByteArray {
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36 + dataBytes)
+        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000)
+        header.putShort(2).putShort(16)
+        header.put("data".toByteArray(Charsets.US_ASCII)).putInt(dataBytes)
+        return header.array()
+    }
+
+    private fun littleEndianInt(header: ByteArray, offset: Int): Int =
+        ByteBuffer.wrap(header, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int
+
+    private fun writeTextFileAtomically(target: File, content: String) {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        val temp = File(target.parentFile, target.name + ".tmp")
+        FileOutputStream(temp).use { out ->
+            out.write(bytes)
+            out.flush()
+            runCatching { out.fd.sync() }
+        }
+        runCatching {
+            Files.move(
+                temp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        }.onSuccess { return }
+        runCatching { Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+            .onSuccess { return }
+        if (temp.renameTo(target)) return
+        if (target.exists() && !target.delete()) {
+            runCatching { temp.delete() }
+            throw java.io.IOException("无法替换诊断文件 ${target.name}")
+        }
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
         }
     }
 
@@ -525,7 +995,7 @@ internal class LiveDiagnosticsRecorder(
 
         private fun writeHeader(dataBytes: Int) {
             raf.seek(0)
-            val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
             header.put("RIFF".toByteArray()).putInt(36 + dataBytes).put("WAVEfmt ".toByteArray())
             header.putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000)
             header.putShort(2).putShort(16).put("data".toByteArray()).putInt(dataBytes)
@@ -533,7 +1003,7 @@ internal class LiveDiagnosticsRecorder(
         }
 
         fun write(samples: ShortArray) {
-            val buffer = java.nio.ByteBuffer.allocate(samples.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val buffer = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
             for (sample in samples) buffer.putShort(sample)
             raf.seek(44 + samplesWritten * 2L)
             raf.write(buffer.array())
@@ -549,19 +1019,6 @@ internal class LiveDiagnosticsRecorder(
                 raf.fd.sync()
             }
             runCatching { raf.close() }
-        }
-    }
-
-    private fun jsonEscape(value: String): String = buildString {
-        value.forEach { ch ->
-            when (ch) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (ch.code < 0x20) append("?") else append(ch)
-            }
         }
     }
 }

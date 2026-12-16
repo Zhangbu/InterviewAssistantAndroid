@@ -66,12 +66,22 @@ class LiveDiagnosticsSpeechCoordinationTest {
         assertFalse(eventLines.contains("spring"))
         assertFalse(eventLines.contains("Bearer"))
         // Local opt-in diagnostic file allows side-by-side comparison of raw vs corrected transcript,
-        // while still never storing credentials or raw error bodies.
+        // while still never storing credentials or raw error bodies. Each line must be strict JSON.
         val eventsFile = File(sessionDir, "events.jsonl").readText()
-        assertTrue(eventsFile.contains("raw=\"spring mvc\""))
-        assertTrue(eventsFile.contains("corrected=\"Spring MVC\""))
+        val eventObjects = eventsFile.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+        assertTrue(eventObjects.any {
+            it.optString("event") == "TRANSCRIPTION_FINALIZED" &&
+                it.optString("rawText") == "spring mvc" &&
+                it.optString("correctedText") == "Spring MVC"
+        })
+        assertTrue(eventObjects.any {
+            it.optString("event") == "CORRECTION_APPLIED" && it.optString("rawText") == "spring mvc"
+        })
         assertFalse(eventsFile.contains("after_stop_should_be_ignored"))
         assertFalse(eventsFile.contains("Bearer"))
+        val manifestJson = JSONObject(manifest)
+        assertEquals("live-diagnostics-v1", manifestJson.getString("schema"))
+        assertFalse(manifestJson.getBoolean("incomplete"))
 
         val zipBytes = recorder.exportZipBytes()
         val entries = ZipInputStream(zipBytes.inputStream()).use { zip ->
@@ -118,8 +128,14 @@ class LiveDiagnosticsSpeechCoordinationTest {
         assertFalse(logLine.contains("[非问题]"))
         val sessionDir = recorder.snapshot().sessionDirectory!!
         val eventsFile = File(sessionDir, "events.jsonl").readText()
-        assertTrue(eventsFile.contains("ANSWER_SKIPPED"))
-        assertTrue(eventsFile.contains("outcome=model_non_question"))
+        val eventObjects = eventsFile.lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+        val skipped = eventObjects.single { it.optString("event") == "ANSWER_SKIPPED" }
+        assertEquals("model_non_question", skipped.getString("outcome"))
+        assertEquals(2L, skipped.getLong("questionId"))
+        assertEquals(7L, skipped.getLong("requestId"))
+        assertEquals(1, skipped.getInt("revision"))
+        assertEquals(42L, skipped.getLong("elapsedMs"))
+        assertEquals(5, skipped.getInt("chars"))
         assertFalse(eventsFile.contains("[非问题]"))
         recorder.deleteAll()
     }

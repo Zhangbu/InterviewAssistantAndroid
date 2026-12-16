@@ -56,6 +56,15 @@ class LiveAuditFixRegressionTest {
         (header[40].toLong() and 0xff) or ((header[41].toLong() and 0xff) shl 8) or
             ((header[42].toLong() and 0xff) shl 16) or ((header[43].toLong() and 0xff) shl 24)
 
+    private fun unfinalizedWav(pcm: ByteArray): ByteArray {
+        val header = ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(36)
+        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000)
+        header.putShort(2).putShort(16).put("data".toByteArray(Charsets.US_ASCII)).putInt(0)
+        return header.array() + pcm
+    }
+
     private fun zipEntries(bytes: ByteArray): Map<String, ByteArray> {
         val entries = LinkedHashMap<String, ByteArray>()
         ZipInputStream(bytes.inputStream()).use { zip ->
@@ -120,10 +129,16 @@ class LiveAuditFixRegressionTest {
             assertTrue(manifest.contains("live-diagnostics-v1"))
             assertTrue(manifest.contains("\"segments\""))
             assertTrue(manifest.contains("segment-0000.wav"))
+            val manifestJson = JSONObject(manifest)
+            assertEquals("live-diagnostics-v1", manifestJson.getString("schema"))
+            assertFalse(manifestJson.getBoolean("incomplete"))
             val events = String(entries["events.jsonl"]!!, Charsets.UTF_8)
             assertTrue(events.contains("RECORDING_STOPPED"))
             assertTrue(events.contains("user_stop"))
             assertTrue(events.contains("TRANSCRIPTION_FINALIZED"))
+            val eventLines = events.lines().filter { it.isNotBlank() }
+            assertTrue(eventLines.isNotEmpty())
+            eventLines.forEach { JSONObject(it) }
 
             // On-disk verification: missing events or a mismatched WAV header are both refused.
             val eventsFile = File(sessionDir, "events.jsonl")
@@ -247,6 +262,378 @@ class LiveAuditFixRegressionTest {
             assertEquals(0, cleared.segmentCount)
             assertEquals(0L, cleared.pcmBytes)
             assertTrue(recorder.recentEvents().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11EventsJsonlIsStrictEscapedJsonAndNormalLogsStayedContentFree() {
+        val dir = tempDir()
+        try {
+            val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(recorder.start("MEDIA"))
+            val trickyRaw = "他说：\"带引号\"\\路径\n第二行\t制表\u0001控制😀"
+            val trickyCorrected = "Corrected: \"quoted\" \\ backslash\r\nline2"
+            recorder.record(
+                LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED,
+                source = "ORAL\nINJECT",
+                questionId = 9,
+                outcome = "finalized\nnext",
+                rawText = trickyRaw,
+                correctedText = trickyCorrected,
+            )
+            recorder.record(LiveDiagnosticEventKind.ANSWER_SKIPPED, source = "ANSWER", questionId = 1,
+                outcome = "model_non_question", chars = 5)
+            val event = recorder.recentEvents().first { it.kind == LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED }
+            val logLine = event.toLogLine()
+            assertEquals("normal log line must be single-line and content-free", 1, logLine.lines().size)
+            assertFalse(logLine.contains("他说"))
+            assertFalse(logLine.contains("quoted"))
+            assertFalse(logLine.contains("Corrected"))
+            assertFalse(logLine.contains("spring", true))
+            assertTrue(logLine.contains("TRANSCRIPTION_FINALIZED"))
+            assertTrue(logLine.contains("source=ORAL INJECT"))
+            assertFalse(logLine.contains("\n"))
+            assertFalse(logLine.contains("\t"))
+            assertTrue(logLine.contains("outcome=finalized next"))
+
+            val direct = JSONObject(event.toFileLine())
+            assertEquals("TRANSCRIPTION_FINALIZED", direct.getString("event"))
+            assertEquals(trickyRaw, direct.getString("rawText"))
+            assertEquals(trickyCorrected, direct.getString("correctedText"))
+            assertEquals("finalized\nnext", direct.getString("outcome"))
+            assertFalse("one event must serialize to one line", event.toFileLine().contains("\n"))
+
+            recorder.stop("user_stop")
+            val sessionDir = recorder.snapshot().sessionDirectory!!
+            val eventsText = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+            val lines = eventsText.lines().filter { it.isNotBlank() }
+            assertEquals(recorder.recentEvents().size, lines.size)
+            val objects = lines.map { JSONObject(it) }
+            assertTrue(objects.any {
+                it.optString("rawText") == trickyRaw &&
+                    it.optString("correctedText") == trickyCorrected &&
+                    it.optString("outcome") == "finalized\nnext"
+            })
+            assertTrue(objects.any { it.optString("event") == "ANSWER_SKIPPED" })
+            assertFalse(eventsText.contains("Bearer"))
+            val manifest = JSONObject(File(sessionDir, "manifest.json").readText(Charsets.UTF_8))
+            assertEquals("live-diagnostics-v1", manifest.getString("schema"))
+            assertFalse(manifest.getBoolean("incomplete"))
+
+            val entries = zipEntries(recorder.exportZipBytes())
+            val exportedLines = String(entries["events.jsonl"]!!, Charsets.UTF_8)
+                .lines().filter { it.isNotBlank() }
+            assertEquals(lines.size, exportedLines.size)
+            exportedLines.forEach { JSONObject(it) }
+            assertTrue(recorder.deleteAll())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11CrashRecoveryRepairsWavManifestEventsAndRespectsDeleteAndAuthorization() {
+        val root = tempDir()
+        try {
+            val sessionDir = File(root, "session-1700000000000").apply { mkdirs() }
+            val pcm = ByteArray(3_200) { index -> (index % 251).toByte() }
+            val wav = File(sessionDir, "segment-0000.wav")
+            wav.writeBytes(unfinalizedWav(pcm))
+            // Abnormal exit: events.jsonl is partially written / truncated and manifest.json is absent.
+            val validLine = JSONObject()
+                .put("offsetMs", 12)
+                .put("event", "ANSWER_REQUESTED")
+                .put("source", "ANSWER")
+                .put("apiKey", "sk-should-not-survive-recovery")
+                .toString()
+            val truncatedLine = "{\"offsetMs\":13,\"event\":\"TRANSCRIPTION_FINALIZED\",\"rawText\":\"private partial"
+            File(sessionDir, "events.jsonl").writeText(validLine + "\n" + truncatedLine, Charsets.UTF_8)
+
+            val recorder = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            val snap = recorder.snapshot()
+            assertFalse("recovery must never auto-start recording", snap.recording)
+            assertTrue(snap.incomplete)
+            assertTrue(snap.recovered)
+            assertTrue(snap.exportReady)
+            assertEquals(sessionDir, snap.sessionDirectory)
+            assertEquals(3_200L, snap.pcmBytes)
+
+            val repairedWav = wav.readBytes()
+            assertEquals(44 + pcm.size, repairedWav.size)
+            assertTrue(pcm.contentEquals(repairedWav.copyOfRange(44, repairedWav.size)))
+            assertEquals(3_200L, ByteBufferHeaderData(repairedWav))
+            assertEquals(36L + 3_200L, (repairedWav[4].toLong() and 0xff) or
+                ((repairedWav[5].toLong() and 0xff) shl 8) or
+                ((repairedWav[6].toLong() and 0xff) shl 16) or
+                ((repairedWav[7].toLong() and 0xff) shl 24))
+
+            val manifestFile = File(sessionDir, "manifest.json")
+            val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+            assertEquals("live-diagnostics-v1", manifest.getString("schema"))
+            assertTrue(manifest.getBoolean("incomplete"))
+            assertTrue(manifest.getBoolean("recovered"))
+            assertEquals("recovered_after_abnormal_exit", manifest.getString("stopReason"))
+            assertEquals(1, manifest.getJSONArray("segments").length())
+            assertEquals(3_200L, manifest.getLong("pcmBytes"))
+            assertEquals(1, manifest.getInt("droppedEventLines"))
+            val eventLines = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+                .lines().filter { it.isNotBlank() }
+            val eventObjects = eventLines.map { JSONObject(it) }
+            assertEquals(manifest.getInt("events"), eventObjects.size)
+            assertEquals(2, eventLines.size)
+            assertTrue(eventObjects.any { it.optString("event") == "ANSWER_REQUESTED" })
+            val recoveryEvent = eventObjects.single { it.optString("event") == "RECORDING_RECOVERED" }
+            assertEquals("incomplete_recovered", recoveryEvent.getString("outcome"))
+            assertEquals(1, recoveryEvent.getInt("count"))
+            assertFalse(File(sessionDir, "events.jsonl").readText(Charsets.UTF_8).contains("private partial"))
+            val recoveredEventsText = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+            assertFalse(recoveredEventsText.contains("sk-should-not-survive-recovery"))
+            assertFalse(recoveredEventsText.contains("apiKey"))
+
+            val entries = zipEntries(recorder.exportZipBytes())
+            val exportedEvents = String(entries["events.jsonl"]!!, Charsets.UTF_8)
+            assertTrue(exportedEvents.lines().filter { it.isNotBlank() }.all {
+                runCatching { JSONObject(it); true }.getOrDefault(false)
+            })
+            assertTrue(JSONObject(String(entries["manifest.json"]!!, Charsets.UTF_8)).getBoolean("incomplete"))
+            assertTrue(repairedWav.contentEquals(entries["segment-0000.wav"]!!))
+
+            // Second startup is idempotent: no duplicate recovery event and no file churn.
+            val manifestBefore = manifestFile.readText(Charsets.UTF_8)
+            val eventsBefore = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+            val second = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(second.snapshot().incomplete)
+            assertEquals(2, second.snapshot().eventCount)
+            assertEquals(manifestBefore, manifestFile.readText(Charsets.UTF_8))
+            assertEquals(eventsBefore, File(sessionDir, "events.jsonl").readText(Charsets.UTF_8))
+
+            assertTrue(second.deleteAll())
+            assertFalse(root.exists())
+            // Deletion is respected across restart; construction never recreates deleted files or starts recording.
+            val third = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertFalse(root.exists())
+            assertFalse(third.isRecording())
+            assertNull(third.snapshot().sessionDirectory)
+            assertFalse(third.snapshot().incomplete)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11CrashRecoveryHandlesTruncatedSegmentAndCompletedSessionStaysComplete() {
+        val root = tempDir()
+        try {
+            val truncatedDir = File(root, "session-1700000000100").apply { mkdirs() }
+            File(truncatedDir, "segment-0000.wav").writeBytes(ByteArray(20) { 1 })
+            val recovered = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(recovered.snapshot().incomplete)
+            val repaired = File(truncatedDir, "segment-0000.wav").readBytes()
+            assertEquals(44, repaired.size)
+            assertEquals(0L, ByteBufferHeaderData(repaired))
+            assertEquals(44, JSONObject(File(truncatedDir, "manifest.json").readText(Charsets.UTF_8))
+                .getJSONArray("segments").getJSONObject(0).getInt("bytes"))
+            assertTrue(recovered.deleteAll())
+            assertFalse(root.exists())
+
+            val normal = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(normal.start("MEDIA"))
+            normal.offerPcm(ShortArray(800) { 3 }, 800, "MEDIA")
+            assertTrue(awaitCondition { normal.snapshot().pcmBytes > 0 })
+            normal.stop("user_stop")
+            val sessionDir = normal.snapshot().sessionDirectory!!
+            val manifestBefore = File(sessionDir, "manifest.json").readText(Charsets.UTF_8)
+            val eventsBefore = File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+            assertFalse(JSONObject(manifestBefore).getBoolean("incomplete"))
+
+            val second = LiveDiagnosticsRecorder(root, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertFalse(second.isRecording())
+            assertFalse(second.snapshot().incomplete)
+            assertFalse(second.snapshot().recovered)
+            assertTrue(second.snapshot().exportReady)
+            assertEquals(sessionDir, second.snapshot().sessionDirectory)
+            assertEquals(manifestBefore, File(sessionDir, "manifest.json").readText(Charsets.UTF_8))
+            assertEquals(eventsBefore, File(sessionDir, "events.jsonl").readText(Charsets.UTF_8))
+            assertTrue(second.exportZipBytes().isNotEmpty())
+            assertTrue(second.deleteAll())
+            assertFalse(root.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11IncrementalEventsAndUnfinalizedWavRecoverAfterAbnormalExit() {
+        val liveRoot = tempDir()
+        val recoveredRoot = tempDir()
+        try {
+            val recorder = LiveDiagnosticsRecorder(liveRoot, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(recorder.start("MEDIA"))
+            recorder.offerPcm(ShortArray(1_000) { index -> (index % 200).toShort() }, 1_000, "MEDIA")
+            recorder.record(
+                LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED,
+                source = "ORAL_TRANSCRIPT",
+                questionId = 3,
+                outcome = "finalized",
+                rawText = "增量事件原句",
+                correctedText = "增量事件纠错",
+            )
+            assertTrue(awaitCondition { recorder.snapshot().pcmBytes == 2_000L })
+            val liveDir = recorder.snapshot().sessionDirectory!!
+            val liveEvents = File(liveDir, "events.jsonl")
+            assertTrue("events must be incrementally persisted before a crash",
+                awaitCondition { liveEvents.isFile && liveEvents.readText(Charsets.UTF_8).contains("TRANSCRIPTION_FINALIZED") })
+            liveEvents.readText(Charsets.UTF_8).lines().filter { it.isNotBlank() }.forEach { JSONObject(it) }
+            assertFalse(File(liveDir, "manifest.json").exists())
+            val wavCopy = File(liveDir, "segment-0000.wav").readBytes()
+            assertEquals(44 + 2_000, wavCopy.size)
+            assertEquals(0L, ByteBufferHeaderData(wavCopy))
+
+            // Simulate process death: leave the original writer behind and recover a copied session dir.
+            val crashedDir = File(recoveredRoot, "session-1700000000200").apply { mkdirs() }
+            File(crashedDir, "segment-0000.wav").writeBytes(wavCopy)
+            File(crashedDir, "events.jsonl").writeBytes(liveEvents.readBytes())
+
+            val recovered = LiveDiagnosticsRecorder(recoveredRoot, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            val snap = recovered.snapshot()
+            assertTrue(snap.incomplete)
+            assertTrue(snap.recovered)
+            assertFalse(snap.recording)
+            assertEquals(crashedDir, snap.sessionDirectory)
+            assertEquals(2_000L, snap.pcmBytes)
+            val repairedWav = File(crashedDir, "segment-0000.wav").readBytes()
+            assertEquals(44 + 2_000, repairedWav.size)
+            assertEquals(2_000L, ByteBufferHeaderData(repairedWav))
+            assertTrue(wavCopy.copyOfRange(44, wavCopy.size)
+                .contentEquals(repairedWav.copyOfRange(44, repairedWav.size)))
+            val eventsAfter = File(crashedDir, "events.jsonl").readText(Charsets.UTF_8)
+                .lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+            assertTrue(eventsAfter.any {
+                it.optString("event") == "TRANSCRIPTION_FINALIZED" &&
+                    it.optString("rawText") == "增量事件原句" &&
+                    it.optString("correctedText") == "增量事件纠错"
+            })
+            assertTrue(eventsAfter.any {
+                it.optString("event") == "RECORDING_RECOVERED" &&
+                    it.optString("outcome") == "incomplete_recovered"
+            })
+            val manifest = JSONObject(File(crashedDir, "manifest.json").readText(Charsets.UTF_8))
+            assertTrue(manifest.getBoolean("incomplete"))
+            assertTrue(manifest.getBoolean("recovered"))
+            assertEquals(eventsAfter.size, manifest.getInt("events"))
+            assertTrue(recovered.exportZipBytes().isNotEmpty())
+
+            recorder.stop("user_stop")
+            assertTrue(recorder.snapshot().exportReady)
+            assertTrue(recorder.deleteAll())
+            assertTrue(recovered.deleteAll())
+            assertFalse(liveRoot.exists())
+            assertFalse(recoveredRoot.exists())
+        } finally {
+            liveRoot.deleteRecursively()
+            recoveredRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11RequestStopReturnsWithoutWaitingAndWriterFlushesAsynchronously() {
+        val dir = tempDir()
+        try {
+            val recorder = LiveDiagnosticsRecorder(dir, maxDurationMs = 60_000, maxBytes = 1_000_000)
+            assertTrue(recorder.start("MEDIA"))
+            recorder.offerPcm(ShortArray(800) { 7 }, 800, "MEDIA")
+            assertTrue(awaitCondition { recorder.snapshot().pcmBytes == 1_600L })
+            val startedNs = System.nanoTime()
+            assertTrue(recorder.requestStop("capture_released"))
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            assertTrue("requestStop must not join the writer thread (took ${elapsedMs}ms)", elapsedMs < 500L)
+            assertFalse(recorder.isRecording())
+            assertFalse(recorder.snapshot().exportReady && recorder.snapshot().recording)
+            assertTrue(awaitCondition { recorder.snapshot().exportReady })
+            val snapshot = recorder.snapshot()
+            assertFalse(snapshot.recording)
+            assertFalse(snapshot.incomplete)
+            val events = File(snapshot.sessionDirectory!!, "events.jsonl").readText(Charsets.UTF_8)
+                .lines().filter { it.isNotBlank() }.map { JSONObject(it) }
+            val stopped = events.single { it.optString("event") == "RECORDING_STOPPED" }
+            assertEquals("capture_released", stopped.getString("outcome"))
+            val manifest = JSONObject(File(snapshot.sessionDirectory!!, "manifest.json").readText(Charsets.UTF_8))
+            assertEquals("capture_released", manifest.getString("stopReason"))
+            assertFalse(manifest.getBoolean("incomplete"))
+            assertTrue(recorder.deleteAll())
+            assertFalse(dir.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun live11ConcurrentStopCallsFlushOnceAndSlowDeleteKeepsStateForRetry() {
+        val dir = tempDir()
+        try {
+            var mode = "fail"
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val recorder = LiveDiagnosticsRecorder(
+                dir,
+                maxDurationMs = 60_000,
+                maxBytes = 1_000_000,
+                deleteTree = { file ->
+                    when (mode) {
+                        "slow_fail" -> {
+                            entered.countDown()
+                            release.await(3, TimeUnit.SECONDS)
+                            false
+                        }
+                        else -> file.deleteRecursively()
+                    }
+                },
+            )
+            assertTrue(recorder.start("MEDIA"))
+            recorder.offerPcm(ShortArray(1_600) { 9 }, 1_600, "MEDIA")
+            assertTrue(awaitCondition { recorder.snapshot().pcmBytes > 0 })
+
+            // Concurrent stop calls are safe and only record one RECORDING_STOPPED event.
+            val ready = CountDownLatch(3)
+            val stopThreads = (1..3).map { index ->
+                Thread({
+                    ready.countDown()
+                    ready.await(2, TimeUnit.SECONDS)
+                    recorder.stop(if (index == 1) "user_stop" else "concurrent_stop")
+                }, "diag-stop-$index").also { it.start() }
+            }
+            stopThreads.forEach { it.join(5_000L) }
+            assertTrue(stopThreads.none { it.isAlive })
+            val stopped = recorder.snapshot()
+            assertTrue(stopped.exportReady)
+            assertFalse(stopped.recording)
+            val stopEvents = recorder.recentEvents().count { it.kind == LiveDiagnosticEventKind.RECORDING_STOPPED }
+            assertEquals(1, stopEvents)
+            val sessionDir = stopped.sessionDirectory!!
+            File(sessionDir, "events.jsonl").readText(Charsets.UTF_8)
+                .lines().filter { it.isNotBlank() }.forEach { JSONObject(it) }
+
+            // Slow delete IO failure must keep visible records intact and still allow a later retry.
+            mode = "slow_fail"
+            var deleteResult: Boolean? = null
+            val deleteThread = Thread({ deleteResult = recorder.deleteAll() }, "diag-slow-delete")
+            deleteThread.start()
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            assertEquals(sessionDir, recorder.snapshot().sessionDirectory)
+            release.countDown()
+            deleteThread.join(5_000L)
+            assertFalse(deleteThread.isAlive)
+            assertEquals(false, deleteResult)
+            assertTrue(sessionDir.isDirectory)
+            assertEquals(sessionDir, recorder.snapshot().sessionDirectory)
+            assertTrue(recorder.exportZipBytes().isNotEmpty())
+
+            mode = "ok"
+            assertTrue(recorder.deleteAll())
+            assertFalse(dir.exists())
+            assertNull(recorder.snapshot().sessionDirectory)
         } finally {
             dir.deleteRecursively()
         }

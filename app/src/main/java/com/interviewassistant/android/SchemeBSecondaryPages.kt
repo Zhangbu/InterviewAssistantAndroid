@@ -39,8 +39,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -454,6 +458,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     } else true
     val hasOverlay = OverlayPermissionHelper.canDrawOverlays(context)
     val diagnostics = (context.applicationContext as InterviewApplication).liveDiagnostics
+    val diagScope = rememberCoroutineScope()
     var diagSnapshot by remember { mutableStateOf(diagnostics.snapshot()) }
     var showStartDiagConfirm by remember { mutableStateOf(false) }
     var showDeleteDiagConfirm by remember { mutableStateOf(false) }
@@ -478,15 +483,22 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     val exportDiagLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null && !diagBusy) {
             diagBusy = true
-            val ok = runCatching {
-                check(!diagnostics.isRecording()) { "still recording" }
-                context.contentResolver.openOutputStream(uri)?.use { output -> diagnostics.exportZip(output) }
-                    ?: error("no output stream")
-            }.isSuccess
-            diagBusy = false
-            diagSnapshot = diagnostics.snapshot()
-            diagActionError = if (ok) "" else context.getString(R.string.diag_rec_export_failed)
-            Toast.makeText(context, context.getString(if (ok) R.string.diag_rec_export_done else R.string.diag_rec_export_failed), Toast.LENGTH_SHORT).show()
+            diagScope.launch {
+                try {
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            check(!diagnostics.isRecording()) { "still recording" }
+                            context.contentResolver.openOutputStream(uri)?.use { output -> diagnostics.exportZip(output) }
+                                ?: error("no output stream")
+                        }.isSuccess
+                    }
+                    diagSnapshot = diagnostics.snapshot()
+                    diagActionError = if (ok) "" else context.getString(R.string.diag_rec_export_failed)
+                    Toast.makeText(context, context.getString(if (ok) R.string.diag_rec_export_done else R.string.diag_rec_export_failed), Toast.LENGTH_SHORT).show()
+                } finally {
+                    diagBusy = false
+                }
+            }
         }
     }
     if (showStartDiagConfirm) {
@@ -525,11 +537,19 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                         diagBusy = true
                         runCatching { localPlayer?.release() }
                         localPlayer = null
-                        val removed = runCatching { diagnostics.deleteAll() }.getOrDefault(false)
-                        diagBusy = false
-                        diagSnapshot = diagnostics.snapshot()
-                        diagActionError = if (removed) "" else context.getString(R.string.diag_rec_delete_failed)
-                        Toast.makeText(context, context.getString(if (removed) R.string.diag_rec_delete_done else R.string.diag_rec_delete_failed), Toast.LENGTH_SHORT).show()
+                        playingSegment = null
+                        diagScope.launch {
+                            try {
+                                val removed = withContext(Dispatchers.IO) {
+                                    runCatching { diagnostics.deleteAll() }.getOrDefault(false)
+                                }
+                                diagSnapshot = diagnostics.snapshot()
+                                diagActionError = if (removed) "" else context.getString(R.string.diag_rec_delete_failed)
+                                Toast.makeText(context, context.getString(if (removed) R.string.diag_rec_delete_done else R.string.diag_rec_delete_failed), Toast.LENGTH_SHORT).show()
+                            } finally {
+                                diagBusy = false
+                            }
+                        }
                     }
                 }) { Text(stringResource(R.string.diag_rec_delete), color = palette.semanticDangerInk) }
             },
@@ -743,6 +763,13 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                         color = palette.semanticWarning,
                     )
                 }
+                if (diagSnapshot.incomplete) {
+                    Text(
+                        text = stringResource(R.string.diag_rec_incomplete),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticWarning,
+                    )
+                }
                 if (diagActionError.isNotBlank()) {
                     Text(
                         text = diagActionError,
@@ -764,8 +791,25 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                             enabled = !diagBusy && (diagSnapshot.recording || capture.running),
                             onClick = {
                                 if (diagSnapshot.recording) {
-                                    diagnostics.stop("user_stop")
-                                    diagSnapshot = diagnostics.snapshot()
+                                    if (!diagBusy) {
+                                        diagBusy = true
+                                        diagScope.launch {
+                                            try {
+                                                val stopped = withContext(Dispatchers.IO) {
+                                                    runCatching { diagnostics.stop("user_stop") }.isSuccess
+                                                }
+                                                val snapshot = diagnostics.snapshot()
+                                                diagSnapshot = snapshot
+                                                val ok = stopped && !snapshot.recording && snapshot.exportReady
+                                                diagActionError = if (ok) "" else context.getString(R.string.diag_rec_stop_failed)
+                                                if (!ok) {
+                                                    Toast.makeText(context, context.getString(R.string.diag_rec_stop_failed), Toast.LENGTH_SHORT).show()
+                                                }
+                                            } finally {
+                                                diagBusy = false
+                                            }
+                                        }
+                                    }
                                 } else {
                                     showStartDiagConfirm = true
                                 }

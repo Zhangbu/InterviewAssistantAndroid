@@ -376,6 +376,8 @@
     <string name="diag_rec_export_requires_stop">录制中不能导出。请先停止诊断录音，并等待 WAV 头、清单与事件完成落盘。</string>
     <string name="diag_rec_delete_failed">删除失败，本机诊断记录已保留，可重试删除。</string>
     <string name="diag_rec_delete_done">诊断记录已删除。</string>
+    <string name="diag_rec_stop_failed">停止失败或文件未能完成落盘，诊断可能仍在录制，请重试。</string>
+    <string name="diag_rec_incomplete">已恢复异常退出中断的未完成诊断记录：WAV 长度、清单与事件已在本机修复并标记为不完整。</string>
     <string name="speech_route_fallback_failed">在线复核失败；本地实时可用时将保留本地结果。</string>
     <string name="asr_lang_auto">自动</string>
     <string name="asr_lang_zh">中文</string>

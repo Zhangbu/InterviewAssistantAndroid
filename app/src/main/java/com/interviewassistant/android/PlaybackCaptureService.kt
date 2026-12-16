@@ -743,7 +743,7 @@ class PlaybackCaptureService : Service() {
         if (TranscriptStore.state.value.active) interviewSession.notice(transcriptStatus)
         interviewSession.setAutoAssist(false)
         stopTranscription(transcriptStatus)
-        runCatching { liveDiagnostics?.stop("capture_released") }
+        runCatching { liveDiagnostics?.requestStop("capture_released") }
         recording.set(false)
         phoneStartupTimeout?.let(phoneStartupHandler::removeCallbacks)
         phoneStartupTimeout = null
@@ -817,7 +817,7 @@ class PlaybackCaptureService : Service() {
             releaseCapture("采集服务已结束")
             captureState.value = captureState.value.copy(running = false, message = "采集服务已结束", level = 0)
         }
-        runCatching { liveDiagnostics?.stop("service_destroyed") }
+        runCatching { liveDiagnostics?.requestStop("service_destroyed") }
         Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
         super.onDestroy()
     }

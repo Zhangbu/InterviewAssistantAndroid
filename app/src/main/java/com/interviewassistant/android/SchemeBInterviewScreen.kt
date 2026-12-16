@@ -1,5 +1,6 @@
 package com.interviewassistant.android
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,8 +57,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Main Scheme B Interview Screen:
@@ -870,8 +873,17 @@ internal fun SchemeBLiveTabContent(
                     TextButton(
                         modifier = Modifier.heightIn(min = 48.dp),
                         onClick = {
-                            liveDiagnostics?.stop("live_page_stop")
-                            showsDiagnosticsIndicator = false
+                            scope.launch {
+                                val succeeded = withContext(Dispatchers.IO) {
+                                    liveDiagnostics?.let { runCatching { it.stop("live_page_stop") }.isSuccess } ?: false
+                                }
+                                val snapshot = liveDiagnostics?.snapshot()
+                                showsDiagnosticsIndicator = snapshot?.recording == true
+                                val ok = succeeded && snapshot != null && !snapshot.recording && snapshot.exportReady
+                                if (!ok) {
+                                    Toast.makeText(liveContext, liveContext.getString(R.string.diag_rec_stop_failed), Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         },
                     ) { Text(stringResource(R.string.diag_rec_stop)) }
                 }
