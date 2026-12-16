@@ -89,6 +89,11 @@ class OverlayService : Service() {
             state.generating,
             status,
             state.showingOfflinePreview,
+            state.activeQuestionId,
+            state.activeQuestionRevision,
+            state.oralStatus.name,
+            state.activeQuestionRaw,
+            state.activeQuestionNeedsDetail,
         )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
@@ -108,6 +113,10 @@ class OverlayService : Service() {
             answerChinese = state.answerChinese,
             translationStatus = state.answerTranslationStatus,
             effectiveLanguage = state.activeAnswerEffectiveLanguage,
+            oralStatus = state.oralStatus,
+            rawQuestion = state.activeQuestionRaw,
+            questionId = state.activeQuestionId,
+            oralHistory = state.oralHistory,
         )
         publishOverlayState()
     }
@@ -128,6 +137,10 @@ class OverlayService : Service() {
                 answerChinese = state.answerChinese,
                 translationStatus = state.answerTranslationStatus,
                 effectiveLanguage = state.activeAnswerEffectiveLanguage,
+                oralStatus = state.oralStatus,
+                rawQuestion = state.activeQuestionRaw,
+                questionId = state.activeQuestionId,
+                oralHistory = state.oralHistory,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -179,6 +192,11 @@ class OverlayService : Service() {
         generating: Boolean,
         status: String,
         offlinePreview: Boolean,
+        questionId: Long? = null,
+        revision: Int = 1,
+        oralStatus: String = "",
+        rawQuestion: String = "",
+        needsDetail: String = "",
     ) = listOf(
         question,
         questionTranslation,
@@ -189,6 +207,11 @@ class OverlayService : Service() {
         generating,
         status,
         offlinePreview,
+        questionId,
+        revision,
+        oralStatus,
+        rawQuestion,
+        needsDetail,
     ).joinToString("\u0000")
 
     private fun publishOverlayState() {

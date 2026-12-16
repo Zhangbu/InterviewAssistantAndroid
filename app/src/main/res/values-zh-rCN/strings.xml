@@ -458,6 +458,16 @@
     <string name="overlay_action_resume_answer_updates">恢复答案更新</string>
     <string name="overlay_action_stop_generation">停止生成</string>
     <string name="overlay_action_latest">有新内容 · 回到最新</string>
+<string name="overlay_action_new_question">有新题 · 回到最新</string>
+<string name="overlay_action_raw">原文</string>
+<string name="overlay_action_raw_hide">收起原文</string>
+<string name="overlay_action_review_previous">回看旧题</string>
+<string name="overlay_action_return_latest">返回最新题</string>
+<string name="overlay_phase_listening">还在听…</string>
+<string name="overlay_phase_needs_detail">待补充</string>
+<string name="overlay_phase_answering">正在回答…</string>
+<string name="overlay_phase_completed">已完成</string>
+<string name="overlay_phase_failed">回答失败</string>
     <string name="overlay_action_adjust">调整</string>
     <string name="overlay_action_collapse">收起</string>
     <string name="overlay_label_width">宽度</string>

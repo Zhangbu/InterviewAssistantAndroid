@@ -27,6 +27,10 @@ internal data class QueuedQuestion(
     val automatic: Boolean,
     val isFollowUp: Boolean = false,
     val dedupKey: String? = null,
+    val questionId: Long? = null,
+    val revision: Int = 1,
+    val rawText: String = "",
+    val inheritedContext: String = "",
 )
 
 /**
@@ -343,9 +347,37 @@ internal class QuestionQueue(
         }
     }
 
+    /** Drops all still-queued automatic questions (used when an explicit new question supersedes them). */
+    fun clearQueued() = synchronized(lock) {
+        pending.clear()
+    }
+
     /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
     fun enqueue(text: String) = synchronized(lock) {
         enqueueLocked(text, null, automatic = false, isFollowUp = false, dedupKey = null)
+    }
+
+    /**
+     * Enqueues a question accepted by the spoken question session with stable id/revision metadata.
+     * A newer revision replaces any still-queued older revision of the same question id.
+     */
+    fun enqueueOral(question: OralQuestionRecord, finalIndex: Long? = null) = synchronized(lock) {
+        pending.removeAll { it.questionId == question.id && it.revision != question.revision }
+        val text = question.displayText.ifBlank { question.rawText }
+        pending.addLast(
+            QueuedQuestion(
+                prompt = text,
+                finalIndex = finalIndex,
+                enqueuedAtMs = nowMs(),
+                automatic = true,
+                isFollowUp = question.isFollowUp,
+                dedupKey = "oral:${question.id}:${question.revision}",
+                questionId = question.id,
+                revision = question.revision,
+                rawText = question.rawText,
+                inheritedContext = question.inheritedContext,
+            ),
+        )
     }
 
     private fun enqueueLocked(
@@ -445,6 +477,8 @@ internal class TranscriptQuestionDispatcher(
     private val questions: QuestionQueue,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val diagnostics: (AutoQuestionEvent) -> Unit = {},
+    private val oralSession: SpokenQuestionSession? = null,
+    private val onOralAction: (OralSessionAction) -> Unit = {},
 ) {
     val size get() = questions.size
     private val events = ArrayDeque<AutoQuestionEvent>()
@@ -455,6 +489,24 @@ internal class TranscriptQuestionDispatcher(
     private var lastDispatchedDedupKey: String? = null
 
     fun currentDispatchedDedupKey(): String? = lastDispatchedDedupKey
+    @Volatile
+    private var lastDispatchedQuestion: QueuedQuestion? = null
+    private var oralConsumed = 0L
+
+    fun currentDispatchedQuestion(): QueuedQuestion? = lastDispatchedQuestion
+    fun hasOralSession(): Boolean = oralSession != null
+    fun oralSession(): SpokenQuestionSession? = oralSession
+
+    fun baseline(count: Long) {
+        questions.baseline(count)
+        oralConsumed = count
+    }
+
+    fun resetOralSession() {
+        oralSession?.reset()
+        lastDispatchedDedupKey = null
+        lastDispatchedQuestion = null
+    }
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
     fun recentEvents(): List<AutoQuestionEvent> = events.toList()
@@ -487,9 +539,23 @@ internal class TranscriptQuestionDispatcher(
                     blockedBy = if (!autoAssist) AutoQuestionBlock.PAUSED else AutoQuestionBlock.INACTIVE))
             }
             questions.baseline(transcript.finalizedCount)
+            oralConsumed = transcript.finalizedCount
             return emptyList()
         }
         lastBaselineCount = Long.MIN_VALUE
+        if (oralSession != null) {
+            return collectOral(
+                transcript,
+                contextHints,
+                vocabularyEntries,
+                recentConversationContext,
+                hasConversationContext,
+                skipSelfSpeaker,
+                isGenerating,
+                canSubmit,
+                submitAnswer,
+            )
+        }
         val results = questions.collectCorrected(
             transcript.finalized,
             transcript.finalizedCount,
@@ -512,6 +578,109 @@ internal class TranscriptQuestionDispatcher(
         return results
     }
 
+    private fun collectOral(
+        transcript: TranscriptState,
+        contextHints: String,
+        vocabularyEntries: List<TechnicalVocabularyEntry>,
+        recentConversationContext: String,
+        hasConversationContext: Boolean,
+        skipSelfSpeaker: Boolean,
+        isGenerating: () -> Boolean,
+        canSubmit: () -> Boolean,
+        submitAnswer: (String) -> Unit,
+    ): List<SpeechClassification> {
+        val session = oralSession ?: return emptyList()
+        val results = ArrayList<SpeechClassification>()
+        val added = (transcript.finalizedCount - oralConsumed)
+            .coerceIn(0, transcript.finalized.size.toLong()).toInt()
+        oralConsumed = transcript.finalizedCount
+        for (index in transcript.finalized.size - added until transcript.finalized.size) {
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            val rawText = transcript.finalized[index].trim()
+            if (rawText.isEmpty()) continue
+            val corrected = runCatching {
+                normalizeTechnicalTerms(rawText, contextHints, vocabularyEntries, recentConversationContext)
+            }.getOrDefault(rawText).trim()
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
+            val actions = session.ingest(
+                text = corrected,
+                nowMs = nowMs(),
+                contextHints = contextHints,
+                isSelfSpeaker = selfSpeaker,
+                hasConversationContext = hasConversationContext,
+                rawText = rawText,
+            )
+            val decision = when {
+                selfSpeaker -> SpeechDecision.SELF_SPEAKER_SKIPPED
+                actions.any { it is OralSessionAction.Submit || it is OralSessionAction.Update || it is OralSessionAction.Reanswer } ->
+                    SpeechDecision.QUESTION
+                actions.any { it is OralSessionAction.Wait } -> SpeechDecision.BUFFERED_FRAGMENT
+                actions.any { it is OralSessionAction.Duplicate } -> SpeechDecision.DUPLICATE_RECENT
+                actions.any { it is OralSessionAction.Ignore && it.reason == "filler" } -> SpeechDecision.FILLER
+                else -> SpeechDecision.BACKGROUND
+            }
+            val reason = if (decision == SpeechDecision.QUESTION) QuestionReason.MANDARIN_SEMANTIC_QUESTION else QuestionReason.NONE
+            results += SpeechClassification(finalIndex, decision, reason, corrected.length)
+            handleOralActions(actions, finalIndex)
+        }
+        dispatchOral(isGenerating, canSubmit, submitAnswer)
+        return results
+    }
+
+    private fun handleOralActions(actions: List<OralSessionAction>, finalIndex: Long?) {
+        for (action in actions) {
+            onOralAction(action)
+            when (action) {
+                is OralSessionAction.Submit -> questions.enqueueOral(action.record, finalIndex)
+                is OralSessionAction.Update -> questions.enqueueOral(action.record, finalIndex)
+                is OralSessionAction.Reanswer -> questions.enqueueOral(action.record, finalIndex)
+                else -> Unit
+            }
+        }
+    }
+
+    /** Expires bounded waits / processes pending segment state for the oral session. */
+    fun tickOral(
+        nowMsOverride: Long? = null,
+        isGenerating: () -> Boolean = { false },
+        canSubmit: () -> Boolean = { true },
+        submitAnswer: (String) -> Unit = {},
+    ): List<OralSessionAction> {
+        val session = oralSession ?: return emptyList()
+        val actions = session.tick(nowMsOverride ?: nowMs())
+        if (actions.isNotEmpty()) handleOralActions(actions, null)
+        dispatchOral(isGenerating, canSubmit, submitAnswer)
+        return actions
+    }
+
+    private fun dispatchOral(
+        isGenerating: () -> Boolean,
+        canSubmit: () -> Boolean,
+        submitAnswer: (String) -> Unit,
+    ) {
+        if (questions.size == 0) return
+        if (isGenerating()) {
+            emitHeld(AutoQuestionBlock.GENERATING)
+            return
+        }
+        lastHeld = null
+        val item = questions.nextQueued() ?: return
+        lastDispatchedDedupKey = item.dedupKey
+        lastDispatchedQuestion = item
+        val now = nowMs()
+        val failedAt = answerFailedAtMs
+        emit(AutoQuestionEvent(
+            AutoQuestionEventKind.DISPATCHED,
+            finalIndex = item.finalIndex,
+            queueSize = questions.size,
+            waitMs = (now - item.enqueuedAtMs).coerceAtLeast(0),
+            sinceErrorMs = if (!canSubmit() && failedAt != null) (now - failedAt).coerceAtLeast(0) else null,
+        ))
+        answerFailedAtMs = null
+        submitAnswer(item.prompt)
+    }
+
     fun flushExpiredFragments(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
@@ -519,6 +688,17 @@ internal class TranscriptQuestionDispatcher(
         topicContextKey: String = "",
         submitAnswer: (String) -> Unit,
     ): SpeechClassification? {
+        if (oralSession != null) {
+            val actions = oralSession.tick(nowMs())
+            if (actions.isNotEmpty()) handleOralActions(actions, null)
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+            val waitOrDetail = actions.lastOrNull()
+            return when (waitOrDetail) {
+                is OralSessionAction.Submit -> SpeechClassification(0, SpeechDecision.QUESTION, QuestionReason.MANDARIN_SEMANTIC_QUESTION, waitOrDetail.record.displayText.length)
+                is OralSessionAction.NeedsDetail -> SpeechClassification(0, SpeechDecision.BACKGROUND, QuestionReason.NONE, waitOrDetail.record.displayText.length)
+                else -> null
+            }
+        }
         val flushed = questions.flushExpiredFragments(hasConversationContext, topicContextKey) ?: return null
         emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, flushed.finalIndex, flushed.decision, flushed.reason,
             flushed.charCount, queueSize = questions.size))
@@ -531,7 +711,13 @@ internal class TranscriptQuestionDispatcher(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
         submitAnswer: (String) -> Unit,
-    ) = dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
+    ) {
+        if (oralSession != null) {
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+        } else {
+            dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
+        }
+    }
 
     /** Called when the current answer failed, so its exact question key may be asked again without affecting other keys. */
     fun onAnswerFailed(dedupKey: String? = lastDispatchedDedupKey) {

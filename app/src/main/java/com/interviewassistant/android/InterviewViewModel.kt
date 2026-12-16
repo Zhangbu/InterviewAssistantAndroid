@@ -36,6 +36,12 @@ internal data class InterviewState(
     val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
     val activeQuestionIsFollowUp: Boolean = false,
     val activeQuestionTranslation: String = "",
+    val activeQuestionId: Long? = null,
+    val activeQuestionRevision: Int = 1,
+    val oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
+    val activeQuestionNeedsDetail: String = "",
+    val oralHistory: List<OralHistoryItem> = emptyList(),
+    val viewedQuestionId: Long? = null,
     val bilingualTranslationEnabled: Boolean = true,
     val skippedSelfCandidates: List<SkippedSelfCandidate> = emptyList(),
     val skippedSelfOverflowCount: Int = 0,
@@ -1003,10 +1009,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var resumeRequest: Call? = null
     private var resumeRequestId = 0L
     private val questions = QuestionQueue().apply { baseline(TranscriptStore.state.value.finalizedCount) }
+    private val oralSession = SpokenQuestionSession()
+    private var activeOralQuestionId: Long? = null
+    private var activeOralRevision: Int = 1
+    private var activeOralRequestId: Long? = null
     private val transcriptQuestionDispatcher = TranscriptQuestionDispatcher(questions, diagnostics = { event ->
         // Debug-only, privacy-safe: enums, counters and timings only (no transcript/question/resume/key/audio).
         if (BuildConfig.DEBUG) android.util.Log.d("InterviewAutoQuestion", event.toLogLine())
-    })
+    }, oralSession = oralSession, onOralAction = ::handleOralAction)
     private var observedTranscriptCount = TranscriptStore.state.value.finalizedCount
     private var recordedTimelineCount = TranscriptStore.state.value.finalizedCount
     private var lastProcessedTimelineSeq = TranscriptStore.state.value.finalizedCount
@@ -1958,10 +1968,181 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun syncOralHistory(state: InterviewState = mutable.value): InterviewState =
+        state.copy(oralHistory = oralSession.history.map { it.toHistoryItem() })
+
+    private fun cancelInFlightForOralChange(questionId: Long, revision: Int, now: Long) {
+        val current = mutable.value
+        val same = activeOralQuestionId == questionId && activeOralRevision == revision
+        if (same) return
+        cancelTurnTranslationScope(activeUiTurnTranslationScope)
+        answerRequests.invalidate()
+        activeOralRequestId?.let { oralSession.cancelAnswerRequest(it, now) }
+        activeOralRequestId = null
+        retrievalJob?.cancel()
+        retrievalJob = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        request?.cancel()
+        request = null
+        val stoppedKey = activeAnswerDedupKey
+        activeAnswerDedupKey = null
+        if (stoppedKey != null) transcriptQuestionDispatcher.onAnswerStopped(stoppedKey)
+        if (current.generating) mutable.value = current.copy(generating = false)
+    }
+
+    private fun handleOralAction(action: OralSessionAction) {
+        val now = System.currentTimeMillis()
+        when (action) {
+            is OralSessionAction.Wait -> {
+                cancelInFlightForOralChange(action.record.id, action.record.revision, now)
+                activeOralQuestionId = action.record.id
+                activeOralRevision = action.record.revision
+                activeOralRequestId = null
+                val updated = mutable.value.copy(
+                    activeQuestion = action.record.displayText.ifBlank { action.record.rawText },
+                    activeQuestionRaw = action.record.rawText,
+                    activeQuestionCorrections = emptyList(),
+                    activeQuestionIsFollowUp = action.record.isFollowUp,
+                    activeQuestionTranslation = "",
+                    activeQuestionId = action.record.id,
+                    activeQuestionRevision = action.record.revision,
+                    oralStatus = OralQuestionStatus.LISTENING,
+                    activeQuestionNeedsDetail = "",
+                    answer = "",
+                    answerChinese = "",
+                    answerError = "",
+                    generating = false,
+                    pipelineStage = AssistPipelineStage.SPEECH_SEGMENT_READY,
+                    notice = "",
+                )
+                mutable.value = syncOralHistory(updated)
+            }
+            is OralSessionAction.NeedsDetail -> {
+                cancelInFlightForOralChange(action.record.id, action.record.revision, now)
+                activeOralQuestionId = action.record.id
+                activeOralRevision = action.record.revision
+                activeOralRequestId = null
+                val updated = mutable.value.copy(
+                    activeQuestion = action.record.displayText.ifBlank { action.record.rawText },
+                    activeQuestionRaw = action.record.rawText,
+                    activeQuestionCorrections = emptyList(),
+                    activeQuestionIsFollowUp = action.record.isFollowUp,
+                    activeQuestionTranslation = "",
+                    activeQuestionId = action.record.id,
+                    activeQuestionRevision = action.record.revision,
+                    oralStatus = OralQuestionStatus.NEEDS_DETAIL,
+                    activeQuestionNeedsDetail = action.detail,
+                    answer = "",
+                    answerChinese = "",
+                    answerError = "",
+                    generating = false,
+                    pipelineStage = AssistPipelineStage.NOT_QUESTION,
+                    notice = action.detail,
+                )
+                mutable.value = syncOralHistory(updated)
+            }
+            is OralSessionAction.Submit -> {
+                if (action.record.id != activeOralQuestionId) {
+                    cancelInFlightForOralChange(action.record.id, action.record.revision, now)
+                    questions.clearQueued()
+                }
+                activeOralQuestionId = action.record.id
+                activeOralRevision = action.record.revision
+                activeOralRequestId = null
+                val updated = mutable.value.copy(
+                    activeQuestion = action.record.displayText.ifBlank { action.record.rawText },
+                    activeQuestionRaw = action.record.rawText,
+                    activeQuestionCorrections = emptyList(),
+                    activeQuestionIsFollowUp = action.followUp,
+                    activeQuestionTranslation = "",
+                    activeQuestionId = action.record.id,
+                    activeQuestionRevision = action.record.revision,
+                    oralStatus = OralQuestionStatus.ANSWERING,
+                    activeQuestionNeedsDetail = "",
+                    answer = "",
+                    answerChinese = "",
+                    answerError = "",
+                    generating = false,
+                    pipelineStage = AssistPipelineStage.ANSWER_PENDING,
+                    notice = "",
+                )
+                mutable.value = syncOralHistory(updated)
+            }
+            is OralSessionAction.Update, is OralSessionAction.Reanswer -> {
+                val record = when (action) {
+                    is OralSessionAction.Update -> action.record
+                    is OralSessionAction.Reanswer -> action.record
+                    else -> error("unreachable")
+                }
+                cancelInFlightForOralChange(record.id, record.revision, now)
+                activeOralQuestionId = record.id
+                activeOralRevision = record.revision
+                activeOralRequestId = null
+                val updated = mutable.value.copy(
+                    activeQuestion = record.displayText.ifBlank { record.rawText },
+                    activeQuestionRaw = record.rawText,
+                    activeQuestionCorrections = emptyList(),
+                    activeQuestionIsFollowUp = record.isFollowUp,
+                    activeQuestionTranslation = "",
+                    activeQuestionId = record.id,
+                    activeQuestionRevision = record.revision,
+                    oralStatus = OralQuestionStatus.ANSWERING,
+                    activeQuestionNeedsDetail = "",
+                    answer = "",
+                    answerChinese = "",
+                    answerError = "",
+                    generating = false,
+                    pipelineStage = AssistPipelineStage.ANSWER_PENDING,
+                    notice = "",
+                )
+                mutable.value = syncOralHistory(updated)
+            }
+            is OralSessionAction.Duplicate -> {
+                mutable.value = syncOralHistory(mutable.value.copy(notice = "已识别为同一问题，未重复请求"))
+            }
+            is OralSessionAction.Ignore -> Unit
+        }
+    }
+
     private fun scheduleFragmentFlushIfNeeded() {
         fragmentFlushJob?.cancel()
-        if (!mutable.value.autoAssist || !questions.hasPendingFragment()) {
+        val oral = transcriptQuestionDispatcher.oralSession()
+        val oralPending = oral != null && oral.hasPending
+        if (!mutable.value.autoAssist || (!oralPending && !questions.hasPendingFragment())) {
             fragmentFlushJob = null
+            return
+        }
+        if (oralPending) {
+            val waitMs = ((oral?.pendingDeadlineMs ?: System.currentTimeMillis()) - System.currentTimeMillis() + 40L)
+                .coerceAtLeast(40L)
+            fragmentFlushJob = viewModelScope.launch {
+                delay(waitMs)
+                if (!mutable.value.autoAssist) return@launch
+                val actions = transcriptQuestionDispatcher.tickOral(
+                    isGenerating = { mutable.value.generating },
+                    canSubmit = { mutable.value.answerError.isBlank() },
+                    submitAnswer = ::startAnswer,
+                )
+                if (actions.isNotEmpty()) {
+                    val updated = mutable.value
+                    mutable.value = syncOralHistory(updated.copy(
+                        queuedQuestions = questions.size,
+                        pipelineStage = resolveAutoAssistPipelineStage(
+                            currentStage = updated.pipelineStage,
+                            transcriptStage = TranscriptStore.state.value.stage,
+                            newFinalizedSpeech = true,
+                            generating = updated.generating,
+                            hasAnswerError = updated.answerError.isNotBlank(),
+                            queuedQuestions = questions.size,
+                            lastDecision = null,
+                            hasActiveQuestion = updated.activeQuestion.isNotBlank(),
+                        ),
+                    ))
+                    drain()
+                }
+                scheduleFragmentFlushIfNeeded()
+            }
             return
         }
         fragmentFlushJob = viewModelScope.launch {
@@ -2001,6 +2182,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+        if (enabled) transcriptQuestionDispatcher.resetOralSession()
         mutable.value = mutable.value.copy(autoAssist = enabled, queuedQuestions = 0,
             skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停")
@@ -2148,7 +2330,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val current = mutable.value
         if (current.generating || current.answerError.isBlank() || current.activeQuestion.isBlank() || !configured()) return
         transcriptQuestionDispatcher.onAnswerRetry()
-        startAnswer(current.activeQuestion, preservePartial = true)
+        startAnswer(
+            current.activeQuestion,
+            preservePartial = true,
+            oralQuestionIdParam = current.activeQuestionId,
+            oralRevisionParam = current.activeQuestionRevision,
+        )
     }
 
     private var activeAnswerDedupKey: String? = null
@@ -2166,14 +2353,34 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         question: String,
         preservePartial: Boolean = false,
         dispatchedDedupKey: String? = transcriptQuestionDispatcher.currentDispatchedDedupKey(),
+        oralQuestionIdParam: Long? = null,
+        oralRevisionParam: Int = 1,
     ) {
         // P1: Synchronously reconcile against any permanently deleted or switched live session BEFORE
         // building prompt context so deleted Q&A turns can NEVER enter subsequent LLM requests.
         runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
         val current = mutable.value
+        val dispatchedQuestion = transcriptQuestionDispatcher.currentDispatchedQuestion()?.takeIf { it.automatic }
+        val candidateOralId = if (oralQuestionIdParam != null) oralQuestionIdParam else dispatchedQuestion?.questionId
+        val boundOralRevision = if (oralQuestionIdParam != null) oralRevisionParam else dispatchedQuestion?.revision ?: 1
         val requestCredentials = credentials()
         val cancelHealthCheck = healthCheckJob?.isActive == true
         val id = answerRequests.begin()
+        val oralRecord = candidateOralId?.let { oralSession.recordFor(it) }
+        val oralRequest = if (candidateOralId != null) {
+            val oralNow = System.currentTimeMillis()
+            oralSession.supersedeOtherPending(candidateOralId, oralNow)
+            if (preservePartial && oralRecord?.status == OralQuestionStatus.FAILED) {
+                oralSession.retryAnswerRequest(candidateOralId, oralNow)
+                    ?: oralSession.beginAnswerRequest(candidateOralId, boundOralRevision, oralNow)
+            } else {
+                oralSession.beginAnswerRequest(candidateOralId, boundOralRevision, oralNow)
+            }
+        } else null
+        val effectiveOralQuestionId = if (oralRequest != null) candidateOralId else null
+        activeOralQuestionId = effectiveOralQuestionId
+        activeOralRevision = boundOralRevision
+        activeOralRequestId = oralRequest?.id
         val historyWriteToken = runCatching { historyController().captureLiveWriteToken() }.getOrNull()
         val requestSessionEpoch = runCatching { historyController().currentLiveSessionEpoch() }.getOrDefault(boundLiveSessionEpoch)
         val currentActiveSessionId = runCatching { historyController().state.value.activeLiveSessionId }.getOrNull()
@@ -2225,14 +2432,20 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val lastTurn = current.history.lastOrNull()
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
         val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
-        val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
+        val baseFollowUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
+        val explicitInheritedContext = dispatchedQuestion?.inheritedContext.orEmpty()
+        val followUpNote = if (explicitInheritedContext.isNotBlank()) {
+            "Related previous question context (current question first, use only as context): $explicitInheritedContext\n$baseFollowUpNote"
+        } else {
+            baseFollowUpNote
+        }
         val preserveTerms = runCatching {
             technicalVocabulary().state.value.entries
                 .filter { it.isActive }
                 .map { it.term }
                 .take(30)
         }.getOrDefault(emptyList())
-        mutable.value = current.copy(
+        mutable.value = syncOralHistory(current.copy(
             generating = true,
             answer = if (preservePartial) current.answer else "",
             answerChinese = if (preservePartial && isBilingualEnglishTurn) current.answerChinese else "",
@@ -2245,10 +2458,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             activeAnswerEffectiveLanguage = effectiveAnswerLanguage,
             answerError = "",
             activeQuestion = question,
-            activeQuestionRaw = matchedRaw.first,
+            activeQuestionRaw = oralRecord?.rawText?.takeIf { it.isNotBlank() } ?: matchedRaw.first,
             activeQuestionCorrections = matchedRaw.second,
-            activeQuestionIsFollowUp = isFollowUp,
+            activeQuestionIsFollowUp = oralRecord?.isFollowUp == true || isFollowUp,
             activeQuestionTranslation = if (preservePartial) current.activeQuestionTranslation else "",
+            activeQuestionId = effectiveOralQuestionId,
+            activeQuestionRevision = boundOralRevision,
+            oralStatus = OralQuestionStatus.ANSWERING,
+            activeQuestionNeedsDetail = "",
             showingOfflinePreview = false,
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
@@ -2261,7 +2478,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 LiveHistorySaveStatus.RESTORE_BLOCKED -> current.liveHistorySaveStatus
                 else -> LiveHistorySaveStatus.IDLE
             },
-        )
+        ))
         // Reload project documents to ensure fresh retrieval
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
         val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
@@ -2469,6 +2686,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         stateNow.copy(history = updatedHistory)
                     }
                 }
+                if (activeUi && !suppressUiForStreamingEmbedded && effectiveOralQuestionId != null) {
+                    oralSession.updateAnswerChinese(effectiveOralQuestionId, boundOralRevision, uiJoined)
+                    mutable.value = syncOralHistory(mutable.value)
+                }
                 if (shouldPersistValidated && targetTurnId != null) {
                     persistValidatedChineseForTurn(targetTurnId!!, validatedJoined)
                 }
@@ -2614,8 +2835,17 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         if (parsed.embeddedChineseAnswer.isNotBlank()) {
                             synchronized(translationScope.lock) { translationScope.embeddedChineseDetected = true }
                         }
+                        if (effectiveOralQuestionId != null) {
+                            oralSession.appendAnswerChunk(effectiveOralQuestionId, boundOralRevision, parsed.answerBody)
+                            if (parsed.questionTranslation.isNotBlank()) {
+                                oralSession.updateQuestionTranslation(effectiveOralQuestionId, boundOralRevision, parsed.questionTranslation)
+                            }
+                            if (parsed.embeddedChineseAnswer.isNotBlank()) {
+                                oralSession.updateAnswerChinese(effectiveOralQuestionId, boundOralRevision, parsed.embeddedChineseAnswer)
+                            }
+                        }
                         if (!preservePartial || parsed.answerBody.isNotBlank() || parsed.questionTranslation.isNotBlank()) {
-                            mutable.value = mutable.value.copy(
+                            mutable.value = syncOralHistory(mutable.value.copy(
                                 answer = if (parsed.waitingForHeaderLine && preservePartial) mutable.value.answer else parsed.answerBody,
                                 answerChinese = parsed.embeddedChineseAnswer.ifBlank { mutable.value.answerChinese },
                                 answerTranslationStatus = if (parsed.embeddedChineseAnswer.isNotBlank()) {
@@ -2625,7 +2855,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 },
                                 activeQuestion = question,
                                 activeQuestionTranslation = parsed.questionTranslation.ifBlank { mutable.value.activeQuestionTranslation },
-                            )
+                            ))
                         }
                         if (isBilingualEnglishTurn && !parsed.waitingForHeaderLine && parsed.embeddedChineseAnswer.isBlank()) {
                             dispatchChineseParagraphs(parsed.answerBody, isPrimaryFinal = false)
@@ -2706,6 +2936,25 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 postError = ""
                             }
 
+                            val oralAccepted = if (effectiveOralQuestionId != null && oralRequest != null) {
+                                if (finalParsed.questionTranslation.isNotBlank()) {
+                                    oralSession.updateQuestionTranslation(effectiveOralQuestionId, boundOralRevision, finalParsed.questionTranslation)
+                                }
+                                oralSession.completeAnswerRequest(
+                                    requestId = oralRequest.id,
+                                    answer = finalBody,
+                                    nowMs = System.currentTimeMillis(),
+                                    usage = estimateOralUsage(builtPrompt, finalBody),
+                                    answerChinese = uiInitialChinese,
+                                )
+                            } else true
+                            if (!oralAccepted) {
+                                cancelTurnTranslationScope(translationScope)
+                                activeOralRequestId = null
+                                mutable.value = syncOralHistory(mutable.value.copy(generating = false))
+                                return@post
+                            }
+                            activeOralRequestId = null
                             val deliveredState = liveHistorySaveCoordinator.completeAnswerDelivery(
                                 completed = completed,
                                 rawOutput = output,
@@ -2729,11 +2978,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
                                 answerChineseOverride = persistedInitialChinese,
                             )
-                            mutable.value = deliveredState.copy(
+                            mutable.value = syncOralHistory(deliveredState.copy(
                                 answerChinese = uiInitialChinese,
                                 answerTranslationStatus = postStatus,
                                 answerTranslationError = postError,
-                            )
+                                oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.COMPLETED else deliveredState.oralStatus,
+                            ))
                             synchronized(translationScope.lock) {
                                 translationScope.persistedTurnId = turnId
                                 if (persistedInitialChinese.isNotBlank() &&
@@ -2759,7 +3009,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             cancelTurnTranslationScope(translationScope)
                             transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
-                            mutable.value = completed.withAnswerFailure(error)
+                            activeOralRequestId?.let { rid ->
+                                oralSession.failAnswerRequest(rid, error, System.currentTimeMillis())
+                            }
+                            activeOralRequestId = null
+                            mutable.value = syncOralHistory(
+                                completed.withAnswerFailure(error).copy(
+                                    oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.FAILED else completed.oralStatus,
+                                ),
+                            )
                         }
                     }
                 }
@@ -2806,7 +3064,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             if (syncDispatchFailure != null) {
                 cancelTurnTranslationScope(translationScope)
                 transcriptQuestionDispatcher.onAnswerFailed(dispatchedDedupKey)
-                mutable.value = mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证")
+                activeOralRequestId?.let { rid ->
+                    oralSession.failAnswerRequest(rid, "请求配置无效，请检查模型和凭证", System.currentTimeMillis())
+                }
+                activeOralRequestId = null
+                mutable.value = syncOralHistory(
+                    mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证").copy(
+                        oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.FAILED else mutable.value.oralStatus,
+                    ),
+                )
                 return@launch
             }
             if (isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) || !answerRequests.isCurrent(id)) {
@@ -2824,12 +3090,19 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         cancelActiveTranslations()
         answerRequests.invalidate()
         activeAnswerDedupKey = null
+        activeOralRequestId?.let { oralSession.cancelAnswerRequest(it, System.currentTimeMillis()) }
+        activeOralRequestId = null
+        activeOralQuestionId = null
+        activeOralRevision = 1
+        transcriptQuestionDispatcher.resetOralSession()
         retrievalJob?.cancel()
         retrievalJob = null
         request?.cancel()
         request = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
+            activeQuestionId = null, activeQuestionRevision = 1, oralStatus = OralQuestionStatus.LISTENING,
+            activeQuestionNeedsDetail = "", oralHistory = emptyList(), viewedQuestionId = null,
             skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答")
@@ -2839,6 +3112,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopAnswerGeneration() {
         cancelTurnTranslationScope(activeUiTurnTranslationScope)
         answerRequests.invalidate()
+        activeOralRequestId?.let { oralSession.cancelAnswerRequest(it, System.currentTimeMillis()) }
+        activeOralRequestId = null
         val stoppedKey = activeAnswerDedupKey
         activeAnswerDedupKey = null
         transcriptQuestionDispatcher.onAnswerStopped(stoppedKey)
@@ -2849,14 +3124,22 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         request?.cancel()
         request = null
         val transcript = TranscriptStore.state.value
-        mutable.value = mutable.value.copy(
+        mutable.value = syncOralHistory(mutable.value.copy(
             generating = false,
             answerError = "",
+            oralStatus = if (mutable.value.activeQuestion.isNotBlank()) OralQuestionStatus.FAILED else mutable.value.oralStatus,
             pipelineStage = if (mutable.value.autoAssist) transcript.stage else AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(),
             remoteQuestionStatus = "",
             notice = "已停止回答",
-        )
+        ))
+    }
+
+    private fun estimateOralUsage(prompt: String, answer: String): OralUsage {
+        // Local estimate only; no extra provider call is made to obtain usage numbers.
+        val input = (prompt.length / 4).coerceAtLeast(1)
+        val output = (answer.length / 4).coerceAtLeast(1)
+        return OralUsage(inputTokens = input, outputTokens = output)
     }
 
     private fun resolveRawQuestionAndCorrections(correctedDisplayQuestion: String): Pair<String, List<AsrCorrectionSpan>> {

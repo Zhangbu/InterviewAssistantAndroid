@@ -48,8 +48,30 @@ class OverlayWindowManager(
     )
     private var answerUpdatesPaused = false
     private var hasNewAnswerContent = false
+    private var hasNewQuestion = false
     private var chineseAnswerCollapsed = preferences.getBoolean("chinese_collapsed", false)
     private var lastBilingualVisible = false
+    private var showRawQuestion = false
+    private var oralHistory: List<OralHistoryItem> = emptyList()
+    private var latestQuestionId: Long? = null
+    private var viewedQuestionId: Long? = null
+    private var latestContent: OverlayContent? = null
+    private var rawQuestionControl: TextView? = null
+    private var reviewControl: TextView? = null
+
+    private data class OverlayContent(
+        val question: String,
+        val answer: String,
+        val generating: Boolean,
+        val status: String,
+        val offlinePreview: Boolean,
+        val questionTranslation: String,
+        val answerChinese: String,
+        val translationStatus: BilingualTranslationStatus,
+        val effectiveLanguage: String,
+        val oralStatus: OralQuestionStatus,
+        val rawQuestion: String,
+    )
 
     private var questionText: TextView? = null
     private var englishHeaderText: TextView? = null
@@ -325,19 +347,30 @@ class OverlayWindowManager(
             val answerViewport = FrameLayout(context).apply {
                 layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
                 addView(scrollView, FrameLayout.LayoutParams(-1, -1))
-                answerLatestButton = control(context.getString(R.string.overlay_action_latest), 150) {
-                    scrollToLatest()
-                }.apply {
-                    minHeight = dp(48)
-                    isVisible = false
-                }
-                addView(answerLatestButton, FrameLayout.LayoutParams(-2, dp(48), Gravity.BOTTOM or Gravity.END).apply {
-                    rightMargin = dp(4)
-                    bottomMargin = dp(4)
-                })
             }
             answerCard.addView(answerViewport)
             addView(answerCard)
+            val actionRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
+            }
+            rawQuestionControl = control(context.getString(R.string.overlay_action_raw), 0) {
+                toggleRawQuestion()
+            }.apply { minHeight = dp(48) }
+            actionRow.addView(rawQuestionControl, LinearLayout.LayoutParams(0, -2, 1f))
+            reviewControl = control(context.getString(R.string.overlay_action_review_previous), 0) {
+                toggleReviewQuestion()
+            }.apply { minHeight = dp(48) }
+            actionRow.addView(reviewControl, LinearLayout.LayoutParams(0, -2, 1f))
+            answerLatestButton = control(context.getString(R.string.overlay_action_latest), 0) {
+                returnToLatest()
+            }.apply {
+                minHeight = dp(48)
+                isVisible = false
+            }
+            actionRow.addView(answerLatestButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(actionRow)
 
         }
     }
@@ -508,7 +541,7 @@ class OverlayWindowManager(
         }
     }
 
-    fun updateContent(
+    internal fun updateContent(
         question: String,
         answer: String,
         generating: Boolean,
@@ -518,35 +551,92 @@ class OverlayWindowManager(
         answerChinese: String = "",
         translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
         effectiveLanguage: String = "zh-CN",
+        oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
+        rawQuestion: String = "",
+        questionId: Long? = null,
+        oralHistory: List<OralHistoryItem> = emptyList(),
     ) {
-        val cleanQuestion = question.substringAfterLast("\nQuestion: ").trim()
-        val questionLabel = if (offlinePreview) context.getString(R.string.offline_preview_question) else cleanQuestion
+        val content = OverlayContent(
+            question = question,
+            answer = answer,
+            generating = generating,
+            status = status,
+            offlinePreview = offlinePreview,
+            questionTranslation = questionTranslation,
+            answerChinese = answerChinese,
+            translationStatus = translationStatus,
+            effectiveLanguage = effectiveLanguage,
+            oralStatus = oralStatus,
+            rawQuestion = rawQuestion,
+        )
+        latestContent = content
+        this.oralHistory = oralHistory
+        val newQuestion = questionId != null && latestQuestionId != null && questionId != latestQuestionId
+        if (questionId != null) latestQuestionId = questionId
+        if (viewedQuestionId != null && this.oralHistory.none { it.id == viewedQuestionId }) {
+            viewedQuestionId = null
+        }
+        if (viewedQuestionId != null) {
+            // Manual review: never force-scroll or replace the viewed question; only flag the new one.
+            if (newQuestion) {
+                hasNewAnswerContent = true
+                hasNewQuestion = true
+            }
+            refreshLatestButton()
+            refreshReviewControl()
+            return
+        }
+        renderContent(content)
+        refreshReviewControl()
+    }
+
+    private fun phaseLabel(status: OralQuestionStatus): String = context.getString(
+        when (status) {
+            OralQuestionStatus.LISTENING -> R.string.overlay_phase_listening
+            OralQuestionStatus.NEEDS_DETAIL -> R.string.overlay_phase_needs_detail
+            OralQuestionStatus.ANSWERING -> R.string.overlay_phase_answering
+            OralQuestionStatus.COMPLETED -> R.string.overlay_phase_completed
+            OralQuestionStatus.FAILED -> R.string.overlay_phase_failed
+            OralQuestionStatus.SUPERSEDED -> R.string.overlay_phase_completed
+        },
+    )
+
+    private fun renderContent(content: OverlayContent, preserveScroll: Boolean = false) {
+        val cleanQuestion = content.question.substringAfterLast("\nQuestion: ").trim()
+        val questionLabel = if (content.offlinePreview) context.getString(R.string.offline_preview_question) else cleanQuestion
         val baseQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
             else context.getString(R.string.overlay_waiting_question)
-        val displayQuestion = if (questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
-            "$baseQuestion\n${context.getString(R.string.asr_bilingual_translation_inline, questionTranslation)}"
-        } else {
-            baseQuestion
-        }
+        val rawLine = if (showRawQuestion && content.rawQuestion.isNotBlank() && content.rawQuestion != cleanQuestion) {
+            "\n" + context.getString(R.string.asr_raw_transcript_inline, content.rawQuestion)
+        } else ""
+        val displayQuestion = baseQuestion + rawLine + if (content.questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
+            "\n${context.getString(R.string.asr_bilingual_translation_inline, content.questionTranslation)}"
+        } else ""
         val questionChanged = questionText?.text != displayQuestion
         val oldAnswer = answerText?.text?.toString().orEmpty()
-        val displayAnswer = answer.ifBlank {
-            context.getString(if (generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
+        val displayAnswer = content.answer.ifBlank {
+            when (content.oralStatus) {
+                OralQuestionStatus.LISTENING -> context.getString(R.string.overlay_phase_listening)
+                OralQuestionStatus.NEEDS_DETAIL -> context.getString(R.string.overlay_phase_needs_detail)
+                OralQuestionStatus.ANSWERING -> context.getString(R.string.overlay_generating_answer)
+                OralQuestionStatus.FAILED -> context.getString(R.string.overlay_phase_failed)
+                else -> context.getString(if (content.generating) R.string.overlay_generating_answer else R.string.overlay_waiting_answer)
+            }
         }
-        val showBilingual = (effectiveLanguage == "en-US" || answerChinese.isNotBlank()) &&
-            (answer.isNotBlank() || generating || answerChinese.isNotBlank() ||
-                translationStatus == BilingualTranslationStatus.STREAMING ||
-                translationStatus == BilingualTranslationStatus.FAILED)
+        val showBilingual = (content.effectiveLanguage == "en-US" || content.answerChinese.isNotBlank()) &&
+            (content.answer.isNotBlank() || content.generating || content.answerChinese.isNotBlank() ||
+                content.translationStatus == BilingualTranslationStatus.STREAMING ||
+                content.translationStatus == BilingualTranslationStatus.FAILED)
         lastBilingualVisible = showBilingual
         val displayChinese = when {
-            answerChinese.isNotBlank() && translationStatus == BilingualTranslationStatus.STREAMING ->
-                "$answerChinese\n${context.getString(R.string.bil_translation_streaming)}"
-            answerChinese.isNotBlank() && translationStatus == BilingualTranslationStatus.FAILED ->
-                "$answerChinese\n${context.getString(R.string.bil_translation_failed_non_blocking)}"
-            answerChinese.isNotBlank() -> answerChinese
-            translationStatus == BilingualTranslationStatus.STREAMING ->
+            content.answerChinese.isNotBlank() && content.translationStatus == BilingualTranslationStatus.STREAMING ->
+                "${content.answerChinese}\n${context.getString(R.string.bil_translation_streaming)}"
+            content.answerChinese.isNotBlank() && content.translationStatus == BilingualTranslationStatus.FAILED ->
+                "${content.answerChinese}\n${context.getString(R.string.bil_translation_failed_non_blocking)}"
+            content.answerChinese.isNotBlank() -> content.answerChinese
+            content.translationStatus == BilingualTranslationStatus.STREAMING ->
                 context.getString(R.string.bil_translation_streaming)
-            translationStatus == BilingualTranslationStatus.FAILED ->
+            content.translationStatus == BilingualTranslationStatus.FAILED ->
                 context.getString(R.string.bil_translation_failed_non_blocking)
             else -> ""
         }
@@ -554,15 +644,18 @@ class OverlayWindowManager(
         val answerChanged = oldAnswer != displayAnswer || oldChinese != displayChinese
         val wasAtLatest = isAtLatest()
         questionText?.text = displayQuestion
-        if (questionChanged) {
-            hasNewAnswerContent = false
-            answerScrollView?.post { answerScrollView?.scrollTo(0, 0) }
-        } else if (answerChanged) {
-            if (wasAtLatest) {
+        if (!preserveScroll) {
+            if (questionChanged) {
                 hasNewAnswerContent = false
-                answerScrollView?.post { answerScrollView?.fullScroll(View.FOCUS_DOWN) }
-            } else {
-                hasNewAnswerContent = true
+                hasNewQuestion = false
+                answerScrollView?.post { answerScrollView?.scrollTo(0, 0) }
+            } else if (answerChanged) {
+                if (wasAtLatest) {
+                    hasNewAnswerContent = false
+                    answerScrollView?.post { answerScrollView?.fullScroll(View.FOCUS_DOWN) }
+                } else {
+                    hasNewAnswerContent = true
+                }
             }
         }
         englishHeaderText?.isVisible = showBilingual
@@ -571,10 +664,78 @@ class OverlayWindowManager(
         chineseToggleControl?.text = chineseToggleLabel()
         chineseAnswerText?.text = styledAnswer(displayChinese)
         chineseAnswerText?.isVisible = !chineseAnswerCollapsed && displayChinese.isNotBlank()
-        statusText?.text = UiMessageLocalizer.render(context, status)
-        statusText?.isVisible = status.isNotBlank()
+        val phase = phaseLabel(content.oralStatus)
+        val statusLine = if (content.status.isBlank()) phase else
+            "$phase · ${UiMessageLocalizer.render(context, content.status)}"
+        statusText?.text = statusLine
+        statusText?.isVisible = statusLine.isNotBlank()
+        rawQuestionControl?.text = context.getString(
+            if (showRawQuestion) R.string.overlay_action_raw_hide else R.string.overlay_action_raw,
+        )
         refreshLatestButton()
         scheduleAnswerHeightUpdate()
+    }
+
+    private fun contentForReview(item: OralHistoryItem): OverlayContent = OverlayContent(
+        question = item.question,
+        answer = item.answer,
+        generating = item.status == OralQuestionStatus.ANSWERING,
+        status = item.needsDetail.ifBlank { "" },
+        offlinePreview = false,
+        questionTranslation = item.questionTranslation,
+        answerChinese = item.answerChinese,
+        translationStatus = if (item.answerChinese.isNotBlank()) BilingualTranslationStatus.READY else BilingualTranslationStatus.IDLE,
+        effectiveLanguage = latestContent?.effectiveLanguage ?: "zh-CN",
+        oralStatus = item.status,
+        rawQuestion = item.rawText,
+    )
+
+    private fun toggleRawQuestion() {
+        showRawQuestion = !showRawQuestion
+        val viewed = viewedQuestionId?.let { id -> oralHistory.firstOrNull { it.id == id } }
+        val content = if (viewed != null) contentForReview(viewed) else latestContent
+        if (content != null) renderContent(content, preserveScroll = true)
+        rawQuestionControl?.text = context.getString(
+            if (showRawQuestion) R.string.overlay_action_raw_hide else R.string.overlay_action_raw,
+        )
+    }
+
+    private fun toggleReviewQuestion() {
+        if (viewedQuestionId != null) {
+            returnToLatest()
+            return
+        }
+        val previous = oralHistory.lastOrNull { it.id != latestQuestionId } ?: return
+        viewedQuestionId = previous.id
+        hasNewAnswerContent = false
+        hasNewQuestion = false
+        renderContent(contentForReview(previous), preserveScroll = true)
+        refreshReviewControl()
+        refreshLatestButton()
+    }
+
+    private fun returnToLatest() {
+        val wasReviewing = viewedQuestionId != null
+        viewedQuestionId = null
+        hasNewAnswerContent = false
+        hasNewQuestion = false
+        if (wasReviewing) {
+            latestContent?.let { renderContent(it) }
+        } else {
+            scrollToLatest()
+        }
+        refreshReviewControl()
+        refreshLatestButton()
+    }
+
+    private fun refreshReviewControl() {
+        val control = reviewControl ?: return
+        val hasPrevious = oralHistory.any { it.id != latestQuestionId }
+        control.isVisible = viewedQuestionId != null || hasPrevious
+        control.text = context.getString(
+            if (viewedQuestionId != null) R.string.overlay_action_return_latest
+            else R.string.overlay_action_review_previous,
+        )
     }
 
     internal fun toggleChineseCollapsed() {
@@ -599,7 +760,7 @@ class OverlayWindowManager(
         refreshLatestButton()
     }
 
-    fun refreshLocale(
+    internal fun refreshLocale(
         newContext: Context,
         question: String,
         answer: String,
@@ -610,6 +771,10 @@ class OverlayWindowManager(
         answerChinese: String = "",
         translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
         effectiveLanguage: String = "zh-CN",
+        oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
+        rawQuestion: String = "",
+        questionId: Long? = null,
+        oralHistory: List<OralHistoryItem> = emptyList(),
     ) {
         if (!isVisible) {
             context = newContext
@@ -641,6 +806,10 @@ class OverlayWindowManager(
             answerChinese = answerChinese,
             translationStatus = translationStatus,
             effectiveLanguage = effectiveLanguage,
+            oralStatus = oralStatus,
+            rawQuestion = rawQuestion,
+            questionId = questionId,
+            oralHistory = oralHistory,
         )
     }
 
@@ -710,7 +879,15 @@ class OverlayWindowManager(
     }
 
     private fun refreshLatestButton() {
-        answerLatestButton?.isVisible = hasNewAnswerContent && !answerUpdatesPaused && !isAtLatest()
+        val reviewing = viewedQuestionId != null
+        answerLatestButton?.text = context.getString(
+            when {
+                reviewing && hasNewQuestion -> R.string.overlay_action_new_question
+                reviewing && !hasNewAnswerContent -> R.string.overlay_action_return_latest
+                else -> R.string.overlay_action_latest
+            },
+        )
+        answerLatestButton?.isVisible = reviewing || (hasNewAnswerContent && !answerUpdatesPaused && !isAtLatest())
     }
 
     private fun scrollToLatest() {

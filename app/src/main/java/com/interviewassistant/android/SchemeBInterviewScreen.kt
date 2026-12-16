@@ -936,6 +936,24 @@ internal fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
+                    if (!session.showingOfflinePreview && (session.autoAssist || session.activeQuestion.isNotBlank())) {
+                        val phaseText = stringResource(
+                            when (session.oralStatus) {
+                                OralQuestionStatus.LISTENING -> R.string.overlay_phase_listening
+                                OralQuestionStatus.NEEDS_DETAIL -> R.string.overlay_phase_needs_detail
+                                OralQuestionStatus.ANSWERING -> R.string.overlay_phase_answering
+                                OralQuestionStatus.COMPLETED -> R.string.overlay_phase_completed
+                                OralQuestionStatus.FAILED -> R.string.overlay_phase_failed
+                                OralQuestionStatus.SUPERSEDED -> R.string.overlay_phase_completed
+                            },
+                        )
+                        val detailSuffix = session.activeQuestionNeedsDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        Text(
+                            text = phaseText + detailSuffix,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (session.oralStatus == OralQuestionStatus.NEEDS_DETAIL) palette.semanticDangerInk else palette.accentIris,
+                        )
+                    }
                     if (session.activeQuestionTranslation.isNotBlank()) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),

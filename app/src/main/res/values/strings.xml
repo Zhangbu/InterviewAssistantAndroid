@@ -458,6 +458,16 @@
     <string name="overlay_action_resume_answer_updates">Resume answer updates</string>
     <string name="overlay_action_stop_generation">Stop generating</string>
     <string name="overlay_action_latest">New content · Latest</string>
+<string name="overlay_action_new_question">New question · Latest</string>
+<string name="overlay_action_raw">Original transcript</string>
+<string name="overlay_action_raw_hide">Hide original</string>
+<string name="overlay_action_review_previous">Review previous</string>
+<string name="overlay_action_return_latest">Back to latest</string>
+<string name="overlay_phase_listening">Listening…</string>
+<string name="overlay_phase_needs_detail">Needs details</string>
+<string name="overlay_phase_answering">Answering…</string>
+<string name="overlay_phase_completed">Completed</string>
+<string name="overlay_phase_failed">Answer failed</string>
     <string name="overlay_action_adjust">Adjust</string>
     <string name="overlay_action_collapse">Hide</string>
     <string name="overlay_label_width">Width</string>
