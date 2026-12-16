@@ -8,7 +8,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Pure gating for the opt-in local microphone trigger channel (default OFF, explicit consent). */
 internal enum class LocalMicTriggerGate {
@@ -43,170 +42,434 @@ internal object LocalMicTriggerPolicy {
     }
 }
 
+/** Injectable capture boundary so production concurrency/cancellation is testable on the JVM. */
+internal interface LocalMicCapture {
+    fun startRecording()
+    fun read(samples: ShortArray, offset: Int, length: Int): Int
+    fun interrupt()
+    fun release()
+}
+
+internal sealed interface LocalMicCaptureResult {
+    data class Ready(val capture: LocalMicCapture) : LocalMicCaptureResult
+    data class Unavailable(val status: String) : LocalMicCaptureResult
+}
+
+private object LocalMicTriggerAdmission {
+    private val lock = Any()
+    private var owner: LocalMicTriggerChannel? = null
+
+    fun acquire(channel: LocalMicTriggerChannel): Boolean = synchronized(lock) {
+        val current = owner
+        if (current == null || current === channel) {
+            owner = channel
+            true
+        } else {
+            false
+        }
+    }
+
+    fun release(channel: LocalMicTriggerChannel) = synchronized(lock) {
+        if (owner === channel) owner = null
+    }
+}
+
 /**
  * LIVE-19 optional local-mic trigger channel.
  *
  * - Requires explicit consent and starts only when the meeting playback capture is NOT running.
  * - Captures 16 kHz mono PCM in memory only, segments with [SpeechSegmenter] and decodes with the
  *   installed on-device model. Audio is never written to disk, logged, or uploaded.
+ * - Stop requests are non-blocking and never close a decoder while decode() is running. The decoder
+ *   closes itself on its owning worker only after an in-flight decode returns; until both capture and
+ *   decoder workers have confirmed exit, re-entry is refused and late results/callbacks are dropped.
  * - Any conflict/mute/missing capability stops capture and reports a warning so the UI falls back
  *   to the standalone immediate-answer button.
  */
 internal class LocalMicTriggerChannel(
-    private val context: Context,
     private val openDecoder: (() -> OfflineSpeechDecoder)?,
+    private val openCapture: () -> LocalMicCaptureResult,
+    private val permissionGranted: () -> Boolean = { true },
+    private val meetingCaptureRunning: () -> Boolean = { false },
+    private val microphoneMuted: () -> Boolean = { false },
     private val onStatus: (String) -> Unit,
     private val onUtterance: (String) -> Unit,
+    private val onExited: () -> Unit = {},
 ) {
-    private val running = AtomicBoolean(false)
+    private enum class State { IDLE, RUNNING, STOPPING }
+
     private val lock = java.lang.Object()
+    private val captureLifecycleLock = java.lang.Object()
     private val segments = ArrayDeque<Pair<ByteArray, Boolean>>()
-    private var recorder: AudioRecord? = null
+    @Volatile private var state = State.IDLE
+    @Volatile private var activeGeneration = 0L
+    private var generationCounter = 0L
+    private var aliveWorkers = 0
+    private var capture: LocalMicCapture? = null
+    private var captureReleased = true
     private var readerThread: Thread? = null
     private var decoderThread: Thread? = null
 
+    /**
+     * Starts capture and decoding. Never blocks waiting for a previous session: while the previous
+     * decoder is still returning from decode(), start() returns false with a retry warning.
+     */
     fun start(): Boolean {
-        if (running.get()) return true
-        if (openDecoder == null) {
-            onStatus("本地麦克风触发不可用：未安装本地离线模型，请使用立即回答按钮")
-            return false
+        var interruptAfterLock: LocalMicCapture? = null
+        var startedOk = false
+        synchronized(lock) {
+            if (state == State.RUNNING) return true
+            if (state == State.STOPPING || aliveWorkers > 0) {
+                onStatus("上一次本地麦克风触发正在安全退出，请稍后重试；仍可使用立即回答按钮")
+                return false
+            }
+            if (!LocalMicTriggerAdmission.acquire(this)) {
+                onStatus("上一次本地麦克风触发正在安全退出，请稍后重试；仍可使用立即回答按钮")
+                return false
+            }
+            val failure = when {
+                openDecoder == null -> "本地麦克风触发不可用：未安装本地离线模型，请使用立即回答按钮"
+                !permissionGranted() -> "未授予麦克风权限，已使用立即回答按钮"
+                meetingCaptureRunning() -> "会议音频采集中，不能同时占用麦克风，已降级为立即回答按钮"
+                microphoneMuted() -> "麦克风已静音，已降级为立即回答按钮"
+                else -> null
+            }
+            if (failure != null) {
+                LocalMicTriggerAdmission.release(this)
+                onStatus(failure)
+                return false
+            }
+            val captureResult = runCatching { openCapture() }.getOrElse {
+                LocalMicCaptureResult.Unavailable("无法占用麦克风，已降级为立即回答按钮")
+            }
+            if (captureResult is LocalMicCaptureResult.Unavailable) {
+                LocalMicTriggerAdmission.release(this)
+                onStatus(captureResult.status)
+                return false
+            }
+            val newCapture = (captureResult as LocalMicCaptureResult.Ready).capture
+            val generation = ++generationCounter
+            activeGeneration = generation
+            capture = newCapture
+            synchronized(captureLifecycleLock) { captureReleased = false }
+            clearSegmentsLocked()
+            val reader = Thread({ readLoop(newCapture, generation) }, "LocalMicTriggerCapture").apply {
+                isDaemon = true
+            }
+            val decoder = Thread({ decodeLoop(generation) }, "LocalMicTriggerDecode").apply {
+                isDaemon = true
+            }
+            readerThread = reader
+            decoderThread = decoder
+            aliveWorkers = 2
+            state = State.RUNNING
+            var startedWorkers = 0
+            try {
+                reader.start()
+                startedWorkers = 1
+                decoder.start()
+                startedWorkers = 2
+            } catch (_: Throwable) {
+                aliveWorkers = startedWorkers
+            }
+            if (startedWorkers < 2) {
+                clearSegmentsLocked()
+                if (startedWorkers == 0) {
+                    releaseCaptureWithoutWorkerLocked(newCapture)
+                    capture = null
+                    activeGeneration = 0L
+                    aliveWorkers = 0
+                    readerThread = null
+                    decoderThread = null
+                    state = State.IDLE
+                    LocalMicTriggerAdmission.release(this)
+                    onStatus("无法启动本地麦克风触发，请使用立即回答按钮")
+                    return false
+                }
+                state = State.STOPPING
+                interruptAfterLock = newCapture
+                onStatus("无法启动本地麦克风触发，已使用立即回答按钮")
+            } else {
+                startedOk = true
+                onStatus("本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存")
+            }
         }
-        val audioManager = context.getSystemService(AudioManager::class.java)
-        if (PlaybackCaptureService.state.value.running) {
-            onStatus("会议音频采集中，不能同时占用麦克风，已降级为立即回答按钮")
-            return false
-        }
-        if (audioManager?.isMicrophoneMute == true) {
-            onStatus("麦克风已静音，已降级为立即回答按钮")
-            return false
-        }
-        val minBuffer = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-        )
-        if (minBuffer <= 0) {
-            onStatus("当前设备不支持本地麦克风触发，请使用立即回答按钮")
-            return false
-        }
-        val record = runCatching {
-            AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                        .build(),
-                )
-                .setBufferSizeInBytes(maxOf(minBuffer * 2, CHUNK_SAMPLES * Short.SIZE_BYTES * 2))
-                .build()
-        }.getOrNull()
-        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { record?.release() }
-            onStatus("无法占用麦克风，已降级为立即回答按钮")
-            return false
-        }
-        recorder = record
-        running.set(true)
-        readerThread = Thread({ readLoop(record) }, "LocalMicTriggerCapture").apply {
-            isDaemon = true
-            start()
-        }
-        decoderThread = Thread({ decodeLoop() }, "LocalMicTriggerDecode").apply {
-            isDaemon = true
-            start()
-        }
-        onStatus("本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存")
-        return true
+        interruptAfterLock?.let(::interruptCapture)
+        return startedOk
     }
 
-    private fun readLoop(record: AudioRecord) {
+    private fun readLoop(input: LocalMicCapture, generation: Long) {
         val segmenter = SpeechSegmenter { segment ->
+            var accepted = false
             synchronized(lock) {
-                if (segments.size < MAX_PENDING) segments.addLast(segment.pcm to segment.continuation)
+                if (isActiveLocked(generation) && segments.size < MAX_PENDING) {
+                    segments.addLast(segment.pcm to segment.continuation)
+                    accepted = true
+                }
             }
+            if (!accepted) segment.pcm.fill(0)
         }
         val samples = ShortArray(CHUNK_SAMPLES)
         try {
-            record.startRecording()
-            while (running.get()) {
-                if (PlaybackCaptureService.state.value.running) {
-                    onStatus("会议音频采集与本地麦克风触发冲突，已停止本地麦克风并降级为立即回答按钮")
-                    stopInternal()
+            // Serialize startRecording() with stop()/release() and never start a microphone
+            // after the session was already stopped.
+            if (!isActive(generation)) return
+            synchronized(captureLifecycleLock) {
+                if (!captureReleased && state == State.RUNNING && activeGeneration == generation) {
+                    input.startRecording()
+                }
+            }
+            while (isActive(generation)) {
+                if (meetingCaptureRunning()) {
+                    requestStopInternal(
+                        generation = generation,
+                        status = "会议音频采集与本地麦克风触发冲突，已停止本地麦克风并降级为立即回答按钮",
+                    )
                     return
                 }
-                val count = record.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
-                if (count <= 0) continue
+                val count = input.read(samples, 0, samples.size)
+                if (!isActive(generation)) break
+                if (count < 0) {
+                    requestStopInternal(generation, "本地麦克风触发中断，已降级为立即回答按钮")
+                    return
+                }
+                if (count == 0) continue
                 segmenter.accept(samples, count)
-                synchronized(lock) { lock.notifyAll() }
-            }
-        } catch (_: Exception) {
-            if (running.get()) {
-                onStatus("本地麦克风触发中断，已降级为立即回答按钮")
-                stopInternal()
-            }
-        } finally {
-            runCatching { record.stop() }
-            runCatching { record.release() }
-            synchronized(lock) { lock.notifyAll() }
-        }
-    }
-
-    private fun decodeLoop() {
-        val decoder = runCatching { openDecoder?.invoke() }.getOrNull()
-        if (decoder == null) {
-            if (running.get()) {
-                onStatus("本地离线识别不可用，请使用立即回答按钮")
-                stopInternal()
-            }
-            return
-        }
-        decoder.use {
-            var utterance = ""
-            while (running.get() || synchronized(lock) { segments.isNotEmpty() }) {
-                val next = synchronized(lock) {
-                    while (segments.isEmpty() && running.get()) {
-                        runCatching { lock.wait(250) }
-                    }
-                    segments.removeFirstOrNull()
-                } ?: continue
-                val text = if (next.first.isEmpty()) "" else runCatching { decoder.decode(next.first) }.getOrDefault("")
-                utterance = mergeOfflineAsrText(utterance, text)
-                if (!next.second) {
-                    if (utterance.isNotBlank()) onUtterance(utterance)
-                    utterance = ""
+                synchronized(lock) {
+                    if (isActiveLocked(generation)) lock.notifyAll()
                 }
             }
+        } catch (_: Exception) {
+            requestStopInternal(generation, "本地麦克风触发中断，已降级为立即回答按钮")
+        } finally {
+            samples.fill(0)
+            segmenter.clear()
+            releaseCaptureOnce(input)
+            onWorkerExited(generation)
         }
     }
 
-    /** Stops capture, releases microphone/decoder and drops all in-memory audio. */
+    private fun decodeLoop(generation: Long) {
+        var opened: OfflineSpeechDecoder? = null
+        try {
+            if (!isActive(generation)) return
+            val decoder = runCatching { openDecoder?.invoke() }.getOrNull()
+            opened = decoder
+            if (decoder == null) {
+                if (isActive(generation)) {
+                    requestStopInternal(generation, "本地离线识别不可用，请使用立即回答按钮")
+                }
+                return
+            }
+            var utterance = ""
+            while (true) {
+                val next = synchronized(lock) {
+                    if (!isActiveLocked(generation)) return@synchronized null
+                    while (segments.isEmpty() && isActiveLocked(generation)) {
+                        runCatching { lock.wait(250) }
+                    }
+                    if (!isActiveLocked(generation)) null else segments.removeFirstOrNull()
+                } ?: break
+                val text: String
+                try {
+                    if (!isActive(generation)) break
+                    text = if (next.first.isEmpty()) "" else runCatching { decoder.decode(next.first) }.getOrDefault("")
+                } finally {
+                    // The PCM buffer stays owned by this worker until native decode returns; wipe it
+                    // immediately afterwards even when a stop was requested during decode().
+                    next.first.fill(0)
+                }
+                if (!isActive(generation)) break
+                utterance = mergeOfflineAsrText(utterance, text)
+                if (!next.second) {
+                    val finalized = utterance
+                    utterance = ""
+                    if (finalized.isNotBlank()) {
+                        synchronized(lock) {
+                            if (isActiveLocked(generation)) onUtterance(finalized)
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (opened != null) runCatching { opened.close() }
+            onWorkerExited(generation)
+        }
+    }
+
+    /** Requests stop without joining workers or closing a decoder during decode(). */
     fun stop(notify: Boolean = true) {
-        stopInternal()
-        if (notify) onStatus("本地麦克风触发已关闭")
+        var interruptAfterLock: LocalMicCapture? = null
+        synchronized(lock) {
+            when (state) {
+                State.RUNNING -> {
+                    state = State.STOPPING
+                    clearSegmentsLocked()
+                    if (notify) onStatus("本地麦克风触发已关闭")
+                    interruptAfterLock = capture
+                    lock.notifyAll()
+                }
+                State.IDLE -> if (notify) onStatus("本地麦克风触发已关闭")
+                State.STOPPING -> Unit
+            }
+        }
+        interruptAfterLock?.let(::interruptCapture)
     }
 
-    private fun stopInternal() {
-        if (!running.getAndSet(false)) return
-        readerThread?.let { thread ->
-            runCatching { recorder?.stop() }
-            if (thread !== Thread.currentThread()) runCatching { thread.join(400) }
-        }
-        runCatching { recorder?.release() }
-        recorder = null
-        readerThread = null
-        decoderThread = null
+    private fun requestStopInternal(generation: Long? = null, status: String? = null) {
+        var interruptAfterLock: LocalMicCapture? = null
         synchronized(lock) {
-            segments.clear()
+            if (generation != null && activeGeneration != generation) return
+            if (state != State.RUNNING) return
+            state = State.STOPPING
+            clearSegmentsLocked()
+            if (status != null) onStatus(status)
+            interruptAfterLock = capture
             lock.notifyAll()
         }
+        interruptAfterLock?.let(::interruptCapture)
     }
 
-    internal fun isRunning(): Boolean = running.get()
+    private fun clearSegmentsLocked() {
+        while (segments.isNotEmpty()) {
+            segments.removeFirst().first.fill(0)
+        }
+    }
+
+    private fun interruptCapture(target: LocalMicCapture) {
+        synchronized(captureLifecycleLock) {
+            if (!captureReleased) runCatching { target.interrupt() }
+        }
+    }
+
+    private fun releaseCaptureOnce(input: LocalMicCapture) {
+        synchronized(captureLifecycleLock) {
+            if (!captureReleased) {
+                runCatching { input.interrupt() }
+                runCatching { input.release() }
+                captureReleased = true
+            }
+        }
+        synchronized(lock) {
+            if (capture === input) capture = null
+        }
+    }
+
+    private fun releaseCaptureWithoutWorkerLocked(input: LocalMicCapture) {
+        synchronized(captureLifecycleLock) {
+            if (!captureReleased) {
+                runCatching { input.release() }
+                captureReleased = true
+            }
+        }
+    }
+
+    private fun onWorkerExited(generation: Long) {
+        var confirmedExit = false
+        synchronized(lock) {
+            if (generation != activeGeneration) return
+            if (aliveWorkers > 0) aliveWorkers--
+            if (aliveWorkers == 0) {
+                clearSegmentsLocked()
+                readerThread = null
+                decoderThread = null
+                capture = null
+                activeGeneration = 0L
+                state = State.IDLE
+                confirmedExit = true
+            }
+            lock.notifyAll()
+        }
+        if (confirmedExit) {
+            LocalMicTriggerAdmission.release(this)
+            onExited()
+        }
+    }
+
+    private fun isActive(generation: Long): Boolean = synchronized(lock) { isActiveLocked(generation) }
+
+    private fun isActiveLocked(generation: Long): Boolean =
+        state == State.RUNNING && activeGeneration == generation
+
+    internal fun isRunning(): Boolean = synchronized(lock) { state == State.RUNNING }
+
+    internal fun isExiting(): Boolean = synchronized(lock) { state == State.STOPPING }
+
+    internal fun hasExited(): Boolean = synchronized(lock) {
+        state == State.IDLE && aliveWorkers == 0
+    }
+
+    /** Test-only bounded wait that never waits on itself from a capture/decoder worker. */
+    internal fun awaitExitedForTest(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(lock) {
+            while (state != State.IDLE || aliveWorkers != 0) {
+                val current = Thread.currentThread()
+                if (current === readerThread || current === decoderThread) return false
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) return false
+                runCatching { lock.wait(remaining) }
+            }
+            return true
+        }
+    }
 
     internal companion object {
         const val SAMPLE_RATE = 16_000
         const val CHUNK_SAMPLES = 1_600
         const val MAX_PENDING = 16
+
+        /** Production factory: wires Android AudioRecord and permission/meeting checks into the channel. */
+        fun create(
+            context: Context,
+            openDecoder: (() -> OfflineSpeechDecoder)?,
+            onStatus: (String) -> Unit,
+            onUtterance: (String) -> Unit,
+            onExited: () -> Unit = {},
+        ): LocalMicTriggerChannel {
+            val appContext = context.applicationContext ?: context
+            val audioManager = appContext.getSystemService(AudioManager::class.java)
+            return LocalMicTriggerChannel(
+                openDecoder = openDecoder,
+                openCapture = { createAndroidCapture(appContext) },
+                permissionGranted = {
+                    ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                },
+                meetingCaptureRunning = { PlaybackCaptureService.state.value.running },
+                microphoneMuted = { audioManager?.isMicrophoneMute == true },
+                onStatus = onStatus,
+                onUtterance = onUtterance,
+                onExited = onExited,
+            )
+        }
+
+        private fun createAndroidCapture(context: Context): LocalMicCaptureResult {
+            val minBuffer = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBuffer <= 0) {
+                return LocalMicCaptureResult.Unavailable("当前设备不支持本地麦克风触发，请使用立即回答按钮")
+            }
+            val record = runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(maxOf(minBuffer * 2, CHUNK_SAMPLES * Short.SIZE_BYTES * 2))
+                    .build()
+            }.getOrNull()
+            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { record?.release() }
+                return LocalMicCaptureResult.Unavailable("无法占用麦克风，已降级为立即回答按钮")
+            }
+            return LocalMicCaptureResult.Ready(AudioRecordCapture(record))
+        }
 
         /**
          * Checks the preconditions that do not require capturing audio. Returns null when ready,
@@ -241,5 +504,20 @@ internal class LocalMicTriggerChannel(
                 LocalMicTriggerGate.CAPABILITY_MISSING -> "当前设备不支持本地麦克风触发，请使用立即回答按钮"
             }
         }
+    }
+}
+
+private class AudioRecordCapture(private val record: AudioRecord) : LocalMicCapture {
+    override fun startRecording() = record.startRecording()
+
+    override fun read(samples: ShortArray, offset: Int, length: Int): Int =
+        record.read(samples, offset, length, AudioRecord.READ_BLOCKING)
+
+    override fun interrupt() {
+        runCatching { record.stop() }
+    }
+
+    override fun release() {
+        runCatching { record.release() }
     }
 }

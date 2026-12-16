@@ -174,7 +174,7 @@ The app makes installation available after verifying the APK's checksum, package
 - Trigger words are editable (defaults include OK / Okay / Sure / Well / Let me think / 好的 / 好 / 嗯 / 行 / 我想一下 / 让我想一下). On a trigger the words are stripped and the latest complete unanswered interviewer fragment is sent to the existing answer model; topics ignored by Auto mode are still retained for a later trigger.
 - Interviewer acknowledgements such as OK / OK next never trigger. Stale, cross-topic, empty, duplicate and concurrent requests are rejected.
 - **Answer latest question now** is a standalone fallback button that needs no trigger word.
-- **Local mic trigger** is off by default and requires explicit consent. Audio is recognized only in local memory, never uploaded or saved. On meeting-capture conflict, microphone mute, missing permission/offline model or device capability it warns, stops, and falls back to the button.
+- **Local mic trigger** is off by default and requires explicit consent. Audio is recognized only in local memory, never uploaded or saved. On meeting-capture conflict, microphone mute, missing permission/offline model or device capability it warns, stops, and falls back to the button. Disabling, conflicts and screen/view-model destruction stop without blocking the UI and never close the model while decoding; re-entry waits for confirmed exit of the previous capture/decoder workers, which releases the model, zeroes in-memory audio and drops late results.
 
 ## Compact adaptive overlay (LIVE-20)
 

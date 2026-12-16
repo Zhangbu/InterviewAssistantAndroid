@@ -6,14 +6,33 @@ import kotlin.math.sqrt
 /** Local energy gate; never uploads silence. Accepts 16 kHz mono PCM in any chunk size. */
 internal data class SpeechSegment(val pcm: ByteArray, val continuation: Boolean)
 
+private class WipeableByteArrayOutputStream : ByteArrayOutputStream() {
+    fun wipe() {
+        buf.fill(0)
+        reset()
+    }
+}
+
 internal class SpeechSegmenter(private val emit: (SpeechSegment) -> Unit) {
     private val frame = ShortArray(320) // 20 ms
     private var fill = 0
     private val preRoll = ArrayDeque<ShortArray>()
-    private val audio = ByteArrayOutputStream()
+    private val audio = WipeableByteArrayOutputStream()
     private var voiced = 0
     private var quiet = 0
     private var continuing = false
+
+    /** Clears all buffered PCM and zeroes the backing arrays after capture stops. */
+    fun clear() {
+        frame.fill(0)
+        fill = 0
+        preRoll.forEach { it.fill(0) }
+        preRoll.clear()
+        audio.wipe()
+        voiced = 0
+        quiet = 0
+        continuing = false
+    }
 
     fun accept(samples: ShortArray, count: Int) {
         require(count in 0..samples.size)
@@ -27,11 +46,11 @@ internal class SpeechSegmenter(private val emit: (SpeechSegment) -> Unit) {
         val speech = sqrt(frame.sumOf { it.toDouble() * it } / frame.size) >= 180
         if (audio.size() == 0 && !speech && !continuing) {
             preRoll.addLast(frame.copyOf())
-            if (preRoll.size > 10) preRoll.removeFirst()
+            if (preRoll.size > 10) preRoll.removeFirst().fill(0)
             return
         }
         if (audio.size() == 0) {
-            preRoll.forEach(::append)
+            preRoll.forEach { append(it); it.fill(0) }
             preRoll.clear()
         }
         append(frame)
@@ -44,7 +63,7 @@ internal class SpeechSegmenter(private val emit: (SpeechSegment) -> Unit) {
                 emit(SpeechSegment(if (voiced == 0) byteArrayOf() else audio.toByteArray(), continuation))
                 continuing = continuation
             }
-            audio.reset(); voiced = 0; quiet = 0
+            audio.wipe(); voiced = 0; quiet = 0
         }
     }
 

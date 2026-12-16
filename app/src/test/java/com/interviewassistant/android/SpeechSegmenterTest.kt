@@ -84,6 +84,24 @@ class SpeechSegmenterTest {
         assertTrue(segments.all { it.size <= 16000 * 2 * 12 })
     }
 
+    @Test fun clearDropsBufferedAudioAndResetsState() {
+        val segments = mutableListOf<SpeechSegment>()
+        val gate = SpeechSegmenter(segments::add)
+        feed(gate, 20, 1200)
+        gate.clear()
+        feed(gate, 35, 0)
+        assertTrue("cleared partial speech must not emit a segment", segments.isEmpty())
+        feed(gate, 20, 700)
+        feed(gate, 35, 0)
+        val speech = segments.single()
+        // The 10 silence frames kept as pre-roll plus the 20 speech and 35 trailing silence frames.
+        assertEquals((10 + 20 + 35) * 320 * 2, speech.pcm.size)
+        assertTrue("cleared audio must not leak into the next segment", (0 until 10 * 320 * 2).all { speech.pcm[it] == 0.toByte() })
+        val firstSpeechSample = (speech.pcm[10 * 320 * 2].toInt() and 255) or
+            (speech.pcm[10 * 320 * 2 + 1].toInt() shl 8)
+        assertEquals(700, firstSpeechSample)
+    }
+
     @Test fun arbitraryChunkBoundariesPreservePcm() {
         val segments = mutableListOf<ByteArray>()
         val gate = SpeechSegmenter { segments.add(it.pcm) }

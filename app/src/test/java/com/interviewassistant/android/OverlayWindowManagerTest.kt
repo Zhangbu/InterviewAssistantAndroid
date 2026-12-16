@@ -138,5 +138,16 @@ class OverlayWindowManagerTest {
         assertEquals(300, OverlayCustomization.automaticWidth(380, 520, 300, minimumWidth = 240))
         assertEquals(240, OverlayCustomization.automaticWidth(240, 180, 280, minimumWidth = 240))
         assertEquals(0, OverlayCustomization.clampPosition(-50, 300, 300))
+        // Initial placement on a short landscape viewport keeps the panel fully on-screen.
+        val initial = OverlayCustomization.initialPosition(
+            preferredX = 16,
+            preferredY = 80,
+            panelWidth = 280,
+            panelHeight = 180,
+            availableWidth = 300,
+            availableHeight = 200,
+        )
+        assertEquals(16, initial.first)
+        assertEquals(20, initial.second)
     }
 }

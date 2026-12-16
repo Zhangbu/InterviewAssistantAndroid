@@ -134,8 +134,16 @@ class OverlayWindowManager(
             renderedPanelHeight = initialRenderedHeight(bounds.second)
             width = panelWidth
             height = renderedPanelHeight
-            x = dp(16)
-            y = dp(80)
+            val initial = OverlayCustomization.initialPosition(
+                preferredX = dp(16),
+                preferredY = dp(80),
+                panelWidth = panelWidth,
+                panelHeight = renderedPanelHeight,
+                availableWidth = bounds.first,
+                availableHeight = bounds.second,
+            )
+            x = initial.first
+            y = initial.second
             gravity = Gravity.TOP or Gravity.START
         }
 
@@ -528,8 +536,11 @@ class OverlayWindowManager(
     private fun resizeWindow() {
         val current = params ?: return
         val bounds = availableBounds()
-        current.width = panelWidth
-        current.height = if (isCollapsed) dp(52) else renderedPanelHeight
+        panelWidth = normalizedWidth(panelWidth, bounds.first)
+        panelHeight = normalizedHeight(panelHeight, bounds.second)
+        val collapsedHeight = dp(52).coerceAtMost(bounds.second)
+        current.width = normalizedWidth(panelWidth, bounds.first)
+        current.height = if (isCollapsed) collapsedHeight else renderedPanelHeight.coerceAtMost(bounds.second)
         current.x = OverlayCustomization.clampPosition(current.x, current.width, bounds.first)
         current.y = OverlayCustomization.clampPosition(current.y, current.height, bounds.second)
         overlayView?.let { windowManager.updateViewLayout(it, current) }
@@ -595,8 +606,8 @@ class OverlayWindowManager(
         val current = params
         if (current != null && isVisible) {
             val bounds = availableBounds()
-            current.width = if (collapsed) dp(64) else panelWidth
-            renderedPanelHeight = if (collapsed) dp(52) else initialRenderedHeight(bounds.second)
+            current.width = if (collapsed) dp(64).coerceAtMost(bounds.first) else normalizedWidth(panelWidth, bounds.first)
+            renderedPanelHeight = if (collapsed) dp(52).coerceAtMost(bounds.second) else initialRenderedHeight(bounds.second)
             current.height = renderedPanelHeight
             current.x = OverlayCustomization.clampPosition(current.x, current.width, bounds.first)
             current.y = OverlayCustomization.clampPosition(current.y, current.height, bounds.second)

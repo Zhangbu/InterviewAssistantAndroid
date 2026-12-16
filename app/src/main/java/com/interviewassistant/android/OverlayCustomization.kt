@@ -66,6 +66,17 @@ internal object OverlayCustomization {
     fun clampPosition(value: Int, panelSize: Int, availableSize: Int): Int =
         value.coerceIn(0, (availableSize - panelSize).coerceAtLeast(0))
 
+    /** Initial placement stays fully visible on small screens and after rotation. */
+    fun initialPosition(
+        preferredX: Int,
+        preferredY: Int,
+        panelWidth: Int,
+        panelHeight: Int,
+        availableWidth: Int,
+        availableHeight: Int,
+    ): Pair<Int, Int> = clampPosition(preferredX, panelWidth, availableWidth) to
+        clampPosition(preferredY, panelHeight, availableHeight)
+
     fun clampTransparency(value: Float): Float = value.coerceIn(0f, 0.75f)
 }
 

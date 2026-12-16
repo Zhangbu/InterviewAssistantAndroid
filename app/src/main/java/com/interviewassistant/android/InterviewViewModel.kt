@@ -2371,8 +2371,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private var localMicTrigger: LocalMicTriggerChannel? = null
+    private var localMicStartPending = false
+    private var viewModelCleared = false
 
     private fun startLocalMicTriggerIfReady() {
+        if (viewModelCleared) return
         val current = mutable.value
         if (!current.autoAssist) {
             stopLocalMicTrigger()
@@ -2381,6 +2384,22 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 localMicTriggerStatus = "自动辅助暂停中，本地麦克风触发未启动",
             )
             return
+        }
+        val existing = localMicTrigger
+        if (existing != null) {
+            if (existing.isRunning()) return
+            if (!existing.hasExited()) {
+                // The old capture/decoder worker is still exiting (for example a blocking decode).
+                // Never stack a second channel on top of it; retry only after confirmed exit.
+                localMicStartPending = true
+                mutable.value = mutable.value.copy(
+                    localMicTriggerActive = false,
+                    localMicTriggerStatus = "上一次本地麦克风触发正在安全退出，退出后将自动重试；仍可使用立即回答按钮",
+                )
+                return
+            }
+            // Workers already released model/PCM (the exit callback may still be queued on main).
+            localMicTrigger = null
         }
         val app = getApplication<Application>()
         val store = OfflineAsrModelStore.get(app)
@@ -2397,9 +2416,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 localMicTriggerStatus = "$warning；可继续使用立即回答按钮")
             return
         }
-        stopLocalMicTrigger()
         var created: LocalMicTriggerChannel? = null
-        val channel = LocalMicTriggerChannel(
+        val channel = LocalMicTriggerChannel.create(
             context = app,
             openDecoder = {
                 val resolved = store.resolveActiveModel()
@@ -2407,7 +2425,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             },
             onStatus = { status ->
                 main.post {
-                    if (localMicTrigger === created) {
+                    if (!viewModelCleared && localMicTrigger === created) {
                         mutable.value = mutable.value.copy(
                             localMicTriggerStatus = status,
                             localMicTriggerActive = created?.isRunning() == true,
@@ -2417,14 +2435,28 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             },
             onUtterance = { text ->
                 main.post {
-                    if (localMicTrigger === created && created?.isRunning() == true) {
+                    if (!viewModelCleared && localMicTrigger === created && created?.isRunning() == true) {
                         handleLocalMicUtterance(text)
+                    }
+                }
+            },
+            onExited = {
+                main.post {
+                    if (!viewModelCleared && localMicTrigger === created) {
+                        localMicTrigger = null
+                        if (localMicStartPending) {
+                            localMicStartPending = false
+                            startLocalMicTriggerIfReady()
+                        } else {
+                            mutable.value = mutable.value.copy(localMicTriggerActive = false)
+                        }
                     }
                 }
             },
         )
         created = channel
         localMicTrigger = channel
+        localMicStartPending = false
         val started = channel.start()
         mutable.value = mutable.value.copy(
             localMicTriggerActive = started && channel.isRunning(),
@@ -2437,9 +2469,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun stopLocalMicTrigger() {
-        val channel = localMicTrigger
-        localMicTrigger = null
-        channel?.stop(notify = false)
+        localMicStartPending = false
+        val channel = localMicTrigger ?: return
+        channel.stop(notify = false)
+        if (channel.hasExited()) {
+            // If workers exited before we read state, drop the reference immediately; the queued
+            // exit callback is identity-guarded and becomes a no-op.
+            localMicTrigger = null
+        }
     }
 
     private fun handleLocalMicUtterance(text: String) {
@@ -3571,6 +3608,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        viewModelCleared = true
+        localMicStartPending = false
         stopLocalMicTrigger()
         cancelActiveTranslations()
         TranscriptStore.unregisterTimelineConsumer(timelineConsumerId)
