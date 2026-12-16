@@ -22,6 +22,7 @@ internal data class TranscriptState(
     val status: String = "尚未开始转写",
     val active: Boolean = false,
     val finalized: List<String> = emptyList(),
+    val finalizedRaw: List<String> = emptyList(),
     val finalizedSpeakers: List<SpeakerIdentity> = emptyList(),
     val finalizedTimestamps: List<Long> = emptyList(),
     val finalizedHistoryTokens: List<HistoryWriteToken?> = emptyList(),
@@ -31,6 +32,11 @@ internal data class TranscriptState(
     val finalizedCount: Long = 0,
     val stage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
 )
+
+/** Raw original text for a finalized entry: online corrections replace display text but never this. */
+internal fun TranscriptState.rawFinalizedAt(index: Int): String =
+    if (finalizedRaw.size == finalized.size) finalizedRaw.getOrNull(index) ?: ""
+    else finalized.getOrNull(index).orEmpty()
 
 internal enum class AssistPipelineStage(val label: String) {
     WAITING_FOR_SPEECH("等待对方讲话"),
@@ -310,10 +316,14 @@ internal object TranscriptStore {
         status: String? = null,
         timestampEpochMs: Long = System.currentTimeMillis(),
         maxUiItems: Int = 60,
+        rawTextOverride: String? = null,
     ) {
         if (id != generation) return
         val previous = transcript.value
         val cleaned = confirmed.map(String::trim).filter(String::isNotEmpty)
+        val newRaw = if (rawTextOverride != null && cleaned.size == 1) {
+            listOf(rawTextOverride.trim().ifBlank { cleaned.single() })
+        } else cleaned
         val newTokens = ArrayList<HistoryWriteToken?>(cleaned.size)
         for (idx in cleaned.indices) {
             val seq = previous.finalizedCount + idx + 1L
@@ -345,12 +355,19 @@ internal object TranscriptStore {
         } else {
             emptyList()
         }
+        val alignedRaw = if (previous.finalizedRaw.size == previous.finalized.size) {
+            previous.finalizedRaw
+        } else {
+            previous.finalized
+        }
         val nextFinalized = (previous.finalized + cleaned).takeLast(maxUiItems)
+        val nextRaw = if (cleaned.isNotEmpty()) (alignedRaw + newRaw).takeLast(nextFinalized.size) else alignedRaw.takeLast(nextFinalized.size)
         val nextSpeakers = if (cleaned.isNotEmpty()) (alignedSpeakers + List(cleaned.size) { speaker }).takeLast(maxUiItems) else previous.finalizedSpeakers
         val nextTimestamps = if (cleaned.isNotEmpty()) (alignedTimestamps + List(cleaned.size) { timestampEpochMs }).takeLast(maxUiItems) else previous.finalizedTimestamps
         val nextTokens = if (cleaned.isNotEmpty()) (alignedTokens + newTokens).takeLast(nextFinalized.size) else previous.finalizedHistoryTokens
         transcript.value = previous.copy(
             finalized = nextFinalized,
+            finalizedRaw = nextRaw,
             finalizedSpeakers = nextSpeakers,
             finalizedTimestamps = nextTimestamps,
             finalizedHistoryTokens = nextTokens,
@@ -361,6 +378,53 @@ internal object TranscriptStore {
             status = status ?: previous.status,
             stage = stage,
         )
+    }
+
+    /**
+     * LIVE-13: replace one finalized entry's display text with a user-selected online correction.
+     * The original raw text is retained in finalizedRaw (and in the timeline event) and finalizedCount
+     * is unchanged, so collectors re-judge in place and never treat this as a second utterance.
+     */
+    @Synchronized fun applyOnlineCorrection(sequence: Long, correctedText: String): Boolean {
+        val cleaned = correctedText.trim()
+        if (cleaned.isEmpty()) return false
+        val current = transcript.value
+        val size = current.finalized.size
+        if (size == 0) return false
+        val offsetFromEnd = current.finalizedCount - sequence
+        if (offsetFromEnd < 0 || offsetFromEnd >= size) return false
+        val index = size - 1 - offsetFromEnd.toInt()
+        val existingRaw = if (current.finalizedRaw.size == size) current.finalizedRaw else current.finalized
+        val originalRaw = existingRaw[index].trim().ifBlank { current.finalized[index] }
+        if (current.finalized[index] == cleaned && current.finalizedRaw.getOrNull(index) == originalRaw) {
+            // Already corrected: report success without emitting or appending a duplicate rescue.
+            return true
+        }
+        val nextFinalized = current.finalized.toMutableList().apply { this[index] = cleaned }
+        val nextRaw = existingRaw.toMutableList().apply { this[index] = originalRaw }
+        transcript.value = current.copy(finalized = nextFinalized, finalizedRaw = nextRaw)
+        return true
+    }
+
+    /** LIVE-13: append an online-review rescue with the original local partial preserved as raw text. */
+    @Synchronized fun appendRescuedFinalizedWithRaw(
+        correctedText: String,
+        rawText: String,
+        source: TranscriptEntrySource,
+    ): Boolean {
+        val cleaned = correctedText.trim()
+        if (cleaned.isEmpty()) return false
+        appendFinalized(
+            id = generation,
+            confirmed = listOf(cleaned),
+            speaker = SpeakerIdentity.UNCERTAIN,
+            source = source,
+            partial = "",
+            stage = AssistPipelineStage.TRANSCRIPT_FINALIZED,
+            status = "在线复核已补回转写",
+            rawTextOverride = rawText,
+        )
+        return true
     }
 
     /** LIVE-13: append an online-review rescue only when the local realtime path produced no text. */
@@ -403,7 +467,16 @@ internal object TranscriptStore {
                         )
                     }
                 }
-                transcript.value = updated.copy(finalizedHistoryTokens = (base + added).takeLast(updated.finalized.size))
+                val rawBase = if (previous.finalizedRaw.size == previous.finalized.size) previous.finalizedRaw else previous.finalized
+                val addedRaw = ArrayList<String>(delta)
+                for (offset in 0 until delta) {
+                    val idx = startIdx + offset
+                    addedRaw.add(updated.finalized.getOrNull(idx)?.trim().orEmpty())
+                }
+                transcript.value = updated.copy(
+                    finalizedRaw = (rawBase + addedRaw).takeLast(updated.finalized.size),
+                    finalizedHistoryTokens = (base + added).takeLast(updated.finalized.size),
+                )
             } else {
                 transcript.value = updated
             }
@@ -425,6 +498,7 @@ internal object TranscriptStore {
         }
         transcript.value = current.copy(
             finalized = emptyList(),
+            finalizedRaw = emptyList(),
             finalizedSpeakers = emptyList(),
             finalizedTimestamps = emptyList(),
             finalizedHistoryTokens = emptyList(),

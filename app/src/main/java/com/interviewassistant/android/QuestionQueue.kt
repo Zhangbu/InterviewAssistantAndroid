@@ -500,6 +500,8 @@ internal class TranscriptQuestionDispatcher(
     @Volatile
     private var lastDispatchedQuestion: QueuedQuestion? = null
     private var oralConsumed = 0L
+    private val processedFinalTexts = LinkedHashMap<Long, String>()
+    private val recordByFinalIndex = LinkedHashMap<Long, Long>()
 
     fun currentDispatchedQuestion(): QueuedQuestion? = lastDispatchedQuestion
     fun hasOralSession(): Boolean = oralSession != null
@@ -508,12 +510,16 @@ internal class TranscriptQuestionDispatcher(
     fun baseline(count: Long) {
         questions.baseline(count)
         oralConsumed = count
+        processedFinalTexts.clear()
+        recordByFinalIndex.clear()
     }
 
     fun resetOralSession() {
         oralSession?.reset()
         lastDispatchedDedupKey = null
         lastDispatchedQuestion = null
+        processedFinalTexts.clear()
+        recordByFinalIndex.clear()
     }
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
@@ -602,16 +608,22 @@ internal class TranscriptQuestionDispatcher(
         val added = (transcript.finalizedCount - oralConsumed)
             .coerceIn(0, transcript.finalized.size.toLong()).toInt()
         oralConsumed = transcript.finalizedCount
+        val newFinalIndices = HashSet<Long>()
         for (index in transcript.finalized.size - added until transcript.finalized.size) {
             val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
-            val rawText = transcript.finalized[index].trim()
-            if (rawText.isEmpty()) continue
-            val corrected = runCatching {
-                normalizeTechnicalTerms(rawText, contextHints, vocabularyEntries, recentConversationContext)
-            }.getOrDefault(rawText).trim()
+            val rawText = transcript.rawFinalizedAt(index).trim().ifBlank { transcript.finalized[index].trim() }
+            val displayText = transcript.finalized[index].trim()
+            if (rawText.isEmpty() && displayText.isEmpty()) continue
+            val onlineSelected = displayText.isNotBlank() && displayText != rawText
+            val corrected = if (onlineSelected) displayText else runCatching {
+                normalizeTechnicalTerms(displayText.ifBlank { rawText }, contextHints, vocabularyEntries, recentConversationContext)
+            }.getOrDefault(displayText.ifBlank { rawText }).trim()
             liveDiagnostics(LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED, finalIndex, rawText.length, "finalized",
                 rawText, corrected)
-            if (corrected != rawText) {
+            if (displayText.isNotEmpty() && displayText != rawText) {
+                liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                    kotlin.math.abs(displayText.length - rawText.length), "online_selected", rawText, displayText)
+            } else if (corrected != rawText) {
                 liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
                     kotlin.math.abs(corrected.length - rawText.length), "local_conservative", rawText, corrected)
             }
@@ -625,6 +637,49 @@ internal class TranscriptQuestionDispatcher(
                 hasConversationContext = hasConversationContext,
                 rawText = rawText,
             )
+            newFinalIndices += finalIndex
+            processedFinalTexts[finalIndex] = corrected
+            rememberRecordForFinal(finalIndex, actions)
+            val decision = when {
+                selfSpeaker -> SpeechDecision.SELF_SPEAKER_SKIPPED
+                actions.any { it is OralSessionAction.Submit || it is OralSessionAction.Update || it is OralSessionAction.Reanswer } ->
+                    SpeechDecision.QUESTION
+                actions.any { it is OralSessionAction.Wait } -> SpeechDecision.BUFFERED_FRAGMENT
+                actions.any { it is OralSessionAction.Duplicate } -> SpeechDecision.DUPLICATE_RECENT
+                actions.any { it is OralSessionAction.Ignore && it.reason == "filler" } -> SpeechDecision.FILLER
+                else -> SpeechDecision.BACKGROUND
+            }
+            val reason = if (decision == SpeechDecision.QUESTION) QuestionReason.MANDARIN_SEMANTIC_QUESTION else QuestionReason.NONE
+            results += SpeechClassification(finalIndex, decision, reason, corrected.length)
+            handleOralActions(actions, finalIndex)
+        }
+        // In-place online corrections for already-collected finals: re-judge once without raising finalizedCount.
+        for (index in transcript.finalized.indices.reversed()) {
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            if (finalIndex in newFinalIndices) continue
+            val previousProcessed = processedFinalTexts[finalIndex] ?: continue
+            val rawText = transcript.rawFinalizedAt(index).trim().ifBlank { transcript.finalized[index].trim() }
+            val displayText = transcript.finalized[index].trim()
+            if (displayText.isEmpty()) continue
+            val onlineSelected = displayText != rawText
+            val corrected = if (onlineSelected) displayText else runCatching {
+                normalizeTechnicalTerms(displayText, contextHints, vocabularyEntries, recentConversationContext)
+            }.getOrDefault(displayText).trim()
+            if (corrected.isEmpty() || corrected == previousProcessed) continue
+            processedFinalTexts[finalIndex] = corrected
+            liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                kotlin.math.abs(corrected.length - rawText.length), "online_selected", rawText, corrected)
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
+            val actions = session.correctFromTranscript(
+                recordId = recordByFinalIndex[finalIndex],
+                correctedText = corrected,
+                rawText = rawText,
+                nowMs = nowMs(),
+                contextHints = contextHints,
+                isSelfSpeaker = selfSpeaker,
+            )
+            rememberRecordForFinal(finalIndex, actions)
             val decision = when {
                 selfSpeaker -> SpeechDecision.SELF_SPEAKER_SKIPPED
                 actions.any { it is OralSessionAction.Submit || it is OralSessionAction.Update || it is OralSessionAction.Reanswer } ->
@@ -642,12 +697,27 @@ internal class TranscriptQuestionDispatcher(
         return results
     }
 
+    private fun rememberRecordForFinal(finalIndex: Long, actions: List<OralSessionAction>) {
+        val id = actions.asSequence().mapNotNull { action ->
+            when (action) {
+                is OralSessionAction.Submit -> action.record.id
+                is OralSessionAction.Update -> action.record.id
+                is OralSessionAction.Reanswer -> action.record.id
+                is OralSessionAction.Wait -> action.record.id
+                is OralSessionAction.NeedsDetail -> action.record.id
+                else -> null
+            }
+        }.firstOrNull()
+        if (id != null) recordByFinalIndex[finalIndex] = id
+    }
+
     private fun handleOralActions(actions: List<OralSessionAction>, finalIndex: Long?) {
         for (action in actions) {
             onOralAction(action)
             when (action) {
                 is OralSessionAction.Submit -> questions.enqueueOral(action.record, finalIndex)
-                is OralSessionAction.Update -> questions.enqueueOral(action.record, finalIndex)
+                is OralSessionAction.Update ->
+                    if (action.previousRevision != action.record.revision) questions.enqueueOral(action.record, finalIndex)
                 is OralSessionAction.Reanswer -> questions.enqueueOral(action.record, finalIndex)
                 else -> Unit
             }

@@ -2144,6 +2144,25 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     is OralSessionAction.Reanswer -> action.record
                     else -> error("unreachable")
                 }
+                val inPlaceCorrection = action is OralSessionAction.Update &&
+                    action.previousRevision == record.revision
+                if (inPlaceCorrection) {
+                    // LIVE-13: selected online correction updates transcript/question text in place without
+                    // cancelling the answer or triggering a second submission for the same question.
+                    liveDiagnostics?.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ORAL_SESSION",
+                        questionId = record.id, revision = record.revision, outcome = "in_place",
+                        chars = record.displayText.length)
+                    val current = mutable.value
+                    if (current.activeQuestionId == record.id) {
+                        mutable.value = syncOralHistory(current.copy(
+                            activeQuestion = record.displayText.ifBlank { record.rawText },
+                            activeQuestionRaw = record.rawText,
+                        ))
+                    } else {
+                        mutable.value = syncOralHistory(current)
+                    }
+                    return
+                }
                 cancelInFlightForOralChange(record.id, record.revision, now)
                 oralAnswers.setActiveQuestion(record.id, record.revision)
                 val updated = mutable.value.copy(

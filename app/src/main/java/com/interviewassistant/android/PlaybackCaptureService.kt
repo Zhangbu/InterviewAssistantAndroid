@@ -661,6 +661,10 @@ class PlaybackCaptureService : Service() {
             val segmentId = reviewSegmentCounter.incrementAndGet()
             val baseline = TranscriptStore.state.value.finalizedCount
             val questionId = baseline + 1
+            val binding = SpeechBinding(questionId, segmentId, 1)
+            // Register the new segment immediately so it supersedes any older same-question segment
+            // before its delayed local/online review can return.
+            coordinator.beginQuestion(questionId, 1, "", segmentId = segmentId)
             // Wait briefly for the local realtime decoder; only suspicious/blank fragments are reviewed.
             reviewHandler.postDelayed({
                 if (collaboration !== coordinator || !ownsCapture) return@postDelayed
@@ -669,20 +673,35 @@ class PlaybackCaptureService : Service() {
                     current.finalized.takeLast((current.finalizedCount - baseline).toInt().coerceAtLeast(1)).joinToString(" ")
                 } else current.partial.trim()
                 val creds = reviewCredentials ?: return@postDelayed
-                val binding = SpeechBinding(questionId, segmentId, 1)
-                coordinator.beginQuestion(questionId, 1, localText)
                 coordinator.submitReview(binding, pcm, localText, creds) { decision ->
-                    if (decision.selection == SpeechReviewSelection.ONLINE && localText.isBlank() &&
-                        decision.selectedText.isNotBlank() && ownsCapture) {
-                        TranscriptStore.appendRescuedFinalized(decision.selectedText,
-                            if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
-                            else TranscriptEntrySource.DEEPSEEK_ASR)
-                    }
-                    if (decision.selection == SpeechReviewSelection.ONLINE && localText.isNotBlank()) {
-                        liveDiagnostics?.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ONLINE_REVIEW",
-                            questionId = binding.questionId, segmentId = binding.segmentId,
-                            elapsedMs = decision.elapsedMs, outcome = decision.selection.name,
-                            chars = decision.selectedText.length)
+                    if (!ownsCapture) return@submitReview
+                    val source = if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
+                    else TranscriptEntrySource.DEEPSEEK_ASR
+                    if (decision.selection == SpeechReviewSelection.ONLINE && decision.selectedText.isNotBlank()) {
+                        if (localText.isBlank()) {
+                            TranscriptStore.appendRescuedFinalized(decision.selectedText, source)
+                        } else {
+                            val applied = TranscriptStore.applyOnlineCorrection(binding.questionId, decision.selectedText)
+                            if (applied) {
+                                liveDiagnostics?.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ONLINE_REVIEW",
+                                    questionId = binding.questionId, segmentId = binding.segmentId,
+                                    elapsedMs = decision.elapsedMs, outcome = decision.selection.name,
+                                    chars = decision.selectedText.length)
+                            } else {
+                                // The local decoder may only have produced a partial: promote the corrected text once.
+                                val appended = TranscriptStore.appendRescuedFinalizedWithRaw(
+                                    correctedText = decision.selectedText,
+                                    rawText = localText,
+                                    source = source,
+                                )
+                                if (appended) {
+                                    liveDiagnostics?.record(LiveDiagnosticEventKind.CORRECTION_APPLIED, source = "ONLINE_REVIEW",
+                                        questionId = binding.questionId, segmentId = binding.segmentId,
+                                        elapsedMs = decision.elapsedMs, outcome = decision.selection.name,
+                                        chars = decision.selectedText.length)
+                                }
+                            }
+                        }
                     }
                 }
             }, 700L)

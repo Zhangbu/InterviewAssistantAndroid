@@ -482,6 +482,93 @@ internal class SpokenQuestionSession(
         return actions
     }
 
+    /**
+     * LIVE-13: re-judge a finalized transcript entry after the user selects an online correction.
+     * Existing questions keep their id/revision and original raw text, and emit an in-place Update
+     * (previousRevision == revision) so no second answer request is issued. Entries that originally
+     * produced no question are judged again once with the corrected text.
+     */
+    fun correctFromTranscript(
+        recordId: Long?,
+        correctedText: String,
+        rawText: String,
+        nowMs: Long,
+        contextHints: String = "",
+        isSelfSpeaker: Boolean = false,
+    ): List<OralSessionAction> {
+        val trimmed = correctedText.trim()
+        if (trimmed.isEmpty()) return listOf(OralSessionAction.Ignore(rawText, "empty"))
+        if (isSelfSpeaker) return listOf(OralSessionAction.Ignore(rawText, "self_speaker"))
+        val record = recordId?.let(::findRecord)
+        if (record == null) {
+            return ingest(
+                text = trimmed,
+                nowMs = nowMs,
+                contextHints = contextHints,
+                isSelfSpeaker = false,
+                hasConversationContext = activeRecord != null,
+                rawText = rawText,
+            )
+        }
+        val originalRaw = record.rawText.trim().ifBlank { rawText.trim() }
+        val frame = analyzer(trimmed, originalRaw, contextHints)
+        val display = questionTextFor(frame).ifBlank { trimmed }
+        var updated = record.copy(
+            rawText = originalRaw,
+            displayText = display,
+            frame = frame,
+            updatedAtMs = nowMs,
+        )
+        val p = pending
+        if (p != null && p.recordId == record.id) {
+            p.mergedText = trimmed
+            p.frame = frame
+            p.missing = frame.missing
+            p.lastUpdateMs = nowMs
+            p.deadlineMs = nowMs + policy.waitFor(frame.missing)
+            if (frame.missing.isEmpty() && frame.hasConcreteQuestion) {
+                pending = null
+                updated = updated.copy(
+                    status = OralQuestionStatus.ANSWERING,
+                    needsDetail = "",
+                    answer = "",
+                    answerChinese = "",
+                    questionTranslation = "",
+                    answerError = "",
+                )
+                replaceRecord(updated)
+                registerRecent(updated, nowMs)
+                updateCacheContext(updated)
+                return listOf(OralSessionAction.Submit(updated))
+            }
+            replaceRecord(updated)
+            updateCacheContext(updated)
+            return listOf(OralSessionAction.Update(updated, updated.revision))
+        }
+        if (record.status == OralQuestionStatus.NEEDS_DETAIL &&
+            frame.missing.isEmpty() && frame.hasConcreteQuestion
+        ) {
+            // Originally not a complete answerable question: the selected correction makes it one,
+            // so submit this question for the first time (never a duplicate answer for an asked one).
+            val ready = updated.copy(
+                status = OralQuestionStatus.ANSWERING,
+                needsDetail = "",
+                answer = "",
+                answerChinese = "",
+                questionTranslation = "",
+                answerError = "",
+            )
+            replaceRecord(ready)
+            recent.remove(record.frame.fingerprint)
+            registerRecent(ready, nowMs)
+            updateCacheContext(ready)
+            return listOf(OralSessionAction.Submit(ready))
+        }
+        replaceRecord(updated)
+        updateCacheContext(updated)
+        return listOf(OralSessionAction.Update(updated, updated.revision))
+    }
+
     /** Expires the bounded wait for an incomplete utterance without guessing missing content. */
     fun tick(nowMs: Long): List<OralSessionAction> {
         val p = pending ?: return emptyList()

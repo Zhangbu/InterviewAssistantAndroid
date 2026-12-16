@@ -1,4 +1,4 @@
-﻿package com.interviewassistant.android
+package com.interviewassistant.android
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,15 +10,25 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /** LIVE-13: user-selected speech routing mode. Persisted as its wire value. */
 internal enum class SpeechRouteMode(val wire: String) {
@@ -220,13 +230,40 @@ internal class SpeechCollaborationCoordinator(
         }
     }
 
-    /** A new stable oral question id or revision isolates all previous reviews. */
-    fun beginQuestion(questionId: Long, revision: Int = 1, localText: String = "", elapsedMs: Long = 0) {
+    /**
+     * A new stable oral question id or revision isolates all previous reviews. When a newer segment
+     * arrives for the same question/revision (PlaybackCaptureService emits several segments before a
+     * final transcript lands), it supersedes and cancels every older-segment review so a late result
+     * can never mutate current state or append a rescue.
+     */
+    fun beginQuestion(
+        questionId: Long,
+        revision: Int = 1,
+        localText: String = "",
+        elapsedMs: Long = 0,
+        segmentId: Long? = null,
+    ) {
         synchronized(lock) {
-            if (currentQuestionId == questionId && currentRevision == revision) return
+            val sameQuestion = currentQuestionId == questionId && currentRevision == revision
+            if (sameQuestion) {
+                if (segmentId == null || segmentId <= latestSegmentId) return
+                latestSegmentId = segmentId
+                cancelOlderSegmentsLocked(segmentId)
+                state = state.copy(
+                    status = if (localText.isNotBlank()) SpeechRouteState.LOCAL_REALTIME else SpeechRouteState.WAITING_REVIEW,
+                    lastSelection = if (localText.isNotBlank()) SpeechReviewSelection.LOCAL else SpeechReviewSelection.NOT_REVIEWED,
+                    fallbackNotice = "",
+                )
+                onState(state)
+                diagnostics(LiveDiagnosticEventKind.QUESTION_JUDGED,
+                    SpeechBinding(questionId, segmentId, revision), elapsedMs,
+                    "local_available=${localText.isNotBlank()},segment_superseded", "", localText, "")
+                return
+            }
             cancelLocked("question_changed")
             currentQuestionId = questionId
             currentRevision = revision
+            latestSegmentId = segmentId ?: 0
             bindingEpoch++
             state = state.copy(
                 status = if (localText.isNotBlank()) SpeechRouteState.LOCAL_REALTIME else SpeechRouteState.WAITING_REVIEW,
@@ -250,6 +287,15 @@ internal class SpeechCollaborationCoordinator(
         if (!needsOnlineReview(localText, lowConfidence)) {
             synchronized(lock) {
                 if (binding.questionId == currentQuestionId && binding.revision != currentRevision) return false
+                if (binding.questionId == currentQuestionId && binding.revision == currentRevision) {
+                    if (binding.segmentId < latestSegmentId) {
+                        diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, 0, "segment_mismatch", "", localText, "")
+                        return false
+                    }
+                    if (binding.segmentId > latestSegmentId) {
+                        latestSegmentId = binding.segmentId
+                    }
+                }
                 val view = SpeechComparisonView(binding, localText, "", localText,
                     SpeechReviewSelection.NOT_REVIEWED, elapsedMs = 0)
                 state = state.copy(status = SpeechRouteState.SELECTED_LOCAL, lastSelection = view.selection,
@@ -263,12 +309,26 @@ internal class SpeechCollaborationCoordinator(
         val now = nowMs()
         synchronized(lock) {
             if (binding.questionId != currentQuestionId) {
+                cancelLocked("question_changed")
                 currentQuestionId = binding.questionId
                 currentRevision = binding.revision
+                latestSegmentId = 0
                 bindingEpoch++
             }
             if (binding.revision != currentRevision) {
                 diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, 0, "revision_mismatch", "", localText, "")
+                return false
+            }
+            if (binding.segmentId < latestSegmentId) {
+                diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, 0, "segment_mismatch", "", localText, "")
+                return false
+            }
+            if (binding.segmentId > latestSegmentId) {
+                // A newer segment becomes the only valid binding; older in-flight reviews stay bounded
+                // by maxConcurrent/timeout but their late callbacks are dropped in finish().
+                latestSegmentId = binding.segmentId
+            } else if (active.values.any { it.binding == binding }) {
+                diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, 0, "duplicate_segment_review", "", localText, "")
                 return false
             }
             if (active.size >= maxConcurrent) {
@@ -286,7 +346,6 @@ internal class SpeechCollaborationCoordinator(
         }
 
         val timeoutHandle = scheduler.schedule(timeoutMs) {
-            synchronized(lock) { engineHandles.remove(token)?.cancel() }
             finish(token, binding, localText, now, SpeechReviewOutcome(errorClass = "TIMEOUT", latencyMs = timeoutMs), onDecision, forced = true)
         }
         synchronized(lock) {
@@ -329,13 +388,13 @@ internal class SpeechCollaborationCoordinator(
             engineHandles.remove(token)?.cancel()
             timeoutHandles.remove(token)?.cancel()
             if (forced && removed.binding != binding) return
-            if (binding.questionId != currentQuestionId || binding.revision != currentRevision) {
-                diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, latency, "question_or_revision_changed", "",
+            if (binding.questionId != currentQuestionId || binding.revision != currentRevision ||
+                binding.segmentId != latestSegmentId
+            ) {
+                // Same question/revision but an older segment (or old question): never mutate visible state
+                // and never emit onDecision, so stale reviews cannot append a rescue or apply a correction.
+                diagnostics(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED, binding, latency, "question_revision_or_segment_changed", "",
                     localText, outcome.text.orEmpty())
-                val stale = SpeechComparisonView(binding, localText, outcome.text.orEmpty(), localText,
-                    SpeechReviewSelection.STALE_DROPPED, elapsedMs = latency, errorClass = outcome.errorClass)
-                state = state.copy(lastSelection = stale.selection, status = if (localText.isNotBlank()) SpeechRouteState.SELECTED_LOCAL else state.status)
-                onState(state)
                 return
             }
             val onlineText = outcome.text?.trim().orEmpty()
@@ -451,6 +510,19 @@ internal class SpeechCollaborationCoordinator(
         }
     }
 
+    /** A newer segment in the same question/revision makes every older in-flight segment stale. */
+    private fun cancelOlderSegmentsLocked(keepSegmentId: Long) {
+        val staleTokens = active.values.filter { it.binding.segmentId != keepSegmentId }.map { it.token }
+        if (staleTokens.isEmpty()) return
+        for (token in staleTokens) {
+            val item = active.remove(token) ?: continue
+            engineHandles.remove(token)?.let { runCatching { it.cancel() } }
+            timeoutHandles.remove(token)?.let { runCatching { it.cancel() } }
+            diagnostics(LiveDiagnosticEventKind.REVIEW_CANCELLED, item.binding, 0, "segment_superseded", "segment_changed",
+                item.localText, "")
+        }
+    }
+
     private companion object {
         val TRAILING_CONNECTORS = listOf(
             "的", "和", "与", "跟", "或", "或者", "及", "以及", "把", "被", "让", "给", "对",
@@ -460,9 +532,21 @@ internal class SpeechCollaborationCoordinator(
     }
 }
 
-/** Real online ASR reviewer reusing the existing DeepSeek `/v1/tools/asr` multipart WAV endpoint. */
+/**
+ * Real online ASR reviewer:
+ * - DeepSeek reuses the existing `/v1/tools/asr` multipart WAV endpoint;
+ * - Doubao reuses the existing `bigmodel_async` WebSocket protocol/frames from DoubaoSession;
+ * - never sends audio to a plain-text chat endpoint; missing explicit online/route configuration or
+ *   credentials returns NO_CONFIG/NOT_AUTHORIZED without opening any connection;
+ * - every call completes at most once, cancellation suppresses late callbacks, and all failures are
+ *   classified for local fallback.
+ */
 internal class OnlineAsrReviewEngine(
     private val client: OkHttpClient = InterviewNetwork.client,
+    private val openDoubaoWebSocket: (Request, WebSocketListener) -> WebSocket = { request, listener ->
+        client.newWebSocket(request, listener)
+    },
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) : SpeechReviewEngine {
     override fun review(
         credentials: Credentials,
@@ -470,21 +554,30 @@ internal class OnlineAsrReviewEngine(
         language: String,
         callback: (SpeechReviewOutcome) -> Unit,
     ): SpeechReviewCancellation {
+        if (selectedSpeechRouteMode(credentials) == SpeechRouteMode.LOCAL_ONLY) {
+            callback(SpeechReviewOutcome(errorClass = "NOT_AUTHORIZED"))
+            return NoopReviewCancellation
+        }
         if (onlineAsrConfigurationError(credentials) != null) {
             callback(SpeechReviewOutcome(errorClass = "NO_CONFIG"))
-            return object : SpeechReviewCancellation { override fun cancel() {} }
-        }
-        if (onlineSpeechProviderId(credentials) != DEEPSEEK_ASR_ID) {
-            // The online-only path keeps using DoubaoSession; cross-provider review currently only uses the
-            // dedicated DeepSeek ASR endpoint so we never send audio to a text-chat endpoint.
-            callback(SpeechReviewOutcome(errorClass = "UNSUPPORTED"))
-            return object : SpeechReviewCancellation { override fun cancel() {} }
+            return NoopReviewCancellation
         }
         if (pcm.isEmpty()) {
-            callback(SpeechReviewOutcome(text = ""))
-            return object : SpeechReviewCancellation { override fun cancel() {} }
+            callback(SpeechReviewOutcome(text = "", errorClass = "EMPTY"))
+            return NoopReviewCancellation
         }
-        val started = System.currentTimeMillis()
+        return when (onlineSpeechProviderId(credentials)) {
+            DOUBAO_ASR_ID -> reviewWithDoubao(credentials, pcm, language, callback)
+            else -> reviewWithDeepSeek(credentials, pcm, callback)
+        }
+    }
+
+    private fun reviewWithDeepSeek(
+        credentials: Credentials,
+        pcm: ByteArray,
+        callback: (SpeechReviewOutcome) -> Unit,
+    ): SpeechReviewCancellation {
+        val started = nowMs()
         val wave = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
         wave.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray())
         wave.putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000)
@@ -496,30 +589,260 @@ internal class OnlineAsrReviewEngine(
             .header("Authorization", "Bearer " + credentials.deepSeekAsrKey)
             .post(body).build()
         val call = client.newCall(request)
+        val delivered = AtomicBoolean(false)
+        val canceled = AtomicBoolean(false)
+        fun deliver(outcome: SpeechReviewOutcome) {
+            if (canceled.get()) return
+            if (delivered.compareAndSet(false, true)) callback(outcome)
+        }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                callback(SpeechReviewOutcome(errorClass = if (call.isCanceled()) "CANCELLED" else "NETWORK",
-                    latencyMs = System.currentTimeMillis() - started))
+                if (canceled.get() || call.isCanceled()) return
+                deliver(SpeechReviewOutcome(errorClass = "NETWORK", latencyMs = nowMs() - started))
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
-                    val latency = System.currentTimeMillis() - started
+                    val latency = nowMs() - started
+                    if (canceled.get()) return
                     if (!it.isSuccessful) {
-                        callback(SpeechReviewOutcome(errorClass = "HTTP_${it.code}", httpCode = it.code,
+                        deliver(SpeechReviewOutcome(errorClass = "HTTP_${it.code}", httpCode = it.code,
                             rateLimited = it.code == 429, latencyMs = latency))
                         return
                     }
                     val text = runCatching { JSONObject(it.body?.string().orEmpty()).optString("text").trim() }
                         .getOrNull()
-                    callback(SpeechReviewOutcome(text = text, errorClass = if (text.isNullOrBlank()) "EMPTY" else "",
-                        latencyMs = latency))
+                    deliver(SpeechReviewOutcome(text = text.orEmpty(),
+                        errorClass = if (text.isNullOrBlank()) "EMPTY" else "", latencyMs = latency))
                 }
             }
         })
         return object : SpeechReviewCancellation {
-            override fun cancel() { runCatching { call.cancel() } }
+            override fun cancel() {
+                canceled.set(true)
+                runCatching { call.cancel() }
+            }
         }
+    }
+
+    private fun reviewWithDoubao(
+        credentials: Credentials,
+        pcm: ByteArray,
+        language: String,
+        callback: (SpeechReviewOutcome) -> Unit,
+    ): SpeechReviewCancellation {
+        val started = nowMs()
+        val id = UUID.randomUUID().toString()
+        val request = runCatching {
+            Request.Builder()
+                .url("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")
+                .header("X-Api-Request-Id", id)
+                .header("X-Api-Connect-Id", id)
+                .header("X-Api-Sequence", "-1")
+                .header("X-Api-Resource-Id", credentials.doubaoResource)
+                .header("X-Api-App-Key", credentials.doubaoAppId)
+                .header("X-Api-Access-Key", credentials.doubaoToken)
+                .build()
+        }.getOrElse {
+            callback(SpeechReviewOutcome(errorClass = "CONFIG"))
+            return NoopReviewCancellation
+        }
+        val canceled = AtomicBoolean(false)
+        val delivered = AtomicBoolean(false)
+        val socketRef = AtomicReference<WebSocket?>(null)
+        val parseLock = Any()
+        var finalizedIndex = 0
+        val confirmedParts = ArrayList<String>()
+        var lastCumulative = ""
+        var closeOutcome: SpeechReviewOutcome? = null
+
+        fun deliver(outcome: SpeechReviewOutcome) {
+            if (canceled.get()) return
+            if (delivered.compareAndSet(false, true)) callback(outcome)
+        }
+
+        fun parseFrame(frame: ByteArray): SpeechReviewOutcome? {
+            if (frame.size < 4) return SpeechReviewOutcome(errorClass = "FORMAT")
+            val type = (frame[1].toInt() and 0xff) ushr 4
+            if (type == 0x0f) {
+                val code = if (frame.size >= 8) ByteBuffer.wrap(frame, 4, 4).int else null
+                return SpeechReviewOutcome(
+                    errorClass = if (code != null) "DOUBAO_$code" else "DOUBAO_ERROR",
+                    httpCode = code,
+                    rateLimited = code == 429,
+                    latencyMs = nowMs() - started,
+                )
+            }
+            val flags = frame[1].toInt() and 0x0f
+            var offset = (frame[0].toInt() and 0x0f) * 4
+            if (flags and 0x01 != 0) offset += 4
+            if (flags and 0x04 != 0) offset += 4
+            if (offset + 4 > frame.size) return null
+            val size = ByteBuffer.wrap(frame, offset, 4).int
+            offset += 4
+            if (size < 0 || size > frame.size - offset) return null
+            val payload = frame.copyOfRange(offset, offset + size)
+            val decoded = runCatching {
+                if ((frame[2].toInt() and 0x0f) == 1) {
+                    GZIPInputStream(payload.inputStream()).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    payload.toString(Charsets.UTF_8)
+                }
+            }.getOrElse { return SpeechReviewOutcome(errorClass = "FORMAT", latencyMs = nowMs() - started) }
+            val document = runCatching { JSONObject(decoded) }.getOrElse {
+                return SpeechReviewOutcome(errorClass = "FORMAT", latencyMs = nowMs() - started)
+            }
+            val root = document.optString("payload_msg").takeIf { it.isNotBlank() }
+                ?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() } ?: document
+            val final = flags and 0x02 != 0 || root.optBoolean("is_last_package") ||
+                document.optBoolean("is_last_package") || root.optBoolean("is_final") ||
+                document.optBoolean("is_final")
+            val resultObject = root.optJSONObject("result")
+            val resultArray = root.optJSONArray("result")
+            val results = if (resultObject != null) listOf(resultObject) else
+                (0 until (resultArray?.length() ?: 0)).mapNotNull { resultArray?.optJSONObject(it) }
+            val utterances = results.flatMap { result ->
+                val list = result.optJSONArray("utterances")
+                (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
+            }
+            val fullText: String
+            if (utterances.isNotEmpty()) {
+                if (finalizedIndex > utterances.size) finalizedIndex = 0
+                while (finalizedIndex < utterances.size && utterances[finalizedIndex].optBoolean("definite")) {
+                    val text = utterances[finalizedIndex++].optString("text").trim()
+                    if (text.isNotEmpty()) confirmedParts += text
+                }
+                val partial = utterances.drop(finalizedIndex).joinToString(" ") { it.optString("text") }.trim()
+                fullText = (confirmedParts + listOf(partial).filter { it.isNotBlank() }).joinToString(" ").trim()
+                if (fullText.isNotBlank()) lastCumulative = fullText
+            } else {
+                val cumulative = results.joinToString(" ") { it.optString("text") }
+                    .ifBlank { root.optString("text") }.trim()
+                if (cumulative.isNotBlank()) lastCumulative = cumulative
+                val candidate = cumulative.ifBlank { lastCumulative }
+                fullText = if (final) {
+                    candidate.ifBlank { confirmedParts.joinToString(" ") }.trim()
+                } else candidate
+            }
+            if (!final) return null
+            return SpeechReviewOutcome(
+                text = fullText,
+                errorClass = if (fullText.isBlank()) "EMPTY" else "",
+                latencyMs = nowMs() - started,
+            )
+        }
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (canceled.get()) {
+                    runCatching { webSocket.cancel() }
+                    return
+                }
+                val init = JSONObject()
+                    .put("user", JSONObject().put("uid", "user_${UUID.randomUUID()}"))
+                    .put("audio", JSONObject().put("format", "pcm").put("codec", "raw").put("rate", 16000)
+                        .put("bits", 16).put("channel", 1).apply {
+                            if (language != InterviewLanguageMode.AUTO.wireValue && language.isNotBlank()) put("language", language)
+                        })
+                    .put("request", JSONObject().put("model_name", "bigmodel").put("enable_itn", true)
+                        .put("enable_punc", true).put("enable_ddc", true).put("show_utterances", true)
+                        .put("enable_nonstream", true).put("end_window_size", 900).put("force_to_speech_time", 1000))
+                var sequence = 1
+                if (!webSocket.send(onlineReviewRequestFrame(0x11, 0x11, sequence, init.toString().toByteArray(Charsets.UTF_8)))) {
+                    deliver(SpeechReviewOutcome(errorClass = "NETWORK", latencyMs = nowMs() - started))
+                    return
+                }
+                val chunkSize = 3_200
+                var offset = 0
+                while (offset < pcm.size) {
+                    val end = minOf(offset + chunkSize, pcm.size)
+                    val chunk = pcm.copyOfRange(offset, end)
+                    sequence++
+                    if (!webSocket.send(onlineReviewRequestFrame(0x21, 0x01, sequence, chunk))) {
+                        deliver(SpeechReviewOutcome(errorClass = "NETWORK", latencyMs = nowMs() - started))
+                        return
+                    }
+                    offset = end
+                }
+                if (!webSocket.send(onlineReviewLastAudioFrame(-sequence))) {
+                    deliver(SpeechReviewOutcome(errorClass = "NETWORK", latencyMs = nowMs() - started))
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (canceled.get()) return
+                val outcome = synchronized(parseLock) {
+                    if (canceled.get()) return
+                    parseFrame(bytes.toByteArray())
+                } ?: return
+                deliver(outcome)
+                if (delivered.get()) runCatching { webSocket.close(1000, "done") }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (canceled.get()) return
+                val outcome = synchronized(parseLock) {
+                    if (closeOutcome != null) return
+                    closeOutcome = SpeechReviewOutcome(
+                        errorClass = if (lastCumulative.isNotBlank() || confirmedParts.isNotEmpty()) "" else "CLOSED",
+                        text = lastCumulative.ifBlank { confirmedParts.joinToString(" ") }.trim(),
+                        latencyMs = nowMs() - started,
+                    )
+                    closeOutcome
+                } ?: return
+                deliver(outcome)
+                runCatching { webSocket.close(1000, "closed") }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (canceled.get()) return
+                val code = response?.code
+                deliver(SpeechReviewOutcome(
+                    errorClass = when (code) {
+                        null -> "NETWORK"
+                        else -> "HTTP_$code"
+                    },
+                    httpCode = code,
+                    rateLimited = code == 429,
+                    latencyMs = nowMs() - started,
+                ))
+            }
+        }
+
+        val socket = runCatching { openDoubaoWebSocket(request, listener) }.getOrElse {
+            deliver(SpeechReviewOutcome(errorClass = "NETWORK", latencyMs = nowMs() - started))
+            return NoopReviewCancellation
+        }
+        socketRef.set(socket)
+        return object : SpeechReviewCancellation {
+            override fun cancel() {
+                canceled.set(true)
+                runCatching { socketRef.getAndSet(null)?.cancel() }
+            }
+        }
+    }
+
+    private object NoopReviewCancellation : SpeechReviewCancellation {
+        override fun cancel() {}
     }
 }
 
+private fun onlineReviewRequestFrame(
+    typeAndFlags: Int,
+    serializationAndCompression: Int,
+    sequence: Int,
+    raw: ByteArray,
+): ByteString {
+    val compressed = ByteArrayOutputStream()
+    GZIPOutputStream(compressed).use { it.write(raw) }
+    val payload = compressed.toByteArray()
+    return ByteBuffer.allocate(12 + payload.size)
+        .put(0x11).put(typeAndFlags.toByte()).put(serializationAndCompression.toByte()).put(0)
+        .putInt(sequence).putInt(payload.size).put(payload).array().toByteString()
+}
+
+/** Last audio-only packet with positive/last flags and negative sequence per Doubao streaming protocol. */
+private fun onlineReviewLastAudioFrame(negativeSequence: Int): ByteString =
+    ByteBuffer.allocate(12)
+        .put(0x11).put(0x23.toByte()).put(0x01).put(0)
+        .putInt(negativeSequence).putInt(0).array().toByteString()

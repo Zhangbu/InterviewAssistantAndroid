@@ -272,22 +272,87 @@ class LiveDiagnosticsSpeechCoordinationTest {
         val decisions = ArrayList<SpeechComparisonView>()
         assertTrue(coordinator.submitReview(SpeechBinding(1, 1, 1), ByteArray(32) { 4 },
             "principle and pricing", fakeCreds) { decisions += it })
-        // Bounded concurrency: second concurrent request immediately falls back to the local path.
+        // Bounded concurrency: second concurrent request immediately falls back to the local path,
+        // but it is the newer segment for the same question/revision so it becomes the only valid binding.
         assertFalse(coordinator.submitReview(SpeechBinding(1, 2, 1), ByteArray(32) { 5 },
             "principle and pricing", fakeCreds) { decisions += it })
         assertEquals(1, engine.calls.size)
+        assertEquals(1, decisions.size)
         assertEquals(SpeechReviewSelection.LOCAL_FALLBACK, decisions.last().selection)
         assertTrue(decisions.last().notice.contains("并发"))
+        val stateAfterFallback = coordinator.currentState
 
+        // The older segment's late online result must be dropped: no state mutation and no onDecision
+        // (so PlaybackCaptureService cannot apply a correction or append a rescue for segment 1).
         engine.calls.single().callback(SpeechReviewOutcome(text = "principle and pricing", latencyMs = 20))
+        assertEquals(1, decisions.size)
+        assertEquals(stateAfterFallback, coordinator.currentState)
+        assertTrue(coordinator.currentState.comparisons.none { it.selection == SpeechReviewSelection.BOTH_AGREE })
+        // Duplicate late callbacks for the stale segment stay ignored too.
+        engine.calls.single().callback(SpeechReviewOutcome(text = "principle and pricing"))
+        assertEquals(1, decisions.size)
+
+        // The latest segment can still obtain one final decision once concurrency frees up, and duplicate
+        // callbacks for it cannot publish a second decision.
+        assertTrue(coordinator.submitReview(SpeechBinding(1, 3, 1), ByteArray(32) { 6 },
+            "principle and pricing", fakeCreds) { decisions += it })
+        assertEquals(2, engine.calls.size)
+        engine.calls.last().callback(SpeechReviewOutcome(text = "principle and pricing", latencyMs = 20))
         val view = decisions.last()
+        assertEquals(2, decisions.size)
         assertEquals("principle and pricing", view.localText)
         assertEquals("principle and pricing", view.onlineText)
         assertEquals(SpeechReviewSelection.BOTH_AGREE, view.selection)
-        // Same question has at most one final review decision; a duplicate late callback cannot publish again.
         val countBefore = decisions.size
-        engine.calls.single().callback(SpeechReviewOutcome(text = "principle and pricing"))
+        engine.calls.last().callback(SpeechReviewOutcome(text = "principle and pricing"))
         assertEquals(countBefore, decisions.size)
+    }
+
+    @Test
+    fun live13SameQuestionNewSegmentSupersedesOldAndDropsLateResultWithoutStateMutation() {
+        val engine = FakeEngine()
+        val scheduler = FakeScheduler()
+        val states = ArrayList<SpeechCollaborationState>()
+        val diagnostics = ArrayList<LiveDiagnosticEventKind>()
+        val coordinator = SpeechCollaborationCoordinator(
+            mode = SpeechRouteMode.DUAL_COMPARE,
+            engine = engine,
+            scheduler = scheduler,
+            diagnostics = { kind, _, _, _, _, _, _ -> diagnostics += kind },
+            onState = { states += it },
+        )
+        coordinator.beginQuestion(7, 1, "本地原句", segmentId = 1)
+        val decisions = ArrayList<SpeechComparisonView>()
+        assertTrue(coordinator.submitReview(SpeechBinding(7, 1, 1), ByteArray(16) { 1 },
+            "本地原句", fakeCreds) { decisions += it })
+        // Same question and revision, newer segment: old in-flight segment is superseded immediately.
+        coordinator.beginQuestion(7, 1, "本地原句", segmentId = 2)
+        assertEquals(1, engine.cancelCount)
+        val afterSupersede = coordinator.currentState
+        val statesAfterSupersede = states.size
+        assertTrue(afterSupersede.comparisons.isEmpty())
+        assertEquals(SpeechRouteState.LOCAL_REALTIME, afterSupersede.status)
+
+        // Late old-segment result: no decision, no state/comparisons/fallbackNotice/lastSelection change.
+        engine.calls.single().callback(SpeechReviewOutcome(text = "迟到在线结果", latencyMs = 5))
+        assertTrue(decisions.isEmpty())
+        assertEquals(afterSupersede, coordinator.currentState)
+        assertEquals(statesAfterSupersede, states.size)
+        assertTrue(diagnostics.contains(LiveDiagnosticEventKind.REVIEW_LATE_DROPPED))
+
+        // Newest segment still reviews normally and emits exactly one decision.
+        assertTrue(coordinator.submitReview(SpeechBinding(7, 2, 1), ByteArray(16) { 2 },
+            "本地原句", fakeCreds) { decisions += it })
+        assertEquals(2, engine.calls.size)
+        engine.calls.last().callback(SpeechReviewOutcome(text = "本地原句", latencyMs = 8))
+        assertEquals(1, decisions.size)
+        assertEquals(SpeechReviewSelection.BOTH_AGREE, decisions.single().selection)
+        val settled = coordinator.currentState
+        // Any late callback for either the old segment or the settled segment is ignored.
+        engine.calls.first().callback(SpeechReviewOutcome(text = "旧片段迟到结果"))
+        engine.calls.last().callback(SpeechReviewOutcome(text = "本地原句"))
+        assertEquals(1, decisions.size)
+        assertEquals(settled, coordinator.currentState)
     }
 
     @Test

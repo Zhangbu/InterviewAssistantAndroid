@@ -118,6 +118,7 @@ internal data class LiveDiagnosticsSnapshot(
     val eventCount: Int = 0,
     val limitReason: String = "",
     val sessionDirectory: File? = null,
+    val exportReady: Boolean = false,
 )
 
 internal class LiveDiagnosticsRecorder(
@@ -129,6 +130,7 @@ internal class LiveDiagnosticsRecorder(
     private val maxSegmentBytes: Long = 4L * 1024L * 1024L,
     private val maxQueuedFrames: Int = 400,
     private val maxEvents: Int = 2000,
+    private val deleteTree: (File) -> Boolean = { it.deleteRecursively() },
 ) {
     private class PendingFrame(val samples: ShortArray, val source: String)
 
@@ -146,7 +148,10 @@ internal class LiveDiagnosticsRecorder(
     @Volatile private var pcmBytes: Long = 0
     @Volatile private var savedSource: String = ""
     @Volatile private var stopRequested = false
+    @Volatile private var stopReason = ""
     @Volatile private var writer: Thread? = null
+    @Volatile private var writerCompleted = false
+    @Volatile private var writerFlushed = false
 
     fun isRecording(): Boolean = recording.get()
 
@@ -155,6 +160,8 @@ internal class LiveDiagnosticsRecorder(
         synchronized(gateLock) {
             if (recording.get()) return true
             if (rootDirectory == null) return false
+            val previousWriter = synchronized(bufferLock) { writer }
+            if (previousWriter != null && previousWriter.isAlive && !writerCompleted) return false
             val started = clock()
             val dir = File(rootDirectory, "session-$started").apply { mkdirs() }
             if (!dir.isDirectory) return false
@@ -166,10 +173,13 @@ internal class LiveDiagnosticsRecorder(
                 sessionStartedAt = started
                 sessionDirectory = dir
                 limitReason = ""
+                stopReason = ""
                 segmentCount = 0
                 pcmBytes = 0
                 savedSource = source
                 stopRequested = false
+                writerCompleted = false
+                writerFlushed = false
                 recording.set(true)
                 recordInternal(LiveDiagnosticEventKind.RECORDING_STARTED, source = source)
                 newWriter = Thread({ writerLoop(dir, started) }, "LiveDiagnosticsWriter")
@@ -247,12 +257,11 @@ internal class LiveDiagnosticsRecorder(
 
     /** Stop and flush on explicit user stop, capture stop, error or service destroy. */
     fun stop(reason: String = "user_stop") {
-        val finish: Boolean
         synchronized(bufferLock) {
             if (!recording.get() && !stopRequested) return
-            finish = recording.get()
-            if (finish) {
+            if (recording.get()) {
                 recordInternal(LiveDiagnosticEventKind.RECORDING_STOPPED, outcome = reason)
+                stopReason = reason
             }
             recording.set(false)
             stopRequested = true
@@ -260,8 +269,11 @@ internal class LiveDiagnosticsRecorder(
         }
         val thread = synchronized(gateLock) { writer }
         if (thread != null && thread !== Thread.currentThread()) {
-            // Let the writer flush already-buffered frames, then guarantee no further writes after stop().
-            runCatching { thread.join(1_500) }
+            // Wait until the writer has closed WAV headers, synced, and written manifest.json/events.jsonl.
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (thread.isAlive && System.currentTimeMillis() < deadline) {
+                runCatching { thread.join(100L) }
+            }
         }
         savedSource = ""
     }
@@ -271,6 +283,11 @@ internal class LiveDiagnosticsRecorder(
     fun snapshot(): LiveDiagnosticsSnapshot {
         val started = sessionStartedAt
         val running = recording.get()
+        val dir = sessionDirectory
+        val thread = writer
+        val exportReady = !running && dir != null && writerCompleted && writerFlushed &&
+            thread?.isAlive != true &&
+            File(dir, "manifest.json").isFile && File(dir, "events.jsonl").isFile
         return LiveDiagnosticsSnapshot(
             recording = running,
             startedAtEpochMs = started.takeIf { it > 0 },
@@ -281,6 +298,7 @@ internal class LiveDiagnosticsRecorder(
             eventCount = events.size,
             limitReason = limitReason,
             sessionDirectory = sessionDirectory,
+            exportReady = exportReady,
         )
     }
 
@@ -357,13 +375,15 @@ internal class LiveDiagnosticsRecorder(
             recording.set(false)
             stopRequested = true
         } finally {
-            writeManifest(dir, "writer_exit", started)
+            writerFlushed = writeManifest(dir, "writer_exit", started)
+            writerCompleted = true
         }
     }
 
     private fun stopInternal(kind: LiveDiagnosticEventKind, reason: String) {
         synchronized(bufferLock) {
             if (!recording.get() && stopRequested) return
+            stopReason = reason
             recordInternal(kind, outcome = reason)
             recording.set(false)
             stopRequested = true
@@ -371,13 +391,14 @@ internal class LiveDiagnosticsRecorder(
         }
     }
 
-    private fun writeManifest(dir: File, reason: String, started: Long) {
-        runCatching {
-            val manifest = buildManifest(reason, started)
-            File(dir, "manifest.json").writeText(manifest, Charsets.UTF_8)
-            File(dir, "events.jsonl").writeText(recentEvents().joinToString("\n") { it.toFileLine() }, Charsets.UTF_8)
-        }
-    }
+    private fun writeManifest(dir: File, reason: String, started: Long): Boolean = runCatching {
+        val manifest = buildManifest(reason, started)
+        val manifestFile = File(dir, "manifest.json")
+        val eventsFile = File(dir, "events.jsonl")
+        manifestFile.writeText(manifest, Charsets.UTF_8)
+        eventsFile.writeText(recentEvents().joinToString("\n") { it.toFileLine() }, Charsets.UTF_8)
+        manifestFile.isFile && eventsFile.isFile
+    }.getOrDefault(false)
 
     private fun buildManifest(reason: String, started: Long): String = buildString {
         val dir = sessionDirectory
@@ -388,7 +409,7 @@ internal class LiveDiagnosticsRecorder(
         append("  \"startedAtEpochMs\": ").append(started).append(",\n")
         append("  \"stoppedAtEpochMs\": ").append(clock()).append(",\n")
         append("  \"sampleRate\": 16000,\n  \"channels\": 1,\n  \"bitsPerSample\": 16,\n")
-        append("  \"stopReason\": \"").append(jsonEscape(limitReason.ifBlank { reason })).append("\",\n")
+        append("  \"stopReason\": \"").append(jsonEscape(limitReason.ifBlank { stopReason.ifBlank { reason } })).append("\",\n")
         append("  \"droppedFrames\": ").append(droppedFrames.get()).append(",\n")
         append("  \"pcmBytes\": ").append(pcmBytes).append(",\n")
         append("  \"segments\": [")
@@ -402,48 +423,93 @@ internal class LiveDiagnosticsRecorder(
         append("}\n")
     }
 
-    /** Export the current session (manifest, privacy-safe events and WAV segments) to a zip stream. */
+    /**
+     * Export the completed session (on-disk manifest, events and WAV segments) to a zip stream.
+     * Only allowed after recording has stopped and the writer has closed every WAV header and flushed
+     * manifest.json/events.jsonl; concurrent start/export/delete are serialized by gateLock.
+     */
     fun exportZip(output: OutputStream) {
         synchronized(gateLock) {
-            val dir = sessionDirectory
-            val started = sessionStartedAt
+            check(!recording.get()) { "诊断仍在录制，请先停止录制并等待落盘完成后再导出" }
+            val dir = sessionDirectory ?: error("暂无可导出的诊断记录")
+            val thread = writer
+            check(writerCompleted && thread?.isAlive != true) { "诊断记录尚未完成落盘，请稍后重试导出" }
+            check(writerFlushed) { "诊断清单或事件写入失败，无法导出" }
+            val manifestFile = File(dir, "manifest.json")
+            val eventsFile = File(dir, "events.jsonl")
+            check(manifestFile.isFile && eventsFile.isFile) { "诊断清单或事件文件不存在，无法导出" }
+            val segments = dir.listFiles { file -> file.name.startsWith("segment-") && file.extension == "wav" }
+                ?.sortedBy { it.name }.orEmpty()
+            // Verify all WAV headers were backfilled before creating the archive.
+            for (segment in segments) {
+                val length = segment.length()
+                check(length >= 44L) { "诊断 WAV 片段头未写入完成" }
+                val header = ByteArray(44)
+                segment.inputStream().use { input ->
+                    var read = 0
+                    while (read < 44) {
+                        val n = input.read(header, read, 44 - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    check(read == 44) { "诊断 WAV 片段头未写入完成" }
+                }
+                val dataBytes = (header[40].toLong() and 0xff) or
+                    ((header[41].toLong() and 0xff) shl 8) or
+                    ((header[42].toLong() and 0xff) shl 16) or
+                    ((header[43].toLong() and 0xff) shl 24)
+                check(44L + dataBytes == length) { "诊断 WAV 片段头与实际数据长度不一致" }
+            }
             val zip = ZipOutputStream(BufferedOutputStream(output))
-            val manifest = buildManifest("export", started)
             zip.putNextEntry(ZipEntry("manifest.json"))
-            zip.write(manifest.toByteArray(Charsets.UTF_8))
+            zip.write(manifestFile.readBytes())
             zip.closeEntry()
             zip.putNextEntry(ZipEntry("events.jsonl"))
-            zip.write(recentEvents().joinToString("\n") { it.toFileLine() }.toByteArray(Charsets.UTF_8))
+            zip.write(eventsFile.readBytes())
             zip.closeEntry()
-            dir?.listFiles { file -> file.name.startsWith("segment-") && file.extension == "wav" }
-                ?.sortedBy { it.name }?.forEach { file ->
-                    zip.putNextEntry(ZipEntry(file.name))
-                    file.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
-                }
+            segments.forEach { file ->
+                zip.putNextEntry(ZipEntry(file.name))
+                file.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
             zip.finish()
             zip.flush()
-            synchronized(bufferLock) {
-                if (recording.get()) recordInternal(LiveDiagnosticEventKind.EXPORTED, outcome = "zip")
-            }
         }
     }
 
     fun exportZipBytes(): ByteArray = ByteArrayOutputStream().also { exportZip(it) }.toByteArray()
 
-    /** Permanently remove all locally saved diagnostics (audio, events, manifest). */
-    fun deleteAll() {
-        if (recording.get()) stop("delete")
-        val dir = rootDirectory ?: sessionDirectory ?: return
-        runCatching { dir.deleteRecursively() }
-        synchronized(bufferLock) {
-            events.clear()
-            droppedFrames.set(0)
-            segmentCount = 0
-            pcmBytes = 0
-            sessionStartedAt = 0
-            sessionDirectory = null
-            limitReason = ""
+    /**
+     * Permanently remove all locally saved diagnostics (audio, events, manifest). Returns false and
+     * keeps every visible record/state untouched when deletion fails, so callers can offer retry.
+     */
+    fun deleteAll(): Boolean {
+        synchronized(gateLock) {
+            if (recording.get() || stopRequested) stop("delete")
+            val thread = synchronized(bufferLock) { writer }
+            if (thread != null && thread.isAlive) return false
+            if (sessionStartedAt != 0L && !writerCompleted) return false
+            val dir = rootDirectory ?: sessionDirectory
+            if (dir != null && dir.exists()) {
+                val deleted = runCatching { deleteTree(dir) }.getOrDefault(false)
+                if (!deleted || dir.exists()) return false
+            }
+            synchronized(bufferLock) {
+                events.clear()
+                droppedFrames.set(0)
+                segmentCount = 0
+                pcmBytes = 0
+                sessionStartedAt = 0
+                sessionDirectory = null
+                limitReason = ""
+                stopReason = ""
+                savedSource = ""
+                stopRequested = false
+                writerCompleted = false
+                writerFlushed = false
+                writer = null
+            }
+            return true
         }
     }
 

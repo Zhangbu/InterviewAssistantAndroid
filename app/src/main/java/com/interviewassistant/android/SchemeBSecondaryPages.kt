@@ -457,6 +457,8 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     var diagSnapshot by remember { mutableStateOf(diagnostics.snapshot()) }
     var showStartDiagConfirm by remember { mutableStateOf(false) }
     var showDeleteDiagConfirm by remember { mutableStateOf(false) }
+    var diagBusy by remember { mutableStateOf(false) }
+    var diagActionError by remember { mutableStateOf("") }
     var playingSegment by remember { mutableStateOf<String?>(null) }
     var localPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     LaunchedEffect(diagSnapshot.recording, assistStarting) {
@@ -474,11 +476,16 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
         onDispose { runCatching { localPlayer?.release() } }
     }
     val exportDiagLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null) {
+        if (uri != null && !diagBusy) {
+            diagBusy = true
             val ok = runCatching {
+                check(!diagnostics.isRecording()) { "still recording" }
                 context.contentResolver.openOutputStream(uri)?.use { output -> diagnostics.exportZip(output) }
                     ?: error("no output stream")
             }.isSuccess
+            diagBusy = false
+            diagSnapshot = diagnostics.snapshot()
+            diagActionError = if (ok) "" else context.getString(R.string.diag_rec_export_failed)
             Toast.makeText(context, context.getString(if (ok) R.string.diag_rec_export_done else R.string.diag_rec_export_failed), Toast.LENGTH_SHORT).show()
         }
     }
@@ -488,11 +495,14 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             title = { Text(stringResource(R.string.diag_rec_start_confirm_title)) },
             text = { Text(stringResource(R.string.diag_rec_start_confirm_body)) },
             confirmButton = {
-                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), enabled = !diagBusy, onClick = {
                     showStartDiagConfirm = false
-                    if (capture.running) {
-                        diagnostics.start(capture.source.ifBlank { "MEDIA" })
+                    if (capture.running && !diagBusy) {
+                        diagBusy = true
+                        val started = runCatching { diagnostics.start(capture.source.ifBlank { "MEDIA" }) }.getOrDefault(false)
+                        diagBusy = false
                         diagSnapshot = diagnostics.snapshot()
+                        if (!started) diagActionError = context.getString(R.string.diag_rec_export_failed)
                     }
                 }) { Text(stringResource(R.string.diag_rec_start)) }
             },
@@ -509,12 +519,18 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             title = { Text(stringResource(R.string.diag_rec_delete_confirm_title)) },
             text = { Text(stringResource(R.string.diag_rec_delete_confirm_body)) },
             confirmButton = {
-                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = {
+                TextButton(modifier = Modifier.heightIn(min = 48.dp), enabled = !diagBusy, onClick = {
                     showDeleteDiagConfirm = false
-                    runCatching { localPlayer?.release() }
-                    localPlayer = null
-                    diagnostics.deleteAll()
-                    diagSnapshot = diagnostics.snapshot()
+                    if (!diagBusy) {
+                        diagBusy = true
+                        runCatching { localPlayer?.release() }
+                        localPlayer = null
+                        val removed = runCatching { diagnostics.deleteAll() }.getOrDefault(false)
+                        diagBusy = false
+                        diagSnapshot = diagnostics.snapshot()
+                        diagActionError = if (removed) "" else context.getString(R.string.diag_rec_delete_failed)
+                        Toast.makeText(context, context.getString(if (removed) R.string.diag_rec_delete_done else R.string.diag_rec_delete_failed), Toast.LENGTH_SHORT).show()
+                    }
                 }) { Text(stringResource(R.string.diag_rec_delete), color = palette.semanticDangerInk) }
             },
             dismissButton = {
@@ -727,11 +743,25 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                         color = palette.semanticWarning,
                     )
                 }
+                if (diagActionError.isNotBlank()) {
+                    Text(
+                        text = diagActionError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDanger,
+                    )
+                }
+                if (diagSnapshot.recording) {
+                    Text(
+                        text = stringResource(R.string.diag_rec_export_requires_stop),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
                 SchemeBResponsiveTwoButtons(
                     first = { mod ->
                         SchemeBPrimaryButton(
                             text = stringResource(if (diagSnapshot.recording) R.string.diag_rec_stop else R.string.diag_rec_start),
-                            enabled = diagSnapshot.recording || capture.running,
+                            enabled = !diagBusy && (diagSnapshot.recording || capture.running),
                             onClick = {
                                 if (diagSnapshot.recording) {
                                     diagnostics.stop("user_stop")
@@ -746,8 +776,15 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                     second = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.diag_rec_export),
-                            enabled = diagSnapshot.segmentCount > 0 || diagSnapshot.eventCount > 0,
-                            onClick = { exportDiagLauncher.launch("live-diagnostics.zip") },
+                            enabled = !diagBusy && !diagSnapshot.recording && diagSnapshot.exportReady,
+                            onClick = {
+                                if (!diagBusy && !diagnostics.isRecording() && diagnostics.snapshot().exportReady) {
+                                    exportDiagLauncher.launch("live-diagnostics.zip")
+                                } else {
+                                    diagActionError = context.getString(R.string.diag_rec_export_requires_stop)
+                                    diagSnapshot = diagnostics.snapshot()
+                                }
+                            },
                             modifier = mod,
                         )
                     },
@@ -761,7 +798,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                 }
                 SchemeBSecondaryButton(
                     text = stringResource(R.string.diag_rec_delete),
-                    enabled = !diagSnapshot.recording && (diagSnapshot.segmentCount > 0 || diagSnapshot.eventCount > 0 || diagSnapshot.sessionDirectory != null),
+                    enabled = !diagBusy && !diagSnapshot.recording && (diagSnapshot.segmentCount > 0 || diagSnapshot.eventCount > 0 || diagSnapshot.sessionDirectory != null),
                     irisTint = false,
                     onClick = { showDeleteDiagConfirm = true },
                     modifier = Modifier.fillMaxWidth(),
@@ -771,7 +808,7 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
                 }?.sortedBy { it.name }.orEmpty()
                 segments.forEachIndexed { index, file ->
                     TextButton(
-                        enabled = !diagSnapshot.recording,
+                        enabled = !diagBusy && !diagSnapshot.recording,
                         modifier = Modifier.heightIn(min = 48.dp),
                         onClick = {
                             runCatching { localPlayer?.release() }
