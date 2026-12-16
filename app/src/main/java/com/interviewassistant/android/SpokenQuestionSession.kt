@@ -450,11 +450,16 @@ internal class SpokenQuestionSession(
 
         // Explicit supplement of the active question bumps its revision only when substantively different.
         val isExplicitSupplement = Regex("^(?:补充一下|补充|准确说|准确地说|确切地说|更准确地说|更正一下|修正一下|actually|to\\s+clarify|more\\s+precisely)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
-        if (isExplicitSupplement && active != null) {
+        val relatedContinuation = active != null && active.status == OralQuestionStatus.ANSWERING &&
+            nowMs - active.createdAtMs in 0..policy.fragmentMergeWindowMs &&
+            OralQuestionAnalyzer.continuesClassLoading(active.displayText, cleanQuestion)
+        if ((isExplicitSupplement || relatedContinuation) && active != null) {
             val previous = active.revision
             active.revisions += OralRevisionSnapshot(previous, active.rawText, active.displayText, active.answer, active.answerChinese, active.questionTranslation)
-            val mergedRaw = mergeSpokenFragments(active.rawText, raw, emptySet())
-            val mergedDisplay = mergeSpokenFragments(active.displayText, cleanQuestion, emptySet())
+            val mergedRaw = if (relatedContinuation) "${active.rawText} $raw"
+                else mergeSpokenFragments(active.rawText, raw, emptySet())
+            val mergedDisplay = if (relatedContinuation) "${active.displayText} $cleanQuestion"
+                else mergeSpokenFragments(active.displayText, cleanQuestion, emptySet())
             val mergedFrame = analyzer(mergedDisplay, mergedRaw, hintWithContext)
             val updated = bumpRevision(active, mergedRaw, mergedDisplay, mergedFrame, nowMs)
             updated.status = OralQuestionStatus.ANSWERING
@@ -524,6 +529,9 @@ internal class SpokenQuestionSession(
         val pendingTopic = p.frame.primaryTopic
         val startsConnector = Regex("^(?:and|or|but|和|与|跟|同|、|,|，|以及|还有)\\b", RegexOption.IGNORE_CASE)
             .containsMatchIn(raw.trim())
+        if (OralQuestionAnalyzer.isEnglishInterviewPrompt(raw) && frame.hasConcreteQuestion &&
+            OralMissing.OBJECT !in p.missing && !startsConnector
+        ) return false
         val startsNewQuestion = startsExplicitNewQuestion(raw)
         if (p.missing.contains(OralMissing.COMPARISON_TARGET)) {
             // A new explicit question with its own interrogative and a different topic is not a continuation.

@@ -994,6 +994,7 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
     if (cue(englishInterrogativeCue)) return QuestionReason.ENGLISH_INTERROGATIVE
     if (cue(englishAuxiliaryCue)) return QuestionReason.ENGLISH_AUXILIARY
     if (cue(englishImperativeCue)) return QuestionReason.ENGLISH_IMPERATIVE
+    if (OralQuestionAnalyzer.isEnglishInterviewPrompt(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:go on|continue|any alternatives|any trade.?offs|for example|an example|more details)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_FOLLOWUP
     val blockedEnglishTopic = englishTopicSubjectBlocker.containsMatchIn(value)
     if (!blockedEnglishTopic && englishTopicPrompt.matches(value) && !englishDeclarativePredicate.containsMatchIn(value)) {

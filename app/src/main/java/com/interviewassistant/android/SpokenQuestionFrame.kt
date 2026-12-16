@@ -198,6 +198,27 @@ internal object SpokenTermNormalizer {
 }
 
 internal object OralQuestionAnalyzer {
+    // ASR often omits punctuation. Match whole technical noun phrases, never mentions in prose.
+    private val standaloneTopic = Regex(
+        """(?:the\s+)?(?:(?:java|jvm)\s+)?(?:object (?:creation|allocation|initialization|lifecycle)|class (?:loading|loaders?|initialization)|memory (?:allocation|management)|thread (?:creation|synchronization)|garbage collection|parent delegation model)[.。?!？！]?""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val modifiedRequest = Regex(
+        """^(?:please\s+)?(?:briefly|quickly|concisely|in short|in detail)[,，]?\s+(?:explain|describe|discuss|outline|summarize|compare|introduce|tell me|walk me through)\s+\S""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val unfinishedRequest = Regex("""(?i)\b(?:about|of|between|with|the|a|an)$""")
+    private val classLoading = Regex("""(?i)\bclass\s*load(?:ers?|ing)\b""")
+    private val delegation = Regex("""(?i)\bparent[- ]delegation\b""")
+
+    fun continuesClassLoading(first: String, next: String): Boolean =
+        classLoading.containsMatchIn(first) && !delegation.containsMatchIn(first) &&
+            delegation.containsMatchIn(next) && !classLoading.containsMatchIn(next)
+
+    fun isEnglishInterviewPrompt(text: String): Boolean =
+        standaloneTopic.matches(text) || modifiedRequest.containsMatchIn(text)
+
     private val fillerLead = Regex(
         "^(?:(?:嗯+|啊+|呃+|额+|哦+|那个|就是|然后|好吧|这样吧|well|um+|uh+|you know|okay|ok|so)[,，\\s]*)+",
         RegexOption.IGNORE_CASE,
@@ -327,7 +348,7 @@ internal object OralQuestionAnalyzer {
             topicPromptEn.containsMatchIn(analysisLower) || topicPromptEn.containsMatchIn(squeezedLower)) &&
             topics.isNotEmpty() && !topicPromptBlocker.containsMatchIn(analysis) &&
             !isDeclarative(analysis) && !reported && !self && !eval
-        val hasCue = hasQuestionCue(analysisCore, squeezedLower) || topicPrompt
+        val hasCue = isEnglishInterviewPrompt(analysisCore) || hasQuestionCue(analysisCore, squeezedLower) || topicPrompt
         val isQuestion = reanswer || implicitQuestion || (hasCue && !declarative && !reported && !self && !eval) ||
             (correction != null && (hasCue || correction.replacement.isNotBlank())) ||
             (isShortObjectFollowUp && topics.isNotEmpty())
@@ -454,6 +475,9 @@ internal object OralQuestionAnalyzer {
 
     private fun detectMissing(text: String, compareTopics: List<String>, topics: List<String>): Set<OralMissing> {
         val result = LinkedHashSet<OralMissing>()
+        if (modifiedRequest.containsMatchIn(text) && unfinishedRequest.containsMatchIn(text)) {
+            result += OralMissing.OBJECT
+        }
         val lower = text.lowercase()
         val diffCue = Regex("(?:difference|differences|compare|comparison|区别|差别|差异|不同|对比|比较|vs\\.?|versus)", RegexOption.IGNORE_CASE)
         if (diffCue.containsMatchIn(text)) {
@@ -513,7 +537,7 @@ internal object OralQuestionAnalyzer {
     private fun isDeclarative(text: String): Boolean {
         if (text.isBlank()) return true
         if (implicitQuestionEn.matches(text.trim().trimEnd('.', '!', '。', '！', '?', '？'))) return false
-        if (hasInterrogativeCue(text)) return false
+        if (isEnglishInterviewPrompt(text) || hasInterrogativeCue(text)) return false
         // Statements with a predicate and no strong question/request cue are background/topic statements.
         if (Regex("(?:是|为|用了|使用|采用|基于|通过|包括|分为|属于|就是|有|没有|叫做|称为|表示|意味着|依赖|保证|提供|支持|包含|会|能|可以|需要|应该|必须|总是|通常|由.+组成|由.+实现)", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
         if (Regex("\\b(?:is|are|was|were|uses?|used|provides?|supports?|contains?|includes?|depends?|means?|works?|has|have|had|consists?|allows?|requires?|handles?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
@@ -541,6 +565,7 @@ internal object OralQuestionAnalyzer {
     }
 
     private fun extractTopics(text: String, compareTopics: List<String> = emptyList()): List<String> {
+        if (standaloneTopic.matches(text)) return listOf(text.trimEnd('.', '。', '?', '？', '!', '！'))
         val found = LinkedHashSet<String>()
         for (t in compareTopics) if (t.isNotBlank()) found += t
         for (term in technicalTopics.sortedByDescending { it.length }) {
@@ -549,7 +574,7 @@ internal object OralQuestionAnalyzer {
         // Also capture capitalized / technical Latin tokens not in the lexicon (e.g., "Spring", "Kubernetes").
         Regex("\\b[A-Z][A-Za-z0-9+#._-]{1,24}\\b").findAll(text).forEach { m ->
             val token = m.value
-            if (token.lowercase() !in setOf("what", "how", "why", "the", "and", "or", "is", "are", "do", "does", "can", "you", "your", "please", "explain", "compare", "tell", "me", "about", "between", "difference", "sorry", "mean", "kafka", "redis") &&
+            if (token.lowercase() !in setOf("briefly", "quickly", "concisely", "what", "how", "why", "the", "and", "or", "is", "are", "do", "does", "can", "you", "your", "please", "explain", "compare", "tell", "me", "about", "between", "difference", "sorry", "mean", "kafka", "redis") &&
                 token !in found && found.none { it.equals(token, ignoreCase = true) }
             ) found += token
         }
@@ -621,6 +646,11 @@ internal object OralQuestionAnalyzer {
         relation: String,
         compact: String,
     ): String {
+        // ASR may repeat the complete prompt with different casing/punctuation after two finals.
+        // Do not collapse its two parts just because both contain the same technical term.
+        if (modifiedRequest.containsMatchIn(compact) || delegation.containsMatchIn(compact)) {
+            return compact.lowercase().replace(Regex("""[\s,，。.!?！？、]"""), "")
+        }
         val topicPart = (if (primaryTopic.isNotBlank()) listOf(primaryTopic) else emptyList())
             .plus(topics)
             .map { it.lowercase().trim() }
