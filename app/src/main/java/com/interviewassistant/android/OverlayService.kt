@@ -106,12 +106,10 @@ internal fun overlayContentKey(
 class OverlayService : Service() {
     private var overlayWindow: OverlayWindowManager? = null
     private val scope = MainScope()
-    private var answerUpdatesPaused = false
-    private var hasPendingAnswer = false
+    private var viewState = OverlayViewState()
+    private val answerUpdatesPaused: Boolean get() = viewState.paused
+    private val hasPendingAnswer: Boolean get() = viewState.pending
     private var latestState: InterviewState? = null
-    private var renderedState: InterviewState? = null
-    private var renderedContentKey: String? = null
-    private var historyCursor: Int? = null
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
@@ -182,81 +180,53 @@ class OverlayService : Service() {
 
     private fun updateContent(state: InterviewState, status: String = state.answerStatus) {
         latestState = state
-        historyCursor = OverlayCustomization.clampHistoryCursor(historyCursor, state.history.size)
-        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
-        if (historyCursor != null) {
-            renderHistoryTurn(state, historyCursor!!)
-            publishOverlayState()
-            return
-        }
-        val key = overlayContentKey(
-            question = state.activeQuestion,
-            questionTranslation = state.activeQuestionTranslation,
-            answer = state.answer,
-            answerChinese = state.answerChinese,
-            translationStatus = state.answerTranslationStatus.name,
-            effectiveLanguage = state.activeAnswerEffectiveLanguage,
-            generating = state.generating,
-            status = status,
-            offlinePreview = state.showingOfflinePreview,
-            questionId = state.activeQuestionId,
-            revision = state.activeQuestionRevision,
-            oralStatus = state.oralStatus.name,
-            rawQuestion = state.activeQuestionRaw,
-            needsDetail = state.activeQuestionNeedsDetail,
-            answerShort = state.answerShort,
-            answerShortChinese = state.answerShortChinese,
-            showFullAnswer = state.showFullAnswer,
-            transcriptLine = state.latestTranscriptLine,
-            transcriptFinal = state.latestTranscriptFinal,
-            localMicConsent = state.localMicTriggerConsent,
-            localMicActive = state.localMicTriggerActive,
-            localMicStatus = state.localMicTriggerStatus,
-            questionTranslationStatus = state.activeQuestionTranslationStatus.name,
-            answerTranslationError = state.answerTranslationError,
-            translationRetryMessage = state.translationRetryMessage,
-            translationRetryBlocked = state.translationRetryBlocked,
-        )
-        if (answerUpdatesPaused) {
-            hasPendingAnswer = key != renderedContentKey
-            syncPauseRetryGate()
-            publishOverlayState()
-            return
-        }
-        renderedState = state
-        renderedContentKey = key
-        hasPendingAnswer = false
-        val retryBlock = translationRetryBlock(state)
-        overlayWindow?.updateContent(
-            question = state.activeQuestion,
-            answer = state.answer,
-            generating = state.generating,
-            status = status,
-            offlinePreview = state.showingOfflinePreview,
-            questionTranslation = state.activeQuestionTranslation,
-            answerChinese = state.answerChinese,
-            translationStatus = state.answerTranslationStatus,
-            questionTranslationStatus = state.activeQuestionTranslationStatus,
-            answerTranslationError = state.answerTranslationError,
-            effectiveLanguage = state.activeAnswerEffectiveLanguage,
-            oralStatus = state.oralStatus,
-            rawQuestion = state.activeQuestionRaw,
-            questionId = state.activeQuestionId,
-            oralHistory = state.oralHistory,
-            answerShort = state.answerShort,
-            answerShortChinese = state.answerShortChinese,
-            showFullAnswer = state.showFullAnswer,
-            transcriptLine = state.latestTranscriptLine,
-            transcriptFinal = state.latestTranscriptFinal,
-            localMicConsent = state.localMicTriggerConsent,
-            localMicActive = state.localMicTriggerActive,
-            localMicStatus = state.localMicTriggerStatus,
-            revision = state.activeQuestionRevision,
-            retryDisabled = retryBlock.first,
-            retryBlockedMessage = retryBlock.second,
-        )
+        applyPlan(OverlayViewPlanner.planUpdate(viewState, state, status))
         publishOverlayState()
     }
+
+    private fun retryBlockForPlan(plan: OverlayViewPlan): Pair<Boolean, String> {
+        if (plan.historyTurn != null) {
+            return if (!plan.retryGate.allowed) {
+                true to getString(R.string.bil_translation_retry_stale_paused)
+            } else {
+                false to ""
+            }
+        }
+        if (!plan.retryGate.allowed) return true to getString(R.string.bil_translation_retry_stale_paused)
+        return translationRetryBlock(plan.gateBaseState)
+    }
+
+    private fun contentForPlan(plan: OverlayViewPlan): OverlayContent {
+        val retryBlock = retryBlockForPlan(plan)
+        val historyTurn = plan.historyTurn
+        return if (historyTurn != null) {
+            OverlayRenderPolicy.historyContent(
+                liveState = plan.liveRowsState,
+                turn = historyTurn,
+                retryDisabled = retryBlock.first,
+                retryBlockedMessage = retryBlock.second,
+            )
+        } else {
+            OverlayRenderPolicy.liveContent(
+                state = plan.contentState,
+                status = plan.contentStatus,
+                retryDisabled = retryBlock.first,
+                retryBlockedMessage = retryBlock.second,
+                liveRowsState = plan.liveRowsState,
+            )
+        }
+    }
+
+    private fun applyPlan(plan: OverlayViewPlan) {
+        viewState = plan.viewState
+        overlayWindow?.updateHistoryNavigation(plan.historyIndex, plan.liveRowsState.history.size)
+        overlayWindow?.updateContent(contentForPlan(plan))
+    }
+
+    private fun currentLiveState(): InterviewState = latestState ?: interviewSession.state.value
+
+    private fun displayedLiveState(live: InterviewState): InterviewState =
+        if (viewState.paused) viewState.frozenState ?: live else live
 
     /** True when the retry entry must be disabled with an explicit, non-silent reason. */
     private fun translationRetryBlock(state: InterviewState): Pair<Boolean, String> {
@@ -274,135 +244,57 @@ class OverlayService : Service() {
         return false to ""
     }
 
-    /**
-     * Pause isolation: when paused, renderedState A stays visible while latestState may be B.
-     * If identity (questionId/revision/question text) diverged, disable and explain retry; never
-     * apply B to A's notice except as an explicit stale-disabled message.
-     */
-    private fun syncPauseRetryGate() {
-        val rendered = renderedState ?: return
-        val live = latestState ?: rendered
-        val gate = OverlayPauseRetryPolicy.evaluate(
-            paused = true,
-            rendered = rendered.toOverlayTurnIdentity(),
-            live = live.toOverlayTurnIdentity(),
-        )
-        if (gate.stale) {
-            overlayWindow?.setTranslationRetryBlocked(
-                true,
-                getString(R.string.bil_translation_retry_stale_paused),
-            )
-        } else {
-            val block = translationRetryBlock(rendered)
-            overlayWindow?.setTranslationRetryBlocked(block.first, block.second)
-        }
-    }
-
-    private fun renderHistoryTurn(state: InterviewState, index: Int) {
-        val turn = state.history.getOrNull(index) ?: return
-        overlayWindow?.updateContent(
-            question = turn.question,
-            answer = turn.answer,
-            generating = false,
-            status = "",
-            offlinePreview = false,
-            questionTranslation = turn.questionTranslation,
-        )
-    }
-
     private fun showPreviousHistoryTurn() {
-        val state = latestState ?: interviewSession.state.value
-        val lastTurn = state.history.lastOrNull()
-        val matchesLast = lastTurn != null && !state.generating &&
-            state.activeQuestion == lastTurn.question && state.answer == lastTurn.answer
-        val nextCursor = OverlayCustomization.stepHistoryPrevious(historyCursor, state.history.size, matchesLast)
-            ?: return
-        historyCursor = nextCursor
-        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
-        renderHistoryTurn(state, nextCursor)
+        val live = currentLiveState()
+        val displayed = displayedLiveState(live)
+        val lastTurn = live.history.lastOrNull()
+        val matchesLast = lastTurn != null && !displayed.generating &&
+            displayed.activeQuestion == lastTurn.question && displayed.answer == lastTurn.answer
+        val nextId = OverlayHistoryNavigator.stepPrevious(
+            viewState.selectedHistoryTurnId,
+            live.history,
+            currentMatchesLastTurn = matchesLast,
+        )
+        if (nextId == null) {
+            if (viewState.selectedHistoryTurnId != null) {
+                // Selected turn was evicted: fall back to the frozen/live view instead of drifting.
+                applyPlan(OverlayViewPlanner.selectHistory(viewState, null, live))
+                publishOverlayState()
+            }
+            return
+        }
+        applyPlan(OverlayViewPlanner.selectHistory(viewState, nextId, live))
+        publishOverlayState()
     }
 
     private fun showNextHistoryTurn() {
-        val state = latestState ?: interviewSession.state.value
-        historyCursor = OverlayCustomization.stepHistoryNext(historyCursor, state.history.size)
-        overlayWindow?.updateHistoryNavigation(historyCursor, state.history.size)
-        val cursor = historyCursor
-        if (cursor != null) {
-            renderHistoryTurn(state, cursor)
-        } else {
-            updateContent(state)
-        }
+        if (viewState.selectedHistoryTurnId == null) return
+        val live = currentLiveState()
+        val nextId = OverlayHistoryNavigator.stepNext(viewState.selectedHistoryTurnId, live.history)
+        // Stepping past the newest turn returns to the frozen/live view by stable ID (never by stale index).
+        applyPlan(OverlayViewPlanner.selectHistory(viewState, nextId, live))
+        publishOverlayState()
     }
 
     private fun showLiveTurn() {
-        if (historyCursor == null) return
-        historyCursor = null
-        val state = latestState ?: interviewSession.state.value
-        updateContent(state)
+        if (viewState.selectedHistoryTurnId == null) return
+        val live = currentLiveState()
+        applyPlan(OverlayViewPlanner.selectHistory(viewState, null, live))
+        publishOverlayState()
     }
 
     private fun refreshLocale() {
         val window = overlayWindow ?: return
-        val state = if (answerUpdatesPaused) renderedState ?: interviewSession.state.value
-            else interviewSession.state.value
+        val live = interviewSession.state.value
+        latestState = live
+        val plan = OverlayViewPlanner.planCurrent(viewState, live)
+        val content = contentForPlan(plan)
+        viewState = plan.viewState
         runCatching {
-            val liveForGate = interviewSession.state.value
-            val gate = OverlayPauseRetryPolicy.evaluate(
-                paused = answerUpdatesPaused,
-                rendered = state.toOverlayTurnIdentity(),
-                live = liveForGate.toOverlayTurnIdentity(),
-            )
-            val retryBlock = if (!gate.allowed) {
-                true to getString(R.string.bil_translation_retry_stale_paused)
-            } else {
-                translationRetryBlock(state)
-            }
-            val activeHistoryTurn = historyCursor?.let { state.history.getOrNull(it) }
-            if (activeHistoryTurn != null) {
-                window.refreshLocale(
-                    newContext = AppLocale.wrap(applicationContext),
-                    question = activeHistoryTurn.question,
-                    answer = activeHistoryTurn.answer,
-                    generating = false,
-                    status = "",
-                    offlinePreview = false,
-                    questionTranslation = activeHistoryTurn.questionTranslation,
-                    retryDisabled = retryBlock.first,
-                    retryBlockedMessage = retryBlock.second,
-                )
-            } else {
-                window.refreshLocale(
-                    newContext = AppLocale.wrap(applicationContext),
-                    question = state.activeQuestion,
-                    answer = state.answer,
-                    generating = state.generating,
-                    status = state.answerStatus,
-                    offlinePreview = state.showingOfflinePreview,
-                    questionTranslation = state.activeQuestionTranslation,
-                    answerChinese = state.answerChinese,
-                    translationStatus = state.answerTranslationStatus,
-                    questionTranslationStatus = state.activeQuestionTranslationStatus,
-                    answerTranslationError = state.answerTranslationError,
-                    effectiveLanguage = state.activeAnswerEffectiveLanguage,
-                    oralStatus = state.oralStatus,
-                    rawQuestion = state.activeQuestionRaw,
-                    questionId = state.activeQuestionId,
-                    oralHistory = state.oralHistory,
-                    answerShort = state.answerShort,
-                    answerShortChinese = state.answerShortChinese,
-                    showFullAnswer = state.showFullAnswer,
-                    transcriptLine = state.latestTranscriptLine,
-                    transcriptFinal = state.latestTranscriptFinal,
-                    localMicConsent = state.localMicTriggerConsent,
-                    localMicActive = state.localMicTriggerActive,
-                    localMicStatus = state.localMicTriggerStatus,
-                    revision = state.activeQuestionRevision,
-                    retryDisabled = retryBlock.first,
-                    retryBlockedMessage = retryBlock.second,
-                )
-            }
-            window.updateHistoryNavigation(historyCursor, state.history.size)
+            window.refreshLocale(AppLocale.wrap(applicationContext), content)
+            window.updateHistoryNavigation(plan.historyIndex, live.history.size)
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
+            publishOverlayState()
         }.onFailure {
             stopOverlay(getString(R.string.overlay_error_show_failed))
         }
@@ -418,25 +310,17 @@ class OverlayService : Service() {
             return
         }
         overlayWindow = null
-        answerUpdatesPaused = false
-        hasPendingAnswer = false
         latestState = null
-        renderedState = null
-        renderedContentKey = null
-        historyCursor = null
+        viewState = OverlayViewState()
         overlayState.value = OverlayState(error = error)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun toggleAnswerUpdates() {
-        answerUpdatesPaused = !answerUpdatesPaused
-        if (!answerUpdatesPaused) {
-            hasPendingAnswer = false
-            latestState?.let(::updateContent)
-        } else {
-            publishOverlayState()
-        }
+        val live = currentLiveState()
+        applyPlan(OverlayViewPlanner.setPaused(viewState, !viewState.paused, live))
+        publishOverlayState()
     }
 
     private fun stopAnswerGeneration() {
@@ -457,26 +341,23 @@ class OverlayService : Service() {
 
     private fun retryTranslation() {
         val live = interviewSession.state.value
-        val rendered = if (answerUpdatesPaused) renderedState else live
-        val gate = OverlayPauseRetryPolicy.evaluate(
-            paused = answerUpdatesPaused,
-            rendered = rendered?.toOverlayTurnIdentity(),
-            live = live.toOverlayTurnIdentity(),
-        )
-        if (!gate.allowed) {
-            // Paused panel is showing turn A while live state is B: never request B from A's entry.
+        val plan = OverlayViewPlanner.planCurrent(viewState, live)
+        viewState = plan.viewState
+        if (!plan.canRequestTranslationRetry) {
+            // Historical turns are read-only; paused A while live moved to B never requests B from A's entry.
             overlayWindow?.setTranslationRetryBlocked(
                 true,
                 getString(R.string.bil_translation_retry_stale_paused),
             )
             return
         }
+        val rendered = plan.gateBaseState
         interviewSession.retryTranslation()
-        if (answerUpdatesPaused) {
+        if (viewState.paused) {
             val after = interviewSession.state.value
             val gateAfter = OverlayPauseRetryPolicy.evaluate(
                 paused = true,
-                rendered = rendered?.toOverlayTurnIdentity(),
+                rendered = rendered.toOverlayTurnIdentity(),
                 live = after.toOverlayTurnIdentity(),
             )
             if (gateAfter.stale) {
@@ -524,12 +405,8 @@ class OverlayService : Service() {
         // double-remove or re-enter onCloseCallback.
         runCatching { overlayWindow?.hide() }
         overlayWindow = null
-        answerUpdatesPaused = false
-        hasPendingAnswer = false
+        viewState = OverlayViewState()
         latestState = null
-        renderedState = null
-        renderedContentKey = null
-        historyCursor = null
         overlayState.value = overlayState.value.copy(
             enabled = false,
             answerUpdatesPaused = false,

@@ -49,9 +49,21 @@ class OverlayWindowManager(
     private var transparency = OverlayCustomization.clampTransparency(
         preferences.getFloat("transparency", 0.18f)
     )
-    private var answerFontSizeSp = OverlayCustomization.clampFontSizeSp(
-        preferences.getFloat("font_size_sp", OverlayCustomization.DEFAULT_FONT_SIZE_SP)
-    )
+    private var answerFontSizeSp = OverlayCustomization.resolveAnswerFontSizePreference(
+        preferences.all[OverlayCustomization.FONT_SIZE_PREF_KEY],
+        preferences.all[OverlayCustomization.LEGACY_FONT_SIZE_PREF_KEY],
+    ).also { resolution ->
+        if (resolution.migratedFromLegacy || resolution.legacyKeyPresent) {
+            val editor = preferences.edit().putFloat(
+                OverlayCustomization.FONT_SIZE_PREF_KEY,
+                resolution.fontSizeSp,
+            )
+            if (resolution.legacyKeyPresent) {
+                editor.remove(OverlayCustomization.LEGACY_FONT_SIZE_PREF_KEY)
+            }
+            editor.apply()
+        }
+    }.fontSizeSp
     private var securePrivacy = preferences.getBoolean("secure_privacy", false)
     private var answerUpdatesPaused = false
     private var hasNewAnswerContent = false
@@ -96,32 +108,6 @@ class OverlayWindowManager(
         }
     }
 
-    private data class OverlayContent(
-        val question: String,
-        val answer: String,
-        val generating: Boolean,
-        val status: String,
-        val offlinePreview: Boolean,
-        val questionTranslation: String,
-        val answerChinese: String,
-        val translationStatus: BilingualTranslationStatus,
-        val questionTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
-        val answerTranslationError: String = "",
-        val effectiveLanguage: String,
-        val oralStatus: OralQuestionStatus,
-        val rawQuestion: String,
-        val answerShort: String = answer,
-        val answerShortChinese: String = "",
-        val showFullAnswer: Boolean = false,
-        val transcriptLine: String = "",
-        val transcriptFinal: Boolean = false,
-        val localMicConsent: Boolean = false,
-        val localMicActive: Boolean = false,
-        val localMicStatus: String = "",
-        val revision: Int = 1,
-        val retryDisabled: Boolean = false,
-        val retryBlockedMessage: String = "",
-    )
     private var historyIndex: Int? = null
     private var historyCount: Int = 0
 
@@ -739,6 +725,7 @@ class OverlayWindowManager(
             .putBoolean("secure_privacy", false)
             .putInt("pos_x", panelX)
             .putInt("pos_y", panelY)
+            .remove(OverlayCustomization.LEGACY_FONT_SIZE_PREF_KEY)
             .apply()
         persistCustomization()
         params?.let { current ->
@@ -758,7 +745,8 @@ class OverlayWindowManager(
     private fun persistCustomization() {
         preferences.edit().putInt("width", panelWidth).putInt("height", panelHeight)
             .putFloat("transparency", transparency)
-            .putFloat("font_size_sp", answerFontSizeSp)
+            .putFloat(OverlayCustomization.FONT_SIZE_PREF_KEY, answerFontSizeSp)
+            .remove(OverlayCustomization.LEGACY_FONT_SIZE_PREF_KEY)
             .apply()
     }
 
@@ -1011,6 +999,8 @@ class OverlayWindowManager(
             effectiveLanguage = effectiveLanguage,
             oralStatus = oralStatus,
             rawQuestion = rawQuestion,
+            questionId = questionId,
+            oralHistory = oralHistory,
             answerShort = answerShort,
             answerShortChinese = answerShortChinese,
             showFullAnswer = showFullAnswer,
@@ -1023,12 +1013,24 @@ class OverlayWindowManager(
             retryDisabled = retryDisabled,
             retryBlockedMessage = retryBlockedMessage,
         )
+        updateContent(content)
+    }
+
+    /** Single full-payload entry used by OverlayService for live updates, history paging and locale refresh. */
+    internal fun updateContent(content: OverlayContent) {
         latestContent = content
-        this.oralHistory = oralHistory
+        oralHistory = content.oralHistory
+        val questionId = content.questionId
         val newQuestion = questionId != null && latestQuestionId != null && questionId != latestQuestionId
         if (questionId != null) latestQuestionId = questionId
-        if (viewedQuestionId != null && this.oralHistory.none { it.id == viewedQuestionId }) {
+        if (viewedQuestionId != null && oralHistory.none { it.id == viewedQuestionId }) {
             viewedQuestionId = null
+        }
+        if (content.historyTurnId != null && viewedQuestionId != null) {
+            // Explicit history paging always wins over an older oral-history review selection.
+            viewedQuestionId = null
+            hasNewAnswerContent = false
+            hasNewQuestion = false
         }
         if (viewedQuestionId != null) {
             // Manual review: never force-scroll or replace the viewed question; only flag the new one.
@@ -1155,7 +1157,12 @@ class OverlayWindowManager(
             else -> ""
         }
         val oldChinese = chineseAnswerText?.text?.toString().orEmpty()
-        val answerChanged = oldAnswer != displayAnswer || oldChinese != displayChinese
+        val answerChanged = OverlayDisplayPolicy.answerContentChanged(
+            previousAnswerText = oldAnswer,
+            previousChineseText = oldChinese,
+            nextAnswerMarkdown = displayAnswer,
+            nextChineseMarkdown = displayChinese,
+        )
         val wasAtLatest = isAtLatest()
         renderLiveRows(content)
         questionText?.text = baseQuestion
@@ -1406,6 +1413,31 @@ class OverlayWindowManager(
         if (viewedQuestionId == null) renderContent(updated, preserveScroll = true)
     }
 
+    internal fun refreshLocale(newContext: Context, content: OverlayContent) {
+        if (!isVisible) {
+            context = newContext
+            localeTags = newContext.resources.configuration.locales.toLanguageTags()
+            return
+        }
+
+        val oldParams = params
+        val wasCollapsed = isCollapsed
+        hide()
+        context = newContext
+        localeTags = newContext.resources.configuration.locales.toLanguageTags()
+        show()
+        if (oldParams != null) {
+            params?.let { current ->
+                current.x = oldParams.x
+                current.y = oldParams.y
+                overlayView?.let { windowManager.updateViewLayout(it, current) }
+            }
+        }
+        updateCollapseState(wasCollapsed)
+        updateContent(content)
+        updateHistoryNavigation(historyIndex, historyCount)
+    }
+
     internal fun refreshLocale(
         newContext: Context,
         question: String,
@@ -1435,55 +1467,37 @@ class OverlayWindowManager(
         retryDisabled: Boolean = false,
         retryBlockedMessage: String = "",
     ) {
-        if (!isVisible) {
-            context = newContext
-            localeTags = newContext.resources.configuration.locales.toLanguageTags()
-            return
-        }
-
-        val oldParams = params
-        val wasCollapsed = isCollapsed
-        hide()
-        context = newContext
-        localeTags = newContext.resources.configuration.locales.toLanguageTags()
-        show()
-        if (oldParams != null) {
-            params?.let { current ->
-                current.x = oldParams.x
-                current.y = oldParams.y
-                overlayView?.let { windowManager.updateViewLayout(it, current) }
-            }
-        }
-        updateCollapseState(wasCollapsed)
-        updateContent(
-            question = question,
-            answer = answer,
-            generating = generating,
-            status = status,
-            offlinePreview = offlinePreview,
-            questionTranslation = questionTranslation,
-            answerChinese = answerChinese,
-            translationStatus = translationStatus,
-            questionTranslationStatus = questionTranslationStatus,
-            answerTranslationError = answerTranslationError,
-            effectiveLanguage = effectiveLanguage,
-            oralStatus = oralStatus,
-            rawQuestion = rawQuestion,
-            questionId = questionId,
-            oralHistory = oralHistory,
-            answerShort = answerShort,
-            answerShortChinese = answerShortChinese,
-            showFullAnswer = showFullAnswer,
-            transcriptLine = transcriptLine,
-            transcriptFinal = transcriptFinal,
-            localMicConsent = localMicConsent,
-            localMicActive = localMicActive,
-            localMicStatus = localMicStatus,
-            revision = revision,
-            retryDisabled = retryDisabled,
-            retryBlockedMessage = retryBlockedMessage,
+        refreshLocale(
+            newContext = newContext,
+            content = OverlayContent(
+                question = question,
+                answer = answer,
+                generating = generating,
+                status = status,
+                offlinePreview = offlinePreview,
+                questionTranslation = questionTranslation,
+                answerChinese = answerChinese,
+                translationStatus = translationStatus,
+                questionTranslationStatus = questionTranslationStatus,
+                answerTranslationError = answerTranslationError,
+                effectiveLanguage = effectiveLanguage,
+                oralStatus = oralStatus,
+                rawQuestion = rawQuestion,
+                questionId = questionId,
+                oralHistory = oralHistory,
+                answerShort = answerShort,
+                answerShortChinese = answerShortChinese,
+                showFullAnswer = showFullAnswer,
+                transcriptLine = transcriptLine,
+                transcriptFinal = transcriptFinal,
+                localMicConsent = localMicConsent,
+                localMicActive = localMicActive,
+                localMicStatus = localMicStatus,
+                revision = revision,
+                retryDisabled = retryDisabled,
+                retryBlockedMessage = retryBlockedMessage,
+            ),
         )
-        updateHistoryNavigation(historyIndex, historyCount)
     }
 
     private fun scheduleAnswerHeightUpdate() {

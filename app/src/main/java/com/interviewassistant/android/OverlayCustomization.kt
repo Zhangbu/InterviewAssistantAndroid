@@ -47,6 +47,31 @@ internal object OverlayCustomization {
     const val DEFAULT_FONT_SIZE_SP = 15f
     const val MIN_FONT_SIZE_SP = 12f
     const val MAX_FONT_SIZE_SP = 22f
+    const val FONT_SIZE_PREF_KEY = "font_size_sp"
+    const val LEGACY_FONT_SIZE_PREF_KEY = "answer_font_size"
+
+    data class FontSizePreferenceResolution(
+        val fontSizeSp: Float,
+        val migratedFromLegacy: Boolean,
+        val legacyKeyPresent: Boolean,
+    )
+
+    private fun preferenceFloat(value: Any?): Float? = when (value) {
+        is Number -> value.toFloat()
+        is String -> value.trim().toFloatOrNull()
+        else -> null
+    }?.takeIf { it.isFinite() }
+
+    /** Migrates the pre-merge answer_font_size preference into font_size_sp without losing the user's choice. */
+    fun resolveAnswerFontSizePreference(newValue: Any?, legacyValue: Any?): FontSizePreferenceResolution {
+        val newSize = preferenceFloat(newValue)?.let(::clampFontSizeSp)
+        val legacySize = preferenceFloat(legacyValue)?.let(::clampFontSizeSp)
+        return when {
+            newSize != null -> FontSizePreferenceResolution(newSize, migratedFromLegacy = false, legacyKeyPresent = legacyValue != null)
+            legacySize != null -> FontSizePreferenceResolution(legacySize, migratedFromLegacy = true, legacyKeyPresent = true)
+            else -> FontSizePreferenceResolution(DEFAULT_FONT_SIZE_SP, migratedFromLegacy = false, legacyKeyPresent = legacyValue != null)
+        }
+    }
     fun automaticHeightLimit(availableHeight: Int): Int =
         (availableHeight * AUTOMATIC_HEIGHT_RATIO).toInt().coerceAtLeast(1)
 
@@ -317,6 +342,18 @@ internal object OverlayDisplayPolicy {
         val short = normalizedShortAnswer(fullAnswer, shortAnswer)
         return if (showFullAnswer) fullAnswer.ifBlank { short } else short
     }
+
+    /**
+     * Compares rendered plain text, not raw Markdown, so redrawing identical Markdown never
+     * reports new answer content just because styling markers were stripped on the first render.
+     */
+    fun answerContentChanged(
+        previousAnswerText: String,
+        previousChineseText: String,
+        nextAnswerMarkdown: String,
+        nextChineseMarkdown: String,
+    ): Boolean = previousAnswerText != OverlayMarkdown.parse(nextAnswerMarkdown).text ||
+        previousChineseText != OverlayMarkdown.parse(nextChineseMarkdown).text
 
     fun revealChinese(effectiveLanguage: String, chineseVisible: Boolean): Boolean =
         effectiveLanguage != "en-US" || chineseVisible

@@ -72,14 +72,253 @@ internal fun sessionAfterGenerateCancelled(session: MockInterviewSession): MockI
     if (session.stage == MockInterviewStage.GENERATING) session.retryAt(MockInterviewStage.SETUP)
     else session
 
+private data class JsonValueCandidate(val raw: String, val isArray: Boolean)
+
+/** Strict RFC 8259 validation so lenient org.json never treats prose like {not: valid json} as JSON. */
+private object StrictJsonValidator {
+    fun isValid(raw: String): Boolean {
+        val parser = Parser(raw)
+        return parser.parseValue() && parser.atEnd()
+    }
+
+    private class Parser(private val text: String) {
+        private var index = 0
+
+        fun atEnd(): Boolean {
+            skipWhitespace()
+            return index == text.length
+        }
+
+        fun parseValue(): Boolean {
+            skipWhitespace()
+            if (index >= text.length) return false
+            return when (val ch = text[index]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> consumeLiteral("true")
+                'f' -> consumeLiteral("false")
+                'n' -> consumeLiteral("null")
+                else -> (ch == '-' || ch in '0'..'9') && parseNumber()
+            }
+        }
+
+        private fun parseObject(): Boolean {
+            if (text[index] != '{') return false
+            index++
+            skipWhitespace()
+            if (index < text.length && text[index] == '}') {
+                index++
+                return true
+            }
+            while (true) {
+                skipWhitespace()
+                if (index >= text.length || text[index] != '"' || !parseString()) return false
+                skipWhitespace()
+                if (index >= text.length || text[index] != ':') return false
+                index++
+                if (!parseValue()) return false
+                skipWhitespace()
+                if (index >= text.length) return false
+                if (text[index] == '}') {
+                    index++
+                    return true
+                }
+                if (text[index] != ',') return false
+                index++
+            }
+        }
+
+        private fun parseArray(): Boolean {
+            if (text[index] != '[') return false
+            index++
+            skipWhitespace()
+            if (index < text.length && text[index] == ']') {
+                index++
+                return true
+            }
+            while (true) {
+                if (!parseValue()) return false
+                skipWhitespace()
+                if (index >= text.length) return false
+                if (text[index] == ']') {
+                    index++
+                    return true
+                }
+                if (text[index] != ',') return false
+                index++
+            }
+        }
+
+        private fun parseString(): Boolean {
+            if (index >= text.length || text[index] != '"') return false
+            index++
+            while (index < text.length) {
+                val ch = text[index++]
+                when {
+                    ch == '"' -> return true
+                    ch == '\\' -> {
+                        if (index >= text.length) return false
+                        when (val escaped = text[index++]) {
+                            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> Unit
+                            'u' -> {
+                                if (index + 4 > text.length) return false
+                                repeat(4) {
+                                    val hex = text[index++]
+                                    if (hex !in '0'..'9' && hex !in 'a'..'f' && hex !in 'A'..'F') return false
+                                }
+                            }
+                            else -> return false
+                        }
+                    }
+                    ch.code < 0x20 -> return false
+                }
+            }
+            return false
+        }
+
+        private fun parseNumber(): Boolean {
+            if (index < text.length && text[index] == '-') index++
+            if (index >= text.length) return false
+            when (val first = text[index]) {
+                '0' -> index++
+                in '1'..'9' -> {
+                    index++
+                    while (index < text.length && text[index] in '0'..'9') index++
+                }
+                else -> return false
+            }
+            if (index < text.length && text[index] == '.') {
+                index++
+                val fracStart = index
+                while (index < text.length && text[index] in '0'..'9') index++
+                if (index == fracStart) return false
+            }
+            if (index < text.length && (text[index] == 'e' || text[index] == 'E')) {
+                index++
+                if (index < text.length && (text[index] == '+' || text[index] == '-')) index++
+                val expStart = index
+                while (index < text.length && text[index] in '0'..'9') index++
+                if (index == expStart) return false
+            }
+            return true
+        }
+
+        private fun consumeLiteral(literal: String): Boolean {
+            if (!text.startsWith(literal, index)) return false
+            index += literal.length
+            return true
+        }
+
+        private fun skipWhitespace() {
+            while (index < text.length && text[index] in " \t\r\n") index++
+        }
+    }
+}
+
+private fun findBalancedJsonEnd(text: String, start: Int): Int {
+    val stack = mutableListOf<Char>()
+    var inString = false
+    var escaped = false
+    var index = start
+    while (index < text.length) {
+        val ch = text[index]
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                ch == '\\' -> escaped = true
+                ch == '"' -> inString = false
+            }
+            index++
+            continue
+        }
+        when (ch) {
+            '"' -> inString = true
+            '{' -> stack.add('}')
+            '[' -> stack.add(']')
+            '}', ']' -> {
+                if (stack.isEmpty() || stack.removeAt(stack.lastIndex) != ch) return -1
+                if (stack.isEmpty()) return index
+            }
+        }
+        index++
+    }
+    return -1
+}
+
+/** Finds balanced top-level JSON values and keeps only those that parse as real JSON. */
+private fun scanJsonValues(text: String): List<JsonValueCandidate> {
+    val candidates = mutableListOf<JsonValueCandidate>()
+    var index = 0
+    while (index < text.length) {
+        val ch = text[index]
+        if (ch != '{' && ch != '[') {
+            index++
+            continue
+        }
+        val end = findBalancedJsonEnd(text, index)
+        if (end < 0) {
+            index++
+            continue
+        }
+        val raw = text.substring(index, end + 1)
+        val valid = StrictJsonValidator.isValid(raw) && runCatching {
+            if (ch == '{') JSONObject(raw) else JSONArray(raw)
+        }.isSuccess
+        if (valid) {
+            candidates += JsonValueCandidate(raw, isArray = ch == '[')
+            index = end + 1
+        } else {
+            index++
+        }
+    }
+    return candidates
+}
+
 internal fun extractJsonObjectPayload(raw: String): String {
     val trimmed = raw.trim().removePrefix("\uFEFF").trim()
     if (trimmed.isEmpty()) return trimmed
-    val fenced = Regex("```(?:json)?\\s*\\r?\\n([\\s\\S]*?)\\r?\\n?```", RegexOption.IGNORE_CASE)
-        .find(trimmed)
-        ?.groupValues
-        ?.getOrNull(1)
-        ?.trim()
+    if (trimmed.startsWith('[')) {
+        throw IllegalArgumentException("JSON 顶层不能是数组")
+    }
+    val fenceRegex = Regex("```[^\\r\\n]*\\r?\\n([\\s\\S]*?)```")
+    val fences = fenceRegex.findAll(trimmed).toList()
+    val segments = mutableListOf<String>()
+    if (fences.isEmpty()) {
+        segments += trimmed
+    } else {
+        val outside = StringBuilder()
+        var cursor = 0
+        for (fence in fences) {
+            if (fence.range.first > cursor) outside.append(trimmed.substring(cursor, fence.range.first))
+            outside.append('\n')
+            cursor = fence.range.last + 1
+            segments += fence.groupValues[1].trim()
+        }
+        if (cursor < trimmed.length) outside.append(trimmed.substring(cursor))
+        segments += outside.toString()
+    }
+    val objects = mutableListOf<String>()
+    var hasArray = false
+    for (segment in segments) {
+        val segmentTrimmed = segment.trim()
+        if (segmentTrimmed.startsWith('[')) {
+            val parsedArray = StrictJsonValidator.isValid(segmentTrimmed)
+            if (parsedArray || segmentTrimmed.startsWith("[{")) {
+                // A fence/segment that is itself an array response must never donate a nested object.
+                hasArray = true
+                continue
+            }
+        }
+        for (candidate in scanJsonValues(segment)) {
+            if (candidate.isArray) hasArray = true else objects += candidate.raw
+        }
+    }
+    if (objects.size > 1) throw IllegalArgumentException("响应中存在多个 JSON 对象，无法确定唯一有效内容")
+    if (objects.size == 1) return objects.single()
+    if (hasArray) throw IllegalArgumentException("JSON 顶层不能是数组")
+    // Preserve the legacy parse-error path for malformed objects instead of silently accepting a nested fragment.
+    val fenced = fences.firstOrNull()?.groupValues?.get(1)?.trim()
     val candidate = if (!fenced.isNullOrEmpty()) fenced else trimmed
     if (candidate.startsWith('{') && candidate.endsWith('}')) return candidate
     val start = candidate.indexOf('{')
