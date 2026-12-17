@@ -29,15 +29,42 @@ internal object KnowledgeJsonCodec {
 
     fun decode(raw: String): KnowledgePersistedState {
         val root = JSONObject(raw)
-        val version = root.optInt("schemaVersion", -1)
-        require(version == SCHEMA_VERSION) { "Unsupported local knowledge schema version: $version" }
-        val libraries = root.optJSONArray("libraries")?.let { array ->
-            (0 until array.length()).map { index -> decodeLibrary(array.getJSONObject(index)) }
+        val rawVersion = root.opt("schemaVersion")
+        require((rawVersion is Int || rawVersion is Long) && (rawVersion as Number).toLong() == SCHEMA_VERSION.toLong()) {
+            "Unsupported local knowledge schema version: ${rawVersion ?: -1}"
+        }
+        if (root.has("semanticSearchEnabled")) {
+            require(root.get("semanticSearchEnabled") is Boolean) {
+                "Invalid local knowledge semanticSearchEnabled field"
+            }
+        }
+        val libraries = optionalArray(root, "libraries")?.let { array ->
+            (0 until array.length()).map { index -> decodeLibrary(arrayObject(array, index, "libraries")) }
         }.orEmpty()
         return KnowledgePersistedState(
             libraries = libraries,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
         )
+    }
+
+    private fun optionalArray(json: JSONObject, key: String): JSONArray? {
+        if (!json.has(key)) return null
+        val value = json.opt(key)
+        require(value is JSONArray) { "Invalid local knowledge $key field: expected JSON array" }
+        return value
+    }
+
+    private fun optionalObject(json: JSONObject, key: String): JSONObject? {
+        if (!json.has(key) || json.isNull(key)) return null
+        val value = json.opt(key)
+        require(value is JSONObject) { "Invalid local knowledge $key field: expected JSON object" }
+        return value
+    }
+
+    private fun arrayObject(array: JSONArray, index: Int, key: String): JSONObject {
+        val value = array.opt(index)
+        require(value is JSONObject) { "Invalid local knowledge $key[$index]: expected JSON object" }
+        return value
     }
 
     private fun encodeLibrary(library: KnowledgeLibrary): JSONObject = JSONObject().apply {
@@ -61,9 +88,9 @@ internal object KnowledgeJsonCodec {
             enabled = json.optBoolean("enabled", true),
             createdAtEpochMs = json.optLong("createdAtEpochMs", 0L),
             updatedAtEpochMs = json.optLong("updatedAtEpochMs", 0L),
-            documents = json.optJSONArray("documents")?.let { array ->
+            documents = optionalArray(json, "documents")?.let { array ->
                 (0 until minOf(array.length(), KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY)).map { index ->
-                    decodeDocument(id, array.getJSONObject(index))
+                    decodeDocument(id, arrayObject(array, index, "documents"))
                 }
             }.orEmpty(),
         )
@@ -87,7 +114,7 @@ internal object KnowledgeJsonCodec {
 
     private fun decodeDocument(libraryId: String, json: JSONObject): KnowledgeDocument {
         val id = json.getString("id").take(120)
-        val metadataJson = json.optJSONObject("metadata")
+        val metadataJson = optionalObject(json, "metadata")
         val metadata = buildMap {
             if (metadataJson != null) {
                 val keys = metadataJson.keys()
@@ -98,9 +125,9 @@ internal object KnowledgeJsonCodec {
                 }
             }
         }
-        val chunks = json.optJSONArray("chunks")?.let { array ->
+        val chunks = optionalArray(json, "chunks")?.let { array ->
             (0 until minOf(array.length(), KnowledgeTextLimits.MAX_CHUNKS_PER_DOCUMENT)).map { index ->
-                decodeChunk(id, array.getJSONObject(index))
+                decodeChunk(id, arrayObject(array, index, "chunks"))
             }
         }.orEmpty()
         return KnowledgeDocument(

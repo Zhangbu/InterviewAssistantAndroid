@@ -33,20 +33,25 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.UnknownHostException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 
 class LocalKnowledgeTest {
     private class FakeHttpClient(
-        private val handler: suspend (url: String, maxBytes: Int, accept: String?) -> KnowledgeHttpResult,
+        val handler: suspend (url: String, maxBytes: Int, accept: String?) -> KnowledgeHttpResult,
     ) : KnowledgeHttpClient {
         val calls = ArrayList<String>()
         val maxBytesRequests = ArrayList<Int>()
@@ -156,6 +161,10 @@ class LocalKnowledgeTest {
         </html>
     """.trimIndent()
 
+    private fun sseAnswerResponse(answer: String): ResponseBody =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"$answer\"}}]}\n\ndata: [DONE]\n\n"
+            .toResponseBody("text/event-stream; charset=utf-8".toMediaType())
+
     private fun gitHubFixture(
         privateRepo: Boolean = false,
         commitSha: String = "a".repeat(40),
@@ -163,10 +172,14 @@ class LocalKnowledgeTest {
         extraTreePaths: List<String> = emptyList(),
         rawOverrides: Map<String, String> = emptyMap(),
         treeSizeOverride: Int? = null,
+        owner: String = "acme",
+        repoName: String = "kb",
+        defaultBranch: String = "main",
     ): FakeHttpClient {
+        val fullName = "$owner/$repoName"
         val repo = JSONObject()
-            .put("full_name", "acme/kb")
-            .put("default_branch", "main")
+            .put("full_name", fullName)
+            .put("default_branch", defaultBranch)
             .put("private", privateRepo)
             .put("license", JSONObject()
                 .put("spdx_id", "MIT")
@@ -205,11 +218,11 @@ class LocalKnowledgeTest {
         rawFiles.putAll(rawOverrides)
         return FakeHttpClient { url, _, _ ->
             when {
-                url == "https://api.github.com/repos/acme/kb" -> KnowledgeHttpResult.Success(200, repo)
-                url == "https://api.github.com/repos/acme/kb/commits/main" -> KnowledgeHttpResult.Success(200, commit)
-                url == "https://api.github.com/repos/acme/kb/git/trees/$treeSha?recursive=1" ->
+                url == "https://api.github.com/repos/$fullName" -> KnowledgeHttpResult.Success(200, repo)
+                url == "https://api.github.com/repos/$fullName/commits/$defaultBranch" -> KnowledgeHttpResult.Success(200, commit)
+                url == "https://api.github.com/repos/$fullName/git/trees/$treeSha?recursive=1" ->
                     KnowledgeHttpResult.Success(200, tree)
-                url.startsWith("https://raw.githubusercontent.com/acme/kb/$commitSha/") -> {
+                url.startsWith("https://raw.githubusercontent.com/$fullName/$commitSha/") -> {
                     val encodedPath = url.substringAfter("$commitSha/")
                     val path = URLDecoder.decode(encodedPath, "UTF-8")
                     val content = rawOverrides[path] ?: rawFiles[path]
@@ -1737,5 +1750,567 @@ class LocalKnowledgeTest {
         assertTrue(failure.orEmpty().contains("请求超时"))
         assertFalse(system.contains("TAIL_MARKER_12"))
         assertEquals(KnowledgeSourceType.TEXT, controller.state.value.libraries.single().documents.single().sourceType)
+    }
+
+    // P1 KB-01: valid JSON with wrong-typed arrays/objects must fail closed and preserve original bytes.
+    @Test
+    fun p1_storageRejectsWrongTypedJsonFieldsAndPreservesOriginalBytes() {
+        val base = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("semanticSearchEnabled", false)
+            put("libraries", JSONArray().put(JSONObject().apply {
+                put("id", "kb-1")
+                put("name", "严格校验库")
+                put("description", "")
+                put("enabled", true)
+                put("createdAtEpochMs", 1L)
+                put("updatedAtEpochMs", 2L)
+                put("documents", JSONArray().put(JSONObject().apply {
+                    put("id", "doc-1")
+                    put("title", "文档")
+                    put("sourceType", "text")
+                    put("sourceUri", "")
+                    put("sourcePath", "a.txt")
+                    put("importedAtEpochMs", 3L)
+                    put("contentHash", "hash-1")
+                    put("metadata", JSONObject().put("originalFileName", "a.txt"))
+                    put("license", "")
+                    put("originalChars", 4)
+                    put("chunks", JSONArray().put(JSONObject().apply {
+                        put("id", "doc-1#0")
+                        put("chunkIndex", 0)
+                        put("heading", "")
+                        put("locator", "")
+                        put("text", "正文内容")
+                        put("charStart", 0)
+                        put("charEnd", 4)
+                        put("attribution", "")
+                    }))
+                }))
+            }))
+        }
+        assertNotNull(runCatching { KnowledgeJsonCodec.decode(base.toString()) }.getOrNull())
+        fun library(root: JSONObject): JSONObject = root.getJSONArray("libraries").getJSONObject(0)
+        fun document(root: JSONObject): JSONObject = library(root).getJSONArray("documents").getJSONObject(0)
+        val mutations: List<Pair<String, (JSONObject) -> Unit>> = listOf(
+            "libraries-object" to { root -> root.put("libraries", JSONObject()) },
+            "libraries-element-string" to { root -> root.put("libraries", JSONArray().put("broken")) },
+            "documents-object" to { root -> library(root).put("documents", JSONObject()) },
+            "documents-element-string" to { root -> library(root).put("documents", JSONArray().put("broken")) },
+            "chunks-object" to { root -> document(root).put("chunks", JSONObject()) },
+            "chunks-element-string" to { root -> document(root).put("chunks", JSONArray().put("broken")) },
+            "metadata-array" to { root -> document(root).put("metadata", JSONArray()) },
+            "semantic-enabled-string" to { root -> root.put("semanticSearchEnabled", "false") },
+            "schema-version-float" to { root -> root.put("schemaVersion", 1.5) },
+            "schema-version-string" to { root -> root.put("schemaVersion", "1") },
+        )
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-strict-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            mutations.forEachIndexed { index, (name, mutate) ->
+                val broken = JSONObject(base.toString())
+                mutate(broken)
+                val brokenText = broken.toString()
+                assertTrue("decode must fail for $name", runCatching { KnowledgeJsonCodec.decode(brokenText) }.isFailure)
+                val bytes = brokenText.toByteArray(Charsets.UTF_8)
+                val file = File(dir, "bad-$index.json")
+                file.writeBytes(bytes)
+                val controller = testController(storage = JsonKnowledgeStorage(file))
+                assertTrue("recovery must be blocked for $name", controller.state.value.recoveryBlocked)
+                assertTrue("writes must be blocked for $name", controller.createLibrary("禁止-$index").isFailure)
+                assertTrue("original bytes must be preserved for $name", file.readBytes().contentEquals(bytes))
+                val reloaded = testController(storage = JsonKnowledgeStorage(file))
+                assertTrue("reloaded recovery must stay blocked for $name", reloaded.state.value.recoveryBlocked)
+                assertTrue("reloaded bytes must be preserved for $name", file.readBytes().contentEquals(bytes))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // P1 KB-03: incremental GitHub updates must isolate repo/branch identity, not just relative path.
+    @Test
+    fun p1_incrementalGithubIsolatesRepositoriesAndSurvivesRestart() = runBlocking {
+        val rawA = mutableMapOf(
+            "data/demo.json" to questionBankJson(title = "REPO_A_TITLE")
+                .replace("缓存穿透", "REPO_A_UNIQUE"),
+        )
+        val rawB = mutableMapOf(
+            "data/demo.json" to questionBankJson(title = "REPO_B_TITLE")
+                .replace("缓存穿透", "REPO_B_OLD_UNIQUE"),
+        )
+        val fixtureA = gitHubFixture(owner = "acme", repoName = "kb-a", rawOverrides = rawA)
+        val fixtureB = gitHubFixture(owner = "acme", repoName = "kb-b", rawOverrides = rawB)
+        val http = FakeHttpClient { url, maxBytes, accept ->
+            if (url.contains("/repos/acme/kb-b") || url.contains("raw.githubusercontent.com/acme/kb-b/")) {
+                fixtureB.handler(url, maxBytes, accept)
+            } else {
+                fixtureA.handler(url, maxBytes, accept)
+            }
+        }
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage, http = http)
+        val lib = controller.createLibrary("多仓库").getOrThrow()
+
+        val firstA = controller.importGitHub(lib.id, "https://github.com/acme/kb-a") as KnowledgeImportOutcome.Success
+        assertTrue(firstA.documents.any { it.sourcePath == "data/demo.json" })
+        val firstB = controller.importGitHub(lib.id, "https://github.com/acme/kb-b") as KnowledgeImportOutcome.Success
+        assertTrue(firstB.documents.any { it.sourcePath == "data/demo.json" })
+
+        fun demoDocs(ctrl: LocalKnowledgeController = controller): List<KnowledgeDocument> =
+            ctrl.state.value.libraries.single().documents.filter { it.sourcePath == "data/demo.json" }
+        assertEquals(2, demoDocs().size)
+        assertEquals(setOf("acme/kb-a", "acme/kb-b"), demoDocs().map { it.metadata["repo"] }.toSet())
+        assertTrue(demoDocs().any { doc -> doc.chunks.any { it.text.contains("REPO_A_UNIQUE") } })
+        assertTrue(demoDocs().any { doc -> doc.chunks.any { it.text.contains("REPO_B_OLD_UNIQUE") } })
+
+        // Same-source update replaces only repo B, leaving repo A's same-path document intact.
+        rawB["data/demo.json"] = questionBankJson(title = "REPO_B_TITLE_V2")
+            .replace("缓存穿透", "REPO_B_NEW_UNIQUE")
+        val updatedB = controller.importGitHub(lib.id, "https://github.com/acme/kb-b") as KnowledgeImportOutcome.Success
+        assertEquals(listOf("data/demo.json"), updatedB.updatedPaths)
+        assertEquals(2, demoDocs().size)
+        val docA = demoDocs().first { it.metadata["repo"] == "acme/kb-a" }
+        val docB = demoDocs().first { it.metadata["repo"] == "acme/kb-b" }
+        assertTrue(docA.chunks.any { it.text.contains("REPO_A_UNIQUE") })
+        assertTrue(docB.chunks.any { it.text.contains("REPO_B_NEW_UNIQUE") })
+        assertFalse(docB.chunks.any { it.text.contains("REPO_B_OLD_UNIQUE") })
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        assertTrue(controller.search("REPO_B_OLD_UNIQUE").hits.isEmpty())
+        assertTrue(controller.search("REPO_A_UNIQUE").hits.isNotEmpty())
+
+        // Restarting from persisted JSON keeps both repositories' documents distinct and current.
+        val restarted = testController(storage = storage, http = http)
+        assertFalse(restarted.state.value.recoveryBlocked)
+        val restartedDocs = demoDocs(restarted)
+        assertEquals(2, restartedDocs.size)
+        assertEquals(setOf("acme/kb-a", "acme/kb-b"), restartedDocs.map { it.metadata["repo"] }.toSet())
+        assertTrue(restartedDocs.first { it.metadata["repo"] == "acme/kb-a" }
+            .chunks.any { it.text.contains("REPO_A_UNIQUE") })
+        assertTrue(restartedDocs.first { it.metadata["repo"] == "acme/kb-b" }
+            .chunks.any { it.text.contains("REPO_B_NEW_UNIQUE") })
+        assertFalse(restartedDocs.first { it.metadata["repo"] == "acme/kb-b" }
+            .chunks.any { it.text.contains("REPO_B_OLD_UNIQUE") })
+    }
+
+    // P2 KB-03: an updated source converging to another document's hash must drop its stale body.
+    @Test
+    fun p2_incrementalUpdateConvergingToExistingHashRemovesStaleDocument() = runBlocking {
+        val raw = mutableMapOf(
+            "data/demo.json" to questionBankJson(title = "BASE_DOC"),
+            "data/data-a.json" to questionBankJson(bankId = "alpha-bank", title = "ALPHA_DOC")
+                .replace("缓存穿透", "CONVERGE_ALPHA_STALE"),
+            "data/data-b.json" to questionBankJson(bankId = "beta-bank", title = "BETA_DOC")
+                .replace("缓存穿透", "CONVERGE_BETA_KEEP"),
+        )
+        val http = gitHubFixture(
+            extraTreePaths = listOf("data/data-a.json", "data/data-b.json"),
+            rawOverrides = raw,
+        )
+        val controller = testController(http = http)
+        val lib = controller.createLibrary("收敛").getOrThrow()
+        val first = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertTrue(first.documents.any { it.sourcePath == "data/data-a.json" })
+        assertTrue(first.documents.any { it.sourcePath == "data/data-b.json" })
+        fun docsWithMarker(marker: String): List<KnowledgeDocument> =
+            controller.state.value.libraries.single().documents.filter { doc ->
+                doc.chunks.any { it.text.contains(marker) }
+            }
+        assertEquals(1, docsWithMarker("CONVERGE_ALPHA_STALE").size)
+        assertEquals(1, docsWithMarker("CONVERGE_BETA_KEEP").size)
+
+        raw["data/data-a.json"] = raw["data/data-b.json"]!!
+        val second = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertTrue(second.updatedPaths.contains("data/data-a.json"))
+        assertTrue(docsWithMarker("CONVERGE_ALPHA_STALE").isEmpty())
+        assertEquals(1, docsWithMarker("CONVERGE_BETA_KEEP").size)
+        val remaining = controller.state.value.libraries.single().documents
+        assertTrue(remaining.none { it.sourcePath == "data/data-a.json" })
+        assertEquals(1, remaining.count { it.sourcePath == "data/data-b.json" })
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        assertTrue(controller.search("CONVERGE_ALPHA_STALE").hits.isEmpty())
+        assertTrue(controller.search("CONVERGE_BETA_KEEP").hits.isNotEmpty())
+    }
+
+    // P1 KB-09/11/13 + history channel: every actual attempt revalidates authorization, and revoked
+    // fragments never appear in retried requests, history, follow-up notes or retrieval queries.
+    @Test
+    fun p1_eachActualNetworkAttemptRevalidatesAuthorizationDuringRetryBackoff() = runBlocking {
+        val scenarios: List<Pair<String, (LocalKnowledgeController, KnowledgeLibrary, String) -> Unit>> = listOf(
+            "unselect" to { ctrl, lib, _ -> assertTrue(ctrl.setLibrarySelectedForSession(lib.id, false).isSuccess) },
+            "disable" to { ctrl, lib, _ -> assertTrue(ctrl.setLibraryEnabled(lib.id, false).isSuccess) },
+            "remove-document" to { ctrl, lib, docId -> assertTrue(ctrl.removeDocument(lib.id, docId).isSuccess) },
+            "delete-library" to { ctrl, lib, _ -> assertTrue(ctrl.deleteLibrary(lib.id).isSuccess) },
+        )
+        scenarios.forEach { (name, revokeAction) ->
+            val controller = testController()
+            val lib = controller.createLibrary("重试-$name").getOrThrow()
+            assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+            val secret = "SECRET_RETRY_${name.replace("-", "_").uppercase()}_009"
+            controller.importLocalFile(
+                lib.id,
+                "kb.txt",
+                "$secret 布隆过滤器可以拦截不存在的键".toByteArray(),
+            ) as KnowledgeImportOutcome.Success
+            val docId = controller.state.value.libraries.single().documents.single().id
+            val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+            assertTrue(injection.context.contains(secret))
+            val buildPrompt: (String) -> String = { localContext ->
+                interviewPrompt(
+                    "Synthetic résumé",
+                    "Synthetic JD",
+                    "zh-CN",
+                    emptyList(),
+                    localKnowledgeContext = localContext,
+                )
+            }
+            val initialPrompt = buildPrompt(injection.context)
+            assertTrue(initialPrompt.contains(secret))
+            val changed = Collections.synchronizedList(mutableListOf<KnowledgeAnswerInjection>())
+            val gate = AnswerAttemptAuthorizationGate(
+                controller = controller,
+                initialInjection = injection,
+                initialPrompt = initialPrompt,
+                isSessionValid = { true },
+                buildPrompt = buildPrompt,
+                onInjectionChanged = { changed.add(it) },
+            )
+            val attempts = AtomicInteger(0)
+            val requestBodies = Collections.synchronizedList(mutableListOf<String>())
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val attempt = attempts.incrementAndGet()
+                val buffer = Buffer()
+                chain.request().body?.writeTo(buffer)
+                requestBodies.add(buffer.readUtf8())
+                if (attempt == 1) {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(503)
+                        .message("Service Unavailable")
+                        .body("busy".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(sseAnswerResponse("final-$name"))
+                        .build()
+                }
+            }.build()
+            val retryNotified = CountDownLatch(1)
+            val done = CountDownLatch(1)
+            val failure = AtomicReference<String?>(null)
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                initialPrompt,
+                "请解释布隆过滤器",
+                onToken = {},
+                onDone = { error -> failure.set(error); done.countDown() },
+                requestClient = client,
+                maxRetries = 2,
+                retryBaseDelayMs = 400L,
+                onRetry = { _, _, _ -> retryNotified.countDown() },
+                beforeAttempt = { attemptIndex -> gate.prepareAttempt(attemptIndex) },
+            )
+            assertTrue("$name: retry must be scheduled", retryNotified.await(5, TimeUnit.SECONDS))
+            revokeAction(controller, lib, docId)
+            assertTrue("$name: retry must complete", done.await(5, TimeUnit.SECONDS))
+            assertNull("$name: unexpected failure ${failure.get()}", failure.get())
+            assertEquals("$name: one actual retry expected", 2, attempts.get())
+            assertEquals("$name: two request bodies expected", 2, requestBodies.size)
+            assertTrue("$name: first attempt carried authorized material", requestBodies[0].contains(secret))
+            assertFalse("$name: retried request must not carry old fragment", requestBodies[1].contains(secret))
+            assertFalse(
+                "$name: retried request must not carry local_knowledge_reference block",
+                requestBodies[1].contains("local_knowledge_reference"),
+            )
+            assertTrue("$name: retry gate sources must be cleared", gate.currentInjection().sources.isEmpty())
+            assertTrue("$name: gate prompt must be refreshed", !gate.currentPrompt().contains(secret))
+            assertTrue(
+                "$name: injection change callback must clear sources",
+                changed.isNotEmpty() && changed.last().sources.isEmpty(),
+            )
+        }
+
+        // Session switch during backoff: abort the pending retry entirely, never enqueue it.
+        val controller = testController()
+        val lib = controller.createLibrary("重试换场").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val secret = "SECRET_RETRY_SESSION_SWITCH_009"
+        controller.importLocalFile(lib.id, "kb.txt", "$secret 布隆过滤器可以拦截不存在的键".toByteArray())
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        val buildPrompt: (String) -> String = { localContext ->
+            interviewPrompt("Synthetic résumé", "Synthetic JD", "zh-CN", emptyList(), localKnowledgeContext = localContext)
+        }
+        val initialPrompt = buildPrompt(injection.context)
+        val sessionValid = AtomicBoolean(true)
+        val gate = AnswerAttemptAuthorizationGate(
+            controller = controller,
+            initialInjection = injection,
+            initialPrompt = initialPrompt,
+            isSessionValid = { sessionValid.get() },
+            buildPrompt = buildPrompt,
+            onInjectionChanged = {},
+        )
+        val attempts = AtomicInteger(0)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(503)
+                .message("Service Unavailable")
+                .body("busy".toResponseBody("text/plain".toMediaType()))
+                .build()
+        }.build()
+        val retryNotified = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<String?>(null)
+        val call = InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            initialPrompt,
+            "请解释布隆过滤器",
+            onToken = {},
+            onDone = { error -> failure.set(error); done.countDown() },
+            requestClient = client,
+            maxRetries = 2,
+            retryBaseDelayMs = 400L,
+            onRetry = { _, _, _ -> retryNotified.countDown() },
+            beforeAttempt = { attemptIndex -> gate.prepareAttempt(attemptIndex) },
+        )
+        assertTrue(retryNotified.await(5, TimeUnit.SECONDS))
+        sessionValid.set(false)
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        Thread.sleep(120)
+        assertEquals(1, attempts.get())
+        assertTrue(call.isCanceled())
+        assertTrue(failure.get().orEmpty().contains("请求已取消"))
+        assertFalse(gate.currentPrompt().contains(secret))
+
+        // Production wiring contract: the ViewModel gate binds live-session validity and is passed
+        // as beforeAttempt to the spoken coordinator for every actual attempt; recorded turn sources
+        // come from the latest attempt's revalidated injection.
+        val viewModelFile = listOf(
+            File("src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+            File("app/src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+        ).firstOrNull { it.isFile } ?: error("InterviewViewModel.kt not found")
+        val viewModelSource = viewModelFile.readText()
+        assertTrue(viewModelSource.contains("!isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)"))
+        assertTrue(viewModelSource.contains("beforeAttempt = { attempt -> attemptAuthorizationGate.prepareAttempt(attempt) }"))
+        assertTrue(viewModelSource.contains("localKnowledgeSources = attemptGate.currentInjection().sources"))
+        assertTrue(viewModelSource.contains("usage = estimateOralUsage(attemptGate.currentPrompt(), finalBody)"))
+    }
+
+    @Test
+    fun p1_crossTurnHistoryFollowUpNeverReinjectsRevokedLocalKnowledge() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("跨轮撤权").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        controller.importLocalFile(
+            lib.id,
+            "old.txt",
+            "SECRET_CROSS_TURN_009 布隆过滤器可以拦截不存在的键".toByteArray(),
+        )
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(injection.context.contains("SECRET_CROSS_TURN_009"))
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+        val revokedInjection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(revokedInjection.context.isEmpty())
+
+        val syntheticBlock = "<local_knowledge_reference>\nSECRET_CROSS_TURN_009 echoed\n</local_knowledge_reference>"
+        val lastTurn = InterviewTurn(
+            question = "旧问题 $syntheticBlock",
+            answer = "旧回答开头\n$syntheticBlock\n旧回答结尾",
+        )
+        val followUpNote = FollowUpContextResolver.buildPromptFollowUpNote("为什么", lastTurn)
+        assertFalse(followUpNote.contains("SECRET_CROSS_TURN_009"))
+        assertFalse(followUpNote.contains("local_knowledge_reference"))
+        val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery("为什么", lastTurn)
+        assertFalse(retrievalQuery.contains("SECRET_CROSS_TURN_009"))
+        assertFalse(retrievalQuery.contains("local_knowledge_reference"))
+
+        val nextPrompt = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            listOf(lastTurn),
+            followUpNote = followUpNote,
+            localKnowledgeContext = revokedInjection.context,
+        )
+        assertFalse(nextPrompt.contains("SECRET_CROSS_TURN_009"))
+        assertFalse(nextPrompt.contains("local_knowledge_reference"))
+        assertTrue(nextPrompt.contains("旧回答开头"))
+        assertTrue(nextPrompt.contains("旧回答结尾"))
+
+        val dirtyNotePrompt = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            emptyList(),
+            followUpNote = "为什么 $syntheticBlock",
+            localKnowledgeContext = "",
+        )
+        assertFalse(dirtyNotePrompt.contains("SECRET_CROSS_TURN_009"))
+        assertFalse(dirtyNotePrompt.contains("local_knowledge_reference"))
+
+        val unclosedTurn = InterviewTurn(
+            question = "旧问题",
+            answer = "可见开头\n<local_knowledge_reference>\nSECRET_UNCLOSED_009 tail",
+        )
+        val unclosedPrompt = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            listOf(unclosedTurn),
+        )
+        assertFalse(unclosedPrompt.contains("SECRET_UNCLOSED_009"))
+        assertFalse(unclosedPrompt.contains("local_knowledge_reference"))
+        assertTrue(unclosedPrompt.contains("可见开头"))
+    }
+
+    // P2 KB-10: persisted history sources are projected by the production history-detail UI.
+    @Test
+    fun p2_historyDetailUiConsumesPersistedLocalKnowledgeSources() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-history-ui-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val history = InterviewHistoryController(
+                store = InterviewHistoryStore(dir),
+                nowProvider = { 1_750_000_000_000L },
+            )
+            val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+            val token = history.captureLiveWriteToken()!!
+            val sources = listOf(
+                KnowledgeSourceRef(
+                    libraryId = "kb-1",
+                    libraryName = "生产库",
+                    documentId = "doc-1",
+                    documentTitle = "布隆过滤器笔记",
+                    sourceType = KnowledgeSourceType.TEXT,
+                    sourcePath = "kb.txt",
+                    locator = "章节：缓存",
+                ),
+                KnowledgeSourceRef(
+                    libraryId = "kb-1",
+                    libraryName = "生产库",
+                    documentId = "doc-1",
+                    documentTitle = "布隆过滤器笔记",
+                    sourceType = KnowledgeSourceType.TEXT,
+                    sourcePath = "kb.txt",
+                    locator = "章节：缓存",
+                ),
+                KnowledgeSourceRef(
+                    libraryId = "kb-1",
+                    libraryName = "生产库",
+                    documentId = "doc-1",
+                    documentTitle = "布隆过滤器笔记",
+                    sourceType = KnowledgeSourceType.TEXT,
+                    sourcePath = "kb.txt",
+                    locator = "章节：位图",
+                ),
+            )
+            var uiState = InterviewState(
+                language = "zh-CN",
+                jd = "Android 架构",
+                activeQuestion = "请解释布隆过滤器",
+                generating = true,
+            )
+            uiState = coordinator.completeAnswerDelivery(
+                completed = uiState,
+                rawOutput = "布隆过滤器通过多个哈希函数与位图拦截不存在的键。",
+                question = "请解释布隆过滤器",
+                displayQuestion = "请解释布隆过滤器",
+                requestChineseTranslation = false,
+                historyWriteToken = token,
+                turnStartedAt = 1_750_000_001_000L,
+                selectedResumeName = "简历",
+                recordTurn = history::recordLiveTurnDetailed,
+                localKnowledgeSources = sources,
+            )
+            assertEquals(LiveHistorySaveStatus.SAVED, uiState.liveHistorySaveStatus)
+            val sessionId = history.activeLiveSession()!!.id
+            val restarted = InterviewHistoryController(InterviewHistoryStore(dir))
+            val persistedTurn = restarted.sessionById(sessionId)!!.turns.single()
+            assertEquals(sources, persistedTurn.localKnowledgeSources)
+
+            val labels = localKnowledgeSourceDisplayEntries(persistedTurn.localKnowledgeSources)
+            assertEquals(
+                listOf(
+                    "布隆过滤器笔记 · 生产库 · 章节：缓存",
+                    "布隆过滤器笔记 · 生产库 · 章节：位图",
+                ),
+                labels,
+            )
+            val historyScreen = listOf(
+                File("src/main/java/com/interviewassistant/android/InterviewHistoryScreen.kt"),
+                File("app/src/main/java/com/interviewassistant/android/InterviewHistoryScreen.kt"),
+            ).firstOrNull { it.isFile } ?: error("InterviewHistoryScreen.kt not found")
+            val content = historyScreen.readText()
+            assertTrue(content.contains("turn.localKnowledgeSources.isNotEmpty()"))
+            assertTrue(content.contains("localKnowledgeSourceDisplayEntries(turn.localKnowledgeSources)"))
+            assertTrue(content.contains("R.string.local_kb_live_sources_title"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // P2 KB-04: production knowledge client must not route around PublicOnly DNS via a proxy.
+    @Test
+    fun p2_publicKnowledgeClientDisablesProxyBypassForPrivateTargets() = runBlocking {
+        assertEquals(Proxy.NO_PROXY, OkHttpKnowledgeHttpClient.defaultClient.proxy)
+        val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val proxyHits = AtomicInteger()
+        thread(isDaemon = true) {
+            try {
+                while (!proxyServer.isClosed) {
+                    val socket = proxyServer.accept()
+                    proxyHits.incrementAndGet()
+                    socket.use { client ->
+                        client.getInputStream().read(ByteArray(4096))
+                        val body = "PRIVATE_PROXY_SECRET"
+                        client.getOutputStream().write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                .toByteArray(),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Server closed during cleanup.
+            }
+        }
+        try {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort))
+            val proxiedBase = InterviewNetwork.client.newBuilder().proxy(proxy).build()
+            val privateDns = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("10.0.0.5")) }
+
+            // Isolated demonstration: with an ambient proxy, target DNS is skipped and the loopback
+            // proxy stub receives the forbidden target without any real network/intranet access.
+            val insecureClient = proxiedBase.newBuilder()
+                .dns(privateDns)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val proxiedResult = OkHttpKnowledgeHttpClient(insecureClient)
+                .get("http://intranet.example/private", 1_000, null)
+            assertTrue(proxiedResult is KnowledgeHttpResult.Success)
+            assertEquals("PRIVATE_PROXY_SECRET", (proxiedResult as KnowledgeHttpResult.Success).body)
+            assertEquals(1, proxyHits.get())
+
+            // Production builder strips the proxy; target resolution must hit PublicOnly DNS and
+            // fail closed before any socket/proxy connection is opened.
+            val secureClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(proxiedBase)
+                .dns(privateDns)
+                .build()
+            assertEquals(Proxy.NO_PROXY, secureClient.proxy)
+            val blockedResult = OkHttpKnowledgeHttpClient(secureClient)
+                .get("http://intranet.example/private", 1_000, null)
+            assertTrue(blockedResult is KnowledgeHttpResult.Failure)
+            assertEquals(KnowledgeImportFailure.NETWORK, (blockedResult as KnowledgeHttpResult.Failure).reason)
+            Thread.sleep(150)
+            assertEquals(1, proxyHits.get())
+        } finally {
+            runCatching { proxyServer.close() }
+        }
     }
 }

@@ -125,6 +125,23 @@ internal fun answerResponseFormat(contentType: okhttp3.MediaType?): AnswerRespon
     else -> AnswerResponseFormat.UNSUPPORTED
 }
 
+private val LOCAL_KNOWLEDGE_REFERENCE_BLOCK = Regex(
+    "<\\s*local_knowledge_reference\\s*>.*?(?:<\\s*/\\s*local_knowledge_reference\\s*>|$)",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+private val LOCAL_KNOWLEDGE_REFERENCE_TAG = Regex(
+    "<\\s*/?\\s*local_knowledge_reference\\s*>",
+    RegexOption.IGNORE_CASE,
+)
+
+/** Strips synthetic local-knowledge blocks (including unclosed tags) before reusing history in prompts. */
+internal fun stripLocalKnowledgeReferenceBlocks(text: String): String {
+    if (text.isBlank()) return ""
+    var cleaned = text.replace(LOCAL_KNOWLEDGE_REFERENCE_BLOCK, " ")
+    cleaned = cleaned.replace(LOCAL_KNOWLEDGE_REFERENCE_TAG, " ")
+    return cleaned.replace(Regex("\\n{3,}"), "\n\n").trim()
+}
+
 internal fun interviewPrompt(
     resume: String,
     jd: String,
@@ -143,9 +160,16 @@ internal fun interviewPrompt(
     val semanticGuardRule = if (!semanticNonQuestionGuard) "" else
         "\n        Semantic fallback rule: first decide whether the current interviewer utterance is a genuine technical/interview question or meaningful follow-up that expects an answer. If it is small talk, greeting, acknowledgement, filler, or a statement with no answer expected, do not answer it and output ONLY ${BilingualTranslation.NON_QUESTION_TAG} with no other text or markers. Otherwise answer normally using the exact output format below."
     val outputLanguage = if (isChineseOutput) "Use Simplified Chinese" else "Use English"
+    // Never let a previous answer/utterance that echoed the synthetic local-knowledge block keep
+    // injecting revoked local fragments through previous-turn context.
     val previousTurns = history.takeLast(4)
-        .joinToString("\n\n") { "Question: ${it.question.take(600)}\nAnswer: ${it.answer.take(900)}" }
-    val followUpSection = if (followUpNote.isBlank()) "" else "\n        <followup_context>\n        $followUpNote\n        </followup_context>"
+        .joinToString("\n\n") { turn ->
+            val safeQuestion = stripLocalKnowledgeReferenceBlocks(turn.question).take(600)
+            val safeAnswer = stripLocalKnowledgeReferenceBlocks(turn.answer).take(900)
+            "Question: $safeQuestion\nAnswer: $safeAnswer"
+        }
+    val safeFollowUpNote = stripLocalKnowledgeReferenceBlocks(followUpNote)
+    val followUpSection = if (safeFollowUpNote.isBlank()) "" else "\n        <followup_context>\n        $safeFollowUpNote\n        </followup_context>"
     val localKnowledgeSection = if (localKnowledgeContext.isBlank()) "" else
         "\n        <local_knowledge_reference>\n        ${localKnowledgeContext.take(6_000)}\n        </local_knowledge_reference>"
     val localKnowledgeRule = if (localKnowledgeContext.isBlank()) "" else
@@ -455,13 +479,24 @@ internal object InterviewNetwork {
         maxRetries: Int = if (purpose == AnswerPurpose.INTERVIEW) 2 else 0,
         retryBaseDelayMs: Long = 800L,
         onRetry: ((retryAttempt: Int, maxRetries: Int, errorClass: String) -> Unit)? = null,
+        beforeAttempt: ((attemptIndex: Int) -> String?)? = null,
     ): Call {
         val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
-        val request = buildRequest(credentials, system, question, purpose)
+        // Keep eager request construction so configuration errors still fail synchronously, while
+        // every actual attempt (first send and each scheduled retry) can refresh the system prompt.
+        val initialRequest = buildRequest(credentials, system, question, purpose)
         val selectedClient = if (purpose.timeoutSeconds > 0) requestClient.newBuilder()
             .callTimeout(purpose.timeoutSeconds, TimeUnit.SECONDS).build() else requestClient
+        val attemptRequestProvider: ((Int) -> Request?)? = beforeAttempt?.let { refresh ->
+            { attemptIndex ->
+                val refreshedSystem = refresh(attemptIndex)
+                if (refreshedSystem == null) null
+                else buildRequest(credentials, refreshedSystem, question, purpose)
+            }
+        }
         val retrying = RetryingAnswerCall(
-            request = request,
+            request = initialRequest,
+            attemptRequestProvider = attemptRequestProvider,
             selectedClient = selectedClient,
             providerName = provider.name,
             protocol = provider.protocol,
@@ -544,6 +579,7 @@ internal object InterviewNetwork {
  */
 private class RetryingAnswerCall(
     private val request: Request,
+    private val attemptRequestProvider: ((attemptIndex: Int) -> Request?)? = null,
     private val selectedClient: OkHttpClient,
     private val providerName: String,
     private val protocol: ProviderProtocol,
@@ -560,6 +596,7 @@ private class RetryingAnswerCall(
     private var canceled = false
     private var completed = false
     private var retriesDone = 0
+    private var attemptsLaunched = 0
     private var currentCall: Call? = null
     private var pendingRetry: ScheduledFuture<*>? = null
 
@@ -580,9 +617,47 @@ private class RetryingAnswerCall(
     }
 
     private fun launchAttempt() {
+        val attemptIndex = synchronized(lock) {
+            if (completed || canceled) -1 else {
+                val index = attemptsLaunched
+                attemptsLaunched += 1
+                index
+            }
+        }
+        if (attemptIndex < 0) {
+            if (isCanceled()) finish(CANCELED_ANSWER_MESSAGE)
+            return
+        }
+        val prepared = runCatching {
+            val provider = attemptRequestProvider
+            if (provider == null) request else provider.invoke(attemptIndex)
+        }
+        val attemptRequest = prepared.getOrNull()
+        if (attemptRequest == null) {
+            if (prepared.isFailure) {
+                handleFailure(
+                    AnswerAttemptFailure(
+                        "请求配置无效，请检查模型和凭证",
+                        retryable = false,
+                        errorClass = "CONFIG",
+                    ),
+                )
+            } else {
+                // The attempt guard rejected this actual send (for example the bound live session
+                // was deleted/switched during retry backoff): never enqueue another request.
+                val firstCancel = synchronized(lock) {
+                    if (completed) false else {
+                        canceled = true
+                        true
+                    }
+                }
+                if (firstCancel) finish(CANCELED_ANSWER_MESSAGE)
+            }
+            return
+        }
         val call = synchronized(lock) {
             if (completed) return
-            if (canceled) null else selectedClient.newCall(request).also { currentCall = it }
+            if (canceled) null else selectedClient.newCall(attemptRequest).also { currentCall = it }
         }
         if (call == null) {
             if (isCanceled()) finish(CANCELED_ANSWER_MESSAGE)

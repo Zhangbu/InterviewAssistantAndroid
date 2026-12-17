@@ -838,6 +838,22 @@ private fun QuestionByQuestionSection(
             }
         }
 
+        if (turn.localKnowledgeSources.isNotEmpty()) {
+            HorizontalDivider(color = palette.borderHairline)
+            Text(
+                text = stringResource(R.string.local_kb_live_sources_title),
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.inkSecondary,
+            )
+            localKnowledgeSourceDisplayEntries(turn.localKnowledgeSources).forEach { label ->
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkMuted,
+                )
+            }
+        }
+
         // 2. Candidate Actual Answer (strictly separated with evidence badge + manual supplement action)
         Surface(
             modifier = Modifier.fillMaxWidth(),

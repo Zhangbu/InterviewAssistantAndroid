@@ -517,12 +517,17 @@ internal class LocalKnowledgeController(
             if (drafts.isEmpty()) {
                 return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "没有可导入的文档内容。")
             }
-            val existingByPath: Map<String, KnowledgeDocument> = if (incremental) {
-                library.documents.filter { it.sourcePath.isNotBlank() }.associateBy { it.sourcePath }
+            val existingBySourceKey: Map<String, KnowledgeDocument> = if (incremental) {
+                library.documents.associateBy { documentSourceIdentityKey(it) }
             } else {
                 emptyMap()
             }
-            val existingHashes = library.documents.mapNotNull { it.contentHash.takeIf(String::isNotBlank) }.toHashSet()
+            val hashCounts = HashMap<String, Int>()
+            library.documents.forEach { document ->
+                document.contentHash.takeIf(String::isNotBlank)?.let { hash ->
+                    hashCounts[hash] = (hashCounts[hash] ?: 0) + 1
+                }
+            }
             val batchHashes = HashSet<String>()
             val importedDocs = ArrayList<KnowledgeDocument>(drafts.size)
             val replacedOldIds = HashSet<String>()
@@ -534,18 +539,33 @@ internal class LocalKnowledgeController(
             for (draft in drafts) {
                 val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
                 val sourcePathKey = draft.sourcePath.ifBlank { draft.title }
-                val oldDocument = if (incremental) existingByPath[sourcePathKey] else null
+                val sourceIdentity = draftSourceIdentityKey(draft)
+                val oldDocument = if (incremental) existingBySourceKey[sourceIdentity] else null
                 if (incremental) {
                     if (oldDocument != null && oldDocument.contentHash == hash) {
                         skippedUnchanged.add(sourcePathKey)
                         continue
                     }
-                    if (hash in existingHashes || !batchHashes.add(hash)) {
-                        skippedUnchanged.add(sourcePathKey)
+                    val hashExistsElsewhere = ((hashCounts[hash] ?: 0) > 0) || hash in batchHashes
+                    if (hashExistsElsewhere) {
+                        if (oldDocument != null) {
+                            // The source changed to content already stored under another document. Drop the
+                            // stale document instead of skipping, so its old body can no longer be recalled.
+                            if (replacedOldIds.add(oldDocument.id)) {
+                                removedChunks += oldDocument.chunkCount
+                                oldDocument.contentHash.takeIf(String::isNotBlank)?.let { oldHash ->
+                                    val remaining = (hashCounts[oldHash] ?: 0) - 1
+                                    if (remaining > 0) hashCounts[oldHash] = remaining else hashCounts.remove(oldHash)
+                                }
+                            }
+                            updatedPaths.add(sourcePathKey)
+                        } else {
+                            skippedUnchanged.add(sourcePathKey)
+                        }
                         continue
                     }
                 } else {
-                    if (hash in existingHashes || !batchHashes.add(hash)) {
+                    if ((hashCounts[hash] ?: 0) > 0 || hash in batchHashes) {
                         return KnowledgeImportOutcome.Failure(
                             KnowledgeImportFailure.DUPLICATE,
                             "「${library.name}」中已存在相同内容的文档，未重复导入。",
@@ -564,10 +584,15 @@ internal class LocalKnowledgeController(
                 if (oldDocument != null) {
                     if (replacedOldIds.add(oldDocument.id)) {
                         removedChunks += oldDocument.chunkCount
-                        existingHashes.remove(oldDocument.contentHash)
+                        oldDocument.contentHash.takeIf(String::isNotBlank)?.let { oldHash ->
+                            val remaining = (hashCounts[oldHash] ?: 0) - 1
+                            if (remaining > 0) hashCounts[oldHash] = remaining else hashCounts.remove(oldHash)
+                        }
                     }
                     updatedPaths.add(sourcePathKey)
                 }
+                hashCounts[hash] = (hashCounts[hash] ?: 0) + 1
+                batchHashes.add(hash)
                 addedChunks += chunks.size
                 importedDocs.add(
                     KnowledgeDocument(
@@ -585,7 +610,7 @@ internal class LocalKnowledgeController(
                     ),
                 )
             }
-            if (incremental && importedDocs.isEmpty()) {
+            if (incremental && importedDocs.isEmpty() && replacedOldIds.isEmpty()) {
                 if (isCancelled()) return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。")
                 return KnowledgeImportOutcome.Success(
                     libraryId = libraryId,
@@ -657,6 +682,47 @@ internal class LocalKnowledgeController(
         }
     }
 
+    private fun documentSourceIdentityKey(document: KnowledgeDocument): String =
+        knowledgeDocumentSourceIdentityKey(
+            sourceType = document.sourceType,
+            sourcePath = document.sourcePath,
+            sourceUri = document.sourceUri,
+            metadata = document.metadata,
+        )
+
+    private fun draftSourceIdentityKey(draft: KnowledgeDocumentDraft): String =
+        knowledgeDocumentSourceIdentityKey(
+            sourceType = draft.sourceType,
+            sourcePath = draft.sourcePath,
+            sourceUri = draft.sourceUri,
+            metadata = draft.metadata,
+        )
+
+    private fun knowledgeDocumentSourceIdentityKey(
+        sourceType: KnowledgeSourceType,
+        sourcePath: String,
+        sourceUri: String,
+        metadata: Map<String, String>,
+    ): String = when (sourceType) {
+        KnowledgeSourceType.GITHUB -> {
+            val repo = metadata["repo"].orEmpty().trim().trim('/').lowercase()
+                .ifBlank { githubRepoFromUri(sourceUri) }
+            val branch = metadata["branch"].orEmpty().trim().lowercase()
+            "GITHUB|$repo|$branch|${sourcePath.trim()}"
+        }
+        KnowledgeSourceType.WEBPAGE -> "WEBPAGE|${sourceUri.trim().ifBlank { sourcePath.trim() }}"
+        else -> "${sourceType.wire}|${sourcePath.trim().ifBlank { sourceUri.trim() }}"
+    }
+
+    private fun githubRepoFromUri(sourceUri: String): String {
+        val marker = "github.com/"
+        val index = sourceUri.indexOf(marker, ignoreCase = true)
+        if (index < 0) return sourceUri.trim().lowercase()
+        val parts = sourceUri.substring(index + marker.length).split('/')
+        if (parts.size < 2) return sourceUri.trim().lowercase()
+        return "${parts[0]}/${parts[1]}".lowercase()
+    }
+
     private fun beginImport(stage: String): Long? = synchronized(lock) {
         val snapshot = _state.value
         if (snapshot.importing) {
@@ -684,6 +750,8 @@ internal class LocalKnowledgeController(
                     val skippedNote = if (outcome.skippedPaths.isNotEmpty()) "，跳过 ${outcome.skippedPaths.size} 个文件" else ""
                     val chunkCount = outcome.documents.sumOf { it.chunkCount }
                     when {
+                        outcome.documents.isEmpty() && outcome.updatedPaths.isNotEmpty() ->
+                            "「$libraryName」已合并 ${outcome.updatedPaths.size} 份内容重复文档（旧正文已移除）$skippedNote。"
                         outcome.documents.isEmpty() && outcome.skippedUnchangedPaths.isNotEmpty() ->
                             "「$libraryName」没有新增或变更文档（${outcome.skippedUnchangedPaths.size} 个文件内容未变化，已跳过）$skippedNote。"
                         else -> buildString {

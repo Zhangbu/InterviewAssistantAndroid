@@ -1387,15 +1387,9 @@ internal fun SchemeBLiveTabContent(
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.inkSecondary,
                         )
-                        session.localKnowledgeSources.distinctBy { source ->
-                            "${source.libraryId}|${source.documentId}|${source.locator}"
-                        }.forEach { source ->
+                        localKnowledgeSourceDisplayEntries(session.localKnowledgeSources).forEach { label ->
                             Text(
-                                text = buildString {
-                                    append(source.documentTitle.take(80))
-                                    append(" · ").append(source.libraryName.take(40))
-                                    if (source.locator.isNotBlank()) append(" · ").append(source.locator.take(80))
-                                },
+                                text = label,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.inkMuted,
                             )

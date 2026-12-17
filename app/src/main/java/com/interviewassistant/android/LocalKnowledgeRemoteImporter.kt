@@ -17,6 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
@@ -251,7 +252,12 @@ internal class OkHttpKnowledgeHttpClient(
     }
 
     companion object {
-        internal val defaultClient: OkHttpClient = InterviewNetwork.client.newBuilder()
+        internal fun publicOnlyClientBuilder(
+            base: OkHttpClient = InterviewNetwork.client,
+        ): OkHttpClient.Builder = base.newBuilder()
+            // Never route knowledge imports through ambient/system/OkHttp proxies: a proxy could
+            // resolve or connect to a private target without passing PublicOnlyKnowledgeDns.
+            .proxy(Proxy.NO_PROXY)
             // Redirects are resolved explicitly so every hop is validated as a public URL.
             .followRedirects(false)
             .followSslRedirects(false)
@@ -261,7 +267,8 @@ internal class OkHttpKnowledgeHttpClient(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
-            .build()
+
+        internal val defaultClient: OkHttpClient = publicOnlyClientBuilder().build()
 
         internal fun buildGetRequest(url: String, accept: String? = null): Request? {
             val parsed = url.toHttpUrlOrNull() ?: return null

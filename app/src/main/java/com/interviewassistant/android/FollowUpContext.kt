@@ -71,9 +71,11 @@ internal object FollowUpContextResolver {
      * follow-ups ("为什么", "具体怎么实现") inherit the topic of the previous answered question.
      */
     fun buildRetrievalQuery(question: String, lastTurn: InterviewTurn?): String {
-        val clean = question.substringAfterLast("\nQuestion: ").trim()
+        val clean = stripLocalKnowledgeReferenceBlocks(question.substringAfterLast("\nQuestion: ").trim())
         if (lastTurn == null || !isShortFollowUp(clean, hasConversationContext = true)) return clean
-        val previousTopic = lastTurn.question.substringAfterLast("\nQuestion: ").trim().take(200)
+        val previousTopic = stripLocalKnowledgeReferenceBlocks(
+            lastTurn.question.substringAfterLast("\nQuestion: ").trim(),
+        ).take(200)
         return if (previousTopic.isBlank()) clean else "$previousTopic $clean"
     }
 
@@ -83,8 +85,10 @@ internal object FollowUpContextResolver {
     fun buildPromptFollowUpNote(question: String, lastTurn: InterviewTurn?): String {
         val clean = question.substringAfterLast("\nQuestion: ").trim()
         if (lastTurn == null || !isShortFollowUp(clean, hasConversationContext = true)) return ""
-        val previousQuestion = lastTurn.question.substringAfterLast("\nQuestion: ").trim().take(300)
-        val previousAnswerLead = lastTurn.answer.lineSequence()
+        val previousQuestion = stripLocalKnowledgeReferenceBlocks(
+            lastTurn.question.substringAfterLast("\nQuestion: ").trim(),
+        ).take(300)
+        val previousAnswerLead = stripLocalKnowledgeReferenceBlocks(lastTurn.answer).lineSequence()
             .map(String::trim)
             .filter(String::isNotBlank)
             .take(2)

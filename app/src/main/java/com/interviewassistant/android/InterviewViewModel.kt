@@ -1793,7 +1793,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun recentConversationContext(): String = mutable.value.history.takeLast(4)
-        .joinToString("\n") { "${it.question.take(240)} ${it.answer.take(240)}" }
+        .joinToString("\n") {
+            val question = stripLocalKnowledgeReferenceBlocks(it.question).take(240)
+            val answer = stripLocalKnowledgeReferenceBlocks(it.answer).take(240)
+            "$question $answer"
+        }
 
     private fun technicalVocabulary(): TechnicalVocabularyController =
         getApplication<InterviewApplication>().technicalVocabularyController
@@ -3555,7 +3559,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
         val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
         val baseFollowUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
-        val explicitInheritedContext = dispatchedQuestion?.inheritedContext.orEmpty()
+        val explicitInheritedContext = stripLocalKnowledgeReferenceBlocks(
+            dispatchedQuestion?.inheritedContext.orEmpty(),
+        )
         val followUpNote = if (explicitInheritedContext.isNotBlank()) {
             "Related previous question context (current question first, use only as context): $explicitInheritedContext\n$baseFollowUpNote"
         } else {
@@ -3641,8 +3647,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             } else KnowledgeAnswerInjection.EMPTY
             val localContext = localInjection.context
             val localSources = localInjection.sources
-            var turnLocalSources = localSources
             val localStatus = localInjection.status
+            lateinit var attemptGate: AnswerAttemptAuthorizationGate
             if (!answerRequests.publishIfCurrent(id) {
                     mutable.value = mutable.value.copy(
                         remoteQuestionSources = sources,
@@ -3701,9 +3707,6 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         ))
                     }
                 }
-            }
-            val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
-                oralAnswers.requestAnswer(creds, prompt, q, onTok, onDone, onRetry = onRetryCallback)
             }
             // Defense in depth across main-thread serialization & background deletion boundaries:
             // synchronously reconcile before building/sending the payload and abort if this session was deleted or switched.
@@ -4223,7 +4226,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     requestId = startedOralRequestId,
                                     answer = finalBody,
                                     answerChinese = uiInitialChinese,
-                                    usage = estimateOralUsage(builtPrompt, finalBody),
+                                    usage = estimateOralUsage(attemptGate.currentPrompt(), finalBody),
                                 )
                             } else true
                             if (!oralAccepted) {
@@ -4262,7 +4265,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 answerLanguage = effectiveAnswerLanguage,
                                 englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
                                 answerChineseOverride = persistedInitialChinese,
-                                localKnowledgeSources = turnLocalSources,
+                                localKnowledgeSources = attemptGate.currentInjection().sources,
                             )
                             val finalShortAnswer = finalParsed.shortAnswer.ifBlank { finalBody }
                             val finalShortChinese = finalParsed.shortChineseAnswer.ifBlank {
@@ -4367,9 +4370,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             // requester. If library selection/enable/delete/document state changed after retrieval
             // (including while suspended or inside the hook), rebuild the prompt without revoked
             // local knowledge material and publish the corrected source list.
+            var finalLocalInjection = localInjection
             if (localController != null) {
-                val finalLocalInjection = KnowledgeAnswerInjectionResolver.beforeSend(localController, localInjection)
-                turnLocalSources = finalLocalInjection.sources
+                finalLocalInjection = KnowledgeAnswerInjectionResolver.beforeSend(localController, localInjection)
                 if (finalLocalInjection.context != localContext ||
                     finalLocalInjection.sources != localSources ||
                     finalLocalInjection.status != localStatus
@@ -4395,6 +4398,54 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         localKnowledgeContext = finalLocalInjection.context,
                     )
                 }
+            }
+            val semanticGuard = if (manualRequest) false else oralRecord?.frame?.requiresSemanticCheck == true
+            val attemptAuthorizationGate = AnswerAttemptAuthorizationGate(
+                controller = localController,
+                initialInjection = finalLocalInjection,
+                initialPrompt = builtPrompt,
+                isSessionValid = {
+                    !isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) &&
+                        answerRequests.isCurrent(id)
+                },
+                buildPrompt = { latestLocalContext ->
+                    interviewPrompt(
+                        liveStateBeforeRequest.resume,
+                        liveStateBeforeRequest.jd,
+                        effectiveAnswerLanguage,
+                        safeHistoryForPrompt,
+                        safeProjectContext,
+                        remoteContext,
+                        safeFollowUpNote,
+                        requestChineseTranslation,
+                        spokenStyleSnapshot,
+                        preserveTerms,
+                        semanticNonQuestionGuard = semanticGuard,
+                        localKnowledgeContext = latestLocalContext,
+                    )
+                },
+                onInjectionChanged = { nextInjection ->
+                    main.post {
+                        if (answerRequests.isCurrent(id)) {
+                            mutable.value = mutable.value.copy(
+                                localKnowledgeSources = nextInjection.sources,
+                                localKnowledgeStatus = nextInjection.status,
+                            )
+                        }
+                    }
+                },
+            )
+            attemptGate = attemptAuthorizationGate
+            val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
+                oralAnswers.requestAnswer(
+                    creds,
+                    prompt,
+                    q,
+                    onTok,
+                    onDone,
+                    onRetry = onRetryCallback,
+                    beforeAttempt = { attempt -> attemptAuthorizationGate.prepareAttempt(attempt) },
+                )
             }
             var dispatched = false
             var syncDispatchFailure: Throwable? = null
