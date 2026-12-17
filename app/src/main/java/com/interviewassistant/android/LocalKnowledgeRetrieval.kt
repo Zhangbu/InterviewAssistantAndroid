@@ -256,6 +256,9 @@ internal object LocalKnowledgeRetriever {
 }
 
 internal fun KnowledgeRetrievalOutcome.interviewStatusText(): String {
+    if (authorizationRevoked && hits.isEmpty()) {
+        return "本地知识库授权、启停或文档已变更，旧命中已废弃"
+    }
     if (searchedLibraryIds.isEmpty()) return "本场未选择启用的本地知识库"
     val mode = when (strategy) {
         KnowledgeRetrievalStrategy.HYBRID -> "混合检索"
@@ -267,4 +270,74 @@ internal fun KnowledgeRetrievalOutcome.interviewStatusText(): String {
         "本地知识库引用 ${hits.size} 个来源（$mode）"
     }
     return if (downgradedFromSemantic) "$base · 语义检索不可用，已降级为全文检索" else base
+}
+
+/**
+ * Production bridge used by the live answer pipeline between local retrieval, the remote-question
+ * suspension point and the final send boundary. Hits are always revalidated against the controller's
+ * current authorization revision, and the rendered prompt context plus exposed sources come from the
+ * exact same bounded [KnowledgeRetrievalOutcome.renderedContext] result.
+ */
+internal data class KnowledgeAnswerInjection(
+    val outcome: KnowledgeRetrievalOutcome?,
+    val context: String,
+    val sources: List<KnowledgeSourceRef>,
+    val status: String,
+) {
+    companion object {
+        val EMPTY = KnowledgeAnswerInjection(null, "", emptyList(), "")
+    }
+}
+
+internal object KnowledgeAnswerInjectionResolver {
+    const val PROMPT_MAX_CHARS = 6_000
+
+    fun retrieve(
+        controller: LocalKnowledgeController,
+        query: String,
+        topK: Int = 5,
+    ): KnowledgeAnswerInjection {
+        val outcome = runCatching { controller.retrieveForInterview(query, topK) }.getOrNull()
+        return resolve(controller, outcome)
+    }
+
+    /** Re-validates after any suspension (for example the remote question retrieval) before use. */
+    fun afterRemoteSuspension(
+        controller: LocalKnowledgeController,
+        pending: KnowledgeAnswerInjection,
+    ): KnowledgeAnswerInjection {
+        val outcome = pending.outcome ?: return pending
+        return resolve(controller, controller.revalidateForSend(outcome))
+    }
+
+    /** Final authorization check immediately before the request payload is handed to the requester. */
+    fun beforeSend(
+        controller: LocalKnowledgeController,
+        pending: KnowledgeAnswerInjection,
+    ): KnowledgeAnswerInjection {
+        val outcome = pending.outcome ?: return pending
+        return resolve(controller, controller.revalidateForSend(outcome))
+    }
+
+    private fun resolve(
+        controller: LocalKnowledgeController,
+        outcome: KnowledgeRetrievalOutcome?,
+    ): KnowledgeAnswerInjection {
+        if (outcome == null) {
+            return KnowledgeAnswerInjection(
+                outcome = null,
+                context = "",
+                sources = emptyList(),
+                status = "本地知识库暂不可用，继续使用其他资料",
+            )
+        }
+        val latest = controller.revalidateForSend(outcome)
+        val (finalContext, finalHits) = latest.renderedContext(PROMPT_MAX_CHARS)
+        return KnowledgeAnswerInjection(
+            outcome = latest,
+            context = finalContext,
+            sources = finalHits.map { it.source },
+            status = latest.interviewStatusText(),
+        )
+    }
 }

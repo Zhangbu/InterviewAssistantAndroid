@@ -254,6 +254,7 @@ internal class LiveHistorySaveCoordinator(
         answerLanguage: String = completed.activeAnswerEffectiveLanguage.ifBlank { completed.language },
         englishSpokenStyle: String = if (answerLanguage == "en-US") completed.englishSpokenStyle.wireValue else "",
         answerChineseOverride: String? = null,
+        localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     ): InterviewState {
         val parsed = BilingualTranslation.parseStreamingResponse(rawOutput, requestChineseTranslation, isFinal = true)
         val finalAnswer = parsed.answerBody.ifBlank { rawOutput }
@@ -284,6 +285,7 @@ internal class LiveHistorySaveCoordinator(
             englishSpokenStyle = englishSpokenStyle,
             candidateActualAnswer = "",
             candidateAnswerSource = CandidateAnswerSource.NONE,
+            localKnowledgeSources = localKnowledgeSources,
         )
         val recordResult = runCatching {
             recordTurn(
@@ -1915,11 +1917,14 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         translationRetryBlocked = false,
                         showingOfflinePreview = false,
                         history = replacementTurns,
+                        localKnowledgeStatus = "",
+                        localKnowledgeSources = emptyList(),
                         pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
                     ),
                     boundSessionId = boundLiveSessionId,
                 )
             }
+            localKnowledgeControllerOrNull()?.resetForNewSession()
             return@synchronized
         }
 
@@ -3617,11 +3622,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
         retrievalJob = viewModelScope.launch {
             val localController = localKnowledgeControllerOrNull()
-            val localOutcome = if (localController != null) {
+            val pendingLocalInjection = if (localController != null) {
                 withContext(Dispatchers.Default) {
-                    runCatching { localController.retrieveForInterview(retrievalQuery, topK = 5) }.getOrNull()
+                    KnowledgeAnswerInjectionResolver.retrieve(localController, retrievalQuery, topK = 5)
                 }
-            } else null
+            } else KnowledgeAnswerInjection.EMPTY
             val retrieved = if (current.remoteQuestionEnabled) {
                 RemoteQuestionLibrary.retrieveWithin(retrievalQuery, baseUrl = current.remoteQuestionBaseUrl)
             } else null
@@ -3629,10 +3634,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             currentCoroutineContext().ensureActive()
             val remoteContext = retrieved?.context.orEmpty().take(6_000)
             val sources = retrieved?.sources.orEmpty()
-            val localContext = localOutcome?.context(6_000).orEmpty()
-            val localSources = localOutcome?.hits?.map { it.source }.orEmpty()
-            val localStatus = localOutcome?.interviewStatusText()
-                ?: if (localController == null) "" else "本地知识库未启用或无可用内容"
+            // Authorization may have been revoked/changed while the remote question lookup was
+            // suspended: re-validate against the controller's current access revision before use.
+            val localInjection = if (localController != null) {
+                KnowledgeAnswerInjectionResolver.afterRemoteSuspension(localController, pendingLocalInjection)
+            } else KnowledgeAnswerInjection.EMPTY
+            val localContext = localInjection.context
+            val localSources = localInjection.sources
+            var turnLocalSources = localSources
+            val localStatus = localInjection.status
             if (!answerRequests.publishIfCurrent(id) {
                     mutable.value = mutable.value.copy(
                         remoteQuestionSources = sources,
@@ -3712,7 +3722,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 ProjectRetrieval.retrieve(activeProjects, safeRetrievalQuery, safeHistoryForPrompt, topK = 3, maxChars = 6_000)
             }
-            val builtPrompt = interviewPrompt(
+            var builtPrompt = interviewPrompt(
                 liveStateBeforeRequest.resume,
                 liveStateBeforeRequest.jd,
                 effectiveAnswerLanguage,
@@ -4252,6 +4262,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 answerLanguage = effectiveAnswerLanguage,
                                 englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
                                 answerChineseOverride = persistedInitialChinese,
+                                localKnowledgeSources = turnLocalSources,
                             )
                             val finalShortAnswer = finalParsed.shortAnswer.ifBlank { finalBody }
                             val finalShortChinese = finalParsed.shortChineseAnswer.ifBlank {
@@ -4352,6 +4363,39 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             // Hook invoked strictly AFTER payload construction and BEFORE the shared serialization boundary,
             // allowing deterministic concurrency tests to interleave deleteSession/sessionSwitch here.
             preSendHookForTest?.invoke()
+            // Final authorization check immediately before the request payload is handed to the
+            // requester. If library selection/enable/delete/document state changed after retrieval
+            // (including while suspended or inside the hook), rebuild the prompt without revoked
+            // local knowledge material and publish the corrected source list.
+            if (localController != null) {
+                val finalLocalInjection = KnowledgeAnswerInjectionResolver.beforeSend(localController, localInjection)
+                turnLocalSources = finalLocalInjection.sources
+                if (finalLocalInjection.context != localContext ||
+                    finalLocalInjection.sources != localSources ||
+                    finalLocalInjection.status != localStatus
+                ) {
+                    mutable.value = mutable.value.copy(
+                        localKnowledgeSources = finalLocalInjection.sources,
+                        localKnowledgeStatus = finalLocalInjection.status,
+                    )
+                }
+                if (finalLocalInjection.context != localContext) {
+                    builtPrompt = interviewPrompt(
+                        liveStateBeforeRequest.resume,
+                        liveStateBeforeRequest.jd,
+                        effectiveAnswerLanguage,
+                        safeHistoryForPrompt,
+                        safeProjectContext,
+                        remoteContext,
+                        safeFollowUpNote,
+                        requestChineseTranslation,
+                        spokenStyleSnapshot,
+                        preserveTerms,
+                        semanticNonQuestionGuard = if (manualRequest) false else oralRecord?.frame?.requiresSemanticCheck == true,
+                        localKnowledgeContext = finalLocalInjection.context,
+                    )
+                }
+            }
             var dispatched = false
             var syncDispatchFailure: Throwable? = null
             val controller = runCatching { historyController() }.getOrNull()
@@ -4530,6 +4574,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun resetInterview() {
         cancel()
+        localKnowledgeControllerOrNull()?.resetForNewSession()
         fragmentFlushJob?.cancel()
         fragmentFlushJob = null
         boundLiveSessionId = null

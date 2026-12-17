@@ -157,6 +157,11 @@ internal data class HistoryTurnRecord(
     val candidateAnswerSource: CandidateAnswerSource = CandidateAnswerSource.NONE,
     val candidateAnswerUpdatedAtEpochMs: Long? = null,
     /**
+     * Local-knowledge sources that were actually rendered into the prompt for this turn.
+     * Empty for turns answered without authorized local knowledge material.
+     */
+    val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    /**
      * SHA-256 hex digest of the last synced `MockInterviewSession.answers[q.id]` value (normalized).
      * Allows [InterviewHistoryController.syncMockSession] to distinguish unchanged legacy mock drafts
      * from genuine new mock answers without retaining plaintext of cleared answers.

@@ -5,15 +5,19 @@ import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class LocalKnowledgeUiState(
     val libraries: List<KnowledgeLibrary> = emptyList(),
@@ -28,6 +32,8 @@ internal data class LocalKnowledgeUiState(
     val lastImportOutcome: KnowledgeImportOutcome? = null,
     val loadWarning: String = "",
     val remoteSyncStatus: RemoteKnowledgeSyncResult = RemoteKnowledgeSyncResult(),
+    val accessRevision: Long = 0L,
+    val recoveryBlocked: Boolean = false,
 ) {
     val selectedActiveLibraryCount: Int
         get() = libraries.count { it.enabled && selectedLibraryIds.contains(it.id) }
@@ -49,53 +55,137 @@ internal class LocalKnowledgeController(
     private val now: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
+    private data class ImportBatch(
+        val libraryId: String,
+        val drafts: List<KnowledgeDocumentDraft>,
+        val skippedPaths: List<String>,
+        val incremental: Boolean,
+    )
+
     private val lock = Any()
     private var current: KnowledgePersistedState
     private val _state: MutableStateFlow<LocalKnowledgeUiState>
     private val semanticCache = ConcurrentHashMap<String, FloatArray>()
     private var activeImportToken = 0L
+    private var sessionSelectedLibraryIds: Set<String> = emptySet()
+    private var accessRevision = 0L
+    private var recoveryBlocked = false
+    private var recoveryMessage = ""
+    private val recoveryWarning =
+        "本地知识库数据读取失败或版本不受支持，已进入只读保护状态；原文件已保留，空状态不会覆盖原文件。请修复或清除原数据文件后重试。"
+
+    // Deterministic test hooks around the storage save boundary; they run inside the controller lock
+    // in production code paths only and default to no-op.
+    internal var preSaveHookForTest: (() -> Unit)? = null
+    internal var postSaveHookForTest: (() -> Unit)? = null
 
     internal val state: StateFlow<LocalKnowledgeUiState> get() = _state.asStateFlow()
 
     init {
         val loaded = storage.load()
+        recoveryBlocked = loaded.isFailure
+        recoveryMessage = if (loaded.isFailure) recoveryWarning else ""
         val persisted = loaded.getOrElse { KnowledgePersistedState() }
-        val validIds = persisted.libraries.map { it.id }.toSet()
-        current = persisted.copy(
-            sessionSelectedLibraryIds = persisted.sessionSelectedLibraryIds
-                .filterTo(LinkedHashSet()) { it in validIds },
-        )
+        current = persisted
+        sessionSelectedLibraryIds = emptySet()
         _state = MutableStateFlow(
             LocalKnowledgeUiState(
                 libraries = current.libraries,
-                selectedLibraryIds = current.sessionSelectedLibraryIds,
+                selectedLibraryIds = emptySet(),
                 semanticSearchEnabled = current.semanticSearchEnabled,
                 semanticAvailable = semanticEncoder.available,
                 semanticUnavailableReason = semanticEncoder.unavailableReason,
-                loadWarning = if (loaded.isFailure) {
-                    "本地知识库数据读取失败，已使用空状态；原文件未被覆盖。"
-                } else "",
+                loadWarning = if (loaded.isFailure) recoveryWarning else "",
+                recoveryBlocked = recoveryBlocked,
             ),
         )
     }
 
     fun search(query: String, topK: Int = LocalKnowledgeRetriever.DEFAULT_TOP_K): KnowledgeRetrievalOutcome {
-        val snapshot = synchronized(lock) { current }
+        val snapshotLibraries: List<KnowledgeLibrary>
+        val selected: Set<String>
+        val semanticEnabled: Boolean
+        val revision: Long
+        synchronized(lock) {
+            snapshotLibraries = current.libraries
+            selected = sessionSelectedLibraryIds
+            semanticEnabled = current.semanticSearchEnabled
+            revision = accessRevision
+        }
         return LocalKnowledgeRetriever.search(
             query = query,
-            libraries = snapshot.libraries,
-            selectedLibraryIds = snapshot.sessionSelectedLibraryIds,
-            semanticEnabled = snapshot.semanticSearchEnabled,
+            libraries = snapshotLibraries,
+            selectedLibraryIds = selected,
+            semanticEnabled = semanticEnabled,
             encoder = semanticEncoder,
             semanticCache = semanticCache,
             topK = topK,
-        )
+        ).copy(authorizationRevision = revision)
     }
 
     fun retrieveForInterview(query: String, topK: Int = 5): KnowledgeRetrievalOutcome = search(query, topK)
 
     fun buildInterviewContext(query: String, maxChars: Int = 6_000): String =
         retrieveForInterview(query).context(maxChars)
+
+    /**
+     * Re-validates a previously produced retrieval outcome immediately before rendering/sending.
+     * Any authorization revision change or per-hit library/document invalidation discards old hits.
+     */
+    fun revalidateForSend(outcome: KnowledgeRetrievalOutcome): KnowledgeRetrievalOutcome = synchronized(lock) {
+        val allowedLibraries = activeSelectedLibraryIdsLocked()
+        if (outcome.authorizationRevision != accessRevision) {
+            val revoked = outcome.authorizationRevoked || outcome.hits.isNotEmpty()
+            return@synchronized outcome.copy(
+                hits = emptyList(),
+                searchedLibraryIds = allowedLibraries,
+                authorizationRevoked = revoked,
+            )
+        }
+        val allowedHits = outcome.hits.filter { hit ->
+            val source = hit.source
+            source.libraryId in allowedLibraries && isDocumentChunkAuthorizedLocked(source, hit.chunk.id)
+        }
+        val dropped = allowedHits.size != outcome.hits.size
+        if (!dropped) {
+            outcome.copy(searchedLibraryIds = allowedLibraries)
+        } else {
+            outcome.copy(
+                hits = allowedHits,
+                searchedLibraryIds = allowedLibraries,
+                authorizationRevoked = outcome.authorizationRevoked ||
+                    (allowedHits.isEmpty() && outcome.hits.isNotEmpty()),
+            )
+        }
+    }
+
+    fun isOutcomeCurrent(outcome: KnowledgeRetrievalOutcome): Boolean = synchronized(lock) {
+        if (outcome.authorizationRevision != accessRevision) return@synchronized false
+        val allowedLibraries = activeSelectedLibraryIdsLocked()
+        outcome.hits.all { hit ->
+            hit.source.libraryId in allowedLibraries && isDocumentChunkAuthorizedLocked(hit.source, hit.chunk.id)
+        }
+    }
+
+    fun isSourceStillAuthorized(source: KnowledgeSourceRef): Boolean = synchronized(lock) {
+        val allowedLibraries = activeSelectedLibraryIdsLocked()
+        if (source.libraryId !in allowedLibraries) return@synchronized false
+        val library = current.libraries.firstOrNull { it.id == source.libraryId } ?: return@synchronized false
+        library.enabled && sessionSelectedLibraryIds.contains(library.id) &&
+            library.documents.any { it.id == source.documentId }
+    }
+
+    private fun isDocumentChunkAuthorizedLocked(source: KnowledgeSourceRef, chunkId: String): Boolean {
+        val library = current.libraries.firstOrNull { it.id == source.libraryId } ?: return false
+        if (!library.enabled || !sessionSelectedLibraryIds.contains(library.id)) return false
+        val document = library.documents.firstOrNull { it.id == source.documentId } ?: return false
+        return document.chunks.any { it.id == chunkId }
+    }
+
+    private fun activeSelectedLibraryIdsLocked(): Set<String> =
+        current.libraries.filter { it.enabled && sessionSelectedLibraryIds.contains(it.id) }
+            .map { it.id }
+            .toSet()
 
     fun requestRemoteContentSync(): RemoteKnowledgeSyncResult {
         val result = RemoteKnowledgeSyncResult()
@@ -106,6 +196,7 @@ internal class LocalKnowledgeController(
     }
 
     fun createLibrary(name: String, description: String = ""): Result<KnowledgeLibrary> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         try {
             val cleanName = validateLibraryName(name)
             if (current.libraries.size >= KnowledgeTextLimits.MAX_LIBRARIES) {
@@ -120,17 +211,16 @@ internal class LocalKnowledgeController(
                 createdAtEpochMs = timestamp,
                 updatedAtEpochMs = timestamp,
             )
-            val updated = current.copy(
-                libraries = current.libraries + library,
-                sessionSelectedLibraryIds = current.sessionSelectedLibraryIds + library.id,
-            )
-            commit(updated, "已创建知识库「$cleanName」。").map { library }
+            // Creating a library must NOT select/authorize it for the current session.
+            val updated = current.copy(libraries = current.libraries + library)
+            commit(updated, "已创建知识库「$cleanName」。请按需勾选“加入本场检索范围”。").map { library }
         } catch (error: IllegalArgumentException) {
             failResult(error.message ?: "知识库名称无效。")
         }
     }
 
     fun updateLibrary(libraryId: String, name: String, description: String? = null): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         try {
             val existing = current.libraries.firstOrNull { it.id == libraryId }
                 ?: return failResult("目标知识库不存在。")
@@ -151,18 +241,20 @@ internal class LocalKnowledgeController(
     }
 
     fun deleteLibrary(libraryId: String): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         val existing = current.libraries.firstOrNull { it.id == libraryId }
             ?: return failResult("目标知识库不存在。")
         val updated = current.copy(
             libraries = current.libraries.filterNot { it.id == libraryId },
-            sessionSelectedLibraryIds = current.sessionSelectedLibraryIds - libraryId,
         )
-        val result = commit(updated, "已删除知识库「${existing.name}」。")
+        val nextSelection = sessionSelectedLibraryIds - libraryId
+        val result = commit(updated, "已删除知识库「${existing.name}」。", nextSelection)
         if (result.isSuccess) clearSemanticCacheForLibrary(libraryId)
         result
     }
 
     fun setLibraryEnabled(libraryId: String, enabled: Boolean): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         val existing = current.libraries.firstOrNull { it.id == libraryId }
             ?: return failResult("目标知识库不存在。")
         val updatedLibrary = existing.copy(enabled = enabled, updatedAtEpochMs = now())
@@ -177,13 +269,38 @@ internal class LocalKnowledgeController(
 
     fun setLibrarySelectedForSession(libraryId: String, selected: Boolean): Result<Unit> = synchronized(lock) {
         if (current.libraries.none { it.id == libraryId }) return failResult("目标知识库不存在。")
-        val selection = current.sessionSelectedLibraryIds.toMutableSet()
+        val selection = sessionSelectedLibraryIds.toMutableSet()
         if (selected) selection.add(libraryId) else selection.remove(libraryId)
-        val updated = current.copy(sessionSelectedLibraryIds = selection)
-        commit(updated, if (selected) "已加入本场知识库范围。" else "已从本场知识库范围移除。")
+        sessionSelectedLibraryIds = selection
+        accessRevision += 1
+        _state.value = _state.value.copy(
+            selectedLibraryIds = sessionSelectedLibraryIds,
+            accessRevision = accessRevision,
+            lastNotice = if (selected) "已加入本场知识库检索范围（仅本场有效，不持久化）。" else "已从本场知识库检索范围移除，旧命中不再可用。",
+            lastError = "",
+            lastImportOutcome = _state.value.lastImportOutcome,
+        )
+        Result.success(Unit)
+    }
+
+    /**
+     * Starts a fresh interview session: session-scoped authorization is cleared and the access
+     * revision is bumped so any in-flight retrieval from the previous session is invalidated.
+     */
+    fun resetForNewSession(): Result<Unit> = synchronized(lock) {
+        sessionSelectedLibraryIds = emptySet()
+        accessRevision += 1
+        _state.value = _state.value.copy(
+            selectedLibraryIds = emptySet(),
+            accessRevision = accessRevision,
+            lastNotice = "已开始新会话：本场知识库授权已重置，请按需重新选择知识库。",
+            lastError = "",
+        )
+        Result.success(Unit)
     }
 
     fun setSemanticSearchEnabled(enabled: Boolean): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         val updated = current.copy(semanticSearchEnabled = enabled)
         val notice = when {
             !enabled -> "已关闭本地语义检索，使用全文检索。"
@@ -194,6 +311,7 @@ internal class LocalKnowledgeController(
     }
 
     fun removeDocument(libraryId: String, documentId: String): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         val library = current.libraries.firstOrNull { it.id == libraryId }
             ?: return failResult("目标知识库不存在。")
         if (library.documents.none { it.id == documentId }) return failResult("目标文档不存在。")
@@ -222,82 +340,140 @@ internal class LocalKnowledgeController(
     }
 
     suspend fun importLocalFile(libraryId: String, fileName: String, bytes: ByteArray): KnowledgeImportOutcome {
+        if (recoveryBlocked) return rejectImport(recoveryMessage, KnowledgeImportFailure.STORAGE_FAILURE)
         if (!hasLibrary(libraryId)) return rejectImport("目标知识库不存在。")
         val token = beginImport("正在解析本地文件…") ?: return busyImportFailure()
         return runImport(token) {
-            withContext(ioDispatcher) {
+            val draft = withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                val draft = buildLocalDraft(fileName, bytes)
+                val parsed = buildLocalDraft(fileName, bytes)
                 currentCoroutineContext().ensureActive()
-                applyImport(token, libraryId, listOf(draft), emptyList())
+                parsed
             }
+            ImportBatch(libraryId, listOf(draft), emptyList(), incremental = false)
         }
     }
 
     suspend fun importLocalUri(context: Context, libraryId: String, uri: Uri): KnowledgeImportOutcome {
+        if (recoveryBlocked) return rejectImport(recoveryMessage, KnowledgeImportFailure.STORAGE_FAILURE)
         if (!hasLibrary(libraryId)) return rejectImport("目标知识库不存在。")
         val token = beginImport("正在读取本地文件…") ?: return busyImportFailure()
         return runImport(token) {
-            withContext(ioDispatcher) {
+            val draft = withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
                 val (fileName, bytes) = AndroidLocalFileReader.read(context, uri)
                 currentCoroutineContext().ensureActive()
-                val draft = buildLocalDraft(fileName, bytes)
+                val parsed = buildLocalDraft(fileName, bytes)
                 currentCoroutineContext().ensureActive()
-                applyImport(token, libraryId, listOf(draft), emptyList())
+                parsed
             }
+            ImportBatch(libraryId, listOf(draft), emptyList(), incremental = false)
         }
     }
 
     suspend fun importGitHub(libraryId: String, url: String): KnowledgeImportOutcome {
+        if (recoveryBlocked) return rejectImport(recoveryMessage, KnowledgeImportFailure.STORAGE_FAILURE)
         if (!hasLibrary(libraryId)) return rejectImport("目标知识库不存在。")
         val token = beginImport("正在获取公开 GitHub 仓库内容…") ?: return busyImportFailure()
         return runImport(token) {
-            withContext(ioDispatcher) {
+            val batch = withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                val batch = remoteImporter.importGitHub(url)
+                val imported = remoteImporter.importGitHub(url)
                 currentCoroutineContext().ensureActive()
-                applyImport(token, libraryId, batch.documents, batch.skippedPaths)
+                imported
             }
+            ImportBatch(libraryId, batch.documents, batch.skippedPaths, incremental = true)
         }
     }
 
     suspend fun importWebPage(libraryId: String, url: String): KnowledgeImportOutcome {
+        if (recoveryBlocked) return rejectImport(recoveryMessage, KnowledgeImportFailure.STORAGE_FAILURE)
         if (!hasLibrary(libraryId)) return rejectImport("目标知识库不存在。")
         val token = beginImport("正在获取公开网页正文…") ?: return busyImportFailure()
         return runImport(token) {
-            withContext(ioDispatcher) {
+            val draft = withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                val draft = remoteImporter.importWebPage(url)
+                val imported = remoteImporter.importWebPage(url)
                 currentCoroutineContext().ensureActive()
-                applyImport(token, libraryId, listOf(draft), emptyList())
+                imported
             }
+            ImportBatch(libraryId, listOf(draft), emptyList(), incremental = false)
         }
     }
 
     private suspend fun runImport(
         token: Long,
-        block: suspend () -> KnowledgeImportOutcome,
+        prepare: suspend () -> ImportBatch,
     ): KnowledgeImportOutcome {
-        return try {
-            val outcome = block()
-            finishImport(token, outcome)
-            outcome
+        val batch = try {
+            prepare()
         } catch (cancelled: CancellationException) {
             finishImport(token, KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。"))
             throw cancelled
         } catch (error: KnowledgeImportException) {
             val outcome = KnowledgeImportOutcome.Failure(error.reason, error.message ?: "导入失败。", error.httpStatus)
             finishImport(token, outcome)
-            outcome
+            return outcome
         } catch (_: Exception) {
             val outcome = KnowledgeImportOutcome.Failure(
                 KnowledgeImportFailure.INVALID_INPUT,
                 "导入失败，请检查文件格式或网络状态后重试。",
             )
             finishImport(token, outcome)
-            outcome
+            return outcome
         }
+        val callerContext = currentCoroutineContext()
+        if (!callerContext.isActive) {
+            finishImport(token, KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。"))
+            throw CancellationException("已取消导入。")
+        }
+        val callerJob = callerContext[Job]
+        // The commit runs under NonCancellable so a cancellation arriving after the durable save can
+        // never abort the state publish. The applied outcome is captured independently so an exit
+        // CancellationException from withContext cannot turn an already-saved import into "cancelled"
+        // (which would tempt a retry and duplicate the document).
+        val appliedRef = AtomicReference<KnowledgeImportOutcome?>(null)
+        var exitCancellation: CancellationException? = null
+        try {
+            withContext(NonCancellable + ioDispatcher) {
+                appliedRef.set(
+                    applyImport(
+                        token = token,
+                        libraryId = batch.libraryId,
+                        drafts = batch.drafts,
+                        skippedPaths = batch.skippedPaths,
+                        incremental = batch.incremental,
+                        isCancelled = { callerJob?.isActive == false },
+                    ),
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            exitCancellation = cancelled
+        } catch (error: KnowledgeImportException) {
+            val outcome = KnowledgeImportOutcome.Failure(error.reason, error.message ?: "导入失败。", error.httpStatus)
+            finishImport(token, outcome)
+            return outcome
+        } catch (_: Exception) {
+            val outcome = KnowledgeImportOutcome.Failure(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "导入失败，请检查文件格式或网络状态后重试。",
+            )
+            finishImport(token, outcome)
+            return outcome
+        }
+        val outcome = appliedRef.get()
+        if (outcome == null) {
+            finishImport(token, KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。"))
+            throw exitCancellation ?: CancellationException("已取消导入。")
+        }
+        finishImport(token, outcome)
+        if (outcome is KnowledgeImportOutcome.Failure && outcome.reason == KnowledgeImportFailure.CANCELLED) {
+            // Cancellation before the save boundary: no write happened, surface cancellation.
+            throw exitCancellation ?: CancellationException("已取消导入。")
+        }
+        // Success after durable save (or a terminal non-cancelled failure) is returned as-is even
+        // if the caller's job was cancelled while committing.
+        return outcome
     }
 
     private fun buildLocalDraft(fileName: String, bytes: ByteArray): KnowledgeDocumentDraft {
@@ -326,38 +502,71 @@ internal class LocalKnowledgeController(
         libraryId: String,
         drafts: List<KnowledgeDocumentDraft>,
         skippedPaths: List<String>,
+        incremental: Boolean,
+        isCancelled: () -> Boolean,
     ): KnowledgeImportOutcome {
         synchronized(lock) {
             if (token != activeImportToken || !_state.value.importing) {
                 return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "导入任务已取消。")
+            }
+            if (recoveryBlocked) {
+                return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.STORAGE_FAILURE, recoveryMessage)
             }
             val library = current.libraries.firstOrNull { it.id == libraryId }
                 ?: return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.INVALID_INPUT, "目标知识库不存在。")
             if (drafts.isEmpty()) {
                 return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "没有可导入的文档内容。")
             }
-            if (library.documents.size + drafts.size > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
-                return KnowledgeImportOutcome.Failure(
-                    KnowledgeImportFailure.TOO_LARGE,
-                    "知识库文档数量已达上限（${KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY}），请先删除旧文档。",
-                )
+            val existingByPath: Map<String, KnowledgeDocument> = if (incremental) {
+                library.documents.filter { it.sourcePath.isNotBlank() }.associateBy { it.sourcePath }
+            } else {
+                emptyMap()
             }
             val existingHashes = library.documents.mapNotNull { it.contentHash.takeIf(String::isNotBlank) }.toHashSet()
             val batchHashes = HashSet<String>()
             val importedDocs = ArrayList<KnowledgeDocument>(drafts.size)
+            val replacedOldIds = HashSet<String>()
+            val skippedUnchanged = ArrayList<String>()
+            val updatedPaths = ArrayList<String>()
+            val extraSkipped = ArrayList<String>()
             var addedChunks = 0
+            var removedChunks = 0
             for (draft in drafts) {
                 val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
-                if (hash in existingHashes || !batchHashes.add(hash)) {
-                    return KnowledgeImportOutcome.Failure(
-                        KnowledgeImportFailure.DUPLICATE,
-                        "「${library.name}」中已存在相同内容的文档，未重复导入。",
-                    )
+                val sourcePathKey = draft.sourcePath.ifBlank { draft.title }
+                val oldDocument = if (incremental) existingByPath[sourcePathKey] else null
+                if (incremental) {
+                    if (oldDocument != null && oldDocument.contentHash == hash) {
+                        skippedUnchanged.add(sourcePathKey)
+                        continue
+                    }
+                    if (hash in existingHashes || !batchHashes.add(hash)) {
+                        skippedUnchanged.add(sourcePathKey)
+                        continue
+                    }
+                } else {
+                    if (hash in existingHashes || !batchHashes.add(hash)) {
+                        return KnowledgeImportOutcome.Failure(
+                            KnowledgeImportFailure.DUPLICATE,
+                            "「${library.name}」中已存在相同内容的文档，未重复导入。",
+                        )
+                    }
                 }
                 val documentId = "doc-${UUID.randomUUID()}"
                 val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
                 if (chunks.isEmpty()) {
+                    if (incremental) {
+                        extraSkipped.add(sourcePathKey)
+                        continue
+                    }
                     return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "文档没有可导入的正文内容。")
+                }
+                if (oldDocument != null) {
+                    if (replacedOldIds.add(oldDocument.id)) {
+                        removedChunks += oldDocument.chunkCount
+                        existingHashes.remove(oldDocument.contentHash)
+                    }
+                    updatedPaths.add(sourcePathKey)
                 }
                 addedChunks += chunks.size
                 importedDocs.add(
@@ -376,29 +585,59 @@ internal class LocalKnowledgeController(
                     ),
                 )
             }
-            val existingChunks = current.libraries.sumOf { it.chunkCount }
+            if (incremental && importedDocs.isEmpty()) {
+                if (isCancelled()) return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。")
+                return KnowledgeImportOutcome.Success(
+                    libraryId = libraryId,
+                    documents = emptyList(),
+                    skippedPaths = (skippedPaths + extraSkipped).distinct(),
+                    skippedUnchangedPaths = skippedUnchanged.distinct(),
+                    updatedPaths = emptyList(),
+                )
+            }
+            val finalDocumentCount = library.documents.size - replacedOldIds.size + importedDocs.size
+            if (finalDocumentCount > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
+                return KnowledgeImportOutcome.Failure(
+                    KnowledgeImportFailure.TOO_LARGE,
+                    "知识库文档数量已达上限（${KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY}），请先删除旧文档。",
+                )
+            }
+            val existingChunks = current.libraries.sumOf { it.chunkCount } - removedChunks
             if (existingChunks + addedChunks > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
                 return KnowledgeImportOutcome.Failure(
                     KnowledgeImportFailure.TOO_LARGE,
                     "本地知识库片段数量已达上限（${KnowledgeTextLimits.MAX_TOTAL_CHUNKS}），请先删除旧文档。",
                 )
             }
+            val remainingDocuments = library.documents.filterNot { it.id in replacedOldIds }
             val updatedLibrary = library.copy(
-                documents = library.documents + importedDocs,
+                documents = remainingDocuments + importedDocs,
                 updatedAtEpochMs = now(),
             )
             val updated = current.copy(
                 libraries = current.libraries.map { if (it.id == libraryId) updatedLibrary else it },
             )
+            if (isCancelled()) {
+                return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。")
+            }
+            preSaveHookForTest?.invoke()
+            if (isCancelled()) {
+                return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。")
+            }
             val saved = storage.save(updated)
             if (saved.isFailure) {
                 return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.STORAGE_FAILURE, "本地知识库保存失败，新文档未写入。")
             }
+            // File is durably saved. A cancellation arriving after this point must NOT be misreported
+            // as cancelled and must NOT allow a retry to duplicate the already-saved document.
+            postSaveHookForTest?.invoke()
             current = updated
+            accessRevision += 1
             _state.value = _state.value.copy(
                 libraries = updated.libraries,
-                selectedLibraryIds = updated.sessionSelectedLibraryIds,
+                selectedLibraryIds = sessionSelectedLibraryIds,
                 semanticSearchEnabled = updated.semanticSearchEnabled,
+                accessRevision = accessRevision,
             )
             return KnowledgeImportOutcome.Success(
                 libraryId = libraryId,
@@ -411,7 +650,9 @@ internal class LocalKnowledgeController(
                         sourcePath = document.sourcePath,
                     )
                 },
-                skippedPaths = skippedPaths.distinct(),
+                skippedPaths = (skippedPaths + extraSkipped).distinct(),
+                skippedUnchangedPaths = skippedUnchanged.distinct(),
+                updatedPaths = updatedPaths.distinct(),
             )
         }
     }
@@ -442,7 +683,21 @@ internal class LocalKnowledgeController(
                     val libraryName = current.libraries.firstOrNull { it.id == outcome.libraryId }?.name.orEmpty()
                     val skippedNote = if (outcome.skippedPaths.isNotEmpty()) "，跳过 ${outcome.skippedPaths.size} 个文件" else ""
                     val chunkCount = outcome.documents.sumOf { it.chunkCount }
-                    "已导入 ${outcome.documents.size} 份文档（$chunkCount 个片段）到「$libraryName」$skippedNote。"
+                    when {
+                        outcome.documents.isEmpty() && outcome.skippedUnchangedPaths.isNotEmpty() ->
+                            "「$libraryName」没有新增或变更文档（${outcome.skippedUnchangedPaths.size} 个文件内容未变化，已跳过）$skippedNote。"
+                        else -> buildString {
+                            append("已导入 ").append(outcome.documents.size).append(" 份文档（")
+                            append(chunkCount).append(" 个片段）到「").append(libraryName).append("」")
+                            if (outcome.updatedPaths.isNotEmpty()) {
+                                append("，更新 ").append(outcome.updatedPaths.size).append(" 份")
+                            }
+                            if (outcome.skippedUnchangedPaths.isNotEmpty()) {
+                                append("，跳过 ").append(outcome.skippedUnchangedPaths.size).append(" 份未变化文档")
+                            }
+                            append(skippedNote).append("。")
+                        }
+                    }
                 }
                 is KnowledgeImportOutcome.Failure -> {
                     if (outcome.reason == KnowledgeImportFailure.CANCELLED) "已取消导入。" else ""
@@ -464,9 +719,12 @@ internal class LocalKnowledgeController(
         current.libraries.any { it.id == libraryId }
     }
 
-    private fun rejectImport(message: String): KnowledgeImportOutcome.Failure {
+    private fun rejectImport(
+        message: String,
+        reason: KnowledgeImportFailure = KnowledgeImportFailure.INVALID_INPUT,
+    ): KnowledgeImportOutcome.Failure {
         synchronized(lock) { _state.value = _state.value.copy(lastError = message, lastNotice = "") }
-        return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.INVALID_INPUT, message)
+        return KnowledgeImportOutcome.Failure(reason, message)
     }
 
     private fun busyImportFailure(): KnowledgeImportOutcome.Failure =
@@ -491,7 +749,15 @@ internal class LocalKnowledgeController(
         return KnowledgeHashing.sha256(KnowledgeHashing.normalizeForHash(text))
     }
 
-    private fun commit(updated: KnowledgePersistedState, notice: String): Result<Unit> {
+    private fun commit(
+        updated: KnowledgePersistedState,
+        notice: String,
+        nextSelection: Set<String> = sessionSelectedLibraryIds,
+    ): Result<Unit> {
+        if (recoveryBlocked) {
+            _state.value = _state.value.copy(lastError = recoveryMessage, lastNotice = "")
+            return Result.failure(IllegalStateException(recoveryMessage))
+        }
         val saved = storage.save(updated)
         if (saved.isFailure) {
             val message = "本地知识库保存失败，变更未生效。"
@@ -499,10 +765,13 @@ internal class LocalKnowledgeController(
             return Result.failure(IllegalStateException(message))
         }
         current = updated
+        sessionSelectedLibraryIds = nextSelection
+        accessRevision += 1
         _state.value = _state.value.copy(
             libraries = updated.libraries,
-            selectedLibraryIds = updated.sessionSelectedLibraryIds,
+            selectedLibraryIds = sessionSelectedLibraryIds,
             semanticSearchEnabled = updated.semanticSearchEnabled,
+            accessRevision = accessRevision,
             lastNotice = notice,
             lastError = "",
         )

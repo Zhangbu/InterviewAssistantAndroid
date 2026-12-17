@@ -157,6 +157,8 @@ internal object KnowledgeChunker {
 }
 
 internal object KnowledgeDocumentParser {
+    private const val MAX_JSON_FLATTEN_DEPTH = 64
+
     fun sourceTypeForFileName(fileName: String): KnowledgeSourceType {
         val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return when (extension) {
@@ -381,7 +383,7 @@ internal object KnowledgeDocumentParser {
                 if (id.isNotBlank()) append(" (").append(id.take(80)).append(")")
                 if (type.isNotBlank()) append(" · ").append(type.take(40))
                 if (difficulty.isNotBlank()) append(" · ").append(difficulty.take(20))
-                if (tags.isNotEmpty()) append(" · 标签：").append(tags.take(8).joinToString(","))
+                if (tags.isNotEmpty()) append(" · 标签：").append(tags.joinToString(","))
             }
             sections.add(
                 KnowledgeSection(
@@ -412,13 +414,18 @@ internal object KnowledgeDocumentParser {
 
     private fun readStringArray(array: JSONArray?): List<String> {
         if (array == null) return emptyList()
-        return (0 until minOf(array.length(), 30)).mapNotNull { index ->
+        return (0 until array.length()).mapNotNull { index ->
             array.optString(index).trim().takeIf(String::isNotBlank)
         }
     }
 
     private fun flattenJson(value: Any?, path: String, depth: Int, output: MutableList<String>) {
-        if (output.size >= 5_000 || depth > 8) return
+        if (depth > MAX_JSON_FLATTEN_DEPTH) {
+            throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "JSON 嵌套层级超过 $MAX_JSON_FLATTEN_DEPTH 层，无法完整解析。",
+            )
+        }
         when (value) {
             null, JSONObject.NULL -> Unit
             is JSONObject -> {
@@ -430,7 +437,7 @@ internal object KnowledgeDocumentParser {
                 }
             }
             is JSONArray -> {
-                for (index in 0 until minOf(value.length(), 500)) {
+                for (index in 0 until value.length()) {
                     flattenJson(value.opt(index), "$path[$index]", depth + 1, output)
                 }
             }
@@ -552,7 +559,6 @@ internal object KnowledgeDocumentParser {
     }
 
     private fun collectDocxParagraphs(node: Node, output: MutableList<Pair<String, Boolean>>) {
-        if (output.size >= 5_000) return
         if (node is Element && node.localName == "p") {
             val text = extractDocxParagraphText(node).replace(Regex("[ \\t]+"), " ").trim()
             if (text.isNotBlank()) {
@@ -561,7 +567,7 @@ internal object KnowledgeDocumentParser {
                 val isHeading = style.contains("Heading", ignoreCase = true) ||
                     style.contains("Title", ignoreCase = true) ||
                     style.contains("标题") || outline.isNotBlank()
-                output.add(text.take(2_000) to isHeading)
+                output.add(text to isHeading)
             }
             return
         }
@@ -574,7 +580,6 @@ internal object KnowledgeDocumentParser {
     private fun extractDocxParagraphText(node: Node): String {
         val builder = StringBuilder()
         fun visit(current: Node) {
-            if (builder.length > 4_000) return
             if (current is Element) {
                 when (current.localName) {
                     "t" -> builder.append(current.textContent ?: "")

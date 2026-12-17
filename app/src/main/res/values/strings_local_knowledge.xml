@@ -5,7 +5,7 @@
     <string name="local_kb_nav_summary" tools:ignore="PluralsCandidate">%1$d libraries in session · %2$d documents</string>
     <string name="local_kb_live_sources_title">Local knowledge sources</string>
     <string name="local_kb_page_title">Local Knowledge Base</string>
-    <string name="local_kb_local_only_banner">Local import and retrieval run on-device. Documents are never uploaded silently; only selected enabled libraries are used in this session.</string>
+    <string name="local_kb_local_only_banner">Local import and retrieval run on-device; documents are never uploaded silently, and only enabled libraries selected for this session are searched. When local material is cited for an answer, the matched snippets, source names/paths and URLs are sent as reference to the currently selected text model service. No OCR is used.</string>
     <string name="local_kb_importing">Importing…</string>
     <string name="local_kb_libraries_title">Knowledge libraries</string>
     <string name="local_kb_libraries_summary" tools:ignore="PluralsCandidate">%1$d libraries · %2$d documents · %3$d chunks</string>
@@ -27,7 +27,7 @@
     <string name="local_kb_import_title">Import materials</string>
     <string name="local_kb_import_target">Import target: %1$s</string>
     <string name="local_kb_import_no_target">Create a library before importing.</string>
-    <string name="local_kb_import_formats_hint">Supported: PDF, Word (.docx), TXT, Markdown, JSON. Legacy .doc and scanned PDFs without text are not supported.</string>
+    <string name="local_kb_import_formats_hint">Supported: DOCX and PDF with a text layer, plus TXT, Markdown and JSON. Legacy .doc must be saved as .docx first. Scanned/image-only PDFs are not supported; no OCR is provided, so documents without extractable text are rejected and never create an empty index.</string>
     <string name="local_kb_action_pick_file">Choose local file</string>
     <string name="local_kb_action_import_github">Import public GitHub repository</string>
     <string name="local_kb_field_github_url">Public GitHub URL</string>

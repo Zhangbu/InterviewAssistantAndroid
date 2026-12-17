@@ -5,7 +5,7 @@
     <string name="local_kb_nav_summary">本场已选 %1$d 个库 · %2$d 份文档</string>
     <string name="local_kb_live_sources_title">本地知识库来源</string>
     <string name="local_kb_page_title">本地知识库</string>
-    <string name="local_kb_local_only_banner">本地导入与检索均在设备端完成，不会静默上传文档；仅本场选中的启用知识库参与检索。</string>
+    <string name="local_kb_local_only_banner">本地导入与检索均在设备端完成，不会静默上传文档；仅本场选中的启用知识库参与检索。引用本地资料回答时，命中的片段正文、来源名称/路径与 URL 会作为参考发送给您当前选择的文本模型服务；不调用 OCR。</string>
     <string name="local_kb_importing">正在导入…</string>
     <string name="local_kb_libraries_title">知识库列表</string>
     <string name="local_kb_libraries_summary">%1$d 个库 · %2$d 份文档 · %3$d 个片段</string>
@@ -27,7 +27,7 @@
     <string name="local_kb_import_title">导入资料</string>
     <string name="local_kb_import_target">导入目标：%1$s</string>
     <string name="local_kb_import_no_target">请先新建知识库再导入。</string>
-    <string name="local_kb_import_formats_hint">支持 PDF、Word（.docx）、TXT、Markdown、JSON；暂不支持旧版 .doc 与无文字层的扫描版 PDF。</string>
+    <string name="local_kb_import_formats_hint">仅支持 DOCX 与有文字层的 PDF，以及 TXT、Markdown、JSON；旧版 .doc 请先另存为 .docx。扫描件/纯图片 PDF 无文字层，不支持且不提供 OCR；无法提取正文的文件会被明确拒绝，不会生成空索引。</string>
     <string name="local_kb_action_pick_file">选择本地文件</string>
     <string name="local_kb_action_import_github">导入公开 GitHub 仓库</string>
     <string name="local_kb_field_github_url">公开 GitHub 地址</string>

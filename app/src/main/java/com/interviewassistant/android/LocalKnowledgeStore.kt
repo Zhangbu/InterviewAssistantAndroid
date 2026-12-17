@@ -19,9 +19,8 @@ internal object KnowledgeJsonCodec {
         val root = JSONObject()
         root.put("schemaVersion", SCHEMA_VERSION)
         root.put("semanticSearchEnabled", state.semanticSearchEnabled)
-        root.put("sessionSelectedLibraryIds", JSONArray().apply {
-            state.sessionSelectedLibraryIds.sorted().forEach { put(it) }
-        })
+        // Session-scoped library authorization is intentionally NOT persisted: it resets on every
+        // new session/controller creation and must never become a durable default authorization.
         root.put("libraries", JSONArray().apply {
             state.libraries.forEach { put(encodeLibrary(it)) }
         })
@@ -35,15 +34,8 @@ internal object KnowledgeJsonCodec {
         val libraries = root.optJSONArray("libraries")?.let { array ->
             (0 until array.length()).map { index -> decodeLibrary(array.getJSONObject(index)) }
         }.orEmpty()
-        val libraryIds = libraries.map { it.id }.toSet()
-        val selected = root.optJSONArray("sessionSelectedLibraryIds")?.let { array ->
-            (0 until array.length()).mapNotNull { index ->
-                array.optString(index).takeIf { it.isNotBlank() && it in libraryIds }
-            }
-        }.orEmpty().toSet()
         return KnowledgePersistedState(
             libraries = libraries,
-            sessionSelectedLibraryIds = selected,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
         )
     }

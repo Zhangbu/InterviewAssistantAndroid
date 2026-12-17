@@ -18,6 +18,8 @@ import java.security.MessageDigest
  * JSON codec for individual [InterviewHistorySession] records and [HistorySettings].
  */
 internal object InterviewHistoryCodec {
+    private const val MAX_KNOWLEDGE_SOURCES_PER_TURN: Int = 12
+
     fun encodeSession(session: InterviewHistorySession): JSONObject = JSONObject().apply {
         put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
         put("id", session.id)
@@ -131,6 +133,32 @@ internal object InterviewHistoryCodec {
         put("candidateAnswerSource", turn.candidateAnswerSource.wireValue)
         turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
         turn.mockAnswerDigest?.let { put("mockAnswerDigest", it) }
+        if (turn.localKnowledgeSources.isNotEmpty()) {
+            put("localKnowledgeSources", JSONArray().apply {
+                turn.localKnowledgeSources.take(MAX_KNOWLEDGE_SOURCES_PER_TURN).forEach { source ->
+                    put(JSONObject().apply {
+                        put("libraryId", source.libraryId.take(80))
+                        put("libraryName", source.libraryName.take(80))
+                        put("documentId", source.documentId.take(80))
+                        put("documentTitle", source.documentTitle.take(160))
+                        put("sourceType", source.sourceType.wire)
+                        put("sourceUri", source.sourceUri.take(400))
+                        put("sourcePath", source.sourcePath.take(240))
+                        put("locator", source.locator.take(160))
+                        source.page?.let { put("page", it) }
+                        put("license", source.license.take(80))
+                        put("attribution", source.attribution.take(240))
+                        if (source.metadata.isNotEmpty()) {
+                            put("metadata", JSONObject().apply {
+                                source.metadata.entries.take(16).forEach { (key, value) ->
+                                    put(key.take(40), value.take(160))
+                                }
+                            })
+                        }
+                    })
+                }
+            })
+        }
     }
 
     private fun decodeTurn(obj: JSONObject): HistoryTurnRecord {
@@ -166,7 +194,47 @@ internal object InterviewHistoryCodec {
             candidateAnswerSource = effectiveSource,
             candidateAnswerUpdatedAtEpochMs = updatedAt,
             mockAnswerDigest = obj.optString("mockAnswerDigest", "").takeIf(HistoryLimits::isValidMockAnswerDigest),
+            localKnowledgeSources = decodeLocalKnowledgeSources(obj.optJSONArray("localKnowledgeSources")),
         )
+    }
+
+    private fun decodeLocalKnowledgeSources(array: JSONArray?): List<KnowledgeSourceRef> {
+        if (array == null) return emptyList()
+        val result = ArrayList<KnowledgeSourceRef>()
+        for (index in 0 until minOf(array.length(), MAX_KNOWLEDGE_SOURCES_PER_TURN)) {
+            val item = array.optJSONObject(index) ?: continue
+            val libraryId = HistoryLimits.sanitizeMeta(item.optString("libraryId", ""))
+            val documentId = HistoryLimits.sanitizeMeta(item.optString("documentId", ""))
+            val documentTitle = HistoryLimits.sanitizeMeta(item.optString("documentTitle", ""))
+            if (libraryId.isBlank() || documentId.isBlank() || documentTitle.isBlank()) continue
+            val metadata = LinkedHashMap<String, String>()
+            item.optJSONObject("metadata")?.let { meta ->
+                val keys = meta.keys()
+                while (keys.hasNext() && metadata.size < 16) {
+                    val key = keys.next()
+                    if (key.isBlank()) continue
+                    val value = meta.optString(key, "")
+                    if (value.isNotBlank()) metadata[key.take(40)] = value.take(160)
+                }
+            }
+            result.add(
+                KnowledgeSourceRef(
+                    libraryId = libraryId,
+                    libraryName = HistoryLimits.sanitizeMeta(item.optString("libraryName", "")),
+                    documentId = documentId,
+                    documentTitle = documentTitle,
+                    sourceType = KnowledgeSourceType.fromWire(item.optString("sourceType", "")),
+                    sourceUri = item.optString("sourceUri", "").trim().take(400),
+                    sourcePath = item.optString("sourcePath", "").trim().take(240),
+                    locator = HistoryLimits.sanitizeMeta(item.optString("locator", "")),
+                    page = item.optInt("page", 0).takeIf { it > 0 },
+                    license = HistoryLimits.sanitizeMeta(item.optString("license", "")),
+                    attribution = HistoryLimits.sanitizeMeta(item.optString("attribution", "")),
+                    metadata = metadata,
+                ),
+            )
+        }
+        return result
     }
 
     private fun encodeTranscript(entry: HistoryTranscriptEntry): JSONObject = JSONObject().apply {

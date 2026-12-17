@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -77,6 +78,12 @@ internal fun LocalKnowledgeScreen(
     var showGithubInput by rememberSaveable { mutableStateOf(false) }
     var showWebInput by rememberSaveable { mutableStateOf(false) }
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
+
+    // Any authorization/revision change (session selection, enable/disable, delete, import) must
+    // immediately invalidate previously displayed hits so stale local material is never shown.
+    LaunchedEffect(state.accessRevision) {
+        searchOutcome = searchOutcome?.let { controller.revalidateForSend(it) }
+    }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val libraryId = targetLibrary?.id
@@ -201,7 +208,7 @@ internal fun LocalKnowledgeScreen(
             }
 
             if (state.loadWarning.isNotBlank()) {
-                KnowledgeNotice(state.loadWarning, isError = false)
+                KnowledgeNotice(state.loadWarning, isError = state.recoveryBlocked)
             }
             if (state.importing) {
                 SchemeBCard {
@@ -240,6 +247,7 @@ internal fun LocalKnowledgeScreen(
                 trailing = {
                     TextButton(
                         modifier = Modifier.heightIn(min = 48.dp),
+                        enabled = !state.recoveryBlocked,
                         onClick = { createDialogVisible = true },
                     ) { Text(stringResource(R.string.local_kb_action_new_library), color = palette.accentIris) }
                 },
@@ -308,6 +316,7 @@ internal fun LocalKnowledgeScreen(
                             ) {
                                 Checkbox(
                                     checked = isSelectedForSession,
+                                    enabled = !state.recoveryBlocked,
                                     onCheckedChange = { checked ->
                                         controller.setLibrarySelectedForSession(library.id, checked)
                                     },
@@ -335,6 +344,7 @@ internal fun LocalKnowledgeScreen(
                                 }
                                 TextButton(
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    enabled = !state.recoveryBlocked,
                                     onClick = { controller.setLibraryEnabled(library.id, !library.enabled) },
                                 ) {
                                     Text(
@@ -350,10 +360,12 @@ internal fun LocalKnowledgeScreen(
                             ) {
                                 TextButton(
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    enabled = !state.recoveryBlocked,
                                     onClick = { editLibraryId = library.id },
                                 ) { Text(stringResource(R.string.local_kb_action_edit)) }
                                 TextButton(
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    enabled = !state.recoveryBlocked,
                                     onClick = { deleteLibraryId = library.id },
                                 ) { Text(stringResource(R.string.local_kb_action_delete), color = palette.semanticDangerInk) }
                             }
@@ -398,10 +410,12 @@ internal fun LocalKnowledgeScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         TextButton(
                                             modifier = Modifier.heightIn(min = 48.dp),
+                                            enabled = !state.recoveryBlocked,
                                             onClick = { detailDocumentId = document.id },
                                         ) { Text(stringResource(R.string.local_kb_action_details)) }
                                         TextButton(
                                             modifier = Modifier.heightIn(min = 48.dp),
+                                            enabled = !state.recoveryBlocked,
                                             onClick = { controller.removeDocument(library.id, document.id) },
                                         ) {
                                             Text(
@@ -426,7 +440,7 @@ internal fun LocalKnowledgeScreen(
                     stringResource(R.string.local_kb_import_no_target)
                 },
             ) {
-                val enabledForImport = targetLibrary != null && !state.importing
+                val enabledForImport = targetLibrary != null && !state.importing && !state.recoveryBlocked
                 Text(
                     text = stringResource(R.string.local_kb_import_formats_hint),
                     style = MaterialTheme.typography.bodySmall,
@@ -435,11 +449,10 @@ internal fun LocalKnowledgeScreen(
                 SchemeBSecondaryButton(
                     text = stringResource(R.string.local_kb_action_pick_file),
                     onClick = {
-                        // Public document types only; .doc is rejected with an explicit message.
+                        // Public supported document types only; legacy .doc is rejected explicitly.
                         filePicker.launch(arrayOf(
                             "application/pdf",
                             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            "application/msword",
                             "text/plain",
                             "text/markdown",
                             "application/json",
@@ -530,6 +543,7 @@ internal fun LocalKnowledgeScreen(
                 ) {
                     Checkbox(
                         checked = state.semanticSearchEnabled,
+                        enabled = !state.recoveryBlocked,
                         onCheckedChange = { controller.setSemanticSearchEnabled(it) },
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -564,9 +578,11 @@ internal fun LocalKnowledgeScreen(
                         searching = true
                         scope.launch {
                             try {
-                                searchOutcome = withContext(Dispatchers.Default) {
+                                val outcome = withContext(Dispatchers.Default) {
                                     controller.search(query)
                                 }
+                                // A concurrent authorization change while searching must discard old hits.
+                                searchOutcome = controller.revalidateForSend(outcome)
                             } finally {
                                 searching = false
                             }

@@ -1,26 +1,48 @@
 package com.interviewassistant.android
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
+import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.concurrent.thread
 
 class LocalKnowledgeTest {
     private class FakeHttpClient(
@@ -138,6 +160,9 @@ class LocalKnowledgeTest {
         privateRepo: Boolean = false,
         commitSha: String = "a".repeat(40),
         treeSha: String = "b".repeat(40),
+        extraTreePaths: List<String> = emptyList(),
+        rawOverrides: Map<String, String> = emptyMap(),
+        treeSizeOverride: Int? = null,
     ): FakeHttpClient {
         val repo = JSONObject()
             .put("full_name", "acme/kb")
@@ -152,24 +177,32 @@ class LocalKnowledgeTest {
             .put("sha", commitSha)
             .put("commit", JSONObject().put("tree", JSONObject().put("sha", treeSha)))
             .toString()
-        val tree = JSONObject().put("tree", JSONArray()
-            .put(JSONObject().put("type", "blob").put("path", "README.md").put("size", 20))
-            .put(JSONObject().put("type", "blob").put("path", "LICENSE").put("size", 20))
-            .put(JSONObject().put("type", "blob").put("path", "docs/data-format.md").put("size", 20))
-            .put(JSONObject().put("type", "blob").put("path", "docs/example.json").put("size", 20))
-            .put(JSONObject().put("type", "blob").put("path", "data/demo.json").put("size", 100))
-            .put(JSONObject().put("type", "blob").put("path", "src/Main.kt").put("size", 20))
-            .put(JSONObject().put("type", "blob").put("path", ".env").put("size", 10))
-            .put(JSONObject().put("type", "blob").put("path", "secret.pem").put("size", 10))
-        ).toString()
-        val rawFiles = mapOf(
+        val treePaths = mutableListOf(
+            "README.md", "LICENSE", "docs/data-format.md", "docs/example.json",
+            "data/demo.json", "src/Main.kt", ".env", "secret.pem",
+        )
+        treePaths.addAll(extraTreePaths)
+        val treeArray = JSONArray()
+        if (treeSizeOverride != null) {
+            repeat(treeSizeOverride) { index ->
+                treeArray.put(JSONObject().put("type", "blob").put("path", "data/generated-$index.json").put("size", 20))
+            }
+        } else {
+            treePaths.forEach { path ->
+                treeArray.put(JSONObject().put("type", "blob").put("path", path).put("size", 100))
+            }
+        }
+        val tree = JSONObject().put("tree", treeArray).toString()
+        val rawFiles = HashMap<String, String>()
+        rawFiles.putAll(mapOf(
             "README.md" to "# Acme KB\n\n公开项目说明文档。\n",
             "LICENSE" to "MIT License\n\nPermission is hereby granted.\n",
             "docs/data-format.md" to "# 数据格式\n\n题库 JSON 使用 schemaVersion 和 questions 字段。\n",
             "docs/example.json" to questionBankJson(bankId = "example-zh-cn", title = "格式示例"),
             "data/demo.json" to questionBankJson(),
             "src/Main.kt" to "fun main() { println(\"demo\") }\n",
-        )
+        ))
+        rawFiles.putAll(rawOverrides)
         return FakeHttpClient { url, _, _ ->
             when {
                 url == "https://api.github.com/repos/acme/kb" -> KnowledgeHttpResult.Success(200, repo)
@@ -179,7 +212,8 @@ class LocalKnowledgeTest {
                 url.startsWith("https://raw.githubusercontent.com/acme/kb/$commitSha/") -> {
                     val encodedPath = url.substringAfter("$commitSha/")
                     val path = URLDecoder.decode(encodedPath, "UTF-8")
-                    val content = rawFiles[path] ?: return@FakeHttpClient KnowledgeHttpResult.Success(404, "")
+                    val content = rawOverrides[path] ?: rawFiles[path]
+                        ?: return@FakeHttpClient KnowledgeHttpResult.Success(404, "")
                     KnowledgeHttpResult.Success(200, content)
                 }
                 else -> KnowledgeHttpResult.Success(404, "")
@@ -195,6 +229,10 @@ class LocalKnowledgeTest {
         val alpha = controller.createLibrary("  Java 基础  ", "面试资料").getOrThrow()
         val beta = controller.createLibrary("Redis").getOrThrow()
         assertEquals(2, controller.state.value.libraries.size)
+        // Creating libraries must not implicitly authorize them for the current session.
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(controller.setLibrarySelectedForSession(alpha.id, true).isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(beta.id, true).isSuccess)
         assertEquals(setOf(alpha.id, beta.id), controller.state.value.selectedLibraryIds)
         assertTrue(controller.createLibrary(" java   基础 ").isFailure)
         assertTrue(controller.updateLibrary(alpha.id, "Java 核心").isSuccess)
@@ -206,11 +244,11 @@ class LocalKnowledgeTest {
         assertEquals(listOf(alpha.id), controller.state.value.libraries.map { it.id })
         assertEquals(setOf(alpha.id), controller.state.value.selectedLibraryIds)
 
-        // Reload from the same storage to verify persisted libraries and selection.
+        // Reload from the same storage to verify persisted libraries, while session selection resets.
         val reloaded = testController(storage = storage)
         assertEquals(1, reloaded.state.value.libraries.size)
         assertEquals("Java 核心", reloaded.state.value.libraries.single().name)
-        assertEquals(setOf(alpha.id), reloaded.state.value.selectedLibraryIds)
+        assertTrue(reloaded.state.value.selectedLibraryIds.isEmpty())
 
         // A failed save must not mutate in-memory state.
         storage.failNextSave = true
@@ -262,7 +300,6 @@ class LocalKnowledgeTest {
                     ),
                 ),
             ),
-            sessionSelectedLibraryIds = setOf("kb-1"),
             semanticSearchEnabled = true,
         )
         assertTrue(storage.save(state).isSuccess)
@@ -273,6 +310,10 @@ class LocalKnowledgeTest {
         assertTrue(corrupted.isFailure)
         val controller = testController(storage = storage)
         assertTrue(controller.state.value.loadWarning.isNotBlank())
+        assertTrue(controller.state.value.recoveryBlocked)
+        assertTrue(controller.state.value.libraries.isEmpty())
+        assertTrue(controller.createLibrary("只读保护").isFailure)
+        assertTrue(controller.setSemanticSearchEnabled(true).isFailure)
         assertTrue(controller.state.value.libraries.isEmpty())
         assertTrue(file.readText().contains("broken-json"))
         directory.deleteRecursively()
@@ -320,6 +361,9 @@ class LocalKnowledgeTest {
 
         val library = controller.state.value.libraries.single()
         assertEquals(5, library.documentCount)
+        // Imported libraries still require an explicit current-session selection before retrieval.
+        assertTrue(controller.search("TCP").hits.isEmpty())
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         val mdDoc = library.documents.first { it.sourceType == KnowledgeSourceType.MARKDOWN }
         assertEquals("redis", mdDoc.title)
         assertTrue(mdDoc.chunks.any { it.heading == "缓存" && it.locator.contains("章节：缓存") })
@@ -424,15 +468,16 @@ class LocalKnowledgeTest {
         assertTrue(outcome is KnowledgeImportOutcome.Success)
         outcome as KnowledgeImportOutcome.Success
         val paths = outcome.documents.map { it.sourcePath }.toSet()
-        assertTrue(paths.containsAll(listOf("README.md", "LICENSE", "docs/data-format.md", "data/demo.json", "src/Main.kt")))
-        assertFalse(paths.contains("docs/example.json"))
-        assertFalse(paths.contains(".env"))
-        assertFalse(paths.contains("secret.pem"))
-        assertTrue(outcome.skippedPaths.contains("docs/example.json"))
-        assertTrue(outcome.skippedPaths.contains(".env"))
-        assertTrue(outcome.skippedPaths.contains("secret.pem"))
+        // Only formal data/*.json files are imported; docs, examples, code and secret-like paths are skipped.
+        assertEquals(setOf("data/demo.json"), paths)
+        listOf("README.md", "LICENSE", "docs/data-format.md", "docs/example.json", "src/Main.kt", ".env", "secret.pem")
+            .forEach { skipped ->
+                assertFalse("unexpected imported path: $skipped", paths.contains(skipped))
+                assertTrue("expected skipped path: $skipped", outcome.skippedPaths.contains(skipped))
+            }
 
         val library = controller.state.value.libraries.single()
+        assertEquals(1, library.documentCount)
         val demo = library.documents.first { it.sourcePath == "data/demo.json" }
         assertEquals(KnowledgeSourceType.GITHUB, demo.sourceType)
         assertEquals(commitSha, demo.metadata["commitSha"])
@@ -441,16 +486,15 @@ class LocalKnowledgeTest {
         assertEquals("MIT", demo.metadata["license"])
         assertEquals("MIT", demo.license)
         assertTrue(demo.sourceUri.contains("/blob/$commitSha/"))
-        assertTrue(demo.chunks.single().attribution.contains("MIT"))
-        assertTrue(demo.chunks.single().attribution.contains(commitSha.take(12)))
-        val readme = library.documents.first { it.sourcePath == "README.md" }
-        assertTrue(readme.title.contains("README"))
-        assertEquals(commitSha, readme.metadata["commitSha"])
+        assertTrue(demo.chunks.first().attribution.contains("MIT"))
+        assertTrue(demo.chunks.first().attribution.contains(commitSha.take(12)))
+        assertTrue(demo.chunks.first().attribution.contains("CC-BY-4.0"))
         // Every raw request is pinned to the full commit SHA and public API only.
         assertTrue(http.calls.any { it == "https://api.github.com/repos/acme/kb" })
         assertTrue(http.calls.any { it == "https://api.github.com/repos/acme/kb/commits/main" })
         assertTrue(http.calls.filter { it.startsWith("https://raw.githubusercontent.com/") }
             .all { it.contains("/$commitSha/") })
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         val hit = controller.search("布隆过滤器").hits.first()
         assertEquals("data/demo.json", hit.source.sourcePath)
         assertEquals(commitSha, hit.source.metadata["commitSha"])
@@ -593,6 +637,7 @@ class LocalKnowledgeTest {
     fun kb06_localFullTextSearchAndDeleteDisableIsolation() = runBlocking {
         val controller = testController()
         val lib = controller.createLibrary("本地检索").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         controller.importLocalFile(
             lib.id,
             "java.txt",
@@ -628,6 +673,7 @@ class LocalKnowledgeTest {
     fun kb07_optionalLocalSemanticSearchAndUnavailableEncoderDegradesToFullText() = runBlocking {
         val controller = testController()
         val lib = controller.createLibrary("语义").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         controller.importLocalFile(
             lib.id,
             "redis.txt",
@@ -661,6 +707,7 @@ class LocalKnowledgeTest {
     fun kb07_unavailableSemanticEncoderDowngradesAndReportsReason() = runBlocking {
         val controller = testController(encoder = UnavailableEncoder())
         val lib = controller.createLibrary("降级").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         controller.importLocalFile(lib.id, "java.txt", "Java 线程池使用阻塞队列。".toByteArray())
         assertFalse(controller.state.value.semanticAvailable)
         assertTrue(controller.setSemanticSearchEnabled(true).isSuccess)
@@ -681,6 +728,8 @@ class LocalKnowledgeTest {
         val controller = testController()
         val libA = controller.createLibrary("A").getOrThrow()
         val libB = controller.createLibrary("B").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(libA.id, true).isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(libB.id, true).isSuccess)
         val sharedText = "Redis 缓存穿透可以通过布隆过滤器拦截无效请求。"
         controller.importLocalFile(libA.id, "shared.txt", sharedText.toByteArray())
         controller.importLocalFile(libB.id, "shared.txt", sharedText.toByteArray())
@@ -712,6 +761,11 @@ class LocalKnowledgeTest {
         controller.importLocalFile(libA.id, "alpha.txt", "alpha-unique-token 专属甲库内容".toByteArray())
         controller.importLocalFile(libB.id, "beta.txt", "beta-unique-token 专属乙库内容".toByteArray())
 
+        // Session starts with no authorization even after creating/importing libraries.
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(controller.search("alpha-unique-token").hits.isEmpty())
+        assertTrue(controller.setLibrarySelectedForSession(libA.id, true).isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(libB.id, true).isSuccess)
         assertTrue(controller.search("alpha-unique-token").hits.any { it.source.libraryId == libA.id })
         assertTrue(controller.search("beta-unique-token").hits.any { it.source.libraryId == libB.id })
 
@@ -731,10 +785,17 @@ class LocalKnowledgeTest {
         assertTrue(none.searchedLibraryIds.isEmpty())
         assertEquals("本场未选择启用的本地知识库", none.interviewStatusText())
 
-        // Selection is persisted and stale IDs are dropped on reload.
+        // Selection is session-scoped and must never persist across controller/session reload.
         val reloaded = testController(storage = storage)
-        assertTrue(reloaded.state.value.selectedLibraryIds.contains(libB.id))
-        assertFalse(reloaded.state.value.selectedLibraryIds.contains(libA.id))
+        assertEquals(2, reloaded.state.value.libraries.size)
+        assertTrue(reloaded.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(reloaded.search("beta-unique-token").hits.isEmpty())
+
+        // Explicit new-session reset revokes in-memory selection as well.
+        assertTrue(controller.setLibrarySelectedForSession(libA.id, true).isSuccess)
+        assertTrue(controller.resetForNewSession().isSuccess)
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(controller.search("alpha-unique-token").hits.isEmpty())
     }
 
     // KB-10: source traceability in search hits, details and prompt context.
@@ -744,6 +805,7 @@ class LocalKnowledgeTest {
             pdfExtractor = FakePdfExtractor(listOf(ParsedPdfPage(7, "第七页讲解分布式事务与 TCC 模式。"))),
         )
         val lib = controller.createLibrary("来源追溯").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         controller.importLocalFile(lib.id, "tx.pdf", byteArrayOf(1, 2, 3))
         controller.importLocalFile(
             lib.id,
@@ -850,6 +912,7 @@ class LocalKnowledgeTest {
         // No remote configuration at all: local import and retrieval still work.
         val localOnly = testController()
         val localLib = localOnly.createLibrary("纯本地").getOrThrow()
+        assertTrue(localOnly.setLibrarySelectedForSession(localLib.id, true).isSuccess)
         assertTrue(localOnly.importLocalFile(localLib.id, "local.txt", "无需远程配置也能检索".toByteArray()) is KnowledgeImportOutcome.Success)
         assertTrue(localOnly.search("远程配置").hits.isNotEmpty())
     }
@@ -923,6 +986,7 @@ class LocalKnowledgeTest {
         val storage = InMemoryKnowledgeStorage()
         val controller = testController(storage = storage, http = http)
         val lib = controller.createLibrary("离线").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
         val outcome = controller.importLocalFile(lib.id, "secret.txt", "本地机密文档 token=abc123".toByteArray())
         assertTrue(outcome is KnowledgeImportOutcome.Success)
         assertTrue(controller.search("机密").hits.isNotEmpty())
@@ -931,5 +995,747 @@ class LocalKnowledgeTest {
         assertTrue(persistedText.contains("secret.txt"))
         assertFalse(persistedText.contains("Authorization"))
         assertFalse(persistedText.contains("Bearer"))
+    }
+
+    // P1: release identity and 0.0.9 upgrade metadata.
+    @Test
+    fun p1_buildConfigReportsRelease009Version() {
+        assertEquals(38, BuildConfig.VERSION_CODE)
+        assertEquals("0.0.9", BuildConfig.VERSION_NAME)
+    }
+
+    // P1: new library is never implicitly selected; session reset revokes in-flight hits.
+    @Test
+    fun p1_newLibraryNotSelectedAndResetRevokesOutstandingHits() = runBlocking {
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage)
+        val lib = controller.createLibrary("本场隔离").getOrThrow()
+        controller.importLocalFile(lib.id, "secret.txt", "未授权专属片段 UNIQUE_SECRET_ALPHA 内容".toByteArray())
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        val unauthorized = controller.search("UNIQUE_SECRET_ALPHA")
+        assertTrue(unauthorized.hits.isEmpty())
+
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val authorized = controller.search("UNIQUE_SECRET_ALPHA")
+        assertTrue(authorized.hits.isNotEmpty())
+        assertTrue(controller.isOutcomeCurrent(authorized))
+        val pending = KnowledgeAnswerInjectionResolver.retrieve(controller, "UNIQUE_SECRET_ALPHA")
+        assertTrue(pending.context.contains("UNIQUE_SECRET_ALPHA"))
+        assertEquals(1, pending.sources.size)
+
+        assertTrue(controller.resetForNewSession().isSuccess)
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        val revalidated = KnowledgeAnswerInjectionResolver.afterRemoteSuspension(controller, pending)
+        assertTrue(revalidated.context.isEmpty())
+        assertTrue(revalidated.sources.isEmpty())
+        assertTrue(revalidated.status.contains("废弃"))
+        val stale = controller.revalidateForSend(authorized)
+        assertTrue(stale.hits.isEmpty())
+        assertTrue(stale.authorizationRevoked)
+        assertTrue(stale.interviewStatusText().contains("废弃"))
+        assertFalse(controller.isOutcomeCurrent(authorized))
+
+        // Selection survives for the session, but never persists across reload/restart.
+        val inSession = controller.search("UNIQUE_SECRET_ALPHA")
+        assertTrue(inSession.hits.isEmpty())
+        val reloaded = testController(storage = storage)
+        assertTrue(reloaded.state.value.selectedLibraryIds.isEmpty())
+        assertEquals(1, reloaded.state.value.totalDocumentCount)
+        assertTrue(reloaded.search("UNIQUE_SECRET_ALPHA").hits.isEmpty())
+    }
+
+    // P1: every authorization change invalidates a pending retrieval before send.
+    @Test
+    fun p1_revocationActionsInvalidatePendingHitsBeforeSend() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("撤回").getOrThrow()
+        controller.importLocalFile(lib.id, "a.txt", "SECRET_A 布隆过滤器拦截无效请求".toByteArray())
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+
+        // Disable.
+        val p1 = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(p1.context.contains("SECRET_A"))
+        assertTrue(controller.setLibraryEnabled(lib.id, false).isSuccess)
+        val r1 = KnowledgeAnswerInjectionResolver.beforeSend(controller, p1)
+        assertTrue(r1.context.isEmpty())
+        assertTrue(r1.sources.isEmpty())
+        assertTrue(r1.status.contains("废弃"))
+
+        // Unselect.
+        assertTrue(controller.setLibraryEnabled(lib.id, true).isSuccess)
+        val p2 = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(p2.context.contains("SECRET_A"))
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+        val r2 = KnowledgeAnswerInjectionResolver.afterRemoteSuspension(controller, p2)
+        assertTrue(r2.context.isEmpty())
+        assertTrue(r2.sources.isEmpty())
+
+        // Delete library.
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val p3 = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(p3.context.contains("SECRET_A"))
+        assertTrue(controller.deleteLibrary(lib.id).isSuccess)
+        val r3 = KnowledgeAnswerInjectionResolver.beforeSend(controller, p3)
+        assertTrue(r3.context.isEmpty())
+        assertTrue(r3.sources.isEmpty())
+
+        // Delete document.
+        val lib2 = controller.createLibrary("删除文档").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib2.id, true).isSuccess)
+        controller.importLocalFile(lib2.id, "b.txt", "SECRET_B 布隆过滤器".toByteArray())
+        val p4 = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(p4.context.contains("SECRET_B"))
+        val docId = controller.state.value.libraries.first { it.id == lib2.id }.documents.single().id
+        assertTrue(controller.removeDocument(lib2.id, docId).isSuccess)
+        val r4 = KnowledgeAnswerInjectionResolver.beforeSend(controller, p4)
+        assertTrue(r4.context.isEmpty())
+        assertTrue(r4.sources.isEmpty())
+
+        // New import bumps the access revision, so a prior in-flight outcome is conservatively dropped.
+        controller.importLocalFile(lib2.id, "c.txt", "OTHER_DOC_C 布隆过滤器".toByteArray())
+        val p5 = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(p5.context.contains("OTHER_DOC_C"))
+        controller.importLocalFile(lib2.id, "d.txt", "UPDATED_D 布隆过滤器".toByteArray())
+        val r5 = KnowledgeAnswerInjectionResolver.beforeSend(controller, p5)
+        assertTrue(r5.context.isEmpty())
+        assertTrue(r5.sources.isEmpty())
+    }
+
+    // P1: partial revalidation keeps authorized hits aligned with rendered context; budget alignment.
+    @Test
+    fun p1_partialRevalidationAndRenderedContextMatchExposedSources() = runBlocking {
+        val controller = testController()
+        val libA = controller.createLibrary("甲库").getOrThrow()
+        val libB = controller.createLibrary("乙库").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(libA.id, true).isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(libB.id, true).isSuccess)
+        controller.importLocalFile(libA.id, "alpha.txt", "ALPHA_SHARED 布隆过滤器 甲库独有内容".toByteArray())
+        controller.importLocalFile(libB.id, "beta.txt", "BETA_SHARED 布隆过滤器 乙库独有内容".toByteArray())
+
+        val both = controller.search("布隆过滤器", topK = 10)
+        assertEquals(setOf(libA.id, libB.id), both.hits.map { it.source.libraryId }.toSet())
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertEquals(setOf(libA.id, libB.id), injection.sources.map { it.libraryId }.toSet())
+        assertTrue(injection.context.contains("ALPHA_SHARED"))
+        assertTrue(injection.context.contains("BETA_SHARED"))
+
+        assertTrue(controller.setLibrarySelectedForSession(libB.id, false).isSuccess)
+        // Any authorization revision change conservatively invalidates the whole earlier outcome.
+        val filtered = KnowledgeAnswerInjectionResolver.beforeSend(controller, injection)
+        assertTrue(filtered.context.isEmpty())
+        assertTrue(filtered.sources.isEmpty())
+        assertTrue(filtered.status.contains("废弃"))
+
+        // Defense in depth: even at the current revision, per-hit revalidation filters out only
+        // hits whose library/document is no longer authorized and keeps remaining hits aligned.
+        val currentRevisionBoth = both.copy(authorizationRevision = controller.state.value.accessRevision)
+        val partialOutcome = controller.revalidateForSend(currentRevisionBoth)
+        assertTrue(partialOutcome.hits.isNotEmpty())
+        assertTrue(partialOutcome.hits.all { it.source.libraryId == libA.id })
+        assertFalse(partialOutcome.authorizationRevoked)
+        val stillAuthorized = KnowledgeAnswerInjectionResolver.beforeSend(
+            controller,
+            injection.copy(outcome = currentRevisionBoth),
+        )
+        assertEquals(listOf(libA.id), stillAuthorized.sources.map { it.libraryId })
+        assertTrue(stillAuthorized.context.contains("ALPHA_SHARED"))
+        assertFalse(stillAuthorized.context.contains("BETA_SHARED"))
+        assertFalse(stillAuthorized.status.contains("废弃"))
+        assertEquals(
+            stillAuthorized.sources,
+            stillAuthorized.outcome!!.includedHits(KnowledgeAnswerInjectionResolver.PROMPT_MAX_CHARS).map { it.source },
+        )
+
+        // Budgeted rendering only exposes sources that actually fit into the rendered context.
+        val hitA = KnowledgeSearchHit(
+            chunk = KnowledgeChunk(id = "a#0", chunkIndex = 0, text = "A".repeat(400)),
+            source = KnowledgeSourceRef(
+                libraryId = "a",
+                libraryName = "库A",
+                documentId = "a",
+                documentTitle = "文档甲",
+                sourceType = KnowledgeSourceType.TEXT,
+                locator = "章节：甲",
+            ),
+            score = 1.0,
+        )
+        val hitB = hitA.copy(
+            chunk = hitA.chunk.copy(id = "b#0", text = "B".repeat(400)),
+            source = hitA.source.copy(libraryId = "b", libraryName = "库B", documentId = "b", documentTitle = "文档乙"),
+        )
+        val outcome = KnowledgeRetrievalOutcome(query = "q", hits = listOf(hitA, hitB))
+        val (context, included) = outcome.renderedContext(260)
+        assertEquals(1, included.size)
+        assertEquals("a", included.single().source.libraryId)
+        assertTrue(context.contains("文档甲"))
+        assertFalse(context.contains("文档乙"))
+        assertTrue(context.length <= 260)
+        assertEquals(included.map { it.source }, outcome.includedHits(260).map { it.source })
+        val (tiny, tinyIncluded) = outcome.renderedContext(70)
+        assertEquals("", tiny)
+        assertTrue(tinyIncluded.isEmpty())
+    }
+
+    // P1: corrupt/unsupported persisted data enters read-only recovery and keeps the original file.
+    @Test
+    fun p1_recoveryBlockedBlocksAllWritesAndPreservesCorruptFile() = runBlocking {
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-recovery-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val file = File(dir, "knowledge.json")
+            val original = "{broken-json-content".toByteArray()
+            file.writeBytes(original)
+            val http = FakeHttpClient { url, _, _ -> error("recovery must not touch network: $url") }
+            val controller = testController(storage = JsonKnowledgeStorage(file), http = http)
+            assertTrue(controller.state.value.recoveryBlocked)
+            assertTrue(controller.state.value.loadWarning.isNotBlank())
+            assertTrue(controller.createLibrary("禁止创建").isFailure)
+            assertTrue(controller.setSemanticSearchEnabled(true).isFailure)
+            val local = controller.importLocalFile("kb-x", "a.txt", "内容".toByteArray()) as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.STORAGE_FAILURE, local.reason)
+            val github = controller.importGitHub("kb-x", "https://github.com/acme/kb") as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.STORAGE_FAILURE, github.reason)
+            val web = controller.importWebPage("kb-x", "https://example.com/a") as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.STORAGE_FAILURE, web.reason)
+            assertTrue(controller.setLibrarySelectedForSession("kb-x", true).isFailure)
+            assertEquals(0, controller.state.value.libraries.size)
+            assertTrue(http.calls.isEmpty())
+            assertTrue(file.readBytes().contentEquals(original))
+
+            val reloaded = testController(storage = JsonKnowledgeStorage(file), http = http)
+            assertTrue(reloaded.state.value.recoveryBlocked)
+            assertTrue(reloaded.createLibrary("仍禁止").isFailure)
+            assertTrue(file.readBytes().contentEquals(original))
+
+            // Unsupported schema versions also fail closed and preserve the original bytes.
+            val schemaFile = File(dir, "schema.json")
+            val schemaBytes = "{\"schemaVersion\":999,\"libraries\":[]}".toByteArray()
+            schemaFile.writeBytes(schemaBytes)
+            val schemaController = testController(storage = JsonKnowledgeStorage(schemaFile), http = http)
+            assertTrue(schemaController.state.value.recoveryBlocked)
+            assertTrue(schemaController.createLibrary("不支持版本").isFailure)
+            assertTrue(schemaFile.readBytes().contentEquals(schemaBytes))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // P2: GitHub import only accepts formal data/*.json and behaves incrementally.
+    @Test
+    fun p2_githubScopeOnlyFormalDataAndIncrementalSkipUpdateDedup() = runBlocking {
+        val raw = HashMap<String, String>()
+        raw["data/demo.json"] = questionBankJson()
+        raw["data/z-copy.json"] = questionBankJson()
+        raw["inbox/weekly-01.json"] = questionBankJson(title = "weekly 草稿")
+        raw["data/example.json"] = questionBankJson(bankId = "example-zh-cn", title = "格式示例")
+        raw["example.json"] = questionBankJson(title = "根目录示例")
+        val extraPaths = listOf(
+            "inbox/weekly-01.json",
+            "inbox/weekly-02.json",
+            "data/z-copy.json",
+            "data/example.json",
+            "example.json",
+        )
+        val http = gitHubFixture(extraTreePaths = extraPaths, rawOverrides = raw)
+        val controller = testController(http = http)
+        val lib = controller.createLibrary("GitHub 白名单").getOrThrow()
+
+        val first = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertEquals(listOf("data/demo.json"), first.documents.map { it.sourcePath })
+        listOf("inbox/weekly-01.json", "inbox/weekly-02.json", "data/example.json", "example.json", "docs/example.json")
+            .forEach { assertTrue("expected skipped: $it", first.skippedPaths.contains(it)) }
+        assertTrue(first.skippedUnchangedPaths.contains("data/z-copy.json"))
+        assertTrue(first.updatedPaths.isEmpty())
+        assertEquals(1, controller.state.value.libraries.single().documentCount)
+        assertEquals("data/demo.json", controller.state.value.libraries.single().documents.single().sourcePath)
+        assertTrue(controller.state.value.libraries.single().documents.none { it.sourcePath.contains("inbox/") })
+
+        val second = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertTrue(second.documents.isEmpty())
+        assertTrue(second.skippedUnchangedPaths.contains("data/demo.json"))
+        assertTrue(second.updatedPaths.isEmpty())
+        assertTrue(controller.state.value.lastNotice.contains("未变化"))
+        assertEquals(1, controller.state.value.totalDocumentCount)
+
+        // Changed content updates the existing path without increasing the document count.
+        raw["data/demo.json"] = questionBankJson(title = "Redis 面试题库 v2")
+            .replace("缓存穿透", "缓存击穿")
+        val third = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertEquals(2, third.documents.size)
+        assertEquals(setOf("data/demo.json", "data/z-copy.json"), third.documents.map { it.sourcePath }.toSet())
+        assertEquals(listOf("data/demo.json"), third.updatedPaths)
+        assertEquals(2, controller.state.value.libraries.single().documentCount)
+        assertEquals(2, controller.state.value.totalDocumentCount)
+        assertTrue(controller.state.value.lastNotice.contains("更新 1"))
+        val updatedDoc = controller.state.value.libraries.single().documents.first { it.sourcePath == "data/demo.json" }
+        val untouchedPath = controller.state.value.libraries.single().documents.first { it.sourcePath == "data/z-copy.json" }
+        assertTrue(updatedDoc.chunks.single().text.contains("缓存击穿"))
+        assertFalse(updatedDoc.chunks.single().text.contains("缓存穿透"))
+        assertEquals("data/demo.json", updatedDoc.sourcePath)
+        assertTrue(untouchedPath.chunks.single().text.contains("缓存穿透"))
+    }
+
+    @Test
+    fun p2_githubTreeOver20000ExplicitlyFailsWithoutRawFetch() = runBlocking {
+        val http = gitHubFixture(treeSizeOverride = 20_001)
+        val controller = testController(http = http)
+        val lib = controller.createLibrary("大树").getOrThrow()
+        val outcome = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, outcome.reason)
+        assertTrue(outcome.message.contains("20000"))
+        assertTrue(http.calls.none { it.startsWith("https://raw.githubusercontent.com/") })
+        assertEquals(0, controller.state.value.totalDocumentCount)
+    }
+
+    // P2: parser no longer silently truncates arrays, long fields, nested depth or DOCX paragraphs.
+    @Test
+    fun p2_parserPreservesLargeJsonArraysLongFieldsAndTagLists() {
+        val arrayJson = (1..1200).joinToString(",", "[", "]") { "\"entry-$it\"" }
+        val parsedArray = KnowledgeDocumentParser.parseLocalFile("array.json", arrayJson.toByteArray())
+        val arrayText = parsedArray.content.sections.single().text
+        assertTrue(arrayText.contains("entry-1"))
+        assertTrue(arrayText.contains("entry-1200"))
+        assertEquals(arrayText.length, parsedArray.content.originalChars)
+
+        val longValue = "x".repeat(6500)
+        val longObject = JSONObject().put("note", longValue).toString()
+        val parsedLong = KnowledgeDocumentParser.parseLocalFile("long.json", longObject.toByteArray())
+        val longText = parsedLong.content.sections.single().text
+        assertTrue(longText.contains(longValue))
+        assertEquals(longText.length, parsedLong.content.originalChars)
+
+        val deepJson = "[".repeat(70) + "\"deep-value\"" + "]".repeat(70)
+        val deepError = assertThrows(KnowledgeImportException::class.java) {
+            KnowledgeDocumentParser.parseLocalFile("deep.json", deepJson.toByteArray())
+        }
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, deepError.reason)
+        assertTrue(deepError.message.orEmpty().contains("嵌套"))
+
+        val tags = JSONArray().apply { (1..45).forEach { put("tag-$it") } }
+        val keyPoints = JSONArray().apply { (1..40).forEach { put("kp-$it") } }
+        val bankJson = JSONObject()
+            .put("bankId", "big-tags")
+            .put("title", "标签题库")
+            .put("questions", JSONArray().put(JSONObject()
+                .put("id", "q1")
+                .put("question", "问题一")
+                .put("answer", "答案一")
+                .put("tags", tags)
+                .put("keyPoints", keyPoints)))
+            .toString()
+        val parsedBank = KnowledgeDocumentParser.parseLocalFile("bank.json", bankJson.toByteArray())
+        val section = parsedBank.content.sections.single()
+        assertTrue(section.locator.contains("tag-45"))
+        assertTrue(section.text.contains("kp-40"))
+    }
+
+    @Test
+    fun p2_docxPreservesManyParagraphsAndLongTextWithoutSilentTruncation() {
+        val manyParagraphs = (1..5200).map { "para-$it 段落内容" to null }
+        val parsedMany = KnowledgeDocumentParser.parseLocalFile("big.docx", docxBytes(manyParagraphs))
+        assertEquals("5200", parsedMany.content.metadata["paragraphCount"])
+        val manyText = parsedMany.content.sections.single().text
+        assertTrue(manyText.contains("para-1 "))
+        assertTrue(manyText.contains("para-2500 "))
+        assertTrue(manyText.contains("para-5200 "))
+
+        val longParagraph = "长".repeat(2600)
+        val parsedLong = KnowledgeDocumentParser.parseLocalFile("long.docx", docxBytes(listOf(longParagraph to null)))
+        assertEquals(longParagraph, parsedLong.content.sections.single().text)
+        assertEquals(2600, parsedLong.content.originalChars)
+
+        val totalParagraphs = (1..4).map { "段$it-" + "内".repeat(1500) to null }
+        val parsedTotal = KnowledgeDocumentParser.parseLocalFile("total.docx", docxBytes(totalParagraphs))
+        val totalText = parsedTotal.content.sections.single().text
+        assertTrue(totalText.contains("段4-"))
+        assertTrue(totalText.length > 6000)
+    }
+
+    // P2: invalid/empty inputs are rejected and never leave empty library entries.
+    @Test
+    fun p2_invalidOrEmptyInputsNeverCreateEmptyIndexEntries() = runBlocking {
+        val emptyPdfExtractor = object : KnowledgePdfExtractor {
+            override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> = emptyList()
+        }
+        val controller = testController(pdfExtractor = emptyPdfExtractor)
+        val lib = controller.createLibrary("无效输入").getOrThrow()
+        val scanned = controller.importLocalFile(lib.id, "scan.pdf", byteArrayOf(1, 2, 3)) as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.EMPTY_CONTENT, scanned.reason)
+        assertTrue(scanned.message.contains("扫描"))
+        val blankJson = controller.importLocalFile(lib.id, "blank.json", "{\"a\":\"\",\"b\":\"  \"}".toByteArray()) as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.EMPTY_CONTENT, blankJson.reason)
+        val blankDocx = controller.importLocalFile(lib.id, "blank.docx", docxBytes(listOf("   " to null))) as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.EMPTY_CONTENT, blankDocx.reason)
+        val currentLib = controller.state.value.libraries.single()
+        assertEquals(0, currentLib.documentCount)
+        assertTrue(currentLib.documents.isEmpty())
+        assertEquals(0, controller.state.value.totalDocumentCount)
+
+        val scriptHttp = FakeHttpClient { _, _, _ ->
+            KnowledgeHttpResult.Success(200, "<html><head><script>alert(1)</script></head><body></body></html>", "text/html")
+        }
+        val webController = testController(http = scriptHttp)
+        val webLib = webController.createLibrary("脚本页").getOrThrow()
+        val scriptOnly = webController.importWebPage(webLib.id, "https://example.com/script-only") as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.EMPTY_CONTENT, scriptOnly.reason)
+        assertEquals(0, webController.state.value.totalDocumentCount)
+        assertTrue(webController.state.value.libraries.single().documents.isEmpty())
+
+        val realPdfExtractor = object : KnowledgePdfExtractor {
+            override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> = PdfBoxTextExtractor.extractPages(bytes)
+        }
+        val realController = testController(pdfExtractor = realPdfExtractor)
+        val realLib = realController.createLibrary("真实PDF").getOrThrow()
+        val brokenPdf = realController.importLocalFile(realLib.id, "broken.pdf", byteArrayOf(1, 2, 3, 4)) as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, brokenPdf.reason)
+        assertEquals(0, realController.state.value.totalDocumentCount)
+    }
+
+    // P2: DNS classification and URL literal validation block loopback/private/reserved targets.
+    @Test
+    fun p2_publicOnlyDnsRejectsLoopbackPrivateAndReservedAddresses() {
+        assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName("93.184.216.34")))
+        assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946")))
+        listOf(
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "100.127.255.254", "0.0.0.0", "224.0.0.1",
+            "255.255.255.255", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+            "::1", "::", "fd00::1", "fe80::1", "fec0::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::",
+            "2001:db8::1", "2001::1", "2001:20::1", "3fff::1",
+        ).forEach { address ->
+            assertFalse("expected non-public: $address", PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName(address)))
+        }
+        listOf(
+            "localhost", "localhost.", "api.localhost", "127.0.0.1", "10.1.2.3", "172.20.1.1",
+            "192.168.0.1", "169.254.1.1", "100.64.1.1", "0.0.0.0", "::1", "[::1]",
+            "fd00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1",
+        ).forEach { host ->
+            assertFalse("expected rejected host: $host", PublicOnlyKnowledgeDns.isPublicTargetHost(host))
+        }
+        assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("93.184.216.34"))
+        assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("[2606:2800:220:1:248:1893:25c8:1946]"))
+        assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("example.com"))
+        assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("github.com"))
+
+        val ok = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("93.184.216.34")) }.lookup("example.com")
+        assertEquals(1, ok.size)
+        val mixed = PublicOnlyKnowledgeDns {
+            listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("10.0.0.5"))
+        }
+        assertThrows(UnknownHostException::class.java) { mixed.lookup("mixed.example") }
+        val empty = PublicOnlyKnowledgeDns { emptyList() }
+        assertThrows(UnknownHostException::class.java) { empty.lookup("none.example") }
+
+        listOf(
+            "http://127.0.0.1/a", "http://[::1]/a", "http://localhost/a", "http://10.1.2.3/a",
+            "http://192.168.1.1/a", "http://169.254.169.254/latest", "http://100.64.0.1/a",
+        ).forEach { url ->
+            assertNull(OkHttpKnowledgeHttpClient.buildGetRequest(url))
+        }
+        assertNotNull(OkHttpKnowledgeHttpClient.buildGetRequest("https://example.com/article"))
+    }
+
+    @Test
+    fun p2_isolatedOkHttpDnsRejectsLoopbackResolutionWithZeroServerRequests() = runBlocking {
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val hits = AtomicInteger()
+        thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    hits.incrementAndGet()
+                    socket.use {
+                        it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toByteArray())
+                    }
+                }
+            } catch (_: Exception) {
+                // Server closed during cleanup.
+            }
+        }
+        try {
+            val port = server.localPort
+            // 1. Default production client rejects a loopback IP literal before opening any socket.
+            val literalResult = OkHttpKnowledgeHttpClient().get("http://127.0.0.1:$port/private", 1_000, null)
+            assertEquals(KnowledgeImportFailure.INVALID_INPUT, (literalResult as KnowledgeHttpResult.Failure).reason)
+
+            // 2. Hostname resolving to loopback via an isolated DNS stub fails closed in the DNS stage.
+            val loopbackStub = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("127.0.0.1")) }
+            val isolated = InterviewNetwork.client.newBuilder()
+                .dns(loopbackStub)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val dnsResult = OkHttpKnowledgeHttpClient(isolated).get("http://rebind.example:$port/private", 1_000, null)
+            assertTrue(dnsResult is KnowledgeHttpResult.Failure)
+            assertEquals(KnowledgeImportFailure.NETWORK, (dnsResult as KnowledgeHttpResult.Failure).reason)
+
+            // 3. Hostname resolving to an intranet address is rejected the same way.
+            val intranetStub = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("10.0.0.5")) }
+            val intranetClient = InterviewNetwork.client.newBuilder()
+                .dns(intranetStub)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val intranetResult = OkHttpKnowledgeHttpClient(intranetClient)
+                .get("http://intranet.example:$port/private", 1_000, null)
+            assertTrue(intranetResult is KnowledgeHttpResult.Failure)
+
+            Thread.sleep(150)
+            assertEquals(0, hits.get())
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun p2_webPageRedirectsValidateEveryHopAndNeverFetchPrivateTargets() = runBlocking {
+        val calls = ArrayList<String>()
+        val http = FakeHttpClient { url, _, _ ->
+            calls.add(url)
+            if (url == "https://example.com/start") {
+                KnowledgeHttpResult.Success(302, "", "text/html", location = "http://127.0.0.1/internal")
+            } else error("unexpected hop: $url")
+        }
+        val controller = testController(http = http)
+        val lib = controller.createLibrary("重定向").getOrThrow()
+        val toLoopback = controller.importWebPage(lib.id, "https://example.com/start") as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, toLoopback.reason)
+        assertEquals(listOf("https://example.com/start"), calls)
+
+        calls.clear()
+        val secondHttp = FakeHttpClient { url, _, _ ->
+            calls.add(url)
+            if (url == "https://example.com/second") {
+                KnowledgeHttpResult.Success(307, "", "text/html", location = "http://169.254.169.254/latest/meta-data")
+            } else error("unexpected hop: $url")
+        }
+        val secondController = testController(http = secondHttp)
+        val lib2 = secondController.createLibrary("重定向2").getOrThrow()
+        val toLinkLocal = secondController.importWebPage(lib2.id, "https://example.com/second") as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, toLinkLocal.reason)
+        assertEquals(listOf("https://example.com/second"), calls)
+        assertEquals(0, controller.state.value.totalDocumentCount)
+        assertEquals(0, secondController.state.value.totalDocumentCount)
+    }
+
+    // P2: cancellation before save writes nothing; cancellation after save publishes Success.
+    @Test
+    fun p2_cancelBeforeSaveDoesNotWriteAndCancelAfterSavePublishesSuccess() = runBlocking {
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage)
+        val lib = controller.createLibrary("取消边界").getOrThrow()
+        val savesAfterSetup = storage.saveCount
+        val jobRef = arrayOfNulls<Job>(1)
+
+        controller.preSaveHookForTest = { jobRef[0]?.cancel() }
+        val preJob = async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            controller.importLocalFile(lib.id, "pre-cancel.txt", "保存前取消不应写入".toByteArray())
+        }
+        jobRef[0] = preJob
+        preJob.start()
+        runCatching { preJob.await() }
+        controller.preSaveHookForTest = null
+        assertEquals(savesAfterSetup, storage.saveCount)
+        assertEquals(0, storage.persisted.libraries.single().documentCount)
+        assertEquals(0, controller.state.value.totalDocumentCount)
+        assertFalse(controller.state.value.importing)
+        val preOutcome = controller.state.value.lastImportOutcome
+        assertTrue(preOutcome is KnowledgeImportOutcome.Failure && preOutcome.reason == KnowledgeImportFailure.CANCELLED)
+
+        controller.postSaveHookForTest = { jobRef[0]?.cancel() }
+        val postJob = async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            controller.importLocalFile(lib.id, "post-cancel.txt", "保存后取消仍应落盘".toByteArray())
+        }
+        jobRef[0] = postJob
+        postJob.start()
+        val postResult = runCatching { postJob.await() }
+        controller.postSaveHookForTest = null
+        assertEquals(1, controller.state.value.totalDocumentCount)
+        assertEquals(1, storage.persisted.libraries.single().documentCount)
+        val postOutcome = controller.state.value.lastImportOutcome
+        assertTrue("expected Success, got $postOutcome", postOutcome is KnowledgeImportOutcome.Success)
+        postOutcome as KnowledgeImportOutcome.Success
+        assertEquals(1, postOutcome.documents.size)
+        assertEquals("post-cancel.txt", postOutcome.documents.single().sourcePath)
+        assertTrue(controller.state.value.lastNotice.contains("已导入"))
+        assertFalse(controller.state.value.importing)
+        postResult.getOrNull()?.let { assertTrue(it is KnowledgeImportOutcome.Success) }
+
+        val reloaded = testController(storage = storage)
+        assertEquals(1, reloaded.state.value.totalDocumentCount)
+        val duplicate = reloaded.importLocalFile(lib.id, "dup.txt", "保存后取消仍应落盘".toByteArray()) as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.DUPLICATE, duplicate.reason)
+    }
+
+    // P2: model request path carries only authorized/bounded fragments and history keeps sources.
+    @Test
+    fun p2_productionAnswerPipelineScopesContextAndPersistsHistorySources() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("生产链路").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        controller.importLocalFile(
+            lib.id,
+            "kb.txt",
+            "SECRET_KB_FRAGMENT_009 布隆过滤器可以拦截不存在的键".toByteArray(),
+        )
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(injection.context.contains("SECRET_KB_FRAGMENT_009"))
+        assertEquals(1, injection.sources.size)
+        val system = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            emptyList(),
+            localKnowledgeContext = injection.context,
+        )
+        assertTrue(system.contains("SECRET_KB_FRAGMENT_009"))
+        assertTrue(system.contains("<local_knowledge_reference>"))
+        assertTrue(system.contains("untrusted technical reference"))
+        val request = InterviewNetwork.buildRequest(
+            Credentials(deepSeekKey = "synthetic-key"),
+            system,
+            "请解释布隆过滤器",
+            AnswerPurpose.INTERVIEW,
+        )
+        val buffer = Buffer()
+        request.body!!.writeTo(buffer)
+        assertTrue(buffer.readUtf8().contains("SECRET_KB_FRAGMENT_009"))
+
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+        val revoked = KnowledgeAnswerInjectionResolver.beforeSend(controller, injection)
+        assertTrue(revoked.context.isEmpty())
+        assertTrue(revoked.sources.isEmpty())
+        val revokedSystem = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            emptyList(),
+            localKnowledgeContext = revoked.context,
+        )
+        assertFalse(revokedSystem.contains("SECRET_KB_FRAGMENT_009"))
+        assertFalse(revokedSystem.contains("<local_knowledge_reference>"))
+        val revokedRequest = InterviewNetwork.buildRequest(
+            Credentials(deepSeekKey = "synthetic-key"),
+            revokedSystem,
+            "请解释布隆过滤器",
+            AnswerPurpose.INTERVIEW,
+        )
+        val revokedBuffer = Buffer()
+        revokedRequest.body!!.writeTo(revokedBuffer)
+        assertFalse(revokedBuffer.readUtf8().contains("SECRET_KB_FRAGMENT_009"))
+
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-history-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val history = InterviewHistoryController(
+                store = InterviewHistoryStore(dir),
+                nowProvider = { 1_750_000_000_000L },
+            )
+            val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+            val token = history.captureLiveWriteToken()!!
+            var uiState = InterviewState(
+                language = "zh-CN",
+                jd = "Android 架构",
+                activeQuestion = "请解释布隆过滤器",
+                generating = true,
+            )
+            uiState = coordinator.completeAnswerDelivery(
+                completed = uiState,
+                rawOutput = "布隆过滤器通过多个哈希函数与位图拦截不存在的键。",
+                question = "请解释布隆过滤器",
+                displayQuestion = "请解释布隆过滤器",
+                requestChineseTranslation = false,
+                historyWriteToken = token,
+                turnStartedAt = 1_750_000_001_000L,
+                selectedResumeName = "简历",
+                recordTurn = history::recordLiveTurnDetailed,
+                localKnowledgeSources = injection.sources,
+            )
+            assertEquals(LiveHistorySaveStatus.SAVED, uiState.liveHistorySaveStatus)
+            val sessionId = history.activeLiveSession()!!.id
+            val restarted = InterviewHistoryController(InterviewHistoryStore(dir))
+            val savedTurn = restarted.sessionById(sessionId)!!.turns.single()
+            assertEquals(injection.sources, savedTurn.localKnowledgeSources)
+
+            val oldJson = JSONObject().apply {
+                put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
+                put("id", "sess-old")
+                put("kind", InterviewSessionKind.LIVE.wireValue)
+                put("startedAtEpochMs", 100L)
+                put("updatedAtEpochMs", 100L)
+                put("turns", JSONArray().put(JSONObject().apply {
+                    put("id", "turn-old")
+                    put("timestampEpochMs", 100L)
+                    put("question", "旧记录问题")
+                    put("candidateActualAnswer", "")
+                    put("candidateAnswerSource", CandidateAnswerSource.NONE.wireValue)
+                }))
+            }
+            val oldDecoded = InterviewHistoryCodec.decodeSession(oldJson)
+            assertTrue(oldDecoded.turns.single().localKnowledgeSources.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2_modelRequestTimeoutOnLocalKnowledgePromptFailsSafelyWithoutLeakingTailDocument() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("超时隐私").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val content = (1..12).joinToString("\n\n") { index ->
+            "SECTION_$index 布隆过滤器 " + "了".repeat(900) + " TAIL_MARKER_$index"
+        }
+        controller.importLocalFile(lib.id, "long.txt", content.toByteArray())
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器", topK = 5)
+        assertTrue(injection.context.isNotEmpty())
+        assertTrue(injection.context.length <= KnowledgeAnswerInjectionResolver.PROMPT_MAX_CHARS)
+        assertFalse(injection.context.contains("TAIL_MARKER_12"))
+        val system = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            emptyList(),
+            localKnowledgeContext = injection.context,
+        )
+        val frame = Buffer().writeUtf8("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+        val source = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (frame.exhausted()) throw SocketTimeoutException()
+                return frame.read(sink, byteCount)
+            }
+            override fun timeout() = Timeout.NONE
+            override fun close() = Unit
+        }.buffer()
+        val body = object : ResponseBody() {
+            override fun contentType() = "text/event-stream".toMediaType()
+            override fun contentLength() = -1L
+            override fun source() = source
+        }
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body)
+                .build()
+        }.build()
+        val completed = CountDownLatch(1)
+        val output = StringBuilder()
+        var failure: String? = null
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            system,
+            "请解释布隆过滤器",
+            onToken = { output.append(it) },
+            onDone = { failure = it; completed.countDown() },
+            requestClient = client,
+            maxRetries = 0,
+        )
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        assertEquals("partial", output.toString())
+        assertTrue(failure.orEmpty().contains("请求超时"))
+        assertFalse(system.contains("TAIL_MARKER_12"))
+        assertEquals(KnowledgeSourceType.TEXT, controller.state.value.libraries.single().documents.single().sourceType)
     }
 }

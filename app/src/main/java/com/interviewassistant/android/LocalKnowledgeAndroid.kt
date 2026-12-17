@@ -9,16 +9,18 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
-internal class AndroidKnowledgePdfExtractor(context: Context) : KnowledgePdfExtractor {
-    private val appContext = context.applicationContext
-
-    override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> {
-        PDFBoxResourceLoader.init(appContext)
+/**
+ * Actual PDFBox text extraction for all pages (no silent page-count truncation).
+ * Kept separate from Android resource initialization so it can be exercised with real PDFBox
+ * documents on the JVM in unit tests.
+ */
+internal object PdfBoxTextExtractor {
+    fun extractPages(bytes: ByteArray): List<ParsedPdfPage> {
         PDDocument.load(bytes).use { document ->
             val pageCount = document.numberOfPages
             if (pageCount <= 0) return emptyList()
             val pages = ArrayList<ParsedPdfPage>()
-            for (pageNumber in 1..minOf(pageCount, MAX_PDF_PAGES)) {
+            for (pageNumber in 1..pageCount) {
                 val text = PDFTextStripper().apply {
                     sortByPosition = true
                     startPage = pageNumber
@@ -29,9 +31,14 @@ internal class AndroidKnowledgePdfExtractor(context: Context) : KnowledgePdfExtr
             return pages
         }
     }
+}
 
-    private companion object {
-        const val MAX_PDF_PAGES = 80
+internal class AndroidKnowledgePdfExtractor(context: Context) : KnowledgePdfExtractor {
+    private val appContext = context.applicationContext
+
+    override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> {
+        PDFBoxResourceLoader.init(appContext)
+        return PdfBoxTextExtractor.extractPages(bytes)
     }
 }
 

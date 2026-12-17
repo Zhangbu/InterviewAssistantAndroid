@@ -61,7 +61,6 @@ internal data class KnowledgeLibrary(
 
 internal data class KnowledgePersistedState(
     val libraries: List<KnowledgeLibrary> = emptyList(),
-    val sessionSelectedLibraryIds: Set<String> = emptySet(),
     val semanticSearchEnabled: Boolean = false,
 )
 
@@ -132,10 +131,18 @@ internal data class KnowledgeRetrievalOutcome(
     val downgradeReason: String = "",
     val searchedLibraryIds: Set<String> = emptySet(),
     val candidateChunkCount: Int = 0,
+    val authorizationRevision: Long = 0L,
+    val authorizationRevoked: Boolean = false,
 ) {
-    fun context(maxChars: Int = 6_000): String {
-        if (hits.isEmpty() || maxChars <= 0) return ""
+    /**
+     * Renders the bounded prompt context and returns exactly the hits actually present in that
+     * rendered context. UI/history sources must be derived from this list so they can never list a
+     * source that was dropped by the 6,000-character prompt budget.
+     */
+    fun renderedContext(maxChars: Int = 6_000): Pair<String, List<KnowledgeSearchHit>> {
+        if (hits.isEmpty() || maxChars <= 0) return "" to emptyList()
         val builder = StringBuilder()
+        val included = ArrayList<KnowledgeSearchHit>()
         hits.forEachIndexed { index, hit ->
             val block = buildString {
                 append("[LocalKB ").append(index + 1).append("] ")
@@ -155,9 +162,14 @@ internal data class KnowledgeRetrievalOutcome(
             builder.append(separator)
             if (block.length <= remaining) builder.append(block)
             else builder.append(block.take(remaining))
+            included.add(hit)
         }
-        return builder.toString().trim().take(maxChars)
+        return builder.toString().trim().take(maxChars) to included
     }
+
+    fun context(maxChars: Int = 6_000): String = renderedContext(maxChars).first
+
+    fun includedHits(maxChars: Int = 6_000): List<KnowledgeSearchHit> = renderedContext(maxChars).second
 }
 
 internal enum class KnowledgeImportFailure {
@@ -187,6 +199,8 @@ internal sealed interface KnowledgeImportOutcome {
         val libraryId: String,
         val documents: List<KnowledgeImportedDocumentInfo>,
         val skippedPaths: List<String> = emptyList(),
+        val skippedUnchangedPaths: List<String> = emptyList(),
+        val updatedPaths: List<String> = emptyList(),
     ) : KnowledgeImportOutcome
 
     data class Failure(

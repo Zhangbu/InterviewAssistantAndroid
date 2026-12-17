@@ -5,6 +5,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -15,8 +16,10 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -39,6 +42,133 @@ internal sealed interface KnowledgeHttpResult {
 
 internal interface KnowledgeHttpClient {
     suspend fun get(url: String, maxBytes: Int, accept: String? = null): KnowledgeHttpResult
+}
+
+internal class PublicOnlyKnowledgeDns(
+    private val resolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val addresses = try {
+            resolver(hostname)
+        } catch (error: UnknownHostException) {
+            throw error
+        } catch (_: Exception) {
+            throw UnknownHostException("无法解析主机：$hostname")
+        }
+        if (addresses.isEmpty()) throw UnknownHostException("主机没有可用地址：$hostname")
+        if (addresses.any { !isPublicAddress(it) }) {
+            throw UnknownHostException("拒绝连接非公网地址：$hostname")
+        }
+        return addresses
+    }
+
+    companion object {
+        fun isPublicAddress(address: InetAddress): Boolean {
+            if (address.isAnyLocalAddress || address.isLoopbackAddress ||
+                address.isLinkLocalAddress || address.isSiteLocalAddress ||
+                address.isMulticastAddress
+            ) return false
+            val bytes = address.address
+            return when (bytes.size) {
+                4 -> isPublicIpv4(bytes)
+                16 -> isPublicIpv6(bytes)
+                else -> false
+            }
+        }
+
+        private fun isPublicIpv4(bytes: ByteArray): Boolean {
+            val a = bytes[0].toInt() and 0xff
+            val b = bytes[1].toInt() and 0xff
+            val c = bytes[2].toInt() and 0xff
+            return when {
+                a == 0 || a == 10 || a == 127 -> false
+                a == 100 && b in 64..127 -> false // CGNAT 100.64.0.0/10
+                a == 169 && b == 254 -> false // link-local
+                a == 172 && b in 16..31 -> false
+                a == 192 && b == 0 && c == 0 -> false // IETF protocol assignments
+                a == 192 && b == 0 && c == 2 -> false // TEST-NET-1
+                a == 192 && b == 88 && c == 99 -> false // 6to4 relay
+                a == 192 && b == 168 -> false
+                a == 198 && (b == 18 || b == 19) -> false // benchmark
+                a == 198 && b == 51 && c == 100 -> false // TEST-NET-2
+                a == 203 && b == 0 && c == 113 -> false // TEST-NET-3
+                a >= 224 -> false // multicast + reserved + broadcast
+                else -> true
+            }
+        }
+
+        fun isPublicTargetHost(host: String): Boolean {
+            val lowered = host.lowercase(Locale.ROOT).trim().trim('[', ']')
+            if (lowered.isBlank() || lowered == "localhost" || lowered.endsWith(".localhost") ||
+                lowered.endsWith(".local") || lowered == "localhost."
+            ) return false
+            if (lowered.contains(':')) {
+                return try {
+                    // Literal IPv6 (including compressed forms such as ::1 or ::ffff:127.0.0.1)
+                    // parses locally without any DNS lookup.
+                    isPublicAddress(InetAddress.getByName(lowered))
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            val ipv4 = parseIpv4(lowered) ?: return true
+            val bytes = byteArrayOf(
+                ipv4.first.toByte(),
+                ipv4.second.toByte(),
+                ipv4.third.toByte(),
+                ipv4.fourth.toByte(),
+            )
+            return isPublicAddress(InetAddress.getByAddress(bytes))
+        }
+
+        private data class Ipv4Octets(val first: Int, val second: Int, val third: Int, val fourth: Int)
+
+        private fun parseIpv4(host: String): Ipv4Octets? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val numbers = parts.map { part ->
+                if (part.isEmpty() || part.length > 3 || part.any { !it.isDigit() }) return null
+                part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+            }
+            return Ipv4Octets(numbers[0], numbers[1], numbers[2], numbers[3])
+        }
+
+        private fun isPublicIpv6(bytes: ByteArray): Boolean {
+            val allPrefixZero = (0 until 10).all { bytes[it].toInt() == 0 }
+            if (allPrefixZero && bytes[10].toInt() == 0x0f && bytes[11].toInt() == 0x0f) {
+                // IPv4-mapped ::ffff:a.b.c.d
+                return isPublicIpv4(bytes.copyOfRange(12, 16))
+            }
+            // Unspecified ::, loopback ::1 and IPv4-compatible ::a.b.c.d are never public targets.
+            if ((0 until 12).all { bytes[it].toInt() == 0 }) return false
+            val first = ((bytes[0].toInt() and 0xff) shl 8) or (bytes[1].toInt() and 0xff)
+            if ((first and 0xfe00) == 0xfc00) return false // ULA fc00::/7
+            if ((first and 0xffc0) == 0xfe80) return false // link-local fe80::/10
+            if ((first and 0xffc0) == 0xfec0) return false // deprecated site-local fec0::/10
+            if ((first and 0xff00) == 0xff00) return false // multicast ff00::/8
+            if (first == 0x0100 && (2 until 8).all { bytes[it].toInt() == 0 }) return false // discard-only 100::/64
+            // Well-known NAT64 64:ff9b::/96 embeds an IPv4 destination in the low 32 bits.
+            if (first == 0x0064 && (bytes[2].toInt() and 0xff) == 0xff && (bytes[3].toInt() and 0xff) == 0x9b &&
+                (4 until 12).all { bytes[it].toInt() == 0 }
+            ) {
+                return isPublicIpv4(bytes.copyOfRange(12, 16))
+            }
+            // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5.
+            if (first == 0x2002) return isPublicIpv4(bytes.copyOfRange(2, 6))
+            // Teredo 2001::/32 (obfuscated relay/client addresses) is not treated as a public target.
+            if (first == 0x2001 && bytes[2].toInt() == 0 && bytes[3].toInt() == 0) return false
+            if (first == 0x2001 && (bytes[2].toInt() and 0xff) == 0x0d && (bytes[3].toInt() and 0xff) == 0xb8) {
+                return false // documentation 2001:db8::/32
+            }
+            if (first == 0x2001 && (bytes[2].toInt() and 0xff) == 0x00 && (bytes[3].toInt() and 0xff) == 0x20) {
+                return false // ORCHIDv2 2001:20::/28
+            }
+            if (first == 0x3fff && ((bytes[2].toInt() and 0xff) shl 8 or (bytes[3].toInt() and 0xf0)) == 0) {
+                return false // documentation 3fff::/20
+            }
+            return true
+        }
+    }
 }
 
 internal class OkHttpKnowledgeHttpClient(
@@ -125,6 +255,9 @@ internal class OkHttpKnowledgeHttpClient(
             // Redirects are resolved explicitly so every hop is validated as a public URL.
             .followRedirects(false)
             .followSslRedirects(false)
+            // Every DNS lookup (including explicitly handled redirect hops) must resolve only to
+            // globally routable public addresses, blocking loopback/intranet/link-local rebinding.
+            .dns(PublicOnlyKnowledgeDns())
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
@@ -135,6 +268,9 @@ internal class OkHttpKnowledgeHttpClient(
             if (parsed.scheme !in setOf("http", "https") || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
                 return null
             }
+            // OkHttp bypasses Dns for IP-literal hosts, so reject loopback/private/local literals here
+            // as well as inside PublicOnlyKnowledgeDns for hostname resolution.
+            if (!PublicOnlyKnowledgeDns.isPublicTargetHost(parsed.host)) return null
             val builder = Request.Builder()
                 .url(parsed)
                 .header("User-Agent", "InterviewAssistantAndroid-LocalKnowledge")
@@ -202,9 +338,15 @@ internal class KnowledgeRemoteImporter(
         )
         val tree = treeJson.optJSONArray("tree")
             ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 文件树响应格式无效。")
+        if (tree.length() > 20_000) {
+            throw KnowledgeImportException(
+                KnowledgeImportFailure.TOO_LARGE,
+                "GitHub 文件树超过 20000 条限制，无法完整、安全地筛选 data/ 正式题库。",
+            )
+        }
         val entries = ArrayList<Pair<String, Long?>>()
         val excludedPaths = ArrayList<String>()
-        for (index in 0 until minOf(tree.length(), 20_000)) {
+        for (index in 0 until tree.length()) {
             val item = tree.optJSONObject(index) ?: continue
             if (item.optString("type") != "blob") continue
             val path = item.optString("path").trim()
@@ -505,7 +647,7 @@ internal class KnowledgeRemoteImporter(
             throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "网页地址仅支持不含账号信息的 http/https 地址。")
         }
         val host = parsed.host.lowercase(Locale.ROOT)
-        if (host.isBlank() || isPrivateOrLocalHost(host)) {
+        if (host.isBlank() || !PublicOnlyKnowledgeDns.isPublicTargetHost(host)) {
             throw KnowledgeImportException(
                 KnowledgeImportFailure.INVALID_INPUT,
                 "不支持导入本机或内网地址，仅可导入公开网页。",
@@ -514,71 +656,18 @@ internal class KnowledgeRemoteImporter(
         return parsed.newBuilder().fragment(null).build()
     }
 
-    private fun isPrivateOrLocalHost(host: String): Boolean {
-        val lowered = host.lowercase(Locale.ROOT).trim('[', ']')
-        if (lowered.isBlank()) return true
-        if (lowered == "localhost" || lowered.endsWith(".localhost") || lowered.endsWith(".local") ||
-            lowered == "localhost."
-        ) return true
-        if (lowered.contains(':')) return isPrivateOrLocalIpv6(lowered)
-        val ipv4 = parseIpv4(lowered)
-        if (ipv4 != null) {
-            val (a, b) = ipv4
-            return a == 0 || a == 10 || a == 127 ||
-                (a == 100 && b in 64..127) ||
-                (a == 169 && b == 254) ||
-                (a == 172 && b in 16..31) ||
-                (a == 192 && b == 168) ||
-                (a == 198 && (b == 18 || b == 19)) ||
-                a >= 224
-        }
-        return false
-    }
-
-    private fun parseIpv4(host: String): Pair<Int, Int>? {
-        val parts = host.split('.')
-        if (parts.size != 4) return null
-        val numbers = parts.map { part ->
-            if (part.isEmpty() || part.length > 3 || part.any { !it.isDigit() }) return null
-            part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
-        }
-        return numbers[0] to numbers[1]
-    }
-
-    private fun isPrivateOrLocalIpv6(host: String): Boolean {
-        if (host == "::" || host == "::1") return true
-        val mapped = host.substringAfter("::ffff:", "")
-        if (mapped.contains('.')) {
-            val ipv4 = parseIpv4(mapped) ?: return true
-            val (a, b) = ipv4
-            return a == 0 || a == 10 || a == 127 ||
-                (a == 100 && b in 64..127) ||
-                (a == 169 && b == 254) ||
-                (a == 172 && b in 16..31) ||
-                (a == 192 && b == 168) ||
-                a >= 224
-        }
-        val firstSegment = host.substringBefore(':')
-        if (firstSegment.isEmpty()) {
-            // Compressed prefix such as ::1 or ::abcd: handles only loopback/unspecified as local.
-            return host == "::1" || host == "::"
-        }
-        val firstHextet = firstSegment.toIntOrNull(16) ?: return true
-        return (firstHextet and 0xfe00) == 0xfc00 || // ULA fc00::/7
-            (firstHextet and 0xffc0) == 0xfe80 || // link-local fe80::/10
-            (firstHextet and 0xff00) == 0xff00 // multicast ff00::/8
-    }
-
     private fun isExcludedGitHubPath(path: String): Boolean {
-        val lower = path.lowercase(Locale.ROOT)
-        if (lower == "docs/example.json" || lower == "example.json") return true
+        val lower = path.replace('\\', '/').lowercase(Locale.ROOT)
         val segments = lower.split('/')
-        val excludedDirs = setOf("node_modules", "build", "dist", "target", "vendor", "__pycache__", ".gradle")
-        for (segment in segments) {
-            if (segment.isBlank() || segment == "." || segment == ".." || segment.startsWith(".")) return true
-            if (excludedDirs.contains(segment)) return true
-        }
+        if (segments.any { it.isBlank() || it == "." || it == ".." || it.startsWith(".") }) return true
+        // Question-bank repository scope: only formal data/ files are eligible. Examples,
+        // inbox/weekly drafts and unrelated documentation/code are never imported.
+        if (segments.firstOrNull() != "data") return true
+        if (segments.any { it == "inbox" }) return true
         val fileName = segments.last()
+        if (lower == "docs/example.json" || lower == "example.json" || fileName == "example.json") return true
+        val excludedDirs = setOf("inbox", "node_modules", "build", "dist", "target", "vendor", "__pycache__", ".gradle")
+        if (segments.any { excludedDirs.contains(it) }) return true
         if (fileName == "id_rsa" || fileName == "id_dsa" || fileName == "id_ed25519" ||
             fileName == ".env" || fileName == "google-services.json" ||
             fileName.startsWith("secrets") || fileName.startsWith("credentials") ||
@@ -586,29 +675,19 @@ internal class KnowledgeRemoteImporter(
             fileName.endsWith(".keystore") || fileName.endsWith(".jks") || fileName.endsWith(".pem") ||
             fileName.endsWith(".key") || fileName.endsWith(".p12") || fileName.endsWith(".pfx")
         ) return true
-        val extension = fileName.substringAfterLast('.', "")
-        val allowedExtensions = setOf(
-            "md", "markdown", "txt", "json", "yaml", "yml", "toml", "properties", "csv",
-            "kt", "kts", "java", "gradle", "xml", "html", "htm", "css", "js", "ts", "tsx", "jsx",
-            "py", "go", "rs", "c", "h", "cpp", "cc", "cs", "swift", "sql", "sh", "rb", "php",
-            "scala", "m", "vue", "svelte", "ini", "cfg", "conf",
-        )
-        val allowedBaseNames = setOf("readme", "readme.md", "readme.txt", "license", "license.md", "license.txt", "notice", "copying")
-        return !(extension in allowedExtensions || fileName in allowedBaseNames)
+        return fileName.substringAfterLast('.', "") != "json"
     }
 
     private fun githubPathPriority(path: String): Int {
         val lower = path.lowercase(Locale.ROOT)
         return when {
-            lower == "readme.md" || lower == "readme" -> 0
-            lower.startsWith("docs/") -> 1
-            lower.startsWith("data/") -> 2
-            else -> 3
+            lower.startsWith("data/") -> 0
+            else -> 1
         }
     }
 
     private fun treeContainsPath(tree: JSONArray, path: String): Boolean {
-        for (index in 0 until minOf(tree.length(), 20_000)) {
+        for (index in 0 until tree.length()) {
             if (tree.optJSONObject(index)?.optString("path")?.equals(path, ignoreCase = true) == true) return true
         }
         return false
