@@ -162,6 +162,13 @@ internal data class HistoryTurnRecord(
      */
     val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     /**
+     * Local-knowledge provenance inherited from an earlier turn through a follow-up/derived
+     * question. Kept separate from direct citations so UI attribution stays accurate while
+     * revocation can still withhold the derived turn.
+     */
+    val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
+    /**
      * SHA-256 hex digest of the last synced `MockInterviewSession.answers[q.id]` value (normalized).
      * Allows [InterviewHistoryController.syncMockSession] to distinguish unchanged legacy mock drafts
      * from genuine new mock answers without retaining plaintext of cleared answers.
@@ -171,6 +178,20 @@ internal data class HistoryTurnRecord(
     val hasCandidateAnswerEvidence: Boolean
         get() = candidateActualAnswer.isNotBlank() && candidateAnswerSource != CandidateAnswerSource.NONE
 }
+
+internal fun HistoryTurnRecord.toInterviewTurn(): InterviewTurn = InterviewTurn(
+    question = question,
+    answer = aiSuggestedAnswer,
+    rawQuestion = rawQuestion,
+    questionTranslation = questionTranslation,
+    answerChinese = aiSuggestedAnswerChinese,
+    answerLanguage = answerLanguage,
+    englishSpokenStyle = englishSpokenStyle,
+    id = id,
+    localKnowledgeSources = localKnowledgeSources,
+    derivedKnowledgeSources = derivedKnowledgeSources,
+    derivedKnowledgeLibraryIds = derivedKnowledgeLibraryIds,
+)
 
 /**
  * One finalized transcript utterance stored ONLY when the user explicitly authorized

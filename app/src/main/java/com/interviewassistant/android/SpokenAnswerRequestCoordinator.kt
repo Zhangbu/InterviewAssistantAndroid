@@ -181,6 +181,7 @@ internal class SpokenAnswerRequestCoordinator(
         retryBaseDelayMs: Long = 800L,
         onRetry: ((retryAttempt: Int, maxRetries: Int, errorClass: String) -> Unit)? = null,
         beforeAttempt: ((attemptIndex: Int) -> String?)? = null,
+        attemptSendLock: Any? = null,
     ): Call = InterviewNetwork.requestAnswer(
         credentials = credentials,
         system = systemPrompt,
@@ -193,5 +194,6 @@ internal class SpokenAnswerRequestCoordinator(
         retryBaseDelayMs = retryBaseDelayMs,
         onRetry = onRetry,
         beforeAttempt = beforeAttempt,
+        attemptSendLock = attemptSendLock,
     )
 }

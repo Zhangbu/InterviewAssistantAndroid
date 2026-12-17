@@ -134,32 +134,45 @@ internal object InterviewHistoryCodec {
         turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
         turn.mockAnswerDigest?.let { put("mockAnswerDigest", it) }
         if (turn.localKnowledgeSources.isNotEmpty()) {
-            put("localKnowledgeSources", JSONArray().apply {
-                turn.localKnowledgeSources.take(MAX_KNOWLEDGE_SOURCES_PER_TURN).forEach { source ->
-                    put(JSONObject().apply {
-                        put("libraryId", source.libraryId.take(80))
-                        put("libraryName", source.libraryName.take(80))
-                        put("documentId", source.documentId.take(80))
-                        put("documentTitle", source.documentTitle.take(160))
-                        put("sourceType", source.sourceType.wire)
-                        put("sourceUri", source.sourceUri.take(400))
-                        put("sourcePath", source.sourcePath.take(240))
-                        put("locator", source.locator.take(160))
-                        source.page?.let { put("page", it) }
-                        put("license", source.license.take(80))
-                        put("attribution", source.attribution.take(240))
-                        if (source.metadata.isNotEmpty()) {
-                            put("metadata", JSONObject().apply {
-                                source.metadata.entries.take(16).forEach { (key, value) ->
-                                    put(key.take(40), value.take(160))
-                                }
-                            })
-                        }
-                    })
+            put("localKnowledgeSources", encodeKnowledgeSources(turn.localKnowledgeSources))
+        }
+        if (turn.derivedKnowledgeSources.isNotEmpty()) {
+            put("derivedKnowledgeSources", encodeKnowledgeSources(turn.derivedKnowledgeSources))
+        }
+        if (turn.derivedKnowledgeLibraryIds.isNotEmpty()) {
+            put("derivedKnowledgeLibraryIds", JSONArray().apply {
+                turn.derivedKnowledgeLibraryIds.take(32).forEach { libraryId ->
+                    put(libraryId.take(80))
                 }
             })
         }
     }
+
+    private fun encodeKnowledgeSources(sources: List<KnowledgeSourceRef>): JSONArray =
+        JSONArray().apply {
+            sources.take(MAX_KNOWLEDGE_SOURCES_PER_TURN).forEach { source ->
+                put(JSONObject().apply {
+                    put("libraryId", source.libraryId.take(80))
+                    put("libraryName", source.libraryName.take(80))
+                    put("documentId", source.documentId.take(80))
+                    put("documentTitle", source.documentTitle.take(160))
+                    put("sourceType", source.sourceType.wire)
+                    put("sourceUri", source.sourceUri.take(400))
+                    put("sourcePath", source.sourcePath.take(240))
+                    put("locator", source.locator.take(160))
+                    source.page?.let { put("page", it) }
+                    put("license", source.license.take(80))
+                    put("attribution", source.attribution.take(240))
+                    if (source.metadata.isNotEmpty()) {
+                        put("metadata", JSONObject().apply {
+                            source.metadata.entries.take(16).forEach { (key, value) ->
+                                put(key.take(40), value.take(160))
+                            }
+                        })
+                    }
+                })
+            }
+        }
 
     private fun decodeTurn(obj: JSONObject): HistoryTurnRecord {
         val id = obj.optString("id", "").trim()
@@ -195,7 +208,19 @@ internal object InterviewHistoryCodec {
             candidateAnswerUpdatedAtEpochMs = updatedAt,
             mockAnswerDigest = obj.optString("mockAnswerDigest", "").takeIf(HistoryLimits::isValidMockAnswerDigest),
             localKnowledgeSources = decodeLocalKnowledgeSources(obj.optJSONArray("localKnowledgeSources")),
+            derivedKnowledgeSources = decodeLocalKnowledgeSources(obj.optJSONArray("derivedKnowledgeSources")),
+            derivedKnowledgeLibraryIds = decodeKnowledgeLibraryIds(obj.optJSONArray("derivedKnowledgeLibraryIds")),
         )
+    }
+
+    private fun decodeKnowledgeLibraryIds(array: JSONArray?): Set<String> {
+        if (array == null) return emptySet()
+        val result = LinkedHashSet<String>()
+        for (index in 0 until minOf(array.length(), 32)) {
+            val libraryId = HistoryLimits.sanitizeMeta(array.optString(index, ""))
+            if (libraryId.isNotBlank()) result.add(libraryId.take(80))
+        }
+        return result
     }
 
     private fun decodeLocalKnowledgeSources(array: JSONArray?): List<KnowledgeSourceRef> {

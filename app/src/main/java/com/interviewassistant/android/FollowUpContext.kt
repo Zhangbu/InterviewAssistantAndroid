@@ -1,6 +1,66 @@
 package com.interviewassistant.android
 
 /**
+ * Enforces the post-revocation history boundary: any turn whose answer/question was produced with
+ * material from a local-knowledge library (directly or through a follow-up chain) may only be
+ * re-sent while every provenance source/library is still authorized. Turns without local-knowledge
+ * provenance remain unrelated history and stay eligible.
+ */
+internal object LocalKnowledgeHistoryGuard {
+    data class DerivedProvenance(
+        val sources: List<KnowledgeSourceRef> = emptyList(),
+        val libraryIds: Set<String> = emptySet(),
+    )
+
+    fun isTurnAuthorized(turn: InterviewTurn, controller: LocalKnowledgeController?): Boolean {
+        val hasProvenance = turn.localKnowledgeSources.isNotEmpty() ||
+            turn.derivedKnowledgeSources.isNotEmpty() ||
+            turn.derivedKnowledgeLibraryIds.isNotEmpty()
+        if (!hasProvenance) return true
+        if (controller == null) return false
+        if (turn.localKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
+        if (turn.derivedKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
+        return turn.derivedKnowledgeLibraryIds.all { libraryId ->
+            controller.isLibraryAuthorizedForHistory(libraryId)
+        }
+    }
+
+    fun authorizedHistory(history: List<InterviewTurn>, controller: LocalKnowledgeController?): List<InterviewTurn> =
+        history.filter { turn -> isTurnAuthorized(turn, controller) }
+
+    /**
+     * Only the actual immediately preceding turn may seed follow-up context. If that turn is
+     * withheld, never fall back to an older unrelated turn as if it were the follow-up target.
+     */
+    fun followUpSourceTurn(history: List<InterviewTurn>, controller: LocalKnowledgeController?): InterviewTurn? =
+        history.lastOrNull()?.takeIf { turn -> isTurnAuthorized(turn, controller) }
+
+    /**
+     * Every turn produced while authorized, provenance-bearing history was part of the prompt
+     * inherits that provenance (including plain retellings and follow-up chains, not only short
+     * follow-ups). Turns generated after the source was revoked no longer see it and stay
+     * unrelated, as do turns without any local-knowledge provenance.
+     */
+    fun derivedProvenanceFor(
+        history: List<InterviewTurn>,
+        controller: LocalKnowledgeController?,
+    ): DerivedProvenance {
+        val sources = LinkedHashSet<KnowledgeSourceRef>()
+        val libraryIds = LinkedHashSet<String>()
+        for (turn in authorizedHistory(history, controller)) {
+            turn.localKnowledgeSources.forEach { source -> sources.add(source) }
+            turn.derivedKnowledgeSources.forEach { source -> sources.add(source) }
+            libraryIds.addAll(turn.knowledgeLibraryIds)
+        }
+        if (sources.isEmpty() && libraryIds.isEmpty()) return DerivedProvenance()
+        return DerivedProvenance(
+            sources = sources.toList().take(20),
+            libraryIds = libraryIds.toList().take(32).toSet(),
+        )
+    }
+}
+
+/**
  * ASR-06: Detects short follow-up questions ("为什么", "具体怎么实现", "Why?", "Elaborate")
  * and builds structured inheritance context from the previous interview turn.
  */

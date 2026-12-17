@@ -30,7 +30,20 @@ internal data class InterviewTurn(
     val answerLanguage: String = "",
     val englishSpokenStyle: String = "",
     val id: String = "",
-)
+    /** Local-knowledge sources that were actually rendered into this turn's prompt. */
+    val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    /** Sources inherited from a previous knowledge-assisted turn through a follow-up chain. */
+    val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    /** Libraries whose material influenced this turn through follow-up inheritance. */
+    val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
+) {
+    val knowledgeLibraryIds: Set<String>
+        get() = buildSet {
+            localKnowledgeSources.forEach { source -> add(source.libraryId) }
+            derivedKnowledgeSources.forEach { source -> add(source.libraryId) }
+            addAll(derivedKnowledgeLibraryIds)
+        }
+}
 
 internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) {
     INTERVIEW(1_200, 0),
@@ -480,6 +493,7 @@ internal object InterviewNetwork {
         retryBaseDelayMs: Long = 800L,
         onRetry: ((retryAttempt: Int, maxRetries: Int, errorClass: String) -> Unit)? = null,
         beforeAttempt: ((attemptIndex: Int) -> String?)? = null,
+        attemptSendLock: Any? = null,
     ): Call {
         val provider = selectedTextProvider(credentials) ?: throw IllegalArgumentException("请先配置并选择文本 AI 服务商和模型")
         // Keep eager request construction so configuration errors still fail synchronously, while
@@ -507,6 +521,7 @@ internal object InterviewNetwork {
             onRetry = onRetry,
             scheduler = retryScheduler,
             activeRequests = activeRequests,
+            attemptSendLock = attemptSendLock,
         )
         retrying.start()
         return retrying
@@ -590,6 +605,7 @@ private class RetryingAnswerCall(
     private val onRetry: ((retryAttempt: Int, maxRetries: Int, errorClass: String) -> Unit)?,
     private val scheduler: ScheduledExecutorService,
     private val activeRequests: AtomicInteger,
+    private val attemptSendLock: Any? = null,
 ) : Call {
     private val lock = Any()
     private var started = false
@@ -628,21 +644,112 @@ private class RetryingAnswerCall(
             if (isCanceled()) finish(CANCELED_ANSWER_MESSAGE)
             return
         }
-        val prepared = runCatching {
-            val provider = attemptRequestProvider
-            if (provider == null) request else provider.invoke(attemptIndex)
-        }
-        val attemptRequest = prepared.getOrNull()
-        if (attemptRequest == null) {
-            if (prepared.isFailure) {
-                handleFailure(
-                    AnswerAttemptFailure(
-                        "请求配置无效，请检查模型和凭证",
-                        retryable = false,
-                        errorClass = "CONFIG",
-                    ),
-                )
+        var rejectedSend = false
+        var configFailure = false
+        var cancelRequested = false
+        var enqueueFailure = false
+        val sendSection: () -> Unit = {
+            val prepared = runCatching {
+                val provider = attemptRequestProvider
+                if (provider == null) request else provider.invoke(attemptIndex)
+            }
+            val attemptRequest = prepared.getOrNull()
+            if (attemptRequest == null) {
+                if (prepared.isFailure) configFailure = true else rejectedSend = true
             } else {
+                val call = synchronized(lock) {
+                    if (completed || canceled) null
+                    else selectedClient.newCall(attemptRequest).also { currentCall = it }
+                }
+                if (call == null) {
+                    cancelRequested = isCanceled()
+                } else {
+                    val enqueued = runCatching {
+                        call.enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {
+                                val failure = when {
+                                    call.isCanceled() || isCanceled() ->
+                                        AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED")
+                                    e is AnswerFailure -> {
+                                        val message = e.message ?: "$providerName 响应处理中断，请检查网络"
+                                        AnswerAttemptFailure(message, retryable = false, errorClass = classifyLiveFailure(message))
+                                    }
+                                    e is InterruptedIOException ->
+                                        AnswerAttemptFailure("$providerName 请求超时，未能完成", retryable = true, errorClass = "TIMEOUT")
+                                    else ->
+                                        AnswerAttemptFailure("无法连接 $providerName，请检查网络", retryable = true, errorClass = "NETWORK")
+                                }
+                                handleFailure(failure)
+                            }
+
+                            override fun onResponse(call: Call, response: Response) {
+                                try {
+                                    response.use { resp ->
+                                        if (call.isCanceled() || isCanceled()) {
+                                            handleFailure(AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED"))
+                                            return
+                                        }
+                                        if (!resp.isSuccessful) {
+                                            val code = resp.code
+                                            val retryable = code == 429 || code in 500..599
+                                            val errorClass = when {
+                                                code == 429 -> "RATE_LIMITED"
+                                                code in 500..599 -> "HTTP_SERVER"
+                                                else -> "HTTP"
+                                            }
+                                            val retryAfter = if (retryable) parseRetryAfterMs(resp.header("Retry-After")) else null
+                                            handleFailure(AnswerAttemptFailure("$providerName 请求失败（HTTP $code）", retryable, errorClass, retryAfter))
+                                            return
+                                        }
+                                        val status = runCatching {
+                                            val responseBody = resp.body ?: throw AnswerFailure("$providerName 未返回响应内容")
+                                            when (answerResponseFormat(responseBody.contentType())) {
+                                                AnswerResponseFormat.SERVER_SENT_EVENTS ->
+                                                    readAnswerStream(responseBody.charStream().buffered(), onToken, providerName, protocol)
+                                                AnswerResponseFormat.JSON ->
+                                                    readAnswerJson(responseBody.string(), onToken, providerName, protocol)
+                                                AnswerResponseFormat.UNSUPPORTED -> throw AnswerFailure("$providerName 响应格式不受支持")
+                                            }
+                                        }
+                                        val failure = status.exceptionOrNull()
+                                        if (failure == null) {
+                                            if (call.isCanceled() || isCanceled()) {
+                                                handleFailure(AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED"))
+                                            } else {
+                                                finish(null)
+                                            }
+                                        } else {
+                                            handleFailure(classifyAttemptException(call, failure))
+                                        }
+                                    }
+                                } catch (t: Throwable) {
+                                    if (t is Error) throw t
+                                    handleFailure(AnswerAttemptFailure("$providerName 响应处理中断，请检查网络", retryable = true, errorClass = "NETWORK"))
+                                }
+                            }
+                        })
+                    }
+                    if (enqueued.isFailure) enqueueFailure = true
+                }
+            }
+        }
+        // Keep authorization validation, request construction and newCall/enqueue atomic with
+        // respect to local-knowledge revocation when the caller supplies the shared gate lock.
+        val sendLock = attemptSendLock
+        if (sendLock != null) {
+            synchronized(sendLock) { sendSection() }
+        } else {
+            sendSection()
+        }
+        when {
+            configFailure -> handleFailure(
+                AnswerAttemptFailure(
+                    "请求配置无效，请检查模型和凭证",
+                    retryable = false,
+                    errorClass = "CONFIG",
+                ),
+            )
+            rejectedSend -> {
                 // The attempt guard rejected this actual send (for example the bound live session
                 // was deleted/switched during retry backoff): never enqueue another request.
                 val firstCancel = synchronized(lock) {
@@ -653,83 +760,10 @@ private class RetryingAnswerCall(
                 }
                 if (firstCancel) finish(CANCELED_ANSWER_MESSAGE)
             }
-            return
-        }
-        val call = synchronized(lock) {
-            if (completed) return
-            if (canceled) null else selectedClient.newCall(attemptRequest).also { currentCall = it }
-        }
-        if (call == null) {
-            if (isCanceled()) finish(CANCELED_ANSWER_MESSAGE)
-            return
-        }
-        val enqueued = runCatching {
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    val failure = when {
-                        call.isCanceled() || isCanceled() ->
-                            AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED")
-                        e is AnswerFailure -> {
-                            val message = e.message ?: "$providerName 响应处理中断，请检查网络"
-                            AnswerAttemptFailure(message, retryable = false, errorClass = classifyLiveFailure(message))
-                        }
-                        e is InterruptedIOException ->
-                            AnswerAttemptFailure("$providerName 请求超时，未能完成", retryable = true, errorClass = "TIMEOUT")
-                        else ->
-                            AnswerAttemptFailure("无法连接 $providerName，请检查网络", retryable = true, errorClass = "NETWORK")
-                    }
-                    handleFailure(failure)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    try {
-                        response.use { resp ->
-                            if (call.isCanceled() || isCanceled()) {
-                                handleFailure(AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED"))
-                                return
-                            }
-                            if (!resp.isSuccessful) {
-                                val code = resp.code
-                                val retryable = code == 429 || code in 500..599
-                                val errorClass = when {
-                                    code == 429 -> "RATE_LIMITED"
-                                    code in 500..599 -> "HTTP_SERVER"
-                                    else -> "HTTP"
-                                }
-                                val retryAfter = if (retryable) parseRetryAfterMs(resp.header("Retry-After")) else null
-                                handleFailure(AnswerAttemptFailure("$providerName 请求失败（HTTP $code）", retryable, errorClass, retryAfter))
-                                return
-                            }
-                            val status = runCatching {
-                                val responseBody = resp.body ?: throw AnswerFailure("$providerName 未返回响应内容")
-                                when (answerResponseFormat(responseBody.contentType())) {
-                                    AnswerResponseFormat.SERVER_SENT_EVENTS ->
-                                        readAnswerStream(responseBody.charStream().buffered(), onToken, providerName, protocol)
-                                    AnswerResponseFormat.JSON ->
-                                        readAnswerJson(responseBody.string(), onToken, providerName, protocol)
-                                    AnswerResponseFormat.UNSUPPORTED -> throw AnswerFailure("$providerName 响应格式不受支持")
-                                }
-                            }
-                            val failure = status.exceptionOrNull()
-                            if (failure == null) {
-                                if (call.isCanceled() || isCanceled()) {
-                                    handleFailure(AnswerAttemptFailure(CANCELED_ANSWER_MESSAGE, retryable = false, errorClass = "CANCELLED"))
-                                } else {
-                                    finish(null)
-                                }
-                            } else {
-                                handleFailure(classifyAttemptException(call, failure))
-                            }
-                        }
-                    } catch (t: Throwable) {
-                        if (t is Error) throw t
-                        handleFailure(AnswerAttemptFailure("$providerName 响应处理中断，请检查网络", retryable = true, errorClass = "NETWORK"))
-                    }
-                }
-            })
-        }
-        if (enqueued.isFailure) {
-            handleFailure(AnswerAttemptFailure("无法连接 $providerName，请检查网络", retryable = true, errorClass = "NETWORK"))
+            enqueueFailure -> handleFailure(
+                AnswerAttemptFailure("无法连接 $providerName，请检查网络", retryable = true, errorClass = "NETWORK"),
+            )
+            cancelRequested -> if (isCanceled()) finish(CANCELED_ANSWER_MESSAGE)
         }
     }
 

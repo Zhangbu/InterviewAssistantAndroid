@@ -63,6 +63,9 @@ internal class LocalKnowledgeController(
     )
 
     private val lock = Any()
+
+    /** Shared authorization lock for the history guard and answer-send boundary. */
+    internal val authorizationLock: Any get() = lock
     private var current: KnowledgePersistedState
     private val _state: MutableStateFlow<LocalKnowledgeUiState>
     private val semanticCache = ConcurrentHashMap<String, FloatArray>()
@@ -165,6 +168,10 @@ internal class LocalKnowledgeController(
         outcome.hits.all { hit ->
             hit.source.libraryId in allowedLibraries && isDocumentChunkAuthorizedLocked(hit.source, hit.chunk.id)
         }
+    }
+
+    fun isLibraryAuthorizedForHistory(libraryId: String): Boolean = synchronized(lock) {
+        activeSelectedLibraryIdsLocked().contains(libraryId)
     }
 
     fun isSourceStillAuthorized(source: KnowledgeSourceRef): Boolean = synchronized(lock) {
@@ -517,18 +524,6 @@ internal class LocalKnowledgeController(
             if (drafts.isEmpty()) {
                 return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "没有可导入的文档内容。")
             }
-            val existingBySourceKey: Map<String, KnowledgeDocument> = if (incremental) {
-                library.documents.associateBy { documentSourceIdentityKey(it) }
-            } else {
-                emptyMap()
-            }
-            val hashCounts = HashMap<String, Int>()
-            library.documents.forEach { document ->
-                document.contentHash.takeIf(String::isNotBlank)?.let { hash ->
-                    hashCounts[hash] = (hashCounts[hash] ?: 0) + 1
-                }
-            }
-            val batchHashes = HashSet<String>()
             val importedDocs = ArrayList<KnowledgeDocument>(drafts.size)
             val replacedOldIds = HashSet<String>()
             val skippedUnchanged = ArrayList<String>()
@@ -536,79 +531,124 @@ internal class LocalKnowledgeController(
             val extraSkipped = ArrayList<String>()
             var addedChunks = 0
             var removedChunks = 0
-            for (draft in drafts) {
-                val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
-                val sourcePathKey = draft.sourcePath.ifBlank { draft.title }
-                val sourceIdentity = draftSourceIdentityKey(draft)
-                val oldDocument = if (incremental) existingBySourceKey[sourceIdentity] else null
-                if (incremental) {
+            if (incremental) {
+                data class Candidate(
+                    val draft: KnowledgeDocumentDraft,
+                    val hash: String,
+                    val sourcePathKey: String,
+                    val oldDocument: KnowledgeDocument?,
+                    val documentId: String,
+                    val chunks: List<KnowledgeChunk>,
+                )
+
+                val existingBySourceKey = library.documents.associateBy { documentSourceIdentityKey(it) }
+                val candidates = ArrayList<Candidate>(drafts.size)
+                for (draft in drafts) {
+                    val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
+                    val sourcePathKey = draft.sourcePath.ifBlank { draft.title }
+                    val oldDocument = existingBySourceKey[draftSourceIdentityKey(draft)]
                     if (oldDocument != null && oldDocument.contentHash == hash) {
                         skippedUnchanged.add(sourcePathKey)
                         continue
                     }
-                    val hashExistsElsewhere = ((hashCounts[hash] ?: 0) > 0) || hash in batchHashes
-                    if (hashExistsElsewhere) {
-                        if (oldDocument != null) {
-                            // The source changed to content already stored under another document. Drop the
-                            // stale document instead of skipping, so its old body can no longer be recalled.
-                            if (replacedOldIds.add(oldDocument.id)) {
-                                removedChunks += oldDocument.chunkCount
-                                oldDocument.contentHash.takeIf(String::isNotBlank)?.let { oldHash ->
-                                    val remaining = (hashCounts[oldHash] ?: 0) - 1
-                                    if (remaining > 0) hashCounts[oldHash] = remaining else hashCounts.remove(oldHash)
-                                }
-                            }
-                            updatedPaths.add(sourcePathKey)
+                    val documentId = "doc-${UUID.randomUUID()}"
+                    val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
+                    if (chunks.isEmpty()) {
+                        extraSkipped.add(sourcePathKey)
+                        continue
+                    }
+                    if (oldDocument != null) replacedOldIds.add(oldDocument.id)
+                    candidates.add(
+                        Candidate(
+                            draft = draft,
+                            hash = hash,
+                            sourcePathKey = sourcePathKey,
+                            oldDocument = oldDocument,
+                            documentId = documentId,
+                            chunks = chunks,
+                        ),
+                    )
+                }
+                // Compute the final state from the pre-batch library snapshot so same-batch swaps and
+                // chained renames cannot lose documents or retain stale bodies. Old documents being
+                // replaced are removed before occupancy is computed; only surviving documents and
+                // already-created batch documents reserve content hashes.
+                val remainingDocumentsForHashes = library.documents.filterNot { it.id in replacedOldIds }
+                removedChunks = library.documents
+                    .filter { it.id in replacedOldIds }
+                    .sumOf { it.chunkCount }
+                val occupiedHashes = HashSet<String>()
+                remainingDocumentsForHashes.forEach { document ->
+                    document.contentHash.takeIf(String::isNotBlank)?.let(occupiedHashes::add)
+                }
+                for (candidate in candidates) {
+                    if (candidate.hash in occupiedHashes) {
+                        if (candidate.oldDocument != null) {
+                            updatedPaths.add(candidate.sourcePathKey)
                         } else {
-                            skippedUnchanged.add(sourcePathKey)
+                            skippedUnchanged.add(candidate.sourcePathKey)
                         }
                         continue
                     }
-                } else {
-                    if ((hashCounts[hash] ?: 0) > 0 || hash in batchHashes) {
+                    val draft = candidate.draft
+                    val chunks = candidate.chunks
+                    if (candidate.oldDocument != null) {
+                        updatedPaths.add(candidate.sourcePathKey)
+                    }
+                    occupiedHashes.add(candidate.hash)
+                    addedChunks += chunks.size
+                    importedDocs.add(
+                        KnowledgeDocument(
+                            id = candidate.documentId,
+                            title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                            sourceType = draft.sourceType,
+                            sourceUri = draft.sourceUri.take(1_000),
+                            sourcePath = draft.sourcePath.take(500),
+                            importedAtEpochMs = now(),
+                            contentHash = candidate.hash,
+                            chunks = chunks,
+                            metadata = draft.metadata,
+                            license = draft.license.take(200),
+                            originalChars = draft.originalChars.coerceAtLeast(0),
+                        ),
+                    )
+                }
+            } else {
+                val existingHashes = HashSet<String>()
+                library.documents.forEach { document ->
+                    document.contentHash.takeIf(String::isNotBlank)?.let(existingHashes::add)
+                }
+                for (draft in drafts) {
+                    val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
+                    if (hash in existingHashes) {
                         return KnowledgeImportOutcome.Failure(
                             KnowledgeImportFailure.DUPLICATE,
                             "「${library.name}」中已存在相同内容的文档，未重复导入。",
                         )
                     }
-                }
-                val documentId = "doc-${UUID.randomUUID()}"
-                val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
-                if (chunks.isEmpty()) {
-                    if (incremental) {
-                        extraSkipped.add(sourcePathKey)
-                        continue
+                    val documentId = "doc-${UUID.randomUUID()}"
+                    val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
+                    if (chunks.isEmpty()) {
+                        return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "文档没有可导入的正文内容。")
                     }
-                    return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.EMPTY_CONTENT, "文档没有可导入的正文内容。")
+                    existingHashes.add(hash)
+                    addedChunks += chunks.size
+                    importedDocs.add(
+                        KnowledgeDocument(
+                            id = documentId,
+                            title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                            sourceType = draft.sourceType,
+                            sourceUri = draft.sourceUri.take(1_000),
+                            sourcePath = draft.sourcePath.take(500),
+                            importedAtEpochMs = now(),
+                            contentHash = hash,
+                            chunks = chunks,
+                            metadata = draft.metadata,
+                            license = draft.license.take(200),
+                            originalChars = draft.originalChars.coerceAtLeast(0),
+                        ),
+                    )
                 }
-                if (oldDocument != null) {
-                    if (replacedOldIds.add(oldDocument.id)) {
-                        removedChunks += oldDocument.chunkCount
-                        oldDocument.contentHash.takeIf(String::isNotBlank)?.let { oldHash ->
-                            val remaining = (hashCounts[oldHash] ?: 0) - 1
-                            if (remaining > 0) hashCounts[oldHash] = remaining else hashCounts.remove(oldHash)
-                        }
-                    }
-                    updatedPaths.add(sourcePathKey)
-                }
-                hashCounts[hash] = (hashCounts[hash] ?: 0) + 1
-                batchHashes.add(hash)
-                addedChunks += chunks.size
-                importedDocs.add(
-                    KnowledgeDocument(
-                        id = documentId,
-                        title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
-                        sourceType = draft.sourceType,
-                        sourceUri = draft.sourceUri.take(1_000),
-                        sourcePath = draft.sourcePath.take(500),
-                        importedAtEpochMs = now(),
-                        contentHash = hash,
-                        chunks = chunks,
-                        metadata = draft.metadata,
-                        license = draft.license.take(200),
-                        originalChars = draft.originalChars.coerceAtLeast(0),
-                    ),
-                )
             }
             if (incremental && importedDocs.isEmpty() && replacedOldIds.isEmpty()) {
                 if (isCancelled()) return KnowledgeImportOutcome.Failure(KnowledgeImportFailure.CANCELLED, "已取消导入。")

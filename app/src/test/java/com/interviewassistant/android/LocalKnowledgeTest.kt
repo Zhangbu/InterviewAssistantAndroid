@@ -2308,6 +2308,100 @@ class LocalKnowledgeTest {
         assertTrue(controller.search("CONVERGE_BETA_KEEP").hits.isNotEmpty())
     }
 
+    // P2 KB-03/05/08: same-batch file swaps and chained changes must preserve every document's
+    // content/source and survive restart without losing files or assigning wrong content.
+    @Test
+    fun p2_incrementalGithubBatchSwapAndChainedChangesPreserveContentSourceAndRestart() = runBlocking {
+        fun bank(marker: String, title: String): String =
+            questionBankJson(bankId = "batch-$marker", title = title)
+                .replace("缓存穿透", marker)
+        val raw = mutableMapOf(
+            "data/a.json" to bank("BATCH_A_INITIAL_009", "BATCH_TITLE_A"),
+            "data/b.json" to bank("BATCH_B_INITIAL_009", "BATCH_TITLE_B"),
+            "data/c.json" to bank("BATCH_C_INITIAL_009", "BATCH_TITLE_C"),
+        )
+        val http = gitHubFixture(
+            extraTreePaths = listOf("data/a.json", "data/b.json", "data/c.json"),
+            rawOverrides = raw,
+        )
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage, http = http)
+        val lib = controller.createLibrary("批内互换").getOrThrow()
+        fun docs(ctrl: LocalKnowledgeController = controller): List<KnowledgeDocument> =
+            ctrl.state.value.libraries.single().documents
+        fun docsAt(path: String, ctrl: LocalKnowledgeController = controller): List<KnowledgeDocument> =
+            docs(ctrl).filter { it.sourcePath == path }
+        fun assertPathContent(
+            path: String,
+            expectedMarker: String,
+            ctrl: LocalKnowledgeController = controller,
+        ) {
+            val atPath = docsAt(path, ctrl)
+            assertEquals("expected exactly one doc for $path", 1, atPath.size)
+            val doc = atPath.single()
+            assertEquals("acme/kb", doc.metadata["repo"])
+            assertEquals(path, doc.metadata["path"])
+            assertTrue("$path must contain $expectedMarker", doc.chunks.any { it.text.contains(expectedMarker) })
+            assertFalse("$path author content $expectedMarker", doc.chunks.any { chunk ->
+                chunk.text.contains("BATCH_A_INITIAL_009") ||
+                    chunk.text.contains("BATCH_B_INITIAL_009") ||
+                    chunk.text.contains("BATCH_C_INITIAL_009") ||
+                    chunk.text.contains("BATCH_D_CHAIN_009")
+            } && !doc.chunks.any { it.text.contains(expectedMarker) })
+            val allOtherMarkers = listOf(
+                "BATCH_A_INITIAL_009", "BATCH_B_INITIAL_009",
+                "BATCH_C_INITIAL_009", "BATCH_D_CHAIN_009",
+            ).filter { it != expectedMarker }
+            allOtherMarkers.forEach { other ->
+                assertFalse("$path must not carry $other", doc.chunks.any { it.text.contains(other) })
+            }
+        }
+
+        controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertPathContent("data/a.json", "BATCH_A_INITIAL_009")
+        assertPathContent("data/b.json", "BATCH_B_INITIAL_009")
+        assertPathContent("data/c.json", "BATCH_C_INITIAL_009")
+
+        val contentA = raw["data/a.json"]!!
+        val contentB = raw["data/b.json"]!!
+        val contentC = raw["data/c.json"]!!
+        // Same batch swaps a and b while c stays unchanged.
+        raw["data/a.json"] = contentB
+        raw["data/b.json"] = contentA
+        val swapped = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertTrue(swapped.updatedPaths.containsAll(listOf("data/a.json", "data/b.json")))
+        assertEquals(3, docs().count { it.sourcePath in setOf("data/a.json", "data/b.json", "data/c.json") })
+        assertPathContent("data/a.json", "BATCH_B_INITIAL_009")
+        assertPathContent("data/b.json", "BATCH_A_INITIAL_009")
+        assertPathContent("data/c.json", "BATCH_C_INITIAL_009")
+
+        val restartedAfterSwap = testController(storage = storage, http = http)
+        assertPathContent("data/a.json", "BATCH_B_INITIAL_009", restartedAfterSwap)
+        assertPathContent("data/b.json", "BATCH_A_INITIAL_009", restartedAfterSwap)
+        assertPathContent("data/c.json", "BATCH_C_INITIAL_009", restartedAfterSwap)
+
+        // Chained batch: a<-C, b<-new D, c<-A in one commit; every old hash is still occupied by
+        // a different source at batch start, so sequential mutation would lose or misattribute files.
+        raw["data/a.json"] = contentC
+        raw["data/b.json"] = bank("BATCH_D_CHAIN_009", "BATCH_TITLE_D")
+        raw["data/c.json"] = contentA
+        val chained = controller.importGitHub(lib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Success
+        assertTrue(chained.updatedPaths.containsAll(listOf("data/a.json", "data/b.json", "data/c.json")))
+        assertEquals(3, docs().count { it.sourcePath in setOf("data/a.json", "data/b.json", "data/c.json") })
+        assertPathContent("data/a.json", "BATCH_C_INITIAL_009")
+        assertPathContent("data/b.json", "BATCH_D_CHAIN_009")
+        assertPathContent("data/c.json", "BATCH_A_INITIAL_009")
+        assertFalse(docs().any { doc -> doc.chunks.any { it.text.contains("BATCH_B_INITIAL_009") } })
+
+        val restartedAfterChain = testController(storage = storage, http = http)
+        assertPathContent("data/a.json", "BATCH_C_INITIAL_009", restartedAfterChain)
+        assertPathContent("data/b.json", "BATCH_D_CHAIN_009", restartedAfterChain)
+        assertPathContent("data/c.json", "BATCH_A_INITIAL_009", restartedAfterChain)
+        assertFalse(restartedAfterChain.state.value.libraries.single().documents.any { doc ->
+            doc.chunks.any { it.text.contains("BATCH_B_INITIAL_009") }
+        })
+    }
+
     // P1 KB-09/11/13 + history channel: every actual attempt revalidates authorization, and revoked
     // fragments never appear in retried requests, history, follow-up notes or retrieval queries.
     @Test
@@ -2545,6 +2639,421 @@ class LocalKnowledgeTest {
         assertFalse(unclosedPrompt.contains("SECRET_UNCLOSED_009"))
         assertFalse(unclosedPrompt.contains("local_knowledge_reference"))
         assertTrue(unclosedPrompt.contains("可见开头"))
+    }
+
+    // P1 KB-09/11: plain local-knowledge answers, retellings and follow-up chains (without any
+    // synthetic tags) must never be re-sent after revocation, while unrelated history survives
+    // persistence, rebuilding and actual request serialization.
+    @Test
+    fun p1_revokedPlainAnswersRetellingsAndDerivedFollowUpsStayOutOfPromptsAndRequests() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("撤权普通回答").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val secret = "SECRET_PLAIN_ANSWER_009"
+        controller.importLocalFile(
+            lib.id,
+            "kb.txt",
+            "$secret 布隆过滤器通过位图拦截不存在的键".toByteArray(),
+        ) as KnowledgeImportOutcome.Success
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(injection.context.contains(secret))
+        assertEquals(1, injection.sources.size)
+
+        val unrelated = InterviewTurn(
+            question = "请介绍你的安卓性能优化经历",
+            answer = "UNRELATED_RESUME_ANSWER_009 我用基线采样定位主线程耗时。",
+            id = "turn-unrelated",
+        )
+        // Turn 1: ordinary model answer that repeats the sensitive fragment in plain text and
+        // carries no synthetic <local_knowledge_reference> tag.
+        val directPrompt = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            listOf(unrelated),
+            localKnowledgeContext = injection.context,
+        )
+        assertTrue(directPrompt.contains(secret))
+        val directTurn = InterviewTurn(
+            question = "请解释布隆过滤器",
+            answer = "PLAIN_ANSWER_SECRET_009 布隆过滤器用多个哈希函数映射到位图，拦截不存在的键。",
+            id = "turn-direct",
+            localKnowledgeSources = injection.sources,
+        )
+        // Turn 2: a follow-up answered while the source was still authorized; its own answer
+        // repeats the fragment without any tag and without direct retrieval sources.
+        val followUpProvenance = LocalKnowledgeHistoryGuard.derivedProvenanceFor(
+            listOf(unrelated, directTurn),
+            controller,
+        )
+        assertTrue(followUpProvenance.sources.containsAll(injection.sources))
+        assertTrue(followUpProvenance.libraryIds.contains(lib.id))
+        val followUpTurn = InterviewTurn(
+            question = "为什么位图能降低内存",
+            answer = "DERIVED_FOLLOWUP_SECRET_009 因为每个键只占一个比特位。",
+            id = "turn-followup",
+            derivedKnowledgeSources = followUpProvenance.sources,
+            derivedKnowledgeLibraryIds = followUpProvenance.libraryIds,
+        )
+        // Turn 3: a plain retell request (not necessarily a short follow-up) is still derived from
+        // the authorized provenance-bearing history that was included in its prompt.
+        val retellProvenance = LocalKnowledgeHistoryGuard.derivedProvenanceFor(
+            listOf(unrelated, directTurn, followUpTurn),
+            controller,
+        )
+        assertTrue(retellProvenance.libraryIds.contains(lib.id))
+        assertTrue(retellProvenance.sources.any { it.documentId == injection.sources.single().documentId })
+        val retellTurn = InterviewTurn(
+            question = "请把你刚才关于布隆过滤器的回答转述一遍",
+            answer = "RETELL_SECRET_009 刚才说的是用位图拦截不存在的键。",
+            id = "turn-retell",
+            derivedKnowledgeSources = retellProvenance.sources,
+            derivedKnowledgeLibraryIds = retellProvenance.libraryIds,
+        )
+
+        // History persistence round-trip and production rebuild mapping preserve provenance.
+        val session = InterviewHistorySession(
+            id = "sess-plain-revocation",
+            startedAtEpochMs = 1_700_000_000_000L,
+            updatedAtEpochMs = 1_700_000_005_000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = unrelated.id,
+                    timestampEpochMs = 1_700_000_001_000L,
+                    question = unrelated.question,
+                    aiSuggestedAnswer = unrelated.answer,
+                ),
+                HistoryTurnRecord(
+                    id = directTurn.id,
+                    timestampEpochMs = 1_700_000_002_000L,
+                    question = directTurn.question,
+                    aiSuggestedAnswer = directTurn.answer,
+                    localKnowledgeSources = directTurn.localKnowledgeSources,
+                ),
+                HistoryTurnRecord(
+                    id = followUpTurn.id,
+                    timestampEpochMs = 1_700_000_003_000L,
+                    question = followUpTurn.question,
+                    aiSuggestedAnswer = followUpTurn.answer,
+                    derivedKnowledgeSources = followUpTurn.derivedKnowledgeSources,
+                    derivedKnowledgeLibraryIds = followUpTurn.derivedKnowledgeLibraryIds,
+                ),
+                HistoryTurnRecord(
+                    id = retellTurn.id,
+                    timestampEpochMs = 1_700_000_004_000L,
+                    question = retellTurn.question,
+                    aiSuggestedAnswer = retellTurn.answer,
+                    derivedKnowledgeSources = retellTurn.derivedKnowledgeSources,
+                    derivedKnowledgeLibraryIds = retellTurn.derivedKnowledgeLibraryIds,
+                ),
+            ),
+        )
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-plain-history-${System.nanoTime()}").apply { mkdirs() }
+        val restoredHistory: List<InterviewTurn>
+        try {
+            val store = InterviewHistoryStore(dir)
+            assertTrue(store.saveSession(session).isSuccess)
+            val loaded = InterviewHistoryStore(dir).loadAllSessions().single()
+            assertEquals(injection.sources, loaded.turns.first { it.id == directTurn.id }.localKnowledgeSources)
+            val restoredDirect = loaded.turns.first { it.id == directTurn.id }.toInterviewTurn()
+            val restoredFollowUp = loaded.turns.first { it.id == followUpTurn.id }.toInterviewTurn()
+            val restoredRetell = loaded.turns.first { it.id == retellTurn.id }.toInterviewTurn()
+            assertEquals(directTurn.localKnowledgeSources, restoredDirect.localKnowledgeSources)
+            assertEquals(followUpTurn.derivedKnowledgeSources, restoredFollowUp.derivedKnowledgeSources)
+            assertEquals(followUpTurn.derivedKnowledgeLibraryIds, restoredFollowUp.derivedKnowledgeLibraryIds)
+            assertEquals(retellTurn.derivedKnowledgeSources, restoredRetell.derivedKnowledgeSources)
+            assertEquals(retellTurn.derivedKnowledgeLibraryIds, restoredRetell.derivedKnowledgeLibraryIds)
+            restoredHistory = loaded.turns.map { it.toInterviewTurn() }
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        // Revoke/unselect the library after all those answers were recorded.
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+        assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(unrelated, controller))
+        assertFalse(LocalKnowledgeHistoryGuard.isTurnAuthorized(directTurn, controller))
+        assertFalse(LocalKnowledgeHistoryGuard.isTurnAuthorized(followUpTurn, controller))
+        assertFalse(LocalKnowledgeHistoryGuard.isTurnAuthorized(retellTurn, controller))
+        val authorizedAfterRevoke = LocalKnowledgeHistoryGuard.authorizedHistory(restoredHistory, controller)
+        assertEquals(listOf(unrelated.id), authorizedAfterRevoke.map { it.id })
+        assertNull(LocalKnowledgeHistoryGuard.followUpSourceTurn(restoredHistory, controller))
+
+        val retellQuestion = "请把你刚才关于布隆过滤器的回答再完整说一遍"
+        val safeLastTurn = LocalKnowledgeHistoryGuard.followUpSourceTurn(restoredHistory, controller)
+        val followUpNoteAfterRevoke = FollowUpContextResolver.buildPromptFollowUpNote(retellQuestion, safeLastTurn)
+        val retrievalQueryAfterRevoke = FollowUpContextResolver.buildRetrievalQuery(retellQuestion, safeLastTurn)
+        listOf(followUpNoteAfterRevoke, retrievalQueryAfterRevoke).forEach { value ->
+            assertFalse(value.contains(secret))
+            assertFalse(value.contains("PLAIN_ANSWER_SECRET_009"))
+            assertFalse(value.contains("DERIVED_FOLLOWUP_SECRET_009"))
+            assertFalse(value.contains("RETELL_SECRET_009"))
+            assertFalse(value.contains("local_knowledge_reference"))
+        }
+        val promptAfterRevoke = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            authorizedAfterRevoke,
+            followUpNote = followUpNoteAfterRevoke,
+            localKnowledgeContext = "",
+        )
+        assertTrue(promptAfterRevoke.contains("UNRELATED_RESUME_ANSWER_009"))
+        listOf(
+            secret,
+            "PLAIN_ANSWER_SECRET_009",
+            "DERIVED_FOLLOWUP_SECRET_009",
+            "RETELL_SECRET_009",
+            "local_knowledge_reference",
+        ).forEach { marker -> assertFalse("prompt must not contain $marker", promptAfterRevoke.contains(marker)) }
+
+        // Actual wire request body for the post-revocation retell request.
+        val attempts = AtomicInteger(0)
+        val bodies = Collections.synchronizedList(mutableListOf<String>())
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            bodies.add(buffer.readUtf8())
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sseAnswerResponse("after-revoke"))
+                .build()
+        }.build()
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<String?>(null)
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            promptAfterRevoke,
+            retellQuestion,
+            onToken = {},
+            onDone = { error -> failure.set(error); done.countDown() },
+            requestClient = client,
+            maxRetries = 0,
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertNull(failure.get())
+        assertEquals(1, attempts.get())
+        val wireBody = bodies.single()
+        listOf(
+            secret,
+            "PLAIN_ANSWER_SECRET_009",
+            "DERIVED_FOLLOWUP_SECRET_009",
+            "RETELL_SECRET_009",
+            "local_knowledge_reference",
+        ).forEach { marker -> assertFalse("wire body must not contain $marker", wireBody.contains(marker)) }
+        assertTrue(wireBody.contains("UNRELATED_RESUME_ANSWER_009"))
+
+        // A new answer generated after revocation does not inherit provenance and stays eligible.
+        val provenanceAfterRevoke = LocalKnowledgeHistoryGuard.derivedProvenanceFor(restoredHistory, controller)
+        assertTrue(provenanceAfterRevoke.sources.isEmpty())
+        assertTrue(provenanceAfterRevoke.libraryIds.isEmpty())
+        val freshTurn = InterviewTurn(
+            question = "请介绍一下你的项目",
+            answer = "FRESH_UNRELATED_ANSWER_009 我负责过离线缓存模块。",
+            id = "turn-fresh",
+        )
+        val historyAfterFresh = restoredHistory + freshTurn
+        val authorizedAfterFresh = LocalKnowledgeHistoryGuard.authorizedHistory(historyAfterFresh, controller)
+        assertEquals(listOf(unrelated.id, freshTurn.id), authorizedAfterFresh.map { it.id })
+        val freshPrompt = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            authorizedAfterFresh,
+        )
+        assertTrue(freshPrompt.contains("UNRELATED_RESUME_ANSWER_009"))
+        assertTrue(freshPrompt.contains("FRESH_UNRELATED_ANSWER_009"))
+        assertFalse(freshPrompt.contains(secret))
+        assertFalse(freshPrompt.contains("RETELL_SECRET_009"))
+
+        // Production wiring contract: history restoration, retrieval/prompt rebuilding and the
+        // attempt gate all use the authorization guard and carry provenance fields.
+        val viewModelFile = listOf(
+            File("src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+            File("app/src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+        ).firstOrNull { it.isFile } ?: error("InterviewViewModel.kt not found")
+        val viewModelSource = viewModelFile.readText()
+        assertTrue(viewModelSource.contains(".map { turn -> turn.toInterviewTurn() }"))
+        assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.authorizedHistory("))
+        assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.followUpSourceTurn("))
+        assertTrue(viewModelSource.contains("val derivedProvenanceForRequest = LocalKnowledgeHistoryGuard.derivedProvenanceFor("))
+        assertTrue(viewModelSource.contains("derivedKnowledgeSources = derivedProvenanceForRequest.sources"))
+        assertTrue(viewModelSource.contains("derivedKnowledgeLibraryIds = derivedProvenanceForRequest.libraryIds"))
+        assertTrue(viewModelSource.contains("attemptSendLock = attemptAuthorizationGate.sendLock"))
+    }
+
+    // Concurrency gap: authorization validation and the real newCall/enqueue boundary must be
+    // atomic under the same authorization lock, so revocation cannot interleave between them.
+    @Test
+    fun p1_revocationCannotInterleaveBetweenGateValidationAndRequestEnqueue() = runBlocking {
+        // Phase 1: revocation from another thread waits for the send boundary lock; the request
+        // already authorized before revocation is sent atomically, then the next attempt revalidates.
+        val controller = testController()
+        val lib = controller.createLibrary("发送边界锁").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val secret = "SECRET_SEND_BOUNDARY_LOCK_009"
+        controller.importLocalFile(lib.id, "kb.txt", "$secret 布隆过滤器可以拦截不存在的键".toByteArray())
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(injection.context.contains(secret))
+        val buildPrompt: (String) -> String = { localContext ->
+            interviewPrompt(
+                "Synthetic résumé",
+                "Synthetic JD",
+                "zh-CN",
+                emptyList(),
+                localKnowledgeContext = localContext,
+            )
+        }
+        val initialPrompt = buildPrompt(injection.context)
+        val gate = AnswerAttemptAuthorizationGate(
+            controller = controller,
+            initialInjection = injection,
+            initialPrompt = initialPrompt,
+            isSessionValid = { true },
+            buildPrompt = buildPrompt,
+            onInjectionChanged = {},
+        )
+        val revokeStarted = CountDownLatch(1)
+        val revokeFinished = CountDownLatch(1)
+        val hookRan = CountDownLatch(1)
+        val revokedDuringWindow = AtomicBoolean(false)
+        val hookReturnedAt = AtomicReference<Long>(null)
+        val revokeFinishedAt = AtomicReference<Long>(null)
+        gate.postValidationPreEnqueueHookForTest = { attemptIndex ->
+            if (attemptIndex == 0) {
+                thread(name = "revocation-race-test") {
+                    revokeStarted.countDown()
+                    assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+                    revokeFinishedAt.set(System.nanoTime())
+                    revokeFinished.countDown()
+                }
+                assertTrue(revokeStarted.await(2, TimeUnit.SECONDS))
+                // If validation and enqueue were not protected by one lock, this revocation
+                // would complete inside the window before the request is created.
+                revokedDuringWindow.set(revokeFinished.await(180, TimeUnit.MILLISECONDS))
+                hookReturnedAt.set(System.nanoTime())
+                hookRan.countDown()
+            }
+        }
+        val attempts = AtomicInteger(0)
+        val bodies = Collections.synchronizedList(mutableListOf<String>())
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            bodies.add(buffer.readUtf8())
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sseAnswerResponse("boundary-locked"))
+                .build()
+        }.build()
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<String?>(null)
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            initialPrompt,
+            "请解释布隆过滤器",
+            onToken = {},
+            onDone = { error -> failure.set(error); done.countDown() },
+            requestClient = client,
+            maxRetries = 0,
+            beforeAttempt = { attempt -> gate.prepareAttempt(attempt) },
+            attemptSendLock = gate.sendLock,
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertNull(failure.get())
+        assertTrue(hookRan.await(2, TimeUnit.SECONDS))
+        assertFalse("revocation must remain blocked until the validated send boundary finishes", revokedDuringWindow.get())
+        assertTrue("revocation must complete after the send boundary", revokeFinished.await(5, TimeUnit.SECONDS))
+        assertTrue(revokeFinishedAt.get() != null && hookReturnedAt.get() != null)
+        assertTrue(
+            "revocation completed before the send boundary released",
+            revokeFinishedAt.get()!! >= hookReturnedAt.get()!!,
+        )
+        assertEquals(1, attempts.get())
+        assertTrue(bodies.single().contains(secret))
+        assertTrue(gate.currentInjection().sources.isNotEmpty())
+        // Every later attempt revalidates under the same lock and carries no revoked fragment.
+        val laterPrompt = gate.prepareAttempt(1)
+        assertNotNull(laterPrompt)
+        assertFalse(laterPrompt!!.contains(secret))
+        assertFalse(laterPrompt.contains("local_knowledge_reference"))
+        assertTrue(gate.currentInjection().sources.isEmpty())
+        assertEquals(2, gate.preparedAttemptCount())
+
+        // Phase 2: even a same-thread revocation injected between validation and enqueue is
+        // followed by a revalidation/rebuild before the request is constructed.
+        val controller2 = testController()
+        val lib2 = controller2.createLibrary("发送边界二次校验").getOrThrow()
+        assertTrue(controller2.setLibrarySelectedForSession(lib2.id, true).isSuccess)
+        val secret2 = "SECRET_SEND_BOUNDARY_REENTRANT_009"
+        controller2.importLocalFile(lib2.id, "kb.txt", "$secret2 布隆过滤器可以拦截不存在的键".toByteArray())
+        val injection2 = KnowledgeAnswerInjectionResolver.retrieve(controller2, "布隆过滤器")
+        val buildPrompt2: (String) -> String = { localContext ->
+            interviewPrompt(
+                "Synthetic résumé",
+                "Synthetic JD",
+                "zh-CN",
+                emptyList(),
+                localKnowledgeContext = localContext,
+            )
+        }
+        val initialPrompt2 = buildPrompt2(injection2.context)
+        assertTrue(initialPrompt2.contains(secret2))
+        val gate2 = AnswerAttemptAuthorizationGate(
+            controller = controller2,
+            initialInjection = injection2,
+            initialPrompt = initialPrompt2,
+            isSessionValid = { true },
+            buildPrompt = buildPrompt2,
+            onInjectionChanged = {},
+        )
+        gate2.postValidationPreEnqueueHookForTest = { attemptIndex ->
+            if (attemptIndex == 0) {
+                assertTrue(controller2.setLibrarySelectedForSession(lib2.id, false).isSuccess)
+            }
+        }
+        val attempts2 = AtomicInteger(0)
+        val bodies2 = Collections.synchronizedList(mutableListOf<String>())
+        val client2 = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts2.incrementAndGet()
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            bodies2.add(buffer.readUtf8())
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sseAnswerResponse("boundary-revalidated"))
+                .build()
+        }.build()
+        val done2 = CountDownLatch(1)
+        val failure2 = AtomicReference<String?>(null)
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            initialPrompt2,
+            "请解释布隆过滤器",
+            onToken = {},
+            onDone = { error -> failure2.set(error); done2.countDown() },
+            requestClient = client2,
+            maxRetries = 0,
+            beforeAttempt = { attempt -> gate2.prepareAttempt(attempt) },
+            attemptSendLock = gate2.sendLock,
+        )
+        assertTrue(done2.await(5, TimeUnit.SECONDS))
+        assertNull(failure2.get())
+        assertEquals(1, attempts2.get())
+        val wireBody2 = bodies2.single()
+        assertFalse(wireBody2.contains(secret2))
+        assertFalse(wireBody2.contains("local_knowledge_reference"))
+        assertTrue(gate2.currentInjection().sources.isEmpty())
     }
 
     // P2 KB-10: persisted history sources are projected by the production history-detail UI.
