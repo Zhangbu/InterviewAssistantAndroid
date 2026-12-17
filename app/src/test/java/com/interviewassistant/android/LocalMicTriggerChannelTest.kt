@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import android.media.AudioDeviceInfo
 import android.media.MediaRecorder
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -419,6 +420,212 @@ class LocalMicTriggerChannelTest {
         )
         assertTrue(selfDecision.submitted)
         assertEquals("OK, how does HashMap resize?", selfDecision.question)
+    }
+
+    @Test
+    fun foregroundGateIsRequiredBeforePermissionModelConflictOrMute() {
+        fun evaluate(
+            mode: SpokenTriggerMode = SpokenTriggerMode.HYBRID,
+            consent: Boolean = true,
+            modelInstalled: Boolean = true,
+            hasPermission: Boolean = true,
+            meetingMicrophoneInUse: Boolean = false,
+            microphoneMuted: Boolean = false,
+            capabilityAvailable: Boolean = true,
+            appInForeground: Boolean = true,
+        ) = LocalMicTriggerPolicy.evaluate(
+            mode = mode,
+            consent = consent,
+            modelInstalled = modelInstalled,
+            hasPermission = hasPermission,
+            meetingMicrophoneInUse = meetingMicrophoneInUse,
+            microphoneMuted = microphoneMuted,
+            capabilityAvailable = capabilityAvailable,
+            appInForeground = appInForeground,
+        )
+
+        assertEquals(LocalMicTriggerGate.READY, evaluate())
+        // Backgrounded app without a microphone foreground service must pause capture even when
+        // permission/model/conflict/mute are otherwise satisfied; reason is foreground-specific.
+        assertEquals(LocalMicTriggerGate.FOREGROUND_REQUIRED, evaluate(appInForeground = false))
+        assertEquals(LocalMicTriggerGate.FOREGROUND_REQUIRED,
+            evaluate(appInForeground = false, hasPermission = false, modelInstalled = false,
+                meetingMicrophoneInUse = true, microphoneMuted = true))
+        // Earlier gates keep precedence: mode auto, missing consent, missing capability.
+        assertEquals(LocalMicTriggerGate.MODE_AUTO_DISABLED,
+            evaluate(mode = SpokenTriggerMode.AUTO, appInForeground = false))
+        assertEquals(LocalMicTriggerGate.CONSENT_REQUIRED,
+            evaluate(consent = false, appInForeground = false))
+        assertEquals(LocalMicTriggerGate.CAPABILITY_MISSING,
+            evaluate(capabilityAvailable = false, appInForeground = false))
+    }
+
+    @Test
+    fun mapsAudioInputDeviceTypesToStableRouteLabels() {
+        assertEquals(LocalMicInputRoute.BUILTIN, localMicInputRouteForType(AudioDeviceInfo.TYPE_BUILTIN_MIC))
+        assertEquals(LocalMicInputRoute.WIRED_HEADSET, localMicInputRouteForType(AudioDeviceInfo.TYPE_WIRED_HEADSET))
+        assertEquals(LocalMicInputRoute.BLUETOOTH_HEADSET, localMicInputRouteForType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertEquals(LocalMicInputRoute.BLUETOOTH_HEADSET, localMicInputRouteForType(AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertEquals(LocalMicInputRoute.USB_HEADSET, localMicInputRouteForType(AudioDeviceInfo.TYPE_USB_HEADSET))
+        assertEquals(LocalMicInputRoute.USB_MIC, localMicInputRouteForType(AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertEquals(LocalMicInputRoute.UNKNOWN, localMicInputRouteForType(null))
+        assertEquals(LocalMicInputRoute.OTHER, localMicInputRouteForType(9999))
+        val olderCapture = object : LocalMicCapture {
+            override fun startRecording() = Unit
+            override fun read(samples: ShortArray, offset: Int, length: Int): Int = 0
+            override fun interrupt() = Unit
+            override fun release() = Unit
+        }
+        assertEquals("older captures without routedInputRoute stay compatible",
+            LocalMicInputRoute.UNKNOWN, olderCapture.routedInputRoute())
+    }
+
+    @Test
+    fun inputRouteSwitchMidSessionStopsSafelyBeforeCapturingFromNewHeadset() {
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val utterances = Collections.synchronizedList(mutableListOf<String>())
+        val exitLatch = CountDownLatch(1)
+        val capture = ControlledRouteCapture(
+            routes = listOf(LocalMicInputRoute.BUILTIN, LocalMicInputRoute.WIRED_HEADSET),
+            readWaitMs = 1L,
+        )
+        val channel = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(capture) },
+            onStatus = { statuses += it },
+            onUtterance = { utterances += it },
+            onExited = { exitLatch.countDown() },
+        )
+        try {
+            assertTrue(channel.start())
+            assertTrue("route switch must stop and confirm exit", exitLatch.await(2, TimeUnit.SECONDS))
+            assertTrue(channel.awaitExitedForTest(2_000))
+            assertFalse(channel.isRunning())
+            assertTrue(
+                "expected route-change fallback status, got $statuses",
+                statuses.any {
+                    it.contains("检测到输入设备已切换（内置麦克风 → 有线耳机麦克风）") &&
+                        it.contains("已安全停止本地麦克风并降级为立即回答按钮")
+                },
+            )
+            assertEquals("must stop before reading from the switched headset", 1, capture.readCalls.get())
+            assertEquals(1, capture.releases.get())
+            assertTrue("route-change stop must not deliver an utterance", utterances.isEmpty())
+        } finally {
+            runCatching { channel.stop(notify = false) }
+            channel.awaitExitedForTest(2_000)
+        }
+    }
+
+    @Test
+    fun unknownInputRouteStaysCompatibleWithCaptureFakes() {
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val utterances = Collections.synchronizedList(mutableListOf<String>())
+        val exitLatch = CountDownLatch(1)
+        val capture = ControlledRouteCapture(
+            routes = List(1000) { LocalMicInputRoute.UNKNOWN },
+            readWaitMs = 2L,
+        )
+        val channel = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(capture) },
+            onStatus = { statuses += it },
+            onUtterance = { utterances += it },
+            onExited = { exitLatch.countDown() },
+        )
+        try {
+            assertTrue(channel.start())
+            val deadline = System.currentTimeMillis() + 2_000
+            while (capture.readCalls.get() < 3 && System.currentTimeMillis() < deadline) Thread.sleep(5)
+            assertTrue(capture.readCalls.get() >= 3)
+            assertTrue("UNKNOWN route must not be treated as a device switch", channel.isRunning())
+            assertTrue(statuses.none { it.contains("切换") })
+            channel.stop()
+            assertTrue(exitLatch.await(2, TimeUnit.SECONDS))
+            assertTrue(channel.awaitExitedForTest(2_000))
+            assertEquals(1, capture.releases.get())
+            assertTrue(utterances.isEmpty())
+        } finally {
+            runCatching { channel.stop(notify = false) }
+            channel.awaitExitedForTest(2_000)
+        }
+    }
+
+    @Test
+    fun microphoneMutedMidSessionStopsAndFallsBackToImmediateAnswer() {
+        val muted = AtomicBoolean(false)
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val utterances = Collections.synchronizedList(mutableListOf<String>())
+        val exitLatch = CountDownLatch(1)
+        val capture = ControlledRouteCapture(
+            routes = List(1000) { LocalMicInputRoute.BUILTIN },
+            readWaitMs = 20L,
+        )
+        val channel = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(capture) },
+            microphoneMuted = { muted.get() },
+            onStatus = { statuses += it },
+            onUtterance = { utterances += it },
+            onExited = { exitLatch.countDown() },
+        )
+        try {
+            assertTrue(channel.start())
+            assertTrue("capture reader should be active", capture.firstRead.await(2, TimeUnit.SECONDS))
+            muted.set(true)
+            assertTrue("runtime mute must stop channel", exitLatch.await(2, TimeUnit.SECONDS))
+            assertTrue(channel.awaitExitedForTest(2_000))
+            assertFalse(channel.isRunning())
+            assertTrue(statuses.any {
+                it.contains("麦克风已静音，已停止本地麦克风并降级为立即回答按钮")
+            })
+            assertEquals(1, capture.releases.get())
+            assertTrue(utterances.isEmpty())
+        } finally {
+            runCatching { channel.stop(notify = false) }
+            channel.awaitExitedForTest(2_000)
+        }
+    }
+
+    private class ControlledRouteCapture(
+        private val routes: List<LocalMicInputRoute>,
+        private val readWaitMs: Long = 10L,
+        override val audioSessionId: Int = 0,
+    ) : LocalMicCapture {
+        val firstRead = CountDownLatch(1)
+        val interrupts = AtomicInteger(0)
+        val releases = AtomicInteger(0)
+        val readCalls = AtomicInteger(0)
+        private val monitor = java.lang.Object()
+        @Volatile private var interrupted = false
+
+        override fun startRecording() = Unit
+
+        override fun routedInputRoute(): LocalMicInputRoute =
+            routes.getOrElse(readCalls.get()) { routes.last() }
+
+        override fun read(samples: ShortArray, offset: Int, length: Int): Int {
+            readCalls.incrementAndGet()
+            for (i in 0 until length) samples[offset + i] = 0
+            firstRead.countDown()
+            synchronized(monitor) {
+                if (!interrupted && releases.get() == 0) {
+                    runCatching { monitor.wait(readWaitMs) }
+                }
+            }
+            return length
+        }
+
+        override fun interrupt() {
+            interrupts.incrementAndGet()
+            interrupted = true
+            synchronized(monitor) { monitor.notifyAll() }
+        }
+
+        override fun release() {
+            releases.incrementAndGet()
+            synchronized(monitor) { monitor.notifyAll() }
+        }
     }
 
     private class FakeDecoder(

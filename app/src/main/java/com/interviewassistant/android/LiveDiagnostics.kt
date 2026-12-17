@@ -47,7 +47,8 @@ internal enum class LiveDiagnosticEventKind {
     RECORDING_STARTED, RECORDING_STOPPED, RECORDING_RECOVERED, LIMIT_REACHED,
     SOURCE_CHANGED, PROVIDER_CHANGED, AUDIO_SEGMENT,
     TRANSCRIPTION_FINALIZED, CORRECTION_APPLIED, QUESTION_JUDGED, SUBMIT_BLOCKED,
-    ANSWER_REQUESTED, ANSWER_COMPLETED, ANSWER_FAILED, ANSWER_CANCELLED, ANSWER_LATE_DROPPED, ANSWER_SKIPPED,
+    ANSWER_REQUESTED, ANSWER_COMPLETED, ANSWER_FAILED, ANSWER_CANCELLED, ANSWER_LATE_DROPPED, ANSWER_SKIPPED, ANSWER_RETRY,
+    LOCAL_MIC_STATUS,
     ASR_FAILED, ASR_TIMEOUT, ASR_RATE_LIMITED, SPEECH_ROUTE_SELECTED,
     REVIEW_REQUESTED, REVIEW_COMPLETED, REVIEW_FAILED, REVIEW_CANCELLED, REVIEW_LATE_DROPPED,
     EXPORTED, DELETED, ERROR,
@@ -58,8 +59,17 @@ internal fun classifyLiveFailure(error: String): String = when {
     error.contains("429") -> "RATE_LIMITED"
     error.contains("timeout", true) || error.contains("超时") -> "TIMEOUT"
     error.contains("HTTP 5") -> "HTTP_SERVER"
+    error.contains("返回了服务错误") -> "HTTP_SERVER"
     error.contains("HTTP") -> "HTTP"
-    error.contains("网络", true) || error.contains("connect", true) || error.contains("socket", true) -> "NETWORK"
+    error.contains("响应在完成前中断") || error.contains("响应处理中断") -> "NETWORK"
+    error.contains("网络", true) || error.contains("connect", true) || error.contains("socket", true) ||
+        error.contains("无法连接", true) -> "NETWORK"
+    error.contains("内容未通过服务端筛选") -> "CONTENT_FILTER"
+    error.contains("长度上限") -> "LENGTH_LIMIT"
+    error.contains("工具调用") -> "TOOL_CALLS"
+    error.contains("只返回了思考过程") || error.contains("没有生成可显示的正文") ||
+        error.contains("未返回响应内容") -> "EMPTY_RESPONSE"
+    error.contains("响应格式") || error.contains("无法处理的结束状态") -> "FORMAT"
     error.contains("格式", true) || error.contains("解析", true) || error.contains("JSON", true) -> "FORMAT"
     error.contains("配置", true) || error.contains("凭证", true) || error.contains("模型", true) -> "CONFIG"
     error.contains("取消", true) -> "CANCELLED"

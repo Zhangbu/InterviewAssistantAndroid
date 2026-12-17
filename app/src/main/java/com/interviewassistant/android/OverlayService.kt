@@ -28,6 +28,7 @@ internal data class OverlayActionCallbacks(
     val stop: () -> Unit = {},
     val stopGeneration: () -> Unit = {},
     val immediateAnswer: () -> Unit = {},
+    val toggleLocalMic: () -> Unit = {},
     val refreshLocale: () -> Unit = {},
 )
 
@@ -39,10 +40,60 @@ internal object OverlayActionRouter {
         OverlayService.ACTION_STOP -> { callbacks.stop(); true }
         OverlayService.ACTION_STOP_GENERATION -> { callbacks.stopGeneration(); true }
         OverlayService.ACTION_IMMEDIATE_ANSWER -> { callbacks.immediateAnswer(); true }
+        OverlayService.ACTION_TOGGLE_LOCAL_MIC -> { callbacks.toggleLocalMic(); true }
         OverlayService.ACTION_REFRESH_LOCALE -> { callbacks.refreshLocale(); true }
         else -> false
     }
 }
+
+/** Content-free change key so live-transcript and mic-status updates reach the overlay panel. */
+internal fun overlayContentKey(
+    question: String,
+    questionTranslation: String,
+    answer: String,
+    answerChinese: String,
+    translationStatus: String,
+    effectiveLanguage: String,
+    generating: Boolean,
+    status: String,
+    offlinePreview: Boolean,
+    questionId: Long? = null,
+    revision: Int = 1,
+    oralStatus: String = "",
+    rawQuestion: String = "",
+    needsDetail: String = "",
+    answerShort: String = "",
+    answerShortChinese: String = "",
+    showFullAnswer: Boolean = false,
+    transcriptLine: String = "",
+    transcriptFinal: Boolean = false,
+    localMicConsent: Boolean = false,
+    localMicActive: Boolean = false,
+    localMicStatus: String = "",
+): String = listOf(
+    question,
+    questionTranslation,
+    answer,
+    answerChinese,
+    translationStatus,
+    effectiveLanguage,
+    generating,
+    status,
+    offlinePreview,
+    questionId,
+    revision,
+    oralStatus,
+    rawQuestion,
+    needsDetail,
+    answerShort,
+    answerShortChinese,
+    showFullAnswer,
+    transcriptLine,
+    transcriptFinal,
+    localMicConsent,
+    localMicActive,
+    localMicStatus,
+).joinToString("\u0000")
 
 class OverlayService : Service() {
     private var overlayWindow: OverlayWindowManager? = null
@@ -74,6 +125,7 @@ class OverlayService : Service() {
                 stop = { stopOverlay() },
                 stopGeneration = ::stopAnswerGeneration,
                 immediateAnswer = ::triggerImmediateAnswer,
+                toggleLocalMic = ::toggleLocalMic,
                 refreshLocale = ::refreshLocale,
             ),
         )
@@ -103,6 +155,7 @@ class OverlayService : Service() {
                 onPauseCallback = ::toggleAnswerUpdates
                 onStopGenerationCallback = ::stopAnswerGeneration
                 onImmediateAnswerCallback = ::triggerImmediateAnswer
+                onToggleLocalMicCallback = ::toggleLocalMic
             }
             window.show()
             overlayWindow = window
@@ -116,24 +169,29 @@ class OverlayService : Service() {
 
     private fun updateContent(state: InterviewState, status: String = state.answerStatus) {
         latestState = state
-        val key = contentKey(
-            state.activeQuestion,
-            state.activeQuestionTranslation,
-            state.answer,
-            state.answerChinese,
-            state.answerTranslationStatus.name,
-            state.activeAnswerEffectiveLanguage,
-            state.generating,
-            status,
-            state.showingOfflinePreview,
-            state.activeQuestionId,
-            state.activeQuestionRevision,
-            state.oralStatus.name,
-            state.activeQuestionRaw,
-            state.activeQuestionNeedsDetail,
-            state.answerShort,
-            state.answerShortChinese,
-            state.showFullAnswer,
+        val key = overlayContentKey(
+            question = state.activeQuestion,
+            questionTranslation = state.activeQuestionTranslation,
+            answer = state.answer,
+            answerChinese = state.answerChinese,
+            translationStatus = state.answerTranslationStatus.name,
+            effectiveLanguage = state.activeAnswerEffectiveLanguage,
+            generating = state.generating,
+            status = status,
+            offlinePreview = state.showingOfflinePreview,
+            questionId = state.activeQuestionId,
+            revision = state.activeQuestionRevision,
+            oralStatus = state.oralStatus.name,
+            rawQuestion = state.activeQuestionRaw,
+            needsDetail = state.activeQuestionNeedsDetail,
+            answerShort = state.answerShort,
+            answerShortChinese = state.answerShortChinese,
+            showFullAnswer = state.showFullAnswer,
+            transcriptLine = state.latestTranscriptLine,
+            transcriptFinal = state.latestTranscriptFinal,
+            localMicConsent = state.localMicTriggerConsent,
+            localMicActive = state.localMicTriggerActive,
+            localMicStatus = state.localMicTriggerStatus,
         )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
@@ -160,6 +218,11 @@ class OverlayService : Service() {
             answerShort = state.answerShort,
             answerShortChinese = state.answerShortChinese,
             showFullAnswer = state.showFullAnswer,
+            transcriptLine = state.latestTranscriptLine,
+            transcriptFinal = state.latestTranscriptFinal,
+            localMicConsent = state.localMicTriggerConsent,
+            localMicActive = state.localMicTriggerActive,
+            localMicStatus = state.localMicTriggerStatus,
         )
         publishOverlayState()
     }
@@ -187,6 +250,11 @@ class OverlayService : Service() {
                 answerShort = state.answerShort,
                 answerShortChinese = state.answerShortChinese,
                 showFullAnswer = state.showFullAnswer,
+                transcriptLine = state.latestTranscriptLine,
+                transcriptFinal = state.latestTranscriptFinal,
+                localMicConsent = state.localMicTriggerConsent,
+                localMicActive = state.localMicTriggerActive,
+                localMicStatus = state.localMicTriggerStatus,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -232,47 +300,13 @@ class OverlayService : Service() {
         interviewSession.triggerImmediateAnswer()
     }
 
+    private fun toggleLocalMic() {
+        interviewSession.setLocalMicTriggerEnabled(!interviewSession.state.value.localMicTriggerConsent)
+    }
+
     private fun toggleFullAnswer() {
         interviewSession.toggleFullAnswer()
     }
-
-    private fun contentKey(
-        question: String,
-        questionTranslation: String,
-        answer: String,
-        answerChinese: String,
-        translationStatus: String,
-        effectiveLanguage: String,
-        generating: Boolean,
-        status: String,
-        offlinePreview: Boolean,
-        questionId: Long? = null,
-        revision: Int = 1,
-        oralStatus: String = "",
-        rawQuestion: String = "",
-        needsDetail: String = "",
-        answerShort: String = "",
-        answerShortChinese: String = "",
-        showFullAnswer: Boolean = false,
-    ) = listOf(
-        question,
-        questionTranslation,
-        answer,
-        answerChinese,
-        translationStatus,
-        effectiveLanguage,
-        generating,
-        status,
-        offlinePreview,
-        questionId,
-        revision,
-        oralStatus,
-        rawQuestion,
-        needsDetail,
-        answerShort,
-        answerShortChinese,
-        showFullAnswer,
-    ).joinToString("\u0000")
 
     private fun publishOverlayState() {
         overlayWindow?.setAnswerUpdatesPaused(answerUpdatesPaused, hasPendingAnswer)
@@ -328,6 +362,7 @@ class OverlayService : Service() {
         const val ACTION_UPDATE = "update_overlay"
         const val ACTION_STOP_GENERATION = "stop_generation"
         const val ACTION_IMMEDIATE_ANSWER = "immediate_answer"
+        const val ACTION_TOGGLE_LOCAL_MIC = "toggle_local_mic"
         const val ACTION_REFRESH_LOCALE = "refresh_overlay_locale"
 
         private const val OVERLAY_CHANNEL = "interview_overlay"

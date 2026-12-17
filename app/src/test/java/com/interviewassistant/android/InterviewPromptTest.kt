@@ -2,15 +2,24 @@ package com.interviewassistant.android
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.json.JSONObject
 import org.junit.Assert.fail
 import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.Source
 import okio.Timeout
@@ -155,7 +164,8 @@ class InterviewPromptTest {
         val output = StringBuilder()
         var failure: String? = null
         InterviewNetwork.requestAnswer(Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
-            onToken = { output.append(it) }, onDone = { failure = it; completed.countDown() }, requestClient = client)
+            onToken = { output.append(it) }, onDone = { failure = it; completed.countDown() }, requestClient = client,
+            maxRetries = 0)
         assertTrue(completed.await(5, TimeUnit.SECONDS))
         assertEquals("partial", output.toString())
         assertTrue(failure.orEmpty().contains("请求超时"))
@@ -355,5 +365,289 @@ class InterviewPromptTest {
         assertTrue(guarded.contains("[英文简答]"))
         assertTrue(guarded.contains("[完整回答]"))
         assertTrue(guarded.contains("Use English"))
+    }
+
+    private fun sseBody(content: String): ResponseBody {
+        val payload = "data: {\"choices\":[{\"delta\":{\"content\":\"$content\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        return payload.toResponseBody("text/event-stream; charset=utf-8".toMediaType())
+    }
+
+    private fun partialTimeoutBody(partial: String): ResponseBody {
+        val frame = Buffer().writeUtf8("data: {\"choices\":[{\"delta\":{\"content\":\"$partial\"}}]}\n\n")
+        val source = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (frame.exhausted()) throw SocketTimeoutException()
+                return frame.read(sink, byteCount)
+            }
+            override fun timeout() = Timeout.NONE
+            override fun close() = Unit
+        }.buffer()
+        return object : ResponseBody() {
+            override fun contentType() = "text/event-stream".toMediaType()
+            override fun contentLength() = -1L
+            override fun source() = source
+        }
+    }
+
+    private fun response(chain: okhttp3.Interceptor.Chain, code: Int, message: String, body: ResponseBody,
+                         retryAfter: String? = null): Response = Response.Builder()
+        .request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message(message)
+        .apply { if (retryAfter != null) addHeader("Retry-After", retryAfter) }
+        .body(body).build()
+
+    @Test
+    fun retryClassificationAndRetryAfterParsingStayBoundedAndContentFree() {
+        assertTrue(isRetryableAnswerFailureMessage("合成服务 响应在完成前中断，请检查网络"))
+        assertTrue(isRetryableAnswerFailureMessage("合成服务 响应处理中断，请检查网络"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 请求超时，未能完成"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 输出达到长度上限，回答未完成。请重试或缩短问题和上下文"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 返回了工具调用，回答未完成"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 未能生成回答，内容未通过服务端筛选"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 响应格式不受支持"))
+        assertFalse(isRetryableAnswerFailureMessage("合成服务 请求失败（HTTP 500）"))
+
+        assertEquals(5_000L, parseRetryAfterMs("5"))
+        assertEquals(0L, parseRetryAfterMs("0"))
+        assertEquals(60_000L, parseRetryAfterMs("120"))
+        assertNull(parseRetryAfterMs("not-a-retry-after"))
+        assertNull(parseRetryAfterMs(null))
+        val now = 1_700_000_000_000L
+        val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("GMT")
+        }
+        assertEquals(3_000L, parseRetryAfterMs(format.format(Date(now + 3_000L)), now))
+        assertEquals(60_000L, parseRetryAfterMs(format.format(Date(now + 300_000L)), now))
+        assertEquals(0L, parseRetryAfterMs(format.format(Date(now - 3_000L)), now))
+
+        assertEquals("RATE_LIMITED", classifyLiveFailure("合成服务 请求失败（HTTP 429）"))
+        assertEquals("HTTP_SERVER", classifyLiveFailure("合成服务 请求失败（HTTP 503）"))
+        assertEquals("HTTP", classifyLiveFailure("合成服务 请求失败（HTTP 401）"))
+        assertEquals("TIMEOUT", classifyLiveFailure("合成服务 请求超时，未能完成"))
+        assertEquals("NETWORK", classifyLiveFailure("合成服务 响应在完成前中断，请检查网络"))
+        assertEquals("CONTENT_FILTER", classifyLiveFailure("合成服务 未能生成回答，内容未通过服务端筛选"))
+        assertEquals("LENGTH_LIMIT", classifyLiveFailure("合成服务 输出达到长度上限，回答未完成"))
+        assertEquals("TOOL_CALLS", classifyLiveFailure("合成服务 返回了工具调用，回答未完成"))
+        assertEquals("FORMAT", classifyLiveFailure("合成服务 响应格式不受支持"))
+        assertEquals("CONFIG", classifyLiveFailure("请先配置并选择文本 AI 服务商和模型"))
+        assertEquals("CANCELLED", classifyLiveFailure("请求已取消，原资料和已有摘要已保留"))
+        assertEquals("EMPTY", classifyLiveFailure(""))
+        assertEquals("EMPTY_RESPONSE", classifyLiveFailure("合成服务 只返回了思考过程，没有生成可显示的正文"))
+        assertEquals("UNKNOWN", classifyLiveFailure("合成服务 未知系统异常"))
+    }
+
+    @Test
+    fun rateLimitedAnswerHonorsRetryAfterAndCompletesOnce() {
+        val attempts = AtomicInteger(0)
+        val retries = Collections.synchronizedList(mutableListOf<Triple<Int, Int, String>>())
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (attempts.incrementAndGet() == 1) {
+                response(chain, 429, "Too Many Requests", "synthetic body".toResponseBody("text/plain".toMediaType()), "1")
+            } else {
+                response(chain, 200, "OK", sseBody("fixed answer"))
+            }
+        }.build()
+        val done = CountDownLatch(1)
+        val tokens = Collections.synchronizedList(mutableListOf<String>())
+        var failure: String? = null
+        val startedAt = System.nanoTime()
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = { tokens += it },
+            onDone = { failure = it; done.countDown() },
+            requestClient = client,
+            maxRetries = 2,
+            retryBaseDelayMs = 1L,
+            onRetry = { attempt, max, errorClass -> retries += Triple(attempt, max, errorClass) },
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+        assertNull(failure)
+        assertEquals(listOf("fixed answer"), tokens)
+        assertEquals(2, attempts.get())
+        assertEquals(listOf(Triple(1, 2, "RATE_LIMITED")), retries)
+        assertTrue("Retry-After seconds must be honored, elapsed=${elapsedMs}ms", elapsedMs >= 850)
+    }
+
+    @Test
+    fun partialStreamTimeoutRetriesAndReplacesContentWithoutDuplicating() {
+        val attempts = AtomicInteger(0)
+        val retries = Collections.synchronizedList(mutableListOf<Triple<Int, Int, String>>())
+        val tokens = Collections.synchronizedList(mutableListOf<String>())
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (attempts.incrementAndGet() == 1) {
+                response(chain, 200, "OK", partialTimeoutBody("partial"))
+            } else {
+                response(chain, 200, "OK", sseBody("replacement answer"))
+            }
+        }.build()
+        val done = CountDownLatch(1)
+        var pending = StringBuilder()
+        var retainedWhileRetrying = ""
+        var finalAnswer = ""
+        var failure: String? = null
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = { tokens += it; pending.append(it) },
+            onDone = { result ->
+                failure = result
+                if (result == null) finalAnswer = pending.toString() else retainedWhileRetrying = pending.toString()
+                done.countDown()
+            },
+            requestClient = client,
+            maxRetries = 2,
+            retryBaseDelayMs = 1L,
+            onRetry = { attempt, max, errorClass ->
+                retries += Triple(attempt, max, errorClass)
+                // UI keeps the previous partial answer visible; the retried attempt starts a fresh buffer.
+                retainedWhileRetrying = pending.toString()
+                pending = StringBuilder()
+            },
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+
+        assertNull(failure)
+        assertEquals("partial", retainedWhileRetrying)
+        assertEquals("replacement answer", finalAnswer)
+        assertFalse("retried content must not duplicate the failed attempt's partial text",
+            finalAnswer.contains("partial"))
+        assertEquals(listOf("partial", "replacement answer"), tokens)
+        assertEquals(2, attempts.get())
+        assertEquals(listOf(Triple(1, 2, "TIMEOUT")), retries)
+    }
+
+    @Test
+    fun exhaustedRetriesReportTerminalFailureAndKeepLastPartialAnswer() {
+        val attempts = AtomicInteger(0)
+        val retryCount = AtomicInteger(0)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val n = attempts.incrementAndGet()
+            response(chain, 200, "OK", partialTimeoutBody("partial-$n"))
+        }.build()
+        val done = CountDownLatch(1)
+        val tokens = Collections.synchronizedList(mutableListOf<String>())
+        var failure: String? = null
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = { tokens += it },
+            onDone = { failure = it; done.countDown() },
+            requestClient = client,
+            maxRetries = 1,
+            retryBaseDelayMs = 1L,
+            onRetry = { _, _, _ -> retryCount.incrementAndGet() },
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+
+        assertEquals(2, attempts.get())
+        assertEquals(1, retryCount.get())
+        assertTrue(failure.orEmpty().contains("请求超时"))
+        assertEquals(listOf("partial-1", "partial-2"), tokens)
+        val kept = InterviewState(answer = "partial-2", generating = true).withAnswerFailure(failure.orEmpty())
+        assertEquals("partial-2", kept.answer)
+        assertFalse(kept.generating)
+        assertTrue(kept.answerStatus.contains("回答未完成，已保留收到的正文"))
+        assertEquals("TIMEOUT", classifyLiveFailure(failure.orEmpty()))
+    }
+
+    @Test
+    fun permanentHttpAndContentFilterFailuresAreNotRetried() {
+        val attempts = AtomicInteger(0)
+        val retries = AtomicInteger(0)
+        val done = CountDownLatch(1)
+        var failure: String? = null
+        val client400 = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            response(chain, 400, "Bad Request", "synthetic bad request".toResponseBody("text/plain".toMediaType()))
+        }.build()
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = {}, onDone = { failure = it; done.countDown() },
+            requestClient = client400, maxRetries = 2, retryBaseDelayMs = 1L,
+            onRetry = { _, _, _ -> retries.incrementAndGet() },
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertEquals(1, attempts.get())
+        assertEquals(0, retries.get())
+        assertTrue(failure.orEmpty().contains("HTTP 400"))
+
+        attempts.set(0)
+        retries.set(0)
+        failure = null
+        val filteredDone = CountDownLatch(1)
+        val filteredClient = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            val body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n"
+                .toResponseBody("text/event-stream; charset=utf-8".toMediaType())
+            response(chain, 200, "OK", body)
+        }.build()
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = {}, onDone = { failure = it; filteredDone.countDown() },
+            requestClient = filteredClient, maxRetries = 2, retryBaseDelayMs = 1L,
+            onRetry = { _, _, _ -> retries.incrementAndGet() },
+        )
+        assertTrue(filteredDone.await(5, TimeUnit.SECONDS))
+        assertEquals(1, attempts.get())
+        assertEquals(0, retries.get())
+        assertTrue(failure.orEmpty().contains("内容未通过服务端筛选"))
+        assertEquals("CONTENT_FILTER", classifyLiveFailure(failure.orEmpty()))
+    }
+
+    @Test
+    fun transientNetworkIOExceptionRetriesBeforeSucceeding() {
+        val attempts = AtomicInteger(0)
+        val retries = Collections.synchronizedList(mutableListOf<Triple<Int, Int, String>>())
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (attempts.incrementAndGet() == 1) throw IOException("synthetic connection reset")
+            response(chain, 200, "OK", sseBody("network recovered"))
+        }.build()
+        val done = CountDownLatch(1)
+        val tokens = Collections.synchronizedList(mutableListOf<String>())
+        var failure: String? = null
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = { tokens += it }, onDone = { failure = it; done.countDown() },
+            requestClient = client, maxRetries = 2, retryBaseDelayMs = 1L,
+            onRetry = { attempt, max, errorClass -> retries += Triple(attempt, max, errorClass) },
+        )
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertNull(failure)
+        assertEquals(listOf("network recovered"), tokens)
+        assertEquals(2, attempts.get())
+        assertEquals(listOf(Triple(1, 2, "NETWORK")), retries)
+    }
+
+    @Test
+    fun cancellationDuringRetryDelayStopsPendingRetryAndReportsOnce() {
+        val attempts = AtomicInteger(0)
+        val retryNotified = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val doneCalls = AtomicInteger(0)
+        val callRef = AtomicReference<okhttp3.Call?>()
+        var failure: String? = null
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            response(chain, 503, "Service Unavailable", "synthetic unavailable".toResponseBody("text/plain".toMediaType()))
+        }.build()
+        val call = InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"), "fixture", "fixture",
+            onToken = {},
+            onDone = { result -> failure = result; doneCalls.incrementAndGet(); done.countDown() },
+            requestClient = client,
+            maxRetries = 2,
+            retryBaseDelayMs = 5_000L,
+            onRetry = { _, _, _ -> retryNotified.countDown() },
+        )
+        callRef.set(call)
+        assertTrue(retryNotified.await(5, TimeUnit.SECONDS))
+        callRef.get()!!.cancel()
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        Thread.sleep(150)
+
+        assertEquals("请求已取消，原资料和已有摘要已保留", failure)
+        assertEquals(1, doneCalls.get())
+        assertEquals(1, attempts.get())
+        assertTrue(call.isCanceled())
     }
 }

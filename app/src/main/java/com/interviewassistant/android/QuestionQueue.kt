@@ -561,7 +561,8 @@ internal class TranscriptQuestionDispatcher(
         }
         val pendingDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
         if (pendingDecision.submitted ||
-            pendingDecision.reason != TriggerRejectReason.NO_PENDING_FRAGMENT ||
+            (pendingDecision.reason != TriggerRejectReason.NO_PENDING_FRAGMENT &&
+                pendingDecision.reason != TriggerRejectReason.STALE) ||
             inFlight ||
             transcript == null
         ) {

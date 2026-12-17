@@ -177,6 +177,9 @@ internal class SpokenAnswerRequestCoordinator(
         onToken: (String) -> Unit,
         onDone: (String?) -> Unit,
         requestClient: OkHttpClient = InterviewNetwork.client,
+        maxRetries: Int = 2,
+        retryBaseDelayMs: Long = 800L,
+        onRetry: ((retryAttempt: Int, maxRetries: Int, errorClass: String) -> Unit)? = null,
     ): Call = InterviewNetwork.requestAnswer(
         credentials = credentials,
         system = systemPrompt,
@@ -185,5 +188,8 @@ internal class SpokenAnswerRequestCoordinator(
         onToken = onToken,
         onDone = onDone,
         requestClient = requestClient,
+        maxRetries = maxRetries,
+        retryBaseDelayMs = retryBaseDelayMs,
+        onRetry = onRetry,
     )
 }

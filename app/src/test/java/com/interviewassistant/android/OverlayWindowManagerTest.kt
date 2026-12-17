@@ -202,4 +202,73 @@ class OverlayWindowManagerTest {
         assertEquals(16, initial.first)
         assertEquals(20, initial.second)
     }
+
+    @Test
+    fun overlayConstantsExposeToggleableLocalMicWithoutStealingImmediateAnswer() {
+        assertEquals("toggle_local_mic", OverlayService.ACTION_TOGGLE_LOCAL_MIC)
+        val calls = mutableListOf<String>()
+        val callbacks = OverlayActionCallbacks(
+            immediateAnswer = { calls += "immediateAnswer" },
+            toggleLocalMic = { calls += "toggleLocalMic" },
+        )
+        assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_TOGGLE_LOCAL_MIC, callbacks))
+        assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_IMMEDIATE_ANSWER, callbacks))
+        assertEquals(listOf("toggleLocalMic", "immediateAnswer"), calls)
+        assertFalse(OverlayActionRouter.dispatch("toggle_something_else", callbacks))
+        assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun overlayContentKeyChangesForLiveTranscriptAndMicStatusRows() {
+        fun key(
+            transcriptLine: String = "",
+            transcriptFinal: Boolean = false,
+            localMicConsent: Boolean = false,
+            localMicActive: Boolean = false,
+            localMicStatus: String = "",
+        ) = overlayContentKey(
+            question = "How does HashMap resize?",
+            questionTranslation = "",
+            answer = "Answer",
+            answerChinese = "",
+            translationStatus = "idle",
+            effectiveLanguage = "zh-CN",
+            generating = false,
+            status = "",
+            offlinePreview = false,
+            transcriptLine = transcriptLine,
+            transcriptFinal = transcriptFinal,
+            localMicConsent = localMicConsent,
+            localMicActive = localMicActive,
+            localMicStatus = localMicStatus,
+        )
+
+        val baseline = key()
+        assertEquals(baseline, key())
+        assertTrue(baseline != key(transcriptLine = "latest partial"))
+        assertTrue(key(transcriptLine = "line") != key(transcriptLine = "line", transcriptFinal = true))
+        assertTrue(baseline != key(localMicConsent = true))
+        assertTrue(key(localMicConsent = true) != key(localMicConsent = true, localMicActive = true))
+        assertTrue(baseline != key(localMicStatus = "未授予麦克风权限，请使用立即回答按钮"))
+        // Transcript/mic updates keep the same question/answer and only carry status/consent state.
+        assertTrue(baseline.contains("How does HashMap resize?"))
+    }
+
+    @Test
+    fun fixedChromeReservesTranscriptAndMicRowsOutsideAnswerViewport() {
+        // The measured/fallback chrome must keep the persistent immediate-answer row and new live
+        // rows from squeezing the answer viewport.
+        assertEquals(236, OverlayCustomization.fixedChromeHeight(0, 0, 236))
+        assertEquals(190, OverlayCustomization.fixedChromeHeight(500, 310, 236))
+        val fixedChrome = 236 + 52
+        val available = 420
+        val height = OverlayCustomization.automaticHeight(
+            baselineHeight = fixedChrome,
+            renderedAnswerHeight = 900,
+            baselineAnswerHeight = 0,
+            availableHeight = available,
+        )
+        assertTrue(height >= fixedChrome)
+        assertTrue(height <= OverlayCustomization.automaticHeightLimit(available))
+    }
 }

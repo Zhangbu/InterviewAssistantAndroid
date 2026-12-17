@@ -202,8 +202,8 @@ class ProductionOralPathTest {
     fun onlineFirstQuestionRealTimeoutPropagatesAndSecondQuestionAnswersWithoutStaleOverwrite() {
         val transport = RecordingTransport { index, request ->
             when (index) {
-                1 -> timeoutAfterPartialResponse(request, "partial Q1")
-                2 -> sseResponse(request, "GC reclaims unreachable objects.")
+                1, 2, 3 -> timeoutAfterPartialResponse(request, "partial Q1")
+                4 -> sseResponse(request, "GC reclaims unreachable objects.")
                 else -> error("unexpected network request #$index")
             }
         }
@@ -233,7 +233,7 @@ class ProductionOralPathTest {
             assertEquals(OralQuestionStatus.COMPLETED, secondRecord.status)
             assertEquals("GC reclaims unreachable objects.", secondRecord.answer)
             assertEquals(second.questionId, driver.session.activeQuestionId())
-            assertEquals(2, transport.count)
+            assertEquals(4, transport.count)
             awaitNoActiveRequests()
 
             // A late completion/stream from the timed-out first question can never overwrite the second.
@@ -593,8 +593,8 @@ class ProductionOralPathTest {
                         "- Qubits hold superpositions\n- Gates entangle qubits\n- Algorithms exploit interference\n" +
                         "[中文回答]量子计算利用量子比特和叠加态加速特定计算。",
                 )
-                3 -> timeoutAfterPartialResponse(request, "[非")
-                4 -> sseResponse(request, "Object creation in Java allocates objects on the heap and runs constructors.")
+                3, 4, 5 -> timeoutAfterPartialResponse(request, "[非")
+                6 -> sseResponse(request, "Object creation in Java allocates objects on the heap and runs constructors.")
                 else -> error("unexpected extra network request #$index")
             }
         }
@@ -671,7 +671,7 @@ class ProductionOralPathTest {
             assertEquals("DeepSeek 请求超时，未能完成", timedOut.answerError)
             assertEquals("", driver.uiAnswer)
             assertEquals("DeepSeek 请求超时，未能完成", driver.uiError)
-            assertEquals(3, transport.count)
+            assertEquals(5, transport.count)
 
             // Recovery: next independent question answers normally exactly once.
             driver.say("Object creation in Java.", 20_000L)
@@ -684,7 +684,7 @@ class ProductionOralPathTest {
             assertEquals(OralQuestionStatus.COMPLETED, recovered.status)
             assertTrue(recovered.answer.startsWith("Object creation in Java allocates"))
             assertFalse(driver.dispatched[3].requiresSemanticCheck)
-            assertEquals(4, transport.count)
+            assertEquals(6, transport.count)
             awaitNoActiveRequests()
         } finally {
             transport.shutdown()
@@ -1141,7 +1141,11 @@ class ProductionOralPathTest {
                     }
                     onDoneSeen(gateId)
                 },
+                onRetry = { _, _, _ ->
+                    synchronized(lock) { output = "" }
+                },
                 requestClient = transport.client,
+                retryBaseDelayMs = 1L,
             )
             activeCall = call
         }

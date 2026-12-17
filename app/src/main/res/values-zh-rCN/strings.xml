@@ -693,4 +693,13 @@
     <string name="overlay_action_show_chinese">查看中文</string>
     <string name="overlay_action_hide_chinese">隐藏中文</string>
     <string name="overlay_action_history">历史</string>
+<string name="overlay_transcript_label_idle">实时转写</string>
+<string name="overlay_transcript_label_partial">实时转写 · 临时</string>
+<string name="overlay_transcript_label_final">实时转写 · 定稿</string>
+<string name="overlay_transcript_placeholder">等待对方讲话…</string>
+<string name="overlay_transcript_expand">展开实时转写</string>
+<string name="overlay_transcript_collapse">收起实时转写</string>
+<string name="overlay_mic_off">本地麦克风：未授权（默认关闭） · 点按开启</string>
+<string name="overlay_mic_on">本地麦克风：已开启（仅本机内存处理） · 点按关闭</string>
+<string name="overlay_mic_consented_inactive">本地麦克风：已授权但未运行 · 点按关闭</string>
 </resources>

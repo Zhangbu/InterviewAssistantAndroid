@@ -693,4 +693,13 @@
     <string name="overlay_action_show_chinese">Show Chinese</string>
     <string name="overlay_action_hide_chinese">Hide Chinese</string>
     <string name="overlay_action_history">History</string>
+<string name="overlay_transcript_label_idle">Live transcript</string>
+<string name="overlay_transcript_label_partial">Live transcript · interim</string>
+<string name="overlay_transcript_label_final">Live transcript · final</string>
+<string name="overlay_transcript_placeholder">Waiting for the other speaker…</string>
+<string name="overlay_transcript_expand">Expand live transcript</string>
+<string name="overlay_transcript_collapse">Collapse live transcript</string>
+<string name="overlay_mic_off">Local mic: off (explicit consent needed) · Tap to enable</string>
+<string name="overlay_mic_on">Local mic: on (in-memory only) · Tap to turn off</string>
+<string name="overlay_mic_consented_inactive">Local mic: authorized, not running · Tap to turn off</string>
 </resources>

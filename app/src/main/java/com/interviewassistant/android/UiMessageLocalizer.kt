@@ -314,6 +314,37 @@ internal object UiMessageLocalizer {
         "不支持此文本服务协议" to R.string.runtime_answer_protocol_unsupported,
         "请求已取消，原资料和已有摘要已保留" to R.string.runtime_answer_resume_cancelled,
         "请求已取消，原 OCR 草稿和已有 JD 已保留" to R.string.runtime_answer_jd_cancelled,
+        "本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存" to R.string.runtime_local_mic_on,
+        "本地麦克风触发已关闭" to R.string.runtime_local_mic_off,
+        "当前为自动模式，未启用语音触发" to R.string.runtime_local_mic_auto_mode,
+        "请先确认本地麦克风触发授权" to R.string.runtime_local_mic_consent_required,
+        "未授予麦克风权限，请使用立即回答按钮" to R.string.runtime_local_mic_permission_missing,
+        "未授予麦克风权限，已使用立即回答按钮" to R.string.runtime_local_mic_permission_missing_stopped,
+        "未安装本地离线模型，请使用立即回答按钮" to R.string.runtime_local_mic_model_missing,
+        "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮" to R.string.runtime_local_mic_conflict,
+        "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_conflict_stopped,
+        "麦克风已静音，已降级为立即回答按钮" to R.string.runtime_local_mic_muted,
+        "麦克风已静音，已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_muted_stopped,
+        "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_foreground,
+        "应用退到后台，本地麦克风触发已安全停止（未声明麦克风前台服务）；返回应用后可重新开启，仍可使用立即回答按钮" to R.string.runtime_local_mic_background,
+        "当前设备不支持本地麦克风触发，请使用立即回答按钮" to R.string.runtime_local_mic_unsupported,
+        "无法占用麦克风，已降级为立即回答按钮" to R.string.runtime_local_mic_capture_failed,
+        "本地麦克风触发中断，已降级为立即回答按钮" to R.string.runtime_local_mic_interrupted,
+        "无法启动本地麦克风触发，请使用立即回答按钮" to R.string.runtime_local_mic_start_failed,
+        "无法启动本地麦克风触发，已使用立即回答按钮" to R.string.runtime_local_mic_start_failed_fallback,
+        "本地麦克风触发不可用，请使用立即回答按钮" to R.string.runtime_local_mic_unavailable,
+        "本地离线识别不可用，请使用立即回答按钮" to R.string.runtime_local_mic_offline_unavailable,
+        "自动辅助暂停中，本地麦克风触发未启动" to R.string.runtime_local_mic_auto_paused,
+        "上一次本地麦克风触发正在安全退出，退出后将自动重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_exiting_retry,
+        "上一次本地麦克风触发正在安全退出，请稍后重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_exiting_wait,
+        "会话已停止，本地麦克风触发已安全停止" to R.string.runtime_local_mic_session_stopped,
+        "内置麦克风" to R.string.runtime_route_builtin,
+        "有线耳机麦克风" to R.string.runtime_route_wired,
+        "蓝牙耳机麦克风" to R.string.runtime_route_bluetooth,
+        "USB 耳机麦克风" to R.string.runtime_route_usb_headset,
+        "USB 麦克风" to R.string.runtime_route_usb_mic,
+        "其他输入设备" to R.string.runtime_route_other,
+        "默认输入" to R.string.runtime_route_unknown,
         "豆包 · 火山方舟" to R.string.runtime_provider_doubao,
         "通义千问 · 百炼" to R.string.runtime_provider_qwen,
         "腾讯会议" to R.string.runtime_meeting_tencent,
@@ -323,6 +354,10 @@ internal object UiMessageLocalizer {
     )
 
     private val formats = listOf(
+        Regex("""网络中断，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_network,
+        Regex("""请求超时，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_timeout,
+        Regex("""请求过于频繁，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_rate_limited,
+        Regex("""服务暂时不可用，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_server,
         Regex("""DeepSeek 转写失败 HTTP (\d+)""") to R.string.runtime_asr_deepseek_http,
         Regex("""豆包凭证未通过验证，请在服务设置中检查凭证（HTTP (\d+)）""") to R.string.runtime_asr_doubao_http_auth,
         Regex("""豆包连接失败（HTTP (\d+)）""") to R.string.runtime_asr_doubao_http,
@@ -370,6 +405,11 @@ internal object UiMessageLocalizer {
     private fun renderLine(line: String, resolve: (Int, Array<out Any>) -> String): String {
         if (line.none { it in '\u3400'..'\u9fff' }) return line
         resources[line]?.let { return resolve(it, emptyArray()) }
+        routeChangedPattern.matchEntire(line)?.let { match ->
+            val from = renderLine(match.groupValues[1], resolve)
+            val to = renderLine(match.groupValues[2], resolve)
+            return resolve(R.string.runtime_local_mic_route_changed, arrayOf(from, to))
+        }
         for ((pattern, resource) in formats) {
             val match = pattern.matchEntire(line) ?: continue
             return resolve(resource, match.groupValues.drop(1).toTypedArray())
@@ -398,9 +438,11 @@ internal object UiMessageLocalizer {
         "识别失败：" to R.string.runtime_ocr_error_detail,
     )
     private val directoryHttpError = Regex("""(已阻止模型目录重定向|目录鉴权失败，请检查文本 Key 与账号权限|此地址未提供受支持的模型目录，请手动填写模型 ID|目录请求受限，请稍后重试|模型目录请求失败)（HTTP (\d+)）。""")
+    private val routeChangedPattern = Regex("""检测到输入设备已切换（(.+?) → (.+?)），已安全停止本地麦克风并降级为立即回答按钮""")
     private val detailSuffixes = mapOf(
         "，已暂停，请检查配置或额度" to R.string.runtime_asr_paused_detail,
         "，请检查服务设置后重试" to R.string.runtime_asr_retry_detail,
+        "；可继续使用立即回答按钮" to R.string.runtime_suffix_immediate_fallback,
     )
 }
 

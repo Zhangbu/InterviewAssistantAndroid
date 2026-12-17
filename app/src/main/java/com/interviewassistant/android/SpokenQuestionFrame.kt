@@ -96,7 +96,7 @@ internal object SpokenTermNormalizer {
         "http(?:\\s*/\\s*2)?" to "HTTP",
         "sql" to "SQL",
         "innodb|inno\\s*db" to "InnoDB",
-        "juc|j\\s*u\\s*c" to "JUC",
+        "juc|j[.\\s_-]*u[.\\s_-]*c" to "JUC",
         "oom|o\\s*o\\s*m" to "OOM",
         "aqs|a\\s*q\\s*s" to "AQS",
         "mvcc|m\\s*v\\s*c\\s*c" to "MVCC",
@@ -217,6 +217,24 @@ internal object OralQuestionAnalyzer {
         """^(?:please\s+)?(?:briefly|quickly|concisely|in short|in detail)[,，]?\s+(?:explain|describe|discuss|outline|summarize|compare|introduce|tell me|walk me through)\s+\S""",
         RegexOption.IGNORE_CASE,
     )
+    // Spoken interview requests such as "Self-introduction" or
+    // "The first question, please do a self-introduction in English." must be answered rather
+    // than ignored as statements; they are generic to any interview language/role.
+    private val selfIntroductionPrompt = Regex(
+        "^(?:(?:the\\s+)?(?:first|next|second|last|opening|following)\\s+(?:question|one)\\s*[,，:：-]?\\s*)?" +
+            "(?:(?:ok(?:ay)?|so|and|well|alright|now|next|then|please)\\b[\\s,，:：-]*)*" +
+            "(?:(?:can|could|would|will)\\s+(?:you|we)\\s+|let(?:'s|\\s+us)\\s+)?" +
+            "(?:please\\s+)?" +
+            "(?:(?:do|make|give(?:\\s+(?:me|us))?|tell\\s+(?:me|us)\\s+about|say)\\s+)?" +
+            "(?:(?:a|an|your|the|some)\\s+)?" +
+            "(?:(?:brief|short|simple|quick|nice|good)\\s+)?" +
+            "(?:self[\\s-]?introduction|introduce\\s+yourself)\\b" +
+            "(?:\\s+(?:in|using)\\s+english\\b)?" +
+            "\\s*[.!?。！？]?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private fun isSelfIntroductionPrompt(text: String): Boolean =
+        selfIntroductionPrompt.matches(text.trim())
 
     private val unfinishedRequest = Regex("""(?i)\b(?:about|of|between|with|the|a|an)$""")
     private val classLoading = Regex("""(?i)\bclass\s*load(?:ers?|ing)\b""")
@@ -250,7 +268,7 @@ internal object OralQuestionAnalyzer {
 
     fun isEnglishInterviewPrompt(text: String): Boolean =
         isStandaloneTopicText(text) || modifiedRequest.containsMatchIn(text) || isAspectPrompt(text) ||
-            isStandaloneComparisonPromptText(text)
+            isStandaloneComparisonPromptText(text) || isSelfIntroductionPrompt(text)
 
     private fun isStandaloneTopicText(text: String): Boolean {
         val core = text.trim().trimEnd('.', '!', '。', '！', '?', '？')
@@ -781,6 +799,7 @@ internal object OralQuestionAnalyzer {
 
     private fun extractTopics(text: String, compareTopics: List<String> = emptyList()): List<String> {
         if (standaloneTopic.matches(text)) return listOf(text.trimEnd('.', '。', '?', '？', '!', '！'))
+        if (isSelfIntroductionPrompt(text)) return listOf("Self-introduction")
         val found = LinkedHashSet<String>()
         for (t in compareTopics) if (t.isNotBlank()) found += t
         for (term in technicalTopics.sortedByDescending { it.length }) {
@@ -797,6 +816,8 @@ internal object OralQuestionAnalyzer {
                 "that", "these", "those", "it", "we", "they", "he", "she", "him", "her", "them", "his", "its", "our",
                 "my", "have", "has", "had", "was", "were", "will", "would", "should", "could", "may", "might", "must",
                 "not", "no", "yes", "ok", "okay", "well", "next", "example", "performance", "why", "how",
+                "first", "second", "last", "question", "one", "self", "introduction", "english", "introduce",
+                "yourself", "do", "make", "give",
             )
             if (token.lowercase() !in stopTokens &&
                 token !in found && found.none { it.equals(token, ignoreCase = true) }
@@ -852,7 +873,7 @@ internal object OralQuestionAnalyzer {
         if (Regex("(?:优缺点|优劣|取舍|trade.?off|pros\\s+and\\s+cons)").containsMatchIn(lower)) return OralIntent.TRADEOFF
         if (Regex("(?:为什么|为何|\\bwhy\\b|reason)").containsMatchIn(lower)) return OralIntent.REASON
         if (Regex("(?:举例|例子|\\bexample\\b)").containsMatchIn(lower)) return OralIntent.EXAMPLE
-        if (Regex("(?:项目|经历|自我介绍|\\bproject\\b|\\bexperience\\b|tell\\s+me\\s+about\\s+yourself)").containsMatchIn(lower)) return OralIntent.PROJECT
+        if (Regex("(?:项目|经历|自我介绍|\\bproject\\b|\\bexperience\\b|tell\\s+me\\s+about\\s+yourself|self[\\s-]?introduction|introduce\\s+yourself)").containsMatchIn(lower)) return OralIntent.PROJECT
         if (Regex("(?:性能|延迟|吞吐|\\bperformance\\b|\\blatency\\b|\\bthroughput\\b)").containsMatchIn(lower)) return OralIntent.PERFORMANCE
         if (Regex("(?:是什么|什么是|定义|\\bwhat\\s+is\\b|\\bwhat\\s+are\\b|\\bwhat'?s\\b)").containsMatchIn(lower) && !Regex("(?:how|怎么|如何|原理|机制)").containsMatchIn(lower)) return OralIntent.DEFINITION
         if (relation == "mechanism" || "internals" in actions || "mechanism" in actions || "data-structure" in actions) return OralIntent.MECHANISM
@@ -874,7 +895,8 @@ internal object OralQuestionAnalyzer {
         // Do not collapse its two parts just because both contain the same technical term.
         // Without a subject, a generic action such as "underlying" cannot identify a question.
         if (modifiedRequest.containsMatchIn(compact) || delegation.containsMatchIn(compact) ||
-            isAspectPrompt(compact) || (topics.isEmpty() && primaryTopic.isBlank() && compact.any { it in 'a'..'z' || it in 'A'..'Z' })
+            isAspectPrompt(compact) || isSelfIntroductionPrompt(compact) ||
+            (topics.isEmpty() && primaryTopic.isBlank() && compact.any { it in 'a'..'z' || it in 'A'..'Z' })
         ) {
             return compact.lowercase().replace(Regex("""[\s,，。.!?！？、]"""), "")
         }

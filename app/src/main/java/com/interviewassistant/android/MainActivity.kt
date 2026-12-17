@@ -707,6 +707,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        interview.onAppForegrounded()
+    }
+
     override fun onResume() {
         super.onResume()
         settingsRevision++
@@ -735,6 +740,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        interview.onAppBackgrounded()
         interview.cancelJdOcr(preserveDraft = true)
         mockInterview.stopRecording()
         super.onStop()

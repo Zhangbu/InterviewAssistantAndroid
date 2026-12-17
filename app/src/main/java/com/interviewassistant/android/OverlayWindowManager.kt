@@ -65,6 +65,9 @@ class OverlayWindowManager(
     private var fullAnswerToggleControl: TextView? = null
     private var chineseVisibilityToggle: TextView? = null
     private var immediateAnswerControl: TextView? = null
+    private var transcriptControl: TextView? = null
+    private var micControl: TextView? = null
+    private var transcriptExpanded = false
     private var moreMenu: LinearLayout? = null
 
     private data class OverlayContent(
@@ -82,6 +85,11 @@ class OverlayWindowManager(
         val answerShort: String = answer,
         val answerShortChinese: String = "",
         val showFullAnswer: Boolean = false,
+        val transcriptLine: String = "",
+        val transcriptFinal: Boolean = false,
+        val localMicConsent: Boolean = false,
+        val localMicActive: Boolean = false,
+        val localMicStatus: String = "",
     )
 
     private var questionText: TextView? = null
@@ -293,6 +301,27 @@ class OverlayWindowManager(
             }
             addView(adjustPanel)
 
+            // Compact live transcript row: independent of question judgment and answer status,
+            // shows interim (partial) or latest other-speaker final line; tap to expand/collapse.
+            transcriptControl = TextView(context).apply {
+                text = context.getString(R.string.overlay_transcript_label_idle) + " · " +
+                    context.getString(R.string.overlay_transcript_placeholder)
+                textSize = 11f
+                setTextColor(primaryText)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = roundedBackground(cardColor, borderColor)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(4)
+                }
+                isClickable = true
+                isFocusable = true
+                contentDescription = context.getString(R.string.overlay_transcript_expand)
+                setOnClickListener { toggleTranscriptExpanded() }
+            }
+            addView(transcriptControl)
+
             questionText = TextView(context).apply {
                 text = context.getString(R.string.overlay_waiting_question)
                 textSize = 13f
@@ -422,6 +451,21 @@ class OverlayWindowManager(
             }
             bottomControls.addView(answerLatestButton, LinearLayout.LayoutParams(0, -2, 1f))
             addView(bottomControls)
+            // Opt-in local-mic trigger status + explicit authorization entry, always visible in the
+            // expanded panel so the state and fallback reason are clear without crowding the answer.
+            micControl = control(context.getString(R.string.overlay_mic_off), 0) {
+                onToggleLocalMicCallback?.invoke()
+            }.apply {
+                minHeight = dp(34)
+                textSize = 11f
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                contentDescription = context.getString(R.string.overlay_mic_off)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
+            }
+            addView(micControl)
             // LIVE-19: persistent immediate-answer action, always visible in the expanded panel and
             // placed in its own reserved row (never inside "more", never overlapping answer text).
             immediateAnswerControl = control(context.getString(R.string.live_trigger_immediate_answer), 0) {
@@ -430,7 +474,7 @@ class OverlayWindowManager(
                 minHeight = dp(44)
                 setTypeface(typeface, Typeface.BOLD)
                 contentDescription = context.getString(R.string.live_trigger_immediate_answer)
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) }
             }
             addView(immediateAnswerControl)
         }
@@ -644,6 +688,11 @@ class OverlayWindowManager(
         answerShort: String = answer,
         answerShortChinese: String = "",
         showFullAnswer: Boolean = false,
+        transcriptLine: String = "",
+        transcriptFinal: Boolean = false,
+        localMicConsent: Boolean = false,
+        localMicActive: Boolean = false,
+        localMicStatus: String = "",
     ) {
         val content = OverlayContent(
             question = question,
@@ -660,6 +709,11 @@ class OverlayWindowManager(
             answerShort = answerShort,
             answerShortChinese = answerShortChinese,
             showFullAnswer = showFullAnswer,
+            transcriptLine = transcriptLine,
+            transcriptFinal = transcriptFinal,
+            localMicConsent = localMicConsent,
+            localMicActive = localMicActive,
+            localMicStatus = localMicStatus,
         )
         latestContent = content
         this.oralHistory = oralHistory
@@ -670,6 +724,8 @@ class OverlayWindowManager(
         }
         if (viewedQuestionId != null) {
             // Manual review: never force-scroll or replace the viewed question; only flag the new one.
+            // The live transcript and local-mic rows remain live and independent of the review state.
+            renderLiveRows(content)
             if (newQuestion) {
                 hasNewAnswerContent = true
                 hasNewQuestion = true
@@ -680,6 +736,45 @@ class OverlayWindowManager(
         }
         renderContent(content)
         refreshReviewControl()
+    }
+
+    private fun renderLiveRows(content: OverlayContent) {
+        val transcript = content.transcriptLine.trim()
+        val transcriptLabel = context.getString(
+            when {
+                transcript.isBlank() -> R.string.overlay_transcript_label_idle
+                content.transcriptFinal -> R.string.overlay_transcript_label_final
+                else -> R.string.overlay_transcript_label_partial
+            },
+        )
+        val body = transcript.ifBlank { context.getString(R.string.overlay_transcript_placeholder) }
+        transcriptControl?.text = "$transcriptLabel · $body"
+        transcriptControl?.maxLines = if (transcriptExpanded) 6 else 1
+        transcriptControl?.ellipsize = if (transcriptExpanded) null else TextUtils.TruncateAt.END
+        transcriptControl?.contentDescription = context.getString(
+            if (transcriptExpanded) R.string.overlay_transcript_collapse
+            else R.string.overlay_transcript_expand,
+        )
+        val micHeadline = context.getString(
+            when {
+                !content.localMicConsent -> R.string.overlay_mic_off
+                content.localMicActive -> R.string.overlay_mic_on
+                else -> R.string.overlay_mic_consented_inactive
+            },
+        )
+        val originalMicStatus = content.localMicStatus.trim()
+        val showMicReason = originalMicStatus.isNotBlank() &&
+            !(content.localMicActive && originalMicStatus.startsWith("本地麦克风触发已开启")) &&
+            !(!content.localMicConsent && originalMicStatus.startsWith("本地麦克风触发已关闭"))
+        val shownMicStatus = if (showMicReason) UiMessageLocalizer.render(context, originalMicStatus).trim() else ""
+        micControl?.text = if (shownMicStatus.isNotBlank()) "$micHeadline\n$shownMicStatus" else micHeadline
+        micControl?.contentDescription = if (shownMicStatus.isNotBlank()) "$micHeadline，$shownMicStatus" else micHeadline
+    }
+
+    private fun toggleTranscriptExpanded() {
+        transcriptExpanded = !transcriptExpanded
+        latestContent?.let { renderLiveRows(it) }
+        scheduleAnswerHeightUpdate()
     }
 
     private fun phaseLabel(status: OralQuestionStatus): String = context.getString(
@@ -746,6 +841,7 @@ class OverlayWindowManager(
         val oldChinese = chineseAnswerText?.text?.toString().orEmpty()
         val answerChanged = oldAnswer != displayAnswer || oldChinese != displayChinese
         val wasAtLatest = isAtLatest()
+        renderLiveRows(content)
         questionText?.text = displayQuestion
         if (!preserveScroll) {
             if (questionChanged) {
@@ -829,6 +925,11 @@ class OverlayWindowManager(
         answerShort = item.answer,
         answerShortChinese = item.answerChinese,
         showFullAnswer = true,
+        transcriptLine = latestContent?.transcriptLine.orEmpty(),
+        transcriptFinal = latestContent?.transcriptFinal ?: false,
+        localMicConsent = latestContent?.localMicConsent ?: false,
+        localMicActive = latestContent?.localMicActive ?: false,
+        localMicStatus = latestContent?.localMicStatus.orEmpty(),
     )
 
     private fun toggleRawQuestion() {
@@ -931,6 +1032,11 @@ class OverlayWindowManager(
         answerShort: String = answer,
         answerShortChinese: String = "",
         showFullAnswer: Boolean = false,
+        transcriptLine: String = "",
+        transcriptFinal: Boolean = false,
+        localMicConsent: Boolean = false,
+        localMicActive: Boolean = false,
+        localMicStatus: String = "",
     ) {
         if (!isVisible) {
             context = newContext
@@ -969,6 +1075,11 @@ class OverlayWindowManager(
             answerShort = answerShort,
             answerShortChinese = answerShortChinese,
             showFullAnswer = showFullAnswer,
+            transcriptLine = transcriptLine,
+            transcriptFinal = transcriptFinal,
+            localMicConsent = localMicConsent,
+            localMicActive = localMicActive,
+            localMicStatus = localMicStatus,
         )
     }
 
@@ -1000,6 +1111,7 @@ class OverlayWindowManager(
             fallbackChromeHeight = viewportTop + scroll.marginBottom + card.paddingBottom +
                 card.marginBottom + panel.paddingBottom + panel.marginBottom + root.paddingBottom +
                 scroll.paddingTop + scroll.paddingBottom +
+                (micControl?.height ?: 0) + dp(2) +
                 (immediateAnswerControl?.height ?: 0) + dp(4),
         )
         // ScrollView lays out the content container at its full wrapped height independently of the viewport.
@@ -1115,6 +1227,7 @@ class OverlayWindowManager(
     var onPauseCallback: (() -> Unit)? = null
     var onStopGenerationCallback: (() -> Unit)? = null
     var onImmediateAnswerCallback: (() -> Unit)? = null
+    var onToggleLocalMicCallback: (() -> Unit)? = null
 
     internal fun createPanelForTest(): View = createFullPanel().also { fullPanel = it }
 
@@ -1123,6 +1236,12 @@ class OverlayWindowManager(
 
     internal fun immediateAnswerInsideMoreMenuForTest(): Boolean =
         moreMenu?.let { menu -> immediateAnswerControl?.let { control -> isDescendantOf(menu, control) } } == true
+
+    internal fun transcriptRowIsDirectChildForTest(): Boolean =
+        transcriptControl?.let { control -> control.parent === fullPanel } == true
+
+    internal fun micRowIsDirectChildForTest(): Boolean =
+        micControl?.let { control -> control.parent === fullPanel } == true
 
     private fun isDescendantOf(parent: View, child: View): Boolean {
         var current: android.view.ViewParent? = child.parent

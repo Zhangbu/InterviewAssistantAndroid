@@ -3,6 +3,7 @@ package com.interviewassistant.android
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -14,11 +15,34 @@ internal enum class LocalMicTriggerGate {
     READY,
     MODE_AUTO_DISABLED,
     CONSENT_REQUIRED,
+    FOREGROUND_REQUIRED,
     MODEL_MISSING,
     PERMISSION_MISSING,
     MEETING_CAPTURE_CONFLICT,
     MICROPHONE_MUTED,
     CAPABILITY_MISSING,
+}
+
+/** Input route seen from AudioRecord.routedDevice; used to stop safely when headsets switch. */
+internal enum class LocalMicInputRoute(val label: String) {
+    BUILTIN("内置麦克风"),
+    WIRED_HEADSET("有线耳机麦克风"),
+    BLUETOOTH_HEADSET("蓝牙耳机麦克风"),
+    USB_HEADSET("USB 耳机麦克风"),
+    USB_MIC("USB 麦克风"),
+    OTHER("其他输入设备"),
+    UNKNOWN("默认输入"),
+}
+
+/** Pure mapping from AudioDeviceInfo.TYPE_* so input-route behavior is JVM-testable. */
+internal fun localMicInputRouteForType(type: Int?): LocalMicInputRoute = when (type) {
+    AudioDeviceInfo.TYPE_BUILTIN_MIC -> LocalMicInputRoute.BUILTIN
+    AudioDeviceInfo.TYPE_WIRED_HEADSET -> LocalMicInputRoute.WIRED_HEADSET
+    AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> LocalMicInputRoute.BLUETOOTH_HEADSET
+    AudioDeviceInfo.TYPE_USB_HEADSET -> LocalMicInputRoute.USB_HEADSET
+    AudioDeviceInfo.TYPE_USB_DEVICE -> LocalMicInputRoute.USB_MIC
+    null -> LocalMicInputRoute.UNKNOWN
+    else -> LocalMicInputRoute.OTHER
 }
 
 internal object LocalMicTriggerPolicy {
@@ -30,10 +54,13 @@ internal object LocalMicTriggerPolicy {
         meetingMicrophoneInUse: Boolean,
         microphoneMuted: Boolean,
         capabilityAvailable: Boolean,
+        appInForeground: Boolean = true,
     ): LocalMicTriggerGate = when {
         !SpokenTriggerModePolicy.shouldUseSpokenTriggers(mode) -> LocalMicTriggerGate.MODE_AUTO_DISABLED
         !consent -> LocalMicTriggerGate.CONSENT_REQUIRED
         !capabilityAvailable -> LocalMicTriggerGate.CAPABILITY_MISSING
+        // No microphone foreground-service type is declared: capture must never run hidden in background.
+        !appInForeground -> LocalMicTriggerGate.FOREGROUND_REQUIRED
         !hasPermission -> LocalMicTriggerGate.PERMISSION_MISSING
         !modelInstalled -> LocalMicTriggerGate.MODEL_MISSING
         // Only another app actually capturing the meeting microphone is a conflict. Internal
@@ -52,6 +79,8 @@ internal interface LocalMicCapture {
     fun read(samples: ShortArray, offset: Int, length: Int): Int
     fun interrupt()
     fun release()
+    /** Actual routed input device; UNKNOWN keeps older/fake captures compatible. */
+    fun routedInputRoute(): LocalMicInputRoute = LocalMicInputRoute.UNKNOWN
 }
 
 internal sealed interface LocalMicCaptureResult {
@@ -225,6 +254,7 @@ internal class LocalMicTriggerChannel(
                     input.startRecording()
                 }
             }
+            var establishedRoute: LocalMicInputRoute? = null
             while (isActive(generation)) {
                 if (meetingMicrophoneInUse(input.audioSessionId)) {
                     requestStopInternal(
@@ -232,6 +262,25 @@ internal class LocalMicTriggerChannel(
                         status = "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮",
                     )
                     return
+                }
+                if (microphoneMuted()) {
+                    requestStopInternal(generation, "麦克风已静音，已停止本地麦克风并降级为立即回答按钮")
+                    return
+                }
+                val route = input.routedInputRoute()
+                if (route != LocalMicInputRoute.UNKNOWN) {
+                    val previous = establishedRoute
+                    if (previous == null) {
+                        establishedRoute = route
+                    } else if (previous != route) {
+                        // Plugging/unplugging a headset or switching Bluetooth SCO changes the real
+                        // input route mid-session: stop safely instead of capturing from a surprise mic.
+                        requestStopInternal(
+                            generation,
+                            "检测到输入设备已切换（${previous.label} → ${route.label}），已安全停止本地麦克风并降级为立即回答按钮",
+                        )
+                        return
+                    }
                 }
                 val count = input.read(samples, 0, samples.size)
                 if (!isActive(generation)) break
@@ -527,6 +576,7 @@ internal class LocalMicTriggerChannel(
             consent: Boolean,
             modelInstalled: Boolean,
             meetingMicrophoneConflict: Boolean,
+            appInForeground: Boolean = true,
         ): String? {
             val audioManager = context.getSystemService(AudioManager::class.java)
             val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -539,10 +589,12 @@ internal class LocalMicTriggerChannel(
                 meetingMicrophoneInUse = meetingMicrophoneConflict,
                 microphoneMuted = audioManager?.isMicrophoneMute == true,
                 capabilityAvailable = true,
+                appInForeground = appInForeground,
             )) {
                 LocalMicTriggerGate.READY -> null
                 LocalMicTriggerGate.MODE_AUTO_DISABLED -> "当前为自动模式，未启用语音触发"
                 LocalMicTriggerGate.CONSENT_REQUIRED -> "请先确认本地麦克风触发授权"
+                LocalMicTriggerGate.FOREGROUND_REQUIRED -> "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮"
                 LocalMicTriggerGate.MODEL_MISSING -> "未安装本地离线模型，请使用立即回答按钮"
                 LocalMicTriggerGate.PERMISSION_MISSING -> "未授予麦克风权限，请使用立即回答按钮"
                 LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT -> "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
@@ -560,6 +612,9 @@ private class AudioRecordCapture(private val record: AudioRecord) : LocalMicCapt
 
     override fun read(samples: ShortArray, offset: Int, length: Int): Int =
         record.read(samples, offset, length, AudioRecord.READ_BLOCKING)
+
+    override fun routedInputRoute(): LocalMicInputRoute =
+        localMicInputRouteForType(record.routedDevice?.type)
 
     override fun interrupt() {
         runCatching { record.stop() }

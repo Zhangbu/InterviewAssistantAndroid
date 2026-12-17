@@ -51,6 +51,9 @@ internal data class InterviewState(
     val showingOfflinePreview: Boolean = false,
     val notice: String = "",
     val generating: Boolean = false,
+    val answerRetryAttempt: Int = 0,
+    val answerRetryMax: Int = 0,
+    val answerRetryReason: String = "",
     val pipelineStage: AssistPipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
     val autoAssist: Boolean = false,
     val queuedQuestions: Int = 0,
@@ -67,6 +70,8 @@ internal data class InterviewState(
     val localMicTriggerConsent: Boolean = false,
     val localMicTriggerActive: Boolean = false,
     val localMicTriggerStatus: String = "",
+    val latestTranscriptLine: String = "",
+    val latestTranscriptFinal: Boolean = false,
     val jdOcr: JdOcrState = JdOcrState.Hidden,
     val liveHistorySaveStatus: LiveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
     val answerChinese: String = "",
@@ -84,13 +89,62 @@ internal data class InterviewState(
     val unsavedHistoryCanRetrySave: Boolean = false,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
-    val answerStatus get() = if (answerError.isBlank()) pipelineStage.label else {
-        val status = if (answer.isBlank()) "回答生成失败" else "回答未完成，已保留收到的正文"
-        "$status · $answerError"
+    val answerStatus get() = when {
+        answerError.isNotBlank() -> {
+            val status = if (answer.isBlank()) "回答生成失败" else "回答未完成，已保留收到的正文"
+            "$status · $answerError"
+        }
+        generating && answerRetryAttempt > 0 ->
+            answerRetryStatusLabel(answerRetryAttempt, answerRetryMax, answerRetryReason)
+        else -> pipelineStage.label
     }
 
     fun withAnswerFailure(reason: String) = copy(generating = false, answerError = reason,
-        pipelineStage = AssistPipelineStage.ANSWER_ERROR)
+        pipelineStage = AssistPipelineStage.ANSWER_ERROR, answerRetryAttempt = 0, answerRetryMax = 0,
+        answerRetryReason = "")
+}
+
+/** Latest live transcript line for the compact overlay strip: partial first, else latest non-self final. */
+internal fun latestLiveTranscript(transcript: TranscriptState): Pair<String, Boolean> {
+    if (!transcript.active) return "" to false
+    val partial = transcript.partial.trim()
+    if (partial.isNotEmpty()) return partial to false
+    val texts = transcript.finalized
+    for (index in texts.indices.reversed()) {
+        val text = texts[index].trim()
+        if (text.isEmpty()) continue
+        val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+        if (speaker == SpeakerIdentity.SELF) continue
+        return text to true
+    }
+    return "" to false
+}
+
+/** Content-free classification for local-mic diagnostics (never returns status text or transcript). */
+internal fun localMicStatusClass(status: String): String = when {
+    status.isBlank() -> "none"
+    status.contains("切换") || status.contains("输入设备") -> "route_changed"
+    status.contains("后台") || status.contains("前台") -> "background_limited"
+    status.contains("静音") -> "muted"
+    status.contains("冲突") || status.contains("占用") -> "conflict"
+    status.contains("权限") -> "permission_missing"
+    status.contains("模型") || status.contains("离线识别") -> "model_missing"
+    status.contains("开启") -> "started"
+    status.contains("关闭") -> "disabled"
+    status.contains("安全退出") || status.contains("正在") -> "exiting"
+    status.contains("中断") -> "interrupted"
+    status.contains("不可用") || status.contains("不支持") || status.contains("无法") -> "unavailable"
+    else -> "status"
+}
+
+internal fun answerRetryStatusLabel(attempt: Int, maxRetries: Int, reason: String): String {
+    val label = when (reason) {
+        "TIMEOUT" -> "请求超时"
+        "RATE_LIMITED" -> "请求过于频繁"
+        "HTTP_SERVER" -> "服务暂时不可用"
+        else -> "网络中断"
+    }
+    return "$label，正在自动重试（$attempt/$maxRetries）"
 }
 
 internal typealias LiveAnswerRequester = (
@@ -1208,6 +1262,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 // surfacing storage failures / restore blocks for safe deduplicated retry instead of dropping silently.
                 processTranscriptTimelineDelta(transcript)
 
+                val live = if (mutable.value.autoAssist) latestLiveTranscript(transcript) else ("" to false)
+                if (mutable.value.latestTranscriptLine != live.first ||
+                    mutable.value.latestTranscriptFinal != live.second
+                ) {
+                    mutable.value = mutable.value.copy(
+                        latestTranscriptLine = live.first,
+                        latestTranscriptFinal = live.second,
+                    )
+                }
                 if (mutable.value.autoAssist) {
                     if (!transcript.active) {
                         android.util.Log.i("InterviewLifecycle", "transcription_inactive")
@@ -1226,7 +1289,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         vocabularyEntries = technicalVocabulary().state.value.entries,
                         recentConversationContext = recentConversationContext(),
                         hasConversationContext = mutable.value.history.isNotEmpty(),
-                        topicContextKey = "turn:${mutable.value.history.size}",
+                        topicContextKey = "live",
                         skipSelfSpeaker = voiceprint().shouldSkipSelfSpeech(),
                         triggerMode = mutable.value.spokenTriggerMode,
                         triggerWords = mutable.value.spokenTriggerWords,
@@ -1542,6 +1605,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         answerTranslationStatus = BilingualTranslationStatus.IDLE,
                         answerTranslationError = "",
                         answerError = "",
+                        answerRetryAttempt = 0,
+                        answerRetryMax = 0,
+                        answerRetryReason = "",
                         activeQuestion = "",
                         activeQuestionRaw = "",
                         activeQuestionCorrections = emptyList(),
@@ -2059,7 +2125,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val stoppedKey = oralAnswers.activeDedupKey
         oralAnswers.clearDedupKey()
         if (stoppedKey != null) transcriptQuestionDispatcher.onAnswerStopped(stoppedKey)
-        if (current.generating) mutable.value = current.copy(generating = false)
+        if (current.generating) mutable.value = current.copy(
+            generating = false,
+            answerRetryAttempt = 0,
+            answerRetryMax = 0,
+            answerRetryReason = "",
+        )
     }
 
     private fun handleOralAction(action: OralSessionAction) {
@@ -2269,7 +2340,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 isGenerating = { mutable.value.generating },
                 canSubmit = { mutable.value.answerError.isBlank() },
                 hasConversationContext = mutable.value.history.isNotEmpty(),
-                topicContextKey = "turn:${mutable.value.history.size}",
+                topicContextKey = "live",
                 submitAnswer = ::startAnswer,
             )
             if (flushed != null) {
@@ -2301,10 +2372,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
         if (enabled) transcriptQuestionDispatcher.resetOralSession(preserveConsumed = true)
         if (!enabled) stopLocalMicTrigger()
+        val liveTranscript = if (enabled) latestLiveTranscript(TranscriptStore.state.value) else ("" to false)
         mutable.value = mutable.value.copy(
             autoAssist = enabled,
             queuedQuestions = 0,
             pendingTriggerQuestion = "",
+            latestTranscriptLine = liveTranscript.first,
+            latestTranscriptFinal = liveTranscript.second,
             localMicTriggerActive = if (enabled) mutable.value.localMicTriggerActive else false,
             localMicTriggerStatus = if (enabled) mutable.value.localMicTriggerStatus else "本地麦克风触发已关闭",
             skippedSelfCandidates = emptyList(),
@@ -2345,7 +2419,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             transcript = transcript,
             mode = current.spokenTriggerMode,
             inFlight = current.generating,
-            topicKey = "turn:${current.history.size}",
+            topicKey = "live",
             correctedFinalized = correctedFinalized(transcript),
         )
         handleTriggerDecision(decision)
@@ -2361,6 +2435,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun setLocalMicTriggerEnabled(enabled: Boolean) {
         contextPrefs.edit().putBoolean("local_mic_trigger_consent", enabled).apply()
         mutable.value = mutable.value.copy(localMicTriggerConsent = enabled)
+        recordLocalMicDiagnostic(if (enabled) "consent_enabled" else "consent_disabled")
         if (!enabled) {
             stopLocalMicTrigger()
             mutable.value = mutable.value.copy(localMicTriggerActive = false,
@@ -2374,8 +2449,36 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (mutable.value.localMicTriggerConsent) startLocalMicTriggerIfReady()
     }
 
+    fun onAppForegrounded() {
+        appInForeground = true
+        if (mutable.value.localMicTriggerConsent && mutable.value.autoAssist &&
+            mutable.value.spokenTriggerMode != SpokenTriggerMode.AUTO
+        ) {
+            startLocalMicTriggerIfReady()
+        }
+    }
+
+    private fun recordLocalMicDiagnostic(outcome: String, errorClass: String = "") {
+        liveDiagnostics?.record(
+            LiveDiagnosticEventKind.LOCAL_MIC_STATUS,
+            source = "LOCAL_MIC",
+            outcome = outcome,
+            errorClass = errorClass,
+        )
+    }
+
+    fun onAppBackgrounded() {
+        appInForeground = false
+        if (!mutable.value.localMicTriggerConsent) return
+        stopLocalMicTrigger()
+        val status = "应用退到后台，本地麦克风触发已安全停止（未声明麦克风前台服务）；返回应用后可重新开启，仍可使用立即回答按钮"
+        mutable.value = mutable.value.copy(localMicTriggerActive = false, localMicTriggerStatus = status)
+        recordLocalMicDiagnostic("background_stop")
+    }
+
     private var localMicTrigger: LocalMicTriggerChannel? = null
     private var localMicStartPending = false
+    private var appInForeground = true
     private var viewModelCleared = false
 
     private fun startLocalMicTriggerIfReady() {
@@ -2413,11 +2516,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             consent = current.localMicTriggerConsent,
             modelInstalled = store.state.value.installed,
             meetingMicrophoneConflict = LocalMicTriggerChannel.isMeetingMicrophoneInUse(app),
+            appInForeground = appInForeground,
         )
         if (warning != null) {
             stopLocalMicTrigger()
             mutable.value = mutable.value.copy(localMicTriggerActive = false,
                 localMicTriggerStatus = "$warning；可继续使用立即回答按钮")
+            recordLocalMicDiagnostic("unavailable", errorClass = localMicStatusClass(warning))
             return
         }
         var created: LocalMicTriggerChannel? = null
@@ -2430,6 +2535,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             },
             onStatus = { status ->
                 latestStatus.set(status)
+                recordLocalMicDiagnostic("channel_status", errorClass = localMicStatusClass(status))
                 main.post {
                     if (!viewModelCleared && localMicTrigger === created) {
                         mutable.value = mutable.value.copy(
@@ -2447,6 +2553,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             },
             onExited = {
+                recordLocalMicDiagnostic("exited")
                 main.post {
                     if (!viewModelCleared && localMicTrigger === created) {
                         localMicTrigger = null
@@ -2497,9 +2604,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             mode = current.spokenTriggerMode,
             triggerWords = current.spokenTriggerWords,
             inFlight = current.generating,
-            topicKey = "turn:${current.history.size}",
+            topicKey = "live",
         )
         handleTriggerDecision(decision)
+        recordLocalMicDiagnostic(
+            outcome = if (decision.submitted) "trigger_submitted" else "trigger_rejected",
+            errorClass = if (decision.submitted) "" else decision.reason.name,
+        )
         if (decision.submitted) {
             startAnswer(decision.question, preservePartial = false, dispatchedDedupKey = null)
         }
@@ -2641,7 +2752,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             transcript = transcript,
             mode = current.spokenTriggerMode,
             inFlight = current.generating,
-            topicKey = "turn:${current.history.size}",
+            topicKey = "live",
             correctedFinalized = if (typedQuestion == null) correctedFinalized(transcript) else null,
         )
         handleTriggerDecision(decision)
@@ -2799,6 +2910,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             answerTranslationError = "",
             activeAnswerEffectiveLanguage = effectiveAnswerLanguage,
             answerError = "",
+            answerRetryAttempt = 0,
+            answerRetryMax = 0,
+            answerRetryReason = "",
             activeQuestion = question,
             activeQuestionRaw = oralRecord?.rawText?.takeIf { it.isNotBlank() } ?: matchedRaw.first,
             activeQuestionCorrections = matchedRaw.second,
@@ -2844,8 +2958,48 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 cancelTurnTranslationScope(translationScope)
                 return@launch
             }
+            val onRetryCallback: (Int, Int, String) -> Unit = { retryAttempt, maxRetries, errorClass ->
+                main.post {
+                    val revokedOnRetry = isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
+                    if (answerRequests.isCurrent(id) && !revokedOnRetry) {
+                        // Discard the failed attempt's partial stream so the retried attempt replaces
+                        // (never appends to) it; partial UI text stays visible until new tokens arrive.
+                        output = ""
+                        synchronized(translationScope.lock) {
+                            translationScope.cancelCallsOnly()
+                            translationScope.streamingParagraphs.clear()
+                            translationScope.validatedParagraphs.clear()
+                            translationScope.failedParagraphIndices.clear()
+                            translationScope.dispatchedParagraphCount = 0
+                            translationScope.completedParagraphCount = 0
+                            translationScope.primaryCompleted = false
+                            translationScope.embeddedChineseDetected = false
+                            translationScope.embeddedChineseWon = false
+                            translationScope.embeddedChineseRejected = false
+                            translationScope.lastTranslationError = ""
+                        }
+                        liveDiagnostics?.record(LiveDiagnosticEventKind.ANSWER_RETRY, source = "ANSWER",
+                            questionId = effectiveOralQuestionId, requestId = id, revision = boundOralRevision,
+                            elapsedMs = System.currentTimeMillis() - turnStartedAt,
+                            outcome = "auto_retry", errorClass = errorClass, count = retryAttempt)
+                        mutable.value = syncOralHistory(mutable.value.copy(
+                            answerRetryAttempt = retryAttempt,
+                            answerRetryMax = maxRetries,
+                            answerRetryReason = errorClass,
+                            answerChinese = "",
+                            answerShortChinese = "",
+                            answerTranslationStatus = if (isBilingualEnglishTurn) {
+                                BilingualTranslationStatus.STREAMING
+                            } else {
+                                BilingualTranslationStatus.NOT_NEEDED
+                            },
+                            answerTranslationError = "",
+                        ))
+                    }
+                }
+            }
             val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
-                oralAnswers.requestAnswer(creds, prompt, q, onTok, onDone)
+                oralAnswers.requestAnswer(creds, prompt, q, onTok, onDone, onRetry = onRetryCallback)
             }
             // Defense in depth across main-thread serialization & background deletion boundaries:
             // synchronously reconcile before building/sending the payload and abort if this session was deleted or switched.
@@ -3246,7 +3400,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 val skippedAccepted = oralAnswers.skip(id, startedOralRequestId, "model_non_question")
                                 if (!skippedAccepted) {
                                     oralAnswers.clearActiveRequest()
-                                    mutable.value = syncOralHistory(mutable.value.copy(generating = false))
+                                    mutable.value = syncOralHistory(mutable.value.copy(
+                                        generating = false,
+                                        answerRetryAttempt = 0,
+                                        answerRetryMax = 0,
+                                        answerRetryReason = "",
+                                    ))
                                     return@post
                                 }
                                 oralAnswers.clearActiveRequest()
@@ -3276,6 +3435,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     },
                                     pipelineStage = AssistPipelineStage.NOT_QUESTION,
                                     notice = "已过滤非问题片段",
+                                    answerRetryAttempt = 0,
+                                    answerRetryMax = 0,
+                                    answerRetryReason = "",
                                 ))
                                 drain()
                                 return@post
@@ -3355,7 +3517,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             if (!oralAccepted) {
                                 cancelTurnTranslationScope(translationScope)
                                 oralAnswers.clearActiveRequest()
-                                mutable.value = syncOralHistory(mutable.value.copy(generating = false))
+                                mutable.value = syncOralHistory(mutable.value.copy(
+                                    generating = false,
+                                    answerRetryAttempt = 0,
+                                    answerRetryMax = 0,
+                                    answerRetryReason = "",
+                                ))
                                 return@post
                             }
                             oralAnswers.clearActiveRequest()
@@ -3395,6 +3562,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 answerTranslationStatus = postStatus,
                                 answerTranslationError = postError,
                                 oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.COMPLETED else deliveredState.oralStatus,
+                                answerRetryAttempt = 0,
+                                answerRetryMax = 0,
+                                answerRetryReason = "",
                             ))
                             synchronized(translationScope.lock) {
                                 translationScope.persistedTurnId = turnId
@@ -3525,13 +3695,22 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         oralAnswers.cancelActiveRequest()
         oralAnswers.reset()
         transcriptQuestionDispatcher.resetOralSession()
+        stopLocalMicTrigger()
+        localMicStartPending = false
+        recordLocalMicDiagnostic("session_stopped")
         retrievalJob?.cancel()
         retrievalJob = null
         request?.cancel()
         request = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         mutable.value = mutable.value.copy(generating = false, autoAssist = false, queuedQuestions = 0, answerError = "",
             answerShort = "", answerShortChinese = "", showFullAnswer = false,
+            answerRetryAttempt = 0, answerRetryMax = 0, answerRetryReason = "",
+            latestTranscriptLine = "", latestTranscriptFinal = false,
+            localMicTriggerActive = false,
+            localMicTriggerStatus = if (mutable.value.localMicTriggerConsent) "会话已停止，本地麦克风触发已安全停止" else "本地麦克风触发已关闭",
             activeQuestionId = null, activeQuestionRevision = 1, oralStatus = OralQuestionStatus.LISTENING,
             activeQuestionNeedsDetail = "", oralHistory = emptyList(), viewedQuestionId = null,
             skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
@@ -3560,6 +3739,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         mutable.value = syncOralHistory(mutable.value.copy(
             generating = false,
             answerError = "",
+            answerRetryAttempt = 0,
+            answerRetryMax = 0,
+            answerRetryReason = "",
             oralStatus = if (mutable.value.activeQuestion.isNotBlank()) OralQuestionStatus.FAILED else mutable.value.oralStatus,
             pipelineStage = if (mutable.value.autoAssist) transcript.stage else AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(),

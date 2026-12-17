@@ -34,6 +34,52 @@ class UiMessageLocalizerTest {
         }
     }
 
+    @Test fun localizesAnswerRetryStatusWithAttemptCounts() {
+        val expected = mapOf(
+            "TIMEOUT" to R.string.runtime_answer_retry_timeout,
+            "RATE_LIMITED" to R.string.runtime_answer_retry_rate_limited,
+            "HTTP_SERVER" to R.string.runtime_answer_retry_server,
+            "NETWORK" to R.string.runtime_answer_retry_network,
+        )
+        expected.forEach { (reason, expectedResource) ->
+            UiMessageLocalizer.render(answerRetryStatusLabel(1, 2, reason)) { resource, args ->
+                assertEquals(expectedResource, resource)
+                assertEquals(listOf("1", "2"), args.map { it.toString() })
+                "localized"
+            }
+        }
+    }
+
+    @Test fun localizesForegroundBackgroundAndRouteChangeLocalMicStatuses() {
+        val cases = listOf(
+            "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮" to
+                R.string.runtime_local_mic_foreground,
+            "应用退到后台，本地麦克风触发已安全停止（未声明麦克风前台服务）；返回应用后可重新开启，仍可使用立即回答按钮" to
+                R.string.runtime_local_mic_background,
+            "麦克风已静音，已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_muted_stopped,
+            "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮" to
+                R.string.runtime_local_mic_conflict_stopped,
+        )
+        cases.forEach { (message, expectedResource) ->
+            UiMessageLocalizer.render(message) { resource, _ ->
+                assertEquals(expectedResource, resource)
+                "localized"
+            }
+        }
+
+        val localizedRoute = UiMessageLocalizer.render(
+            "检测到输入设备已切换（内置麦克风 → 有线耳机麦克风），已安全停止本地麦克风并降级为立即回答按钮",
+        ) { resource, args ->
+            when (resource) {
+                R.string.runtime_route_builtin -> "built-in mic"
+                R.string.runtime_route_wired -> "wired headset mic"
+                R.string.runtime_local_mic_route_changed -> "Input device changed (${args[0]} → ${args[1]})"
+                else -> error("Unexpected message resource $resource")
+            }
+        }
+        assertEquals("Input device changed (built-in mic → wired headset mic)", localizedRoute)
+    }
+
     private fun render(message: String): String = UiMessageLocalizer.render(message) { resource, args ->
         when (resource) {
             R.string.runtime_capture_not_started -> "Capture has not started"

@@ -82,7 +82,13 @@ val result = TechnicalVocabularyIntegration.normalizeWithOptionalLegacy(
 )
 ```
 
+### 4.3 口语技术词、自我介绍与低置信手改
+
+- 保守别名会把 `JUC`、`J U C`、`j.u.c` 等写法在词边界内归一为规范词 `JUC`；`TranscriptState.finalized` 与纠错结果中的原始文本保持不变，供界面查看和手动核对。词边界规则不会把 `true`、`Jack` 等普通英文词改写成 `JUC`。
+- 识别低置信或纠错不符合预期时，可在实时页「转写与手动输入」直接手改问题并提交；手动提交优先使用手工输入的最新问题，不会被旧转写或旧题覆盖。
+- 开场口语请求（如 `Self-introduction`、`The first question, please do a self-introduction in English.`、`Please introduce yourself in English.`）按一般问题/项目意图识别，避免被当作陈述忽略后手动提交回到旧题。
+
 ## 5. 已知限制
 
 1. **非模型级热词偏置**：本地词库在 ASR 之后提供保守纠错；没有向 SenseVoice 模型注入 hotwords。纯同音识别误差只有在用户确认别名并满足技术语境时才会改写答案队列副本。
-2. **仅本地离线验证**：词库集成已完成离线编译、单测、assemble 与 lint；合并候选尚未真机安装运行，未执行 `connectedAndroidTest`。
+2. **仅本地离线验证**：词库集成已完成离线编译、单测、assemble 与 lint；合并候选尚未真机安装运行，未执行 `connectedAndroidTest`。本次 JUC 与自我介绍识别仅通过 JVM 回归与编译验证，真实设备/不同口音 ASR 输出以及手动改词后的完整付费回答链路未在真机验证。

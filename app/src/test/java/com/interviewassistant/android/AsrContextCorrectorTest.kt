@@ -115,4 +115,28 @@ class AsrContextCorrectorTest {
         )
         assertEquals("请说说瑞迪斯和 redis 缓存策略。", disabledResult.correctedText)
     }
+
+    @Test
+    fun normalizesSpacedJucWithTechnicalContextWithoutTouchingTrueOrJack() {
+        val seedEntries = loadSeed().entries
+        val raw = "请讲讲 J U C 里的线程池和锁"
+        val juc = AsrContextCorrector.correct(
+            rawText = raw,
+            contextHints = "Java 并发 线程池",
+            vocabularyEntries = seedEntries,
+        )
+        assertEquals(raw, juc.rawText)
+        assertTrue("expected JUC in ${juc.correctedText}", juc.correctedText.contains("JUC"))
+        assertTrue(juc.spans.any { it.original.equals("J U C", ignoreCase = true) && it.replacement == "JUC" })
+
+        val ordinary = "Is it true that Jack wrote this?"
+        val ordinaryResult = AsrContextCorrector.correct(
+            rawText = ordinary,
+            contextHints = "Java 线程池",
+            vocabularyEntries = seedEntries,
+        )
+        assertEquals(ordinary, ordinaryResult.rawText)
+        assertEquals(ordinary, ordinaryResult.correctedText)
+        assertFalse(ordinaryResult.correctedText.contains("JUC"))
+    }
 }

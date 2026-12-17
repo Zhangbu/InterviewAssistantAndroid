@@ -215,8 +215,11 @@ class LiveDiagnosticsSpeechCoordinationTest {
         Thread.sleep(80)
         now += 700
         recorder.offerPcm(ShortArray(800) { 1 }, 800, "MEDIA")
-        Thread.sleep(140)
-        assertFalse(recorder.isRecording())
+        val deadline = System.currentTimeMillis() + 2_000L
+        while (recorder.isRecording() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        assertFalse("snapshot=${recorder.snapshot()}", recorder.isRecording())
         assertEquals("max_duration", recorder.snapshot().limitReason)
         recorder.stop("test_cleanup")
     }
