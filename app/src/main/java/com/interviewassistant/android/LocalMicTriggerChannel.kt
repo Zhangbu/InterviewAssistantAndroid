@@ -540,6 +540,11 @@ internal class LocalMicTriggerChannel(
         }
 
         private fun createAndroidCapture(context: Context): LocalMicCaptureResult {
+            val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasPermission) {
+                return LocalMicCaptureResult.Unavailable("未授予麦克风权限，请使用立即回答按钮")
+            }
             val minBuffer = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
             )
