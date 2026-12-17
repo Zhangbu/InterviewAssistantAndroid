@@ -866,6 +866,78 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Translation-only retry persistence for the interviewer question meaning. Enforces the same
+     * privacy/token/delete/session-switch/restore guards as [updateTurnAiSuggestedChinese] and
+     * only updates the existing turn's [HistoryTurnRecord.questionTranslation] (never duplicates
+     * turns and never modifies answers).
+     */
+    fun updateTurnQuestionTranslation(
+        token: HistoryWriteToken?,
+        turnId: String,
+        questionTranslation: String,
+    ): LiveTurnRecordResult = synchronized(lock) {
+        val cleanTranslation = HistoryLimits.sanitizeBody(questionTranslation)
+        if (cleanTranslation.isBlank()) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (!settings.recordingEnabled) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        val effectiveToken = token ?: return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        if (effectiveToken.recordingGeneration != recordingGeneration) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (effectiveToken.sessionId in settings.deletedSessionTombstones ||
+            effectiveToken.sessionId in pendingCleanup.pendingDeleteSessionIds
+        ) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (settings.activeLiveSessionId != null && settings.activeLiveSessionId != effectiveToken.sessionId) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        if (isRestoreBlockedLocked()) {
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.RESTORE_BLOCKED,
+                errorMessage = "存在未完成的备份恢复回滚，暂未更新题目中文释义",
+                sessionId = effectiveToken.sessionId,
+            )
+        }
+        val existing = sessions.firstOrNull { it.id == effectiveToken.sessionId }
+            ?: return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        val targetIdx = existing.turns.indexOfFirst { it.id == turnId }
+        if (targetIdx < 0) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
+        }
+        val targetTurn = existing.turns[targetIdx]
+        if (targetTurn.questionTranslation == cleanTranslation) {
+            return LiveTurnRecordResult(LiveTurnRecordStatus.SAVED, sessionId = existing.id)
+        }
+        val nextTurns = existing.turns.toMutableList().apply {
+            this[targetIdx] = targetTurn.copy(questionTranslation = cleanTranslation)
+        }
+        val now = nowProvider()
+        val updated = existing.copy(
+            updatedAtEpochMs = maxOf(now, existing.updatedAtEpochMs),
+            turns = nextTurns,
+            aiReview = if (turnsEvidenceDigest(existing.turns) != turnsEvidenceDigest(nextTurns)) null else existing.aiReview,
+        )
+        val saveResult = store.saveSession(updated)
+        if (saveResult.isFailure) {
+            val msg = saveResult.exceptionOrNull()?.message ?: "题目中文释义落盘失败"
+            publish(lastError = msg)
+            return LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = msg,
+                sessionId = existing.id,
+            )
+        }
+        upsertInMemory(updated)
+        storeStateVersion++
+        publish(lastError = null)
+        LiveTurnRecordResult(LiveTurnRecordStatus.SAVED, sessionId = existing.id)
+    }
+
+    /**
      * Persists a timestamped, source-attributed transcript timeline entry ONLY when BOTH
      * [recordingEnabled] AND explicit [transcriptTimelineAuthorized] are true (HIS-03 & HIS-10).
      */

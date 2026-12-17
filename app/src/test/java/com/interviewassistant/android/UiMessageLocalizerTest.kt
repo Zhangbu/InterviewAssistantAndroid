@@ -80,6 +80,25 @@ class UiMessageLocalizerTest {
         assertEquals("Input device changed (built-in mic → wired headset mic)", localizedRoute)
     }
 
+    @Test fun localizesTranslationRetryBlockedFeedback() {
+        val cases = listOf(
+            "正在生成回答，翻译重试已禁用，请等待生成完成" to R.string.runtime_translation_retry_generating,
+            "回答生成失败，请先重试回答；翻译重试仅适用于已生成的回答内容" to R.string.runtime_translation_retry_primary_failed,
+            "当前没有失败的中文翻译" to R.string.runtime_translation_retry_nothing_failed,
+            "当前题目或会话已变化，无法重试上一轮翻译" to R.string.runtime_translation_retry_stale_turn,
+            "请先完成服务配置后再重试翻译" to R.string.runtime_translation_retry_not_configured,
+            "题目已更新，暂停中无法重试上一轮翻译；请先恢复更新" to R.string.bil_translation_retry_stale_paused,
+            "翻译重试进行中，请稍候" to R.string.runtime_translation_retry_in_progress,
+        )
+        cases.forEach { (message, expectedResource) ->
+            val rendered = UiMessageLocalizer.render(message) { resource, _ ->
+                assertEquals(expectedResource, resource)
+                "localized"
+            }
+            assertEquals("localized", rendered)
+        }
+    }
+
     private fun render(message: String): String = UiMessageLocalizer.render(message) { resource, args ->
         when (resource) {
             R.string.runtime_capture_not_started -> "Capture has not started"

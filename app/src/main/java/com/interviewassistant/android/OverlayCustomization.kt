@@ -90,6 +90,114 @@ internal object OverlayCustomization {
         clampPosition(preferredY, panelHeight, availableHeight)
 
     fun clampTransparency(value: Float): Float = value.coerceIn(0f, 0.75f)
+
+    /**
+     * P1 fixed narrow window (240x220dp floor): when the panel baseline/available height is
+     * constrained, reserve space for the question area, retry notice and readable English answer,
+     * and hide secondary chrome rows instead of letting the question card squeeze the answer to 0.
+     */
+    fun isCompactOverlay(panelHeightPx: Int, availableHeightPx: Int, density: Float): Boolean {
+        val scale = density.coerceAtLeast(0.5f)
+        val threshold = (340f * scale).toInt().coerceAtLeast(1)
+        return minOf(panelHeightPx, availableHeightPx).coerceAtLeast(0) < threshold
+    }
+
+    fun compactHeaderHeight(density: Float): Int =
+        (32f * density.coerceAtLeast(0.5f)).toInt().coerceAtLeast(1)
+
+    fun compactImmediateHeight(density: Float): Int =
+        (30f * density.coerceAtLeast(0.5f)).toInt().coerceAtLeast(1)
+
+    /**
+     * Readable English answer floor in compact mode: the answer label is hidden in compact so a
+     * 44dp card keeps ~2 lines of 13sp answer text visible (and scrollable) above the controls.
+     */
+    fun compactAnswerMinHeight(density: Float): Int =
+        (44f * density.coerceAtLeast(0.5f)).toInt().coerceAtLeast(1)
+
+    /** One compact two-line translation notice (maxLines=2 at 10sp) + its top margin. */
+    fun compactNoticeReservedHeight(density: Float): Int =
+        (36f * density.coerceAtLeast(0.5f)).toInt().coerceAtLeast(1)
+
+    /** Compact row holding the Chinese-visibility / full-answer toggles (24dp + 2dp top margin). */
+    fun compactBottomControlsHeight(density: Float): Int =
+        (26f * density.coerceAtLeast(0.5f)).toInt().coerceAtLeast(1)
+
+    /**
+     * Question card total height cap (card height excluding its top margin). The question body,
+     * raw transcript and Chinese meaning live inside a capped ScrollView, so long English
+     * questions + always-visible translation can never push the answer/retry notice off a fixed
+     * 240x220dp narrow panel.
+     */
+    fun questionAreaMaxHeight(panelHeightPx: Int, density: Float, compact: Boolean): Int {
+        val scale = density.coerceAtLeast(0.5f)
+        fun dp(value: Int): Int = (value * scale).toInt().coerceAtLeast(1)
+        return if (compact) {
+            // Budget inside the 220dp floor panel:
+            // panel padding (4+4) + compact header (32) + question card top margin (6) +
+            // two-line retry notice (36) + readable answer floor (44) + bottom toggle row (26) +
+            // immediate-answer row (30+2).
+            val reserved = dp(8) + compactHeaderHeight(scale) + dp(6) + compactNoticeReservedHeight(scale) +
+                compactAnswerMinHeight(scale) + compactBottomControlsHeight(scale) +
+                compactImmediateHeight(scale) + dp(2)
+            (panelHeightPx - reserved).coerceIn(dp(20), dp(72))
+        } else {
+            (panelHeightPx * 0.30f).toInt().coerceIn(dp(60), dp(180))
+        }
+    }
+
+    /** Scroll viewport cap inside the question card (vertical card padding is excluded). */
+    fun questionScrollMaxHeight(panelHeightPx: Int, density: Float, compact: Boolean): Int {
+        val scale = density.coerceAtLeast(0.5f)
+        val verticalCardPadding = if (compact) (4f * scale).toInt().coerceAtLeast(1)
+        else (12f * scale).toInt().coerceAtLeast(1)
+        return (questionAreaMaxHeight(panelHeightPx, density, compact) - verticalCardPadding).coerceAtLeast(1)
+    }
+}
+
+/** Identity of the rendered/live turn used to gate retry while overlay updates are paused. */
+internal data class OverlayTurnIdentity(
+    val questionId: Long? = null,
+    val revision: Int = 1,
+    val question: String = "",
+)
+
+internal fun InterviewState.toOverlayTurnIdentity(): OverlayTurnIdentity = OverlayTurnIdentity(
+    questionId = activeQuestionId,
+    revision = activeQuestionRevision,
+    question = activeQuestion,
+)
+
+internal data class OverlayPauseRetryGate(
+    val allowed: Boolean = true,
+    val stale: Boolean = false,
+)
+
+internal object OverlayPauseRetryPolicy {
+    fun sameTurn(rendered: OverlayTurnIdentity?, live: OverlayTurnIdentity?): Boolean {
+        if (rendered == null || live == null) return false
+        if (rendered.questionId != live.questionId) return false
+        if (rendered.revision != live.revision) return false
+        return rendered.question.trim().isNotEmpty() &&
+            rendered.question.trim() == live.question.trim()
+    }
+
+    /**
+     * When updates are paused while showing turn A and live state advances to turn B, retry must
+     * never fire against B; the overlay entry is disabled and explained as stale instead.
+     */
+    fun evaluate(
+        paused: Boolean,
+        rendered: OverlayTurnIdentity?,
+        live: OverlayTurnIdentity?,
+    ): OverlayPauseRetryGate {
+        if (!paused) return OverlayPauseRetryGate(allowed = true, stale = false)
+        return if (sameTurn(rendered, live)) {
+            OverlayPauseRetryGate(allowed = true, stale = false)
+        } else {
+            OverlayPauseRetryGate(allowed = false, stale = true)
+        }
+    }
 }
 
 /** LIVE-20 pure display policy: brief spoken English by default, Chinese reference opt-in, Chinese interviews unchanged. */
@@ -102,9 +210,11 @@ internal data class OverlayQuestionPresentation(
 internal data class OverlayTranslationNotice(
     val questionFailed: Boolean = false,
     val answerFailed: Boolean = false,
+    val retryDisabled: Boolean = false,
+    val blockedMessage: String = "",
 ) {
-    val visible: Boolean get() = questionFailed || answerFailed
-    val retryable: Boolean get() = visible
+    val visible: Boolean get() = questionFailed || answerFailed || (retryDisabled && blockedMessage.isNotBlank())
+    val retryable: Boolean get() = (questionFailed || answerFailed) && !retryDisabled
 }
 
 internal object OverlayDisplayPolicy {
@@ -138,15 +248,20 @@ internal object OverlayDisplayPolicy {
         answerTranslationStatus: BilingualTranslationStatus,
         hasAnswer: Boolean,
         isReviewing: Boolean = false,
+        retryDisabled: Boolean = false,
+        retryBlockedMessage: String = "",
     ): OverlayTranslationNotice {
         if (isReviewing) return OverlayTranslationNotice()
         val questionFailed = questionTranslation.isBlank() &&
             questionTranslationStatus == BilingualTranslationStatus.FAILED
         val answerFailed = hasAnswer &&
             answerTranslationStatus == BilingualTranslationStatus.FAILED
+        val blocked = retryBlockedMessage.trim()
         return OverlayTranslationNotice(
             questionFailed = questionFailed,
             answerFailed = answerFailed,
+            retryDisabled = retryDisabled,
+            blockedMessage = if (retryDisabled) blocked else "",
         )
     }
 

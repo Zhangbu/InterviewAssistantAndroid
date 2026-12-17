@@ -198,6 +198,13 @@
     <string name="bil_translation_failed_non_blocking">Chinese reference is unavailable right now; your English suggestion above is unaffected.</string>
     <string name="bil_question_translation_failed_non_blocking">Question Chinese meaning is unavailable right now; the English question and suggestion are unaffected.</string>
     <string name="bil_action_retry_translation">Retry translation</string>
+    <string name="bil_translation_retry_stale_paused">The question changed while updates are paused; resume updates before retrying the previous translation.</string>
+    <string name="runtime_translation_retry_generating">Generating the answer. Translation retry is disabled until generation finishes.</string>
+    <string name="runtime_translation_retry_primary_failed">Answer generation failed. Retry the answer first; translation retry only applies to generated answer content.</string>
+    <string name="runtime_translation_retry_nothing_failed">There is no failed Chinese translation right now.</string>
+    <string name="runtime_translation_retry_stale_turn">The current question or session changed; the previous turn\'s translation cannot be retried.</string>
+    <string name="runtime_translation_retry_not_configured">Finish service configuration before retrying translation.</string>
+    <string name="runtime_translation_retry_in_progress">Translation retry is already in progress. Please wait.</string>
     <string name="bil_overlay_collapse_chinese">Hide CN</string>
     <string name="bil_overlay_expand_chinese">Show CN</string>
     <string name="bil_overlay_english_label">English Suggestion</string>

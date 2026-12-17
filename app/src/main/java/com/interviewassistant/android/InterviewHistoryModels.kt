@@ -408,3 +408,11 @@ internal data class PendingUnsavedTurnChineseUpdate(
     val status: LiveTurnRecordStatus,
     val errorDetail: String = "",
 )
+
+internal data class PendingUnsavedTurnQuestionTranslationUpdate(
+    val turnId: String,
+    val token: HistoryWriteToken,
+    val questionTranslation: String,
+    val status: LiveTurnRecordStatus,
+    val errorDetail: String = "",
+)

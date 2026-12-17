@@ -198,6 +198,13 @@
     <string name="bil_translation_failed_non_blocking">中文对照暂不可用，不影响上方英文建议回答。</string>
     <string name="bil_question_translation_failed_non_blocking">题目中文释义暂不可用，不影响英文题目与建议回答。</string>
     <string name="bil_action_retry_translation">重试翻译</string>
+    <string name="bil_translation_retry_stale_paused">题目已更新，暂停中无法重试上一轮翻译；请先恢复更新</string>
+    <string name="runtime_translation_retry_generating">正在生成回答，翻译重试已禁用，请等待生成完成</string>
+    <string name="runtime_translation_retry_primary_failed">回答生成失败，请先重试回答；翻译重试仅适用于已生成的回答内容</string>
+    <string name="runtime_translation_retry_nothing_failed">当前没有失败的中文翻译</string>
+    <string name="runtime_translation_retry_stale_turn">当前题目或会话已变化，无法重试上一轮翻译</string>
+    <string name="runtime_translation_retry_not_configured">请先完成服务配置后再重试翻译</string>
+    <string name="runtime_translation_retry_in_progress">翻译重试进行中，请稍候</string>
     <string name="bil_overlay_collapse_chinese">收起中文</string>
     <string name="bil_overlay_expand_chinese">展开中文</string>
     <string name="bil_overlay_english_label">英文口述建议</string>

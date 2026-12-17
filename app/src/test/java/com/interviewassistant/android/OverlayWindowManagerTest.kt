@@ -415,4 +415,148 @@ class OverlayWindowManagerTest {
         assertTrue(height >= fixedChrome)
         assertTrue(height <= OverlayCustomization.automaticHeightLimit(available))
     }
+
+    @Test
+    fun compactNarrowWindowCapsQuestionAreaAndKeepsAnswerAndRetryEntryUsable() {
+        val density = 1f
+        val compactHeight = 220
+        assertTrue(OverlayCustomization.isCompactOverlay(compactHeight, compactHeight, density))
+        assertTrue(OverlayCustomization.isCompactOverlay(560, 220, 2f))
+        assertFalse(OverlayCustomization.isCompactOverlay(560, 900, density))
+
+        assertEquals(32, OverlayCustomization.compactHeaderHeight(density))
+        assertEquals(30, OverlayCustomization.compactImmediateHeight(density))
+        assertEquals(44, OverlayCustomization.compactAnswerMinHeight(density))
+        assertEquals(36, OverlayCustomization.compactNoticeReservedHeight(density))
+        assertEquals(26, OverlayCustomization.compactBottomControlsHeight(density))
+
+        val questionArea = OverlayCustomization.questionAreaMaxHeight(compactHeight, density, compact = true)
+        val scrollMax = OverlayCustomization.questionScrollMaxHeight(compactHeight, density, compact = true)
+        // Question card is capped and scrollable (never pushes answer/notice/immediate row off-panel).
+        assertTrue(questionArea in 20..72)
+        assertEquals(questionArea - 4, scrollMax)
+        val reserved = 8 + 32 + 6 + 36 + 44 + 26 + 30 + 2
+        assertTrue(
+            "Compact budget must fit the 220dp floor with a full question card",
+            reserved + questionArea <= compactHeight,
+        )
+        // Even the worst-case 72dp-capped question + readable answer floor + controls fits the floor.
+        val answerFloor = OverlayCustomization.compactAnswerMinHeight(density)
+        assertTrue(reserved + questionArea - answerFloor >= 0)
+        assertTrue(answerFloor >= 44)
+
+        // Density-scaled fixed narrow window keeps every cap in dp and within the 440px panel.
+        val scaledArea = OverlayCustomization.questionAreaMaxHeight(440, 2f, compact = true)
+        val scaledScroll = OverlayCustomization.questionScrollMaxHeight(440, 2f, compact = true)
+        assertTrue(scaledArea in 40..144)
+        assertEquals(scaledArea - 8, scaledScroll)
+        assertTrue((8 + 32 + 6 + 36 + 44 + 26 + 30 + 2) * 2 + scaledArea <= 440)
+
+        // Non-compact question area remains bounded but generous enough to scroll long questions.
+        val regularArea = OverlayCustomization.questionAreaMaxHeight(560, density, compact = false)
+        assertTrue(regularArea in 168..180)
+        assertTrue(OverlayCustomization.questionScrollMaxHeight(560, density, compact = false) < regularArea)
+    }
+
+    @Test
+    fun pausedOverlayRetryIsDisabledWhenRenderedTurnDiffersFromLiveTurn() {
+        val turnA = OverlayTurnIdentity(questionId = 7L, revision = 1, question = "Question A")
+        val turnB = OverlayTurnIdentity(questionId = 8L, revision = 1, question = "Question B")
+        val turnARev2 = OverlayTurnIdentity(questionId = 7L, revision = 2, question = "Question A")
+        val turnAEdited = OverlayTurnIdentity(questionId = 7L, revision = 1, question = "Question A updated")
+
+        val staleB = OverlayPauseRetryPolicy.evaluate(paused = true, rendered = turnA, live = turnB)
+        assertFalse(staleB.allowed)
+        assertTrue(staleB.stale)
+        val staleRev = OverlayPauseRetryPolicy.evaluate(paused = true, rendered = turnA, live = turnARev2)
+        assertFalse(staleRev.allowed)
+        assertTrue(staleRev.stale)
+        val staleText = OverlayPauseRetryPolicy.evaluate(paused = true, rendered = turnA, live = turnAEdited)
+        assertFalse(staleText.allowed)
+        assertTrue(staleText.stale)
+        val missingRendered = OverlayPauseRetryPolicy.evaluate(paused = true, rendered = null, live = turnA)
+        assertFalse(missingRendered.allowed)
+        assertTrue(missingRendered.stale)
+
+        val same = OverlayPauseRetryPolicy.evaluate(paused = true, rendered = turnA, live = turnA.copy())
+        assertTrue(same.allowed)
+        assertFalse(same.stale)
+
+        // Unpaused retry gate leaves the regular translation validation to the view model.
+        val unpaused = OverlayPauseRetryPolicy.evaluate(paused = false, rendered = turnA, live = turnB)
+        assertTrue(unpaused.allowed)
+        assertFalse(unpaused.stale)
+
+        val stateA = InterviewState(
+            activeQuestion = "Question A",
+            activeQuestionId = 7L,
+            activeQuestionRevision = 3,
+        )
+        assertEquals(turnARev2.copy(revision = 3), stateA.toOverlayTurnIdentity())
+    }
+
+    @Test
+    fun translationNoticeShowsExplicitDisabledFeedbackAndNeverRetriesWhenDisabled() {
+        val blockedFailure = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "",
+            questionTranslationStatus = BilingualTranslationStatus.FAILED,
+            answerTranslationStatus = BilingualTranslationStatus.FAILED,
+            hasAnswer = true,
+            retryDisabled = true,
+            retryBlockedMessage = "正在生成回答，翻译重试已禁用，请等待生成完成",
+        )
+        assertTrue(blockedFailure.visible)
+        assertFalse(blockedFailure.retryable)
+        assertTrue(blockedFailure.blockedMessage.isNotBlank())
+
+        val blockedWithoutFailure = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "释义",
+            questionTranslationStatus = BilingualTranslationStatus.READY,
+            answerTranslationStatus = BilingualTranslationStatus.READY,
+            hasAnswer = true,
+            retryDisabled = true,
+            retryBlockedMessage = "当前没有失败的中文翻译",
+        )
+        assertTrue(blockedWithoutFailure.visible)
+        assertFalse(blockedWithoutFailure.retryable)
+
+        val disabledNoMessage = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "释义",
+            questionTranslationStatus = BilingualTranslationStatus.READY,
+            answerTranslationStatus = BilingualTranslationStatus.READY,
+            hasAnswer = true,
+            retryDisabled = true,
+            retryBlockedMessage = "   ",
+        )
+        assertFalse(disabledNoMessage.visible)
+
+        val normalRetry = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "",
+            questionTranslationStatus = BilingualTranslationStatus.FAILED,
+            answerTranslationStatus = BilingualTranslationStatus.READY,
+            hasAnswer = true,
+            retryDisabled = false,
+            retryBlockedMessage = "stale ignored",
+        )
+        assertTrue(normalRetry.retryable)
+        assertEquals("", normalRetry.blockedMessage)
+
+        fun key(retryMessage: String, retryBlocked: Boolean) = overlayContentKey(
+            question = "Why?",
+            questionTranslation = "",
+            answer = "Because.",
+            answerChinese = "",
+            translationStatus = "FAILED",
+            effectiveLanguage = "en-US",
+            generating = false,
+            status = "",
+            offlinePreview = false,
+            questionTranslationStatus = "FAILED",
+            answerTranslationError = "timeout",
+            translationRetryMessage = retryMessage,
+            translationRetryBlocked = retryBlocked,
+        )
+        assertTrue(key("", false) != key("翻译重试进行中，请稍候", true))
+        assertTrue(key("A", false) != key("B", false))
+    }
 }

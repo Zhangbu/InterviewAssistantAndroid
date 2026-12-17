@@ -72,6 +72,8 @@ internal fun overlayContentKey(
     localMicStatus: String = "",
     questionTranslationStatus: String = "",
     answerTranslationError: String = "",
+    translationRetryMessage: String = "",
+    translationRetryBlocked: Boolean = false,
 ): String = listOf(
     question,
     questionTranslation,
@@ -97,6 +99,8 @@ internal fun overlayContentKey(
     localMicStatus,
     questionTranslationStatus,
     answerTranslationError,
+    translationRetryMessage,
+    translationRetryBlocked,
 ).joinToString("\u0000")
 
 class OverlayService : Service() {
@@ -199,15 +203,19 @@ class OverlayService : Service() {
             localMicStatus = state.localMicTriggerStatus,
             questionTranslationStatus = state.activeQuestionTranslationStatus.name,
             answerTranslationError = state.answerTranslationError,
+            translationRetryMessage = state.translationRetryMessage,
+            translationRetryBlocked = state.translationRetryBlocked,
         )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
+            syncPauseRetryGate()
             publishOverlayState()
             return
         }
         renderedState = state
         renderedContentKey = key
         hasPendingAnswer = false
+        val retryBlock = translationRetryBlock(state)
         overlayWindow?.updateContent(
             question = state.activeQuestion,
             answer = state.answer,
@@ -232,8 +240,51 @@ class OverlayService : Service() {
             localMicConsent = state.localMicTriggerConsent,
             localMicActive = state.localMicTriggerActive,
             localMicStatus = state.localMicTriggerStatus,
+            revision = state.activeQuestionRevision,
+            retryDisabled = retryBlock.first,
+            retryBlockedMessage = retryBlock.second,
         )
         publishOverlayState()
+    }
+
+    /** True when the retry entry must be disabled with an explicit, non-silent reason. */
+    private fun translationRetryBlock(state: InterviewState): Pair<Boolean, String> {
+        if (state.translationRetryBlocked && state.translationRetryMessage.isNotBlank()) {
+            return true to state.translationRetryMessage
+        }
+        if (state.hasFailedTranslation()) {
+            if (state.generating) {
+                return true to getString(R.string.runtime_translation_retry_generating)
+            }
+            if (state.answerError.isNotBlank()) {
+                return true to getString(R.string.runtime_translation_retry_primary_failed)
+            }
+        }
+        return false to ""
+    }
+
+    /**
+     * Pause isolation: when paused, renderedState A stays visible while latestState may be B.
+     * If identity (questionId/revision/question text) diverged, disable and explain retry; never
+     * apply B to A's notice except as an explicit stale-disabled message.
+     */
+    private fun syncPauseRetryGate() {
+        val rendered = renderedState ?: return
+        val live = latestState ?: rendered
+        val gate = OverlayPauseRetryPolicy.evaluate(
+            paused = true,
+            rendered = rendered.toOverlayTurnIdentity(),
+            live = live.toOverlayTurnIdentity(),
+        )
+        if (gate.stale) {
+            overlayWindow?.setTranslationRetryBlocked(
+                true,
+                getString(R.string.bil_translation_retry_stale_paused),
+            )
+        } else {
+            val block = translationRetryBlock(rendered)
+            overlayWindow?.setTranslationRetryBlocked(block.first, block.second)
+        }
     }
 
     private fun refreshLocale() {
@@ -241,6 +292,17 @@ class OverlayService : Service() {
         val state = if (answerUpdatesPaused) renderedState ?: interviewSession.state.value
             else interviewSession.state.value
         runCatching {
+            val liveForGate = interviewSession.state.value
+            val gate = OverlayPauseRetryPolicy.evaluate(
+                paused = answerUpdatesPaused,
+                rendered = state.toOverlayTurnIdentity(),
+                live = liveForGate.toOverlayTurnIdentity(),
+            )
+            val retryBlock = if (!gate.allowed) {
+                true to getString(R.string.bil_translation_retry_stale_paused)
+            } else {
+                translationRetryBlock(state)
+            }
             window.refreshLocale(
                 newContext = AppLocale.wrap(applicationContext),
                 question = state.activeQuestion,
@@ -266,6 +328,9 @@ class OverlayService : Service() {
                 localMicConsent = state.localMicTriggerConsent,
                 localMicActive = state.localMicTriggerActive,
                 localMicStatus = state.localMicTriggerStatus,
+                revision = state.activeQuestionRevision,
+                retryDisabled = retryBlock.first,
+                retryBlockedMessage = retryBlock.second,
             )
             startForeground(OVERLAY_NOTIFICATION_ID, overlayNotification())
         }.onFailure {
@@ -320,7 +385,39 @@ class OverlayService : Service() {
     }
 
     private fun retryTranslation() {
+        val live = interviewSession.state.value
+        val rendered = if (answerUpdatesPaused) renderedState else live
+        val gate = OverlayPauseRetryPolicy.evaluate(
+            paused = answerUpdatesPaused,
+            rendered = rendered?.toOverlayTurnIdentity(),
+            live = live.toOverlayTurnIdentity(),
+        )
+        if (!gate.allowed) {
+            // Paused panel is showing turn A while live state is B: never request B from A's entry.
+            overlayWindow?.setTranslationRetryBlocked(
+                true,
+                getString(R.string.bil_translation_retry_stale_paused),
+            )
+            return
+        }
         interviewSession.retryTranslation()
+        if (answerUpdatesPaused) {
+            val after = interviewSession.state.value
+            val gateAfter = OverlayPauseRetryPolicy.evaluate(
+                paused = true,
+                rendered = rendered?.toOverlayTurnIdentity(),
+                live = after.toOverlayTurnIdentity(),
+            )
+            if (gateAfter.stale) {
+                overlayWindow?.setTranslationRetryBlocked(
+                    true,
+                    getString(R.string.bil_translation_retry_stale_paused),
+                )
+            } else {
+                val block = translationRetryBlock(after)
+                overlayWindow?.setTranslationRetryBlocked(block.first, block.second)
+            }
+        }
     }
 
     private fun publishOverlayState() {
