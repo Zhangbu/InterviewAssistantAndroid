@@ -2570,7 +2570,8 @@ class LocalKnowledgeTest {
         val viewModelSource = viewModelFile.readText()
         assertTrue(viewModelSource.contains("!isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)"))
         assertTrue(viewModelSource.contains("beforeAttempt = { attempt -> attemptAuthorizationGate.prepareAttempt(attempt) }"))
-        assertTrue(viewModelSource.contains("localKnowledgeSources = attemptGate.currentInjection().sources"))
+        assertTrue(viewModelSource.contains("val deliveredProvenance = attemptGate.currentProvenance()"))
+        assertTrue(viewModelSource.contains("localKnowledgeSources = deliveredProvenance.localKnowledgeSources"))
         assertTrue(viewModelSource.contains("usage = estimateOralUsage(attemptGate.currentPrompt(), finalBody)"))
     }
 
@@ -2879,9 +2880,12 @@ class LocalKnowledgeTest {
         assertTrue(viewModelSource.contains(".map { turn -> turn.toInterviewTurn() }"))
         assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.authorizedHistory("))
         assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.followUpSourceTurn("))
-        assertTrue(viewModelSource.contains("val derivedProvenanceForRequest = LocalKnowledgeHistoryGuard.derivedProvenanceFor("))
-        assertTrue(viewModelSource.contains("derivedKnowledgeSources = derivedProvenanceForRequest.sources"))
-        assertTrue(viewModelSource.contains("derivedKnowledgeLibraryIds = derivedProvenanceForRequest.libraryIds"))
+        assertTrue(viewModelSource.contains("val derivedProvenance = LocalKnowledgeHistoryGuard.derivedProvenanceFor("))
+        assertTrue(viewModelSource.contains("derivedKnowledgeSources = derivedProvenance.sources"))
+        assertTrue(viewModelSource.contains("derivedKnowledgeLibraryIds = derivedProvenance.libraryIds"))
+        assertTrue(viewModelSource.contains("val deliveredProvenance = attemptGate.currentProvenance()"))
+        assertTrue(viewModelSource.contains("derivedKnowledgeSources = deliveredProvenance.derivedKnowledgeSources"))
+        assertTrue(viewModelSource.contains("derivedKnowledgeLibraryIds = deliveredProvenance.derivedKnowledgeLibraryIds"))
         assertTrue(viewModelSource.contains("attemptSendLock = attemptAuthorizationGate.sendLock"))
     }
 
@@ -3366,5 +3370,741 @@ class LocalKnowledgeTest {
         } finally {
             runCatching { proxyServer.close() }
         }
+    }
+
+    // P2 KB-01/13: a v1 file missing any mandatory collection (top-level libraries, library
+    // documents, document chunks) must fail decoding into read-only recovery, never be treated as
+    // empty data that overwrites the original file.
+    @Test
+    fun p2_v1MissingMandatoryCollectionsFailClosedReadOnlyAndPreserveOriginalFile() = runBlocking {
+        val base = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("semanticSearchEnabled", false)
+            put("libraries", JSONArray().put(JSONObject().apply {
+                put("id", "kb-1")
+                put("name", "缺失集合库")
+                put("description", "")
+                put("enabled", true)
+                put("createdAtEpochMs", 1L)
+                put("updatedAtEpochMs", 2L)
+                put("documents", JSONArray().put(JSONObject().apply {
+                    put("id", "doc-1")
+                    put("title", "文档")
+                    put("sourceType", "text")
+                    put("sourceUri", "")
+                    put("sourcePath", "a.txt")
+                    put("importedAtEpochMs", 3L)
+                    put("contentHash", "hash-1")
+                    put("metadata", JSONObject().put("originalFileName", "a.txt"))
+                    put("license", "")
+                    put("originalChars", 4)
+                    put("chunks", JSONArray().put(JSONObject().apply {
+                        put("id", "doc-1#0")
+                        put("chunkIndex", 0)
+                        put("heading", "")
+                        put("locator", "")
+                        put("text", "正文内容")
+                        put("charStart", 0)
+                        put("charEnd", 4)
+                        put("attribution", "")
+                    }))
+                }))
+            }))
+        }
+        fun library(root: JSONObject): JSONObject = root.getJSONArray("libraries").getJSONObject(0)
+        fun document(root: JSONObject): JSONObject = library(root).getJSONArray("documents").getJSONObject(0)
+        val cases: List<Pair<String, (JSONObject) -> Unit>> = listOf(
+            "missing-libraries" to { root -> root.remove("libraries") },
+            "missing-documents" to { root -> library(root).remove("documents") },
+            "missing-chunks" to { root -> document(root).remove("chunks") },
+        )
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-v1-missing-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            cases.forEachIndexed { index, (name, mutate) ->
+                val broken = JSONObject(base.toString())
+                mutate(broken)
+                val brokenText = broken.toString()
+                assertTrue("decode must fail for $name", runCatching { KnowledgeJsonCodec.decode(brokenText) }.isFailure)
+                val bytes = brokenText.toByteArray(Charsets.UTF_8)
+                val file = File(dir, "missing-$index.json")
+                file.writeBytes(bytes)
+                val http = FakeHttpClient { url, _, _ -> error("recovery must not touch network: $url") }
+                val controller = testController(storage = JsonKnowledgeStorage(file), http = http)
+                assertTrue("$name: recovery must be blocked", controller.state.value.recoveryBlocked)
+                assertTrue("$name: warning must be present", controller.state.value.loadWarning.isNotBlank())
+                assertTrue("$name: library creation must fail", controller.createLibrary("禁止-$index").isFailure)
+                assertTrue("$name: session selection must fail", controller.setLibrarySelectedForSession("kb-1", true).isFailure)
+                assertTrue("$name: new-session reset must fail in recovery", controller.resetForNewSession().isFailure)
+                val local = controller.importLocalFile("kb-1", "a.txt", "内容".toByteArray()) as KnowledgeImportOutcome.Failure
+                assertEquals("$name: local import blocked", KnowledgeImportFailure.STORAGE_FAILURE, local.reason)
+                assertTrue("$name: no network calls", http.calls.isEmpty())
+                assertTrue("$name: original bytes preserved", file.readBytes().contentEquals(bytes))
+                val reloaded = testController(storage = JsonKnowledgeStorage(file), http = http)
+                assertTrue("$name: reloaded recovery must stay blocked", reloaded.state.value.recoveryBlocked)
+                assertTrue("$name: reloaded reset must fail", reloaded.resetForNewSession().isFailure)
+                assertTrue("$name: reloaded bytes preserved", file.readBytes().contentEquals(bytes))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    // P2 KB-03/05: GitHub branch identity must preserve original case so Main and main are distinct
+    // sources for the same repo/path, survive restart and update only their own document.
+    @Test
+    fun p2_githubBranchIdentityPreservesCaseAcrossIncrementalUpdatesAndRestart() = runBlocking {
+        val mainSha = "a".repeat(40)
+        val upperSha = "c".repeat(40)
+        val treeSha = "b".repeat(40)
+        val contents = mutableMapOf(
+            mainSha to questionBankJson(title = "BRANCH_MAIN").replace("缓存穿透", "BRANCH_MAIN_UNIQUE"),
+            upperSha to questionBankJson(title = "BRANCH_MAIN_UPPER").replace("缓存穿透", "BRANCH_UPPER_V1"),
+        )
+        val repo = JSONObject()
+            .put("full_name", "acme/kb")
+            .put("default_branch", "main")
+            .put("private", false)
+            .put("license", JSONObject().put("spdx_id", "MIT").put("name", "MIT License"))
+            .toString()
+        val tree = JSONObject().put("tree", JSONArray().put(
+            JSONObject().put("type", "blob").put("path", "data/demo.json").put("size", 100),
+        )).toString()
+        fun commit(sha: String): String = JSONObject()
+            .put("sha", sha)
+            .put("commit", JSONObject().put("tree", JSONObject().put("sha", treeSha)))
+            .toString()
+        val http = FakeHttpClient { url, _, _ ->
+            when {
+                url == "https://api.github.com/repos/acme/kb" -> KnowledgeHttpResult.Success(200, repo)
+                url == "https://api.github.com/repos/acme/kb/commits/main" ->
+                    KnowledgeHttpResult.Success(200, commit(mainSha))
+                url == "https://api.github.com/repos/acme/kb/commits/Main" ->
+                    KnowledgeHttpResult.Success(200, commit(upperSha))
+                url == "https://api.github.com/repos/acme/kb/git/trees/$treeSha?recursive=1" ->
+                    KnowledgeHttpResult.Success(200, tree)
+                url.startsWith("https://raw.githubusercontent.com/acme/kb/$mainSha/") ->
+                    KnowledgeHttpResult.Success(200, contents.getValue(mainSha))
+                url.startsWith("https://raw.githubusercontent.com/acme/kb/$upperSha/") ->
+                    KnowledgeHttpResult.Success(200, contents.getValue(upperSha))
+                else -> KnowledgeHttpResult.Success(404, "")
+            }
+        }
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage, http = http)
+        val lib = controller.createLibrary("分支大小写").getOrThrow()
+        controller.importGitHub(lib.id, "https://github.com/acme/kb/tree/main") as KnowledgeImportOutcome.Success
+        controller.importGitHub(lib.id, "https://github.com/acme/kb/tree/Main") as KnowledgeImportOutcome.Success
+        fun docs(ctrl: LocalKnowledgeController = controller): List<KnowledgeDocument> =
+            ctrl.state.value.libraries.single().documents.filter { it.sourcePath == "data/demo.json" }
+        assertEquals(2, docs().size)
+        assertEquals(setOf("main", "Main"), docs().map { it.metadata["branch"] }.toSet())
+        val mainDoc = docs().first { it.metadata["branch"] == "main" }
+        val upperDoc = docs().first { it.metadata["branch"] == "Main" }
+        assertTrue(mainDoc.chunks.any { it.text.contains("BRANCH_MAIN_UNIQUE") })
+        assertTrue(upperDoc.chunks.any { it.text.contains("BRANCH_UPPER_V1") })
+        assertFalse(upperDoc.chunks.any { it.text.contains("BRANCH_MAIN_UNIQUE") })
+
+        // Updating Main must not collapse or replace main's same-path document.
+        contents[upperSha] = questionBankJson(title = "BRANCH_MAIN_UPPER_V2")
+            .replace("缓存穿透", "BRANCH_UPPER_V2")
+        val updated = controller.importGitHub(lib.id, "https://github.com/acme/kb/tree/Main") as KnowledgeImportOutcome.Success
+        assertTrue(updated.updatedPaths.contains("data/demo.json"))
+        assertEquals(2, docs().size)
+        assertTrue(docs().first { it.metadata["branch"] == "main" }.chunks.any { it.text.contains("BRANCH_MAIN_UNIQUE") })
+        assertTrue(docs().first { it.metadata["branch"] == "Main" }.chunks.any { it.text.contains("BRANCH_UPPER_V2") })
+        assertFalse(docs().first { it.metadata["branch"] == "Main" }.chunks.any { it.text.contains("BRANCH_UPPER_V1") })
+
+        // Restart must keep both distinct and re-import Main as unchanged (identity key stable).
+        val restarted = testController(storage = storage, http = http)
+        assertFalse(restarted.state.value.recoveryBlocked)
+        val restartedDocs = docs(restarted)
+        assertEquals(2, restartedDocs.size)
+        assertEquals(setOf("main", "Main"), restartedDocs.map { it.metadata["branch"] }.toSet())
+        assertTrue(restartedDocs.first { it.metadata["branch"] == "main" }.chunks.any { it.text.contains("BRANCH_MAIN_UNIQUE") })
+        assertTrue(restartedDocs.first { it.metadata["branch"] == "Main" }.chunks.any { it.text.contains("BRANCH_UPPER_V2") })
+        val unchanged = restarted.importGitHub(lib.id, "https://github.com/acme/kb/tree/Main") as KnowledgeImportOutcome.Success
+        assertTrue(unchanged.documents.isEmpty())
+        assertTrue(unchanged.skippedUnchangedPaths.contains("data/demo.json"))
+        assertEquals(2, docs(restarted).size)
+    }
+
+    // P1 KB-09/11: provenance must not truncate at the in-memory 20-source/32-library caps or the
+    // persisted 12-source cap; deleting the 13th/21st same-library document must withhold derived
+    // turns across restart, reselect, lock-rendered prompts and actual request bodies.
+    @Test
+    fun p1_renderedProvenanceRetainsAllSourcesAndBlocksDeleted13thAnd21stDocuments() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("溯源完整").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        for (i in 1..25) {
+            controller.importLocalFile(
+                lib.id,
+                "doc-${i.toString().padStart(2, '0')}.txt",
+                "SECRET_DOC_${i}_009 布隆过滤器 独立文档段落 $i".toByteArray(),
+            ) as KnowledgeImportOutcome.Success
+        }
+        val allDocs = controller.state.value.libraries.single().documents
+        assertEquals(25, allDocs.size)
+        fun sourceOf(doc: KnowledgeDocument): KnowledgeSourceRef = KnowledgeSourceRef(
+            libraryId = lib.id,
+            libraryName = lib.name,
+            documentId = doc.id,
+            documentTitle = doc.title,
+            sourceType = doc.sourceType,
+            sourceUri = doc.sourceUri,
+            sourcePath = doc.sourcePath,
+            locator = doc.chunks.firstOrNull()?.locator.orEmpty(),
+            license = doc.license,
+            attribution = doc.chunks.firstOrNull()?.attribution.orEmpty(),
+            metadata = doc.metadata,
+        )
+        val allSources = allDocs.map(::sourceOf)
+
+        // Five linked turns, 5 distinct direct sources each; provenance over the rendered 4-turn
+        // window exceeds the old in-memory 20-source cap and must retain the newest sources.
+        val linkedTurns = ArrayList<InterviewTurn>()
+        for (t in 0 until 5) {
+            val direct = allSources.subList(t * 5, t * 5 + 5)
+            val derived = LocalKnowledgeHistoryGuard.derivedProvenanceFor(linkedTurns.toList(), controller)
+            val turn = InterviewTurn(
+                question = "连续问题 $t",
+                answer = "LINKED_ANSWER_$t",
+                id = "linked-$t",
+                localKnowledgeSources = direct,
+                derivedKnowledgeSources = derived.sources,
+                derivedKnowledgeLibraryIds = derived.libraryIds,
+            )
+            linkedTurns.add(turn)
+        }
+        val overflowProvenance = LocalKnowledgeHistoryGuard.derivedProvenanceFor(linkedTurns, controller)
+        val expectedSourceIds = allSources.map { it.documentId }.toSet()
+        assertEquals(25, overflowProvenance.sources.size)
+        assertEquals(expectedSourceIds, overflowProvenance.sources.map { it.documentId }.toSet())
+        assertTrue(overflowProvenance.sources.any { it.documentId == allDocs[20].id })
+        assertTrue(overflowProvenance.sources.any { it.documentId == allDocs[24].id })
+        assertTrue(overflowProvenance.libraryIds.contains(lib.id))
+
+        val unrelated = InterviewTurn(
+            question = "请介绍你的安卓性能优化经历",
+            answer = "UNRELATED_PROVENANCE_ANSWER_009 基线采样定位耗时。",
+            id = "turn-provenance-unrelated",
+        )
+        val storeDir = File(System.getProperty("java.io.tmpdir"), "local-kb-provenance-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            listOf(13, 21).forEach { position ->
+                // Fresh controller/storage per deletion position so each document deletion is isolated.
+                val subController = testController()
+                val subLib = subController.createLibrary("溯源-$position").getOrThrow()
+                assertTrue(subController.setLibrarySelectedForSession(subLib.id, true).isSuccess)
+                for (i in 1..25) {
+                    subController.importLocalFile(
+                        subLib.id,
+                        "doc-${i.toString().padStart(2, '0')}.txt",
+                        "SECRET_DOC_${i}_009 布隆过滤器 独立文档段落 $i".toByteArray(),
+                    ) as KnowledgeImportOutcome.Success
+                }
+                val docs = subController.state.value.libraries.single().documents
+                val sources = docs.map { doc ->
+                    KnowledgeSourceRef(
+                        libraryId = subLib.id,
+                        libraryName = subLib.name,
+                        documentId = doc.id,
+                        documentTitle = doc.title,
+                        sourceType = doc.sourceType,
+                        sourceUri = doc.sourceUri,
+                        sourcePath = doc.sourcePath,
+                        locator = doc.chunks.firstOrNull()?.locator.orEmpty(),
+                        license = doc.license,
+                        attribution = doc.chunks.firstOrNull()?.attribution.orEmpty(),
+                        metadata = doc.metadata,
+                    )
+                }
+                val derivedTurn = InterviewTurn(
+                    question = "派生问题 $position",
+                    answer = "DERIVED_ANSWER_${position}_009 由之前授权资料转述而来。",
+                    id = "derived-$position",
+                    derivedKnowledgeSources = sources,
+                    derivedKnowledgeLibraryIds = setOf(subLib.id),
+                )
+                val dir = File(storeDir, "pos-$position").apply { mkdirs() }
+                val session = InterviewHistorySession(
+                    id = "sess-provenance-$position",
+                    startedAtEpochMs = 1_700_000_000_000L,
+                    updatedAtEpochMs = 1_700_000_005_000L,
+                    turns = listOf(
+                        HistoryTurnRecord(
+                            id = unrelated.id,
+                            timestampEpochMs = 1_700_000_001_000L,
+                            question = unrelated.question,
+                            aiSuggestedAnswer = unrelated.answer,
+                        ),
+                        HistoryTurnRecord(
+                            id = derivedTurn.id,
+                            timestampEpochMs = 1_700_000_002_000L,
+                            question = derivedTurn.question,
+                            aiSuggestedAnswer = derivedTurn.answer,
+                            derivedKnowledgeSources = derivedTurn.derivedKnowledgeSources,
+                            derivedKnowledgeLibraryIds = derivedTurn.derivedKnowledgeLibraryIds,
+                        ),
+                    ),
+                )
+                val store = InterviewHistoryStore(dir)
+                assertTrue(store.saveSession(session).isSuccess)
+                val loaded = InterviewHistoryStore(dir).loadAllSessions().single()
+                val loadedRecord = loaded.turns.first { it.id == derivedTurn.id }
+                assertEquals(25, loadedRecord.derivedKnowledgeSources.size)
+                assertEquals(25, loadedRecord.derivedKnowledgeSources.map { it.documentId }.toSet().size)
+                assertTrue(loadedRecord.knowledgeProvenanceComplete)
+                val restoredTurn = loadedRecord.toInterviewTurn()
+                assertEquals(25, restoredTurn.derivedKnowledgeSources.size)
+                assertTrue(restoredTurn.knowledgeProvenanceComplete)
+
+                // Lock-rendered provenance retains all 25 derived sources before deletion.
+                fun render(nextInjection: KnowledgeAnswerInjection): RenderedAnswerPrompt {
+                    val safeHistory = LocalKnowledgeHistoryGuard.authorizedHistory(
+                        listOf(unrelated, restoredTurn),
+                        subController,
+                    )
+                    val derived = LocalKnowledgeHistoryGuard.derivedProvenanceFor(safeHistory, subController)
+                    return RenderedAnswerPrompt(
+                        prompt = interviewPrompt(
+                            "Synthetic résumé",
+                            "Synthetic JD",
+                            "zh-CN",
+                            safeHistory,
+                            localKnowledgeContext = nextInjection.context,
+                        ),
+                        provenance = AnswerPromptProvenance(
+                            localKnowledgeSources = nextInjection.sources,
+                            derivedKnowledgeSources = derived.sources,
+                            derivedKnowledgeLibraryIds = derived.libraryIds,
+                        ),
+                    )
+                }
+                val gate = AnswerAttemptAuthorizationGate(
+                    controller = subController,
+                    initialInjection = KnowledgeAnswerInjection.EMPTY,
+                    initialRendered = render(KnowledgeAnswerInjection.EMPTY),
+                    isSessionValid = { true },
+                    renderPrompt = ::render,
+                    onInjectionChanged = {},
+                )
+                assertNotNull(gate.prepareAttempt(0))
+                assertEquals(25, gate.currentProvenance().derivedKnowledgeSources.size)
+                assertTrue(gate.currentProvenance().derivedKnowledgeLibraryIds.contains(subLib.id))
+
+                // Unselect hides the derived turn; reselect restores it while every source exists.
+                assertTrue(subController.setLibrarySelectedForSession(subLib.id, false).isSuccess)
+                assertFalse(LocalKnowledgeHistoryGuard.isTurnAuthorized(restoredTurn, subController))
+                assertTrue(subController.setLibrarySelectedForSession(subLib.id, true).isSuccess)
+                assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(restoredTurn, subController))
+
+                // Delete the 13th/21st document: the old 12-source truncation would have forgotten it
+                // and let the derived answer remain in previous_turns and outbound requests.
+                val targetDoc = docs[position - 1]
+                assertTrue(subController.removeDocument(subLib.id, targetDoc.id).isSuccess)
+                assertFalse(
+                    "deleting document #$position must revoke the derived turn",
+                    LocalKnowledgeHistoryGuard.isTurnAuthorized(restoredTurn, subController),
+                )
+                val authorized = LocalKnowledgeHistoryGuard.authorizedHistory(
+                    listOf(unrelated, restoredTurn),
+                    subController,
+                )
+                assertEquals(listOf(unrelated.id), authorized.map { it.id })
+                assertNotNull(gate.prepareAttempt(1))
+                assertTrue(gate.currentProvenance().derivedKnowledgeSources.isEmpty())
+                val promptAfterDelete = gate.currentPrompt()
+                assertTrue(promptAfterDelete.contains("UNRELATED_PROVENANCE_ANSWER_009"))
+                assertFalse(promptAfterDelete.contains("DERIVED_ANSWER_${position}_009"))
+                assertFalse(promptAfterDelete.contains("SECRET_DOC_${position}_009"))
+
+                // Actual serialized wire body excludes the revoked derived answer.
+                val bodies = Collections.synchronizedList(mutableListOf<String>())
+                val client = OkHttpClient.Builder().addInterceptor { chain ->
+                    val buffer = Buffer()
+                    chain.request().body?.writeTo(buffer)
+                    bodies.add(buffer.readUtf8())
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(sseAnswerResponse("after-delete-$position"))
+                        .build()
+                }.build()
+                val done = CountDownLatch(1)
+                val failure = AtomicReference<String?>(null)
+                InterviewNetwork.requestAnswer(
+                    Credentials(deepSeekKey = "synthetic-key"),
+                    promptAfterDelete,
+                    "为什么位图能降低内存",
+                    onToken = {},
+                    onDone = { error -> failure.set(error); done.countDown() },
+                    requestClient = client,
+                    maxRetries = 0,
+                )
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+                assertNull(failure.get())
+                val wireBody = bodies.single()
+                assertTrue(wireBody.contains("UNRELATED_PROVENANCE_ANSWER_009"))
+                assertFalse(wireBody.contains("DERIVED_ANSWER_${position}_009"))
+                assertFalse(wireBody.contains("SECRET_DOC_${position}_009"))
+                assertTrue(subController.state.value.libraries.single().documents.none { it.id == targetDoc.id })
+            }
+
+            // Restart from persisted knowledge storage, then reselect the library: document deletion
+            // remains enforced because the missing documentId is still in the turn provenance.
+            val storage = InMemoryKnowledgeStorage()
+            val persistent = testController(storage = storage)
+            val pLib = persistent.createLibrary("重启溯源").getOrThrow()
+            assertTrue(persistent.setLibrarySelectedForSession(pLib.id, true).isSuccess)
+            for (i in 1..25) {
+                persistent.importLocalFile(
+                    pLib.id,
+                    "doc-${i.toString().padStart(2, '0')}.txt",
+                    "RESTART_DOC_${i}_009 布隆过滤器 独立文档段落 $i".toByteArray(),
+                ) as KnowledgeImportOutcome.Success
+            }
+            val pDocs = persistent.state.value.libraries.single().documents
+            val pSources = pDocs.map { doc ->
+                KnowledgeSourceRef(
+                    libraryId = pLib.id,
+                    libraryName = pLib.name,
+                    documentId = doc.id,
+                    documentTitle = doc.title,
+                    sourceType = doc.sourceType,
+                    sourceUri = doc.sourceUri,
+                    sourcePath = doc.sourcePath,
+                    locator = doc.chunks.firstOrNull()?.locator.orEmpty(),
+                    license = doc.license,
+                    attribution = doc.chunks.firstOrNull()?.attribution.orEmpty(),
+                    metadata = doc.metadata,
+                )
+            }
+            val pTurn = InterviewTurn(
+                question = "重启后派生问题",
+                answer = "RESTART_DERIVED_ANSWER_009 转述内容。",
+                id = "derived-restart",
+                derivedKnowledgeSources = pSources,
+                derivedKnowledgeLibraryIds = setOf(pLib.id),
+            )
+            assertTrue(persistent.removeDocument(pLib.id, pDocs[20].id).isSuccess)
+            val restarted = testController(storage = storage)
+            assertFalse(restarted.state.value.recoveryBlocked)
+            assertTrue(restarted.setLibrarySelectedForSession(pLib.id, true).isSuccess)
+            assertEquals(24, restarted.state.value.libraries.single().documents.size)
+            assertFalse(
+                "restart + reselect must not authorize a turn missing document #21",
+                LocalKnowledgeHistoryGuard.isTurnAuthorized(pTurn, restarted),
+            )
+            val restartedAuthorized = LocalKnowledgeHistoryGuard.authorizedHistory(listOf(pTurn), restarted)
+            assertTrue(restartedAuthorized.isEmpty())
+        } finally {
+            storeDir.deleteRecursively()
+        }
+    }
+
+    // Codec boundary: 40 sources and 35 library IDs must round-trip untruncated; legacy records at
+    // the old 12/32 caps without the completeness marker must fail closed.
+    @Test
+    fun p1_provenanceCodecRoundTripsOverflowBoundsAndLegacyCapsFailClosed() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("旧记录").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        controller.importLocalFile(lib.id, "doc.txt", "LEGACY_DOC_009 内容".toByteArray()) as KnowledgeImportOutcome.Success
+        val doc = controller.state.value.libraries.single().documents.single()
+        val realSource = KnowledgeSourceRef(
+            libraryId = lib.id,
+            libraryName = lib.name,
+            documentId = doc.id,
+            documentTitle = doc.title,
+            sourceType = doc.sourceType,
+            sourcePath = doc.sourcePath,
+        )
+        val syntheticSources = (1..40).map { i ->
+            KnowledgeSourceRef(
+                libraryId = "lib-${i % 20}",
+                libraryName = "Lib ${i % 20}",
+                documentId = "doc-$i",
+                documentTitle = "Doc $i",
+                sourceType = KnowledgeSourceType.TEXT,
+            )
+        }
+        val libraryIds = (1..35).map { "lib-$it" }.toSet()
+        val session = InterviewHistorySession(
+            id = "sess-overflow-codec",
+            startedAtEpochMs = 1_700_000_000_000L,
+            updatedAtEpochMs = 1_700_000_004_000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "turn-overflow",
+                    timestampEpochMs = 1_700_000_001_000L,
+                    question = "溢出来源",
+                    aiSuggestedAnswer = "溢出来源回答",
+                    localKnowledgeSources = syntheticSources,
+                    derivedKnowledgeSources = syntheticSources.take(25),
+                    derivedKnowledgeLibraryIds = libraryIds,
+                ),
+                HistoryTurnRecord(
+                    id = "turn-legacy-cap",
+                    timestampEpochMs = 1_700_000_002_000L,
+                    question = "旧截断记录",
+                    aiSuggestedAnswer = "旧截断记录回答",
+                    localKnowledgeSources = listOf(realSource),
+                ),
+                HistoryTurnRecord(
+                    id = "turn-legacy-complete",
+                    timestampEpochMs = 1_700_000_003_000L,
+                    question = "旧完整标记记录",
+                    aiSuggestedAnswer = "旧完整标记记录回答",
+                    localKnowledgeSources = listOf(realSource),
+                ),
+            ),
+        )
+        val sessionJson = InterviewHistoryCodec.encodeSession(session)
+        val turns = sessionJson.getJSONArray("turns")
+        val legacyTurn = turns.getJSONObject(1)
+        legacyTurn.remove("knowledgeProvenanceComplete")
+        val legacySources = JSONArray()
+        repeat(12) {
+            legacySources.put(JSONObject().apply {
+                put("libraryId", realSource.libraryId)
+                put("libraryName", realSource.libraryName)
+                put("documentId", realSource.documentId)
+                put("documentTitle", realSource.documentTitle)
+                put("sourceType", realSource.sourceType.wire)
+            })
+        }
+        legacyTurn.put("localKnowledgeSources", legacySources)
+        val decoded = InterviewHistoryCodec.decodeSession(sessionJson)
+        val overflow = decoded.turns.first { it.id == "turn-overflow" }
+        assertEquals(40, overflow.localKnowledgeSources.size)
+        assertEquals(25, overflow.derivedKnowledgeSources.size)
+        assertEquals(libraryIds, overflow.derivedKnowledgeLibraryIds)
+        assertTrue(overflow.knowledgeProvenanceComplete)
+        val overflowTurn = overflow.toInterviewTurn()
+        assertEquals(40, overflowTurn.localKnowledgeSources.size)
+        assertEquals(35, overflowTurn.derivedKnowledgeLibraryIds.size)
+        assertTrue(overflowTurn.knowledgeProvenanceComplete)
+
+        val legacyCap = decoded.turns.first { it.id == "turn-legacy-cap" }
+        assertFalse(legacyCap.knowledgeProvenanceComplete)
+        assertFalse(legacyCap.toInterviewTurn().knowledgeProvenanceComplete)
+        assertFalse(
+            "legacy truncated provenance must fail closed even while its document exists",
+            LocalKnowledgeHistoryGuard.isTurnAuthorized(legacyCap.toInterviewTurn(), controller),
+        )
+        val marked = decoded.turns.first { it.id == "turn-legacy-complete" }
+        assertTrue(marked.knowledgeProvenanceComplete)
+        assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(marked.toInterviewTurn(), controller))
+    }
+
+    // P1 KB-09/11/13: primary already outbound, then revocation while streaming; no new
+    // BILINGUAL_TRANSLATION paragraph or translation retry may reach the real newCall/enqueue
+    // boundary after revocation, while authorized paragraphs still send normally.
+    @Test
+    fun p1_bilingualTranslationAndRetryNeverEnqueueAfterRevocation() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("双语授权闸门").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        val secret = "SECRET_BILINGUAL_GATE_009"
+        controller.importLocalFile(
+            lib.id,
+            "kb.txt",
+            "$secret 布隆过滤器通过位图拦截不存在的键".toByteArray(),
+        ) as KnowledgeImportOutcome.Success
+        val injection = KnowledgeAnswerInjectionResolver.retrieve(controller, "布隆过滤器")
+        assertTrue(injection.context.contains(secret))
+        assertTrue(injection.sources.isNotEmpty())
+        fun buildPrompt(localContext: String): String = interviewPrompt(
+            "Synthetic résumé",
+            "Synthetic JD",
+            "zh-CN",
+            emptyList(),
+            localKnowledgeContext = localContext,
+        )
+        fun render(next: KnowledgeAnswerInjection): RenderedAnswerPrompt = RenderedAnswerPrompt(
+            prompt = buildPrompt(next.context),
+            provenance = AnswerPromptProvenance(localKnowledgeSources = next.sources),
+        )
+        val attemptGate = AnswerAttemptAuthorizationGate(
+            controller = controller,
+            initialInjection = injection,
+            initialRendered = render(injection),
+            isSessionValid = { true },
+            renderPrompt = ::render,
+            onInjectionChanged = {},
+        )
+
+        // Real primary request reaches the network (outbound body carries authorized material) and
+        // remains in flight while the library is revoked.
+        val primaryOutbound = CountDownLatch(1)
+        val releasePrimary = CountDownLatch(1)
+        val primaryBodies = Collections.synchronizedList(mutableListOf<String>())
+        val primaryClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            primaryBodies.add(buffer.readUtf8())
+            primaryOutbound.countDown()
+            assertTrue(releasePrimary.await(5, TimeUnit.SECONDS))
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sseAnswerResponse("Primary streamed answer."))
+                .build()
+        }.build()
+        val primaryDone = CountDownLatch(1)
+        val primaryFailure = AtomicReference<String?>(null)
+        InterviewNetwork.requestAnswer(
+            Credentials(deepSeekKey = "synthetic-key"),
+            injection.context.let { buildPrompt(it) },
+            "请解释布隆过滤器",
+            onToken = {},
+            onDone = { error -> primaryFailure.set(error); primaryDone.countDown() },
+            requestClient = primaryClient,
+            maxRetries = 0,
+            beforeAttempt = { attempt -> attemptGate.prepareAttempt(attempt) },
+            attemptSendLock = attemptGate.sendLock,
+        )
+        assertTrue("primary request must be outbound", primaryOutbound.await(5, TimeUnit.SECONDS))
+        val primaryProvenance = attemptGate.currentProvenance()
+        assertTrue(primaryProvenance.localKnowledgeSources.isNotEmpty())
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+
+        val translationAttempts = AtomicInteger(0)
+        val translationBodies = Collections.synchronizedList(mutableListOf<String>())
+        val translationClient = OkHttpClient.Builder().addInterceptor { chain ->
+            translationAttempts.incrementAndGet()
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            translationBodies.add(buffer.readUtf8())
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(sseAnswerResponse("中文对照段落"))
+                .build()
+        }.build()
+        val translationAuthGate = TranslationAuthorizationGate(controller) { attemptGate.currentProvenance() }
+        assertFalse(translationAuthGate.isAuthorizedNow())
+        val blockedParagraph = translationAuthGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.chineseFollowUpTranslationPrompt(emptyList()),
+                "Primary streamed answer.",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = {},
+                requestClient = translationClient,
+            )
+        }
+        assertNull("revoked translation paragraph must not return a call", blockedParagraph)
+        assertEquals("no BILINGUAL_TRANSLATION newCall/enqueue after revocation", 0, translationAttempts.get())
+
+        // Translation-only retries (question + answer) also must not enqueue after revocation.
+        val retryGate = TranslationAuthorizationGate(controller) { primaryProvenance }
+        val failedQuestionRetry = retryGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.questionChineseTranslationPrompt(emptyList()),
+                "请解释布隆过滤器",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = {},
+                requestClient = translationClient,
+            )
+        }
+        val failedAnswerRetry = retryGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.chineseFollowUpTranslationPrompt(emptyList()),
+                "Primary streamed answer.",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = {},
+                requestClient = translationClient,
+            )
+        }
+        assertNull(failedQuestionRetry)
+        assertNull(failedAnswerRetry)
+        assertEquals(0, translationAttempts.get())
+
+        // Release the already-authorized primary request; it completes normally with its original body.
+        releasePrimary.countDown()
+        assertTrue(primaryDone.await(5, TimeUnit.SECONDS))
+        assertNull(primaryFailure.get())
+        assertEquals(1, primaryBodies.size)
+        assertTrue(primaryBodies.single().contains(secret))
+
+        // Re-select restores authorization; the first paragraph really enqueues, then revocation
+        // blocks the next paragraph and every retry at the actual call boundary.
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        assertTrue(translationAuthGate.isAuthorizedNow())
+        val firstDone = CountDownLatch(1)
+        val firstParagraphCall = translationAuthGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.chineseFollowUpTranslationPrompt(emptyList()),
+                "First paragraph.",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = { firstDone.countDown() },
+                requestClient = translationClient,
+            )
+        }
+        assertNotNull(firstParagraphCall)
+        assertTrue(firstDone.await(5, TimeUnit.SECONDS))
+        assertEquals(1, translationAttempts.get())
+        val firstBody = JSONObject(translationBodies.single())
+        assertEquals(AnswerPurpose.BILINGUAL_TRANSLATION.maxTokens, firstBody.getInt("max_tokens"))
+        assertTrue(translationBodies.single().contains("First paragraph."))
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+        val secondParagraphCall = translationAuthGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.chineseFollowUpTranslationPrompt(emptyList()),
+                "Second paragraph.",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = {},
+                requestClient = translationClient,
+            )
+        }
+        assertNull(secondParagraphCall)
+        val postRevokeRetryCall = retryGate.sendIfAuthorized {
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                BilingualTranslation.chineseFollowUpTranslationPrompt(emptyList()),
+                "Retry paragraph.",
+                purpose = AnswerPurpose.BILINGUAL_TRANSLATION,
+                onToken = {},
+                onDone = {},
+                requestClient = translationClient,
+            )
+        }
+        assertNull(postRevokeRetryCall)
+        assertEquals("only the authorized first paragraph may be enqueued", 1, translationAttempts.get())
+
+        // Production wiring contract: streaming paragraphs, question retries and answer retries all
+        // pass through TranslationAuthorizationGate.sendIfAuthorized under the controller lock;
+        // retry context snapshots carry lock-rendered provenance and recheck authorization.
+        val viewModelFile = listOf(
+            File("src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+            File("app/src/main/java/com/interviewassistant/android/InterviewViewModel.kt"),
+        ).firstOrNull { it.isFile } ?: error("InterviewViewModel.kt not found")
+        val viewModelSource = viewModelFile.readText()
+        assertTrue(viewModelSource.contains("translationAuthGate = TranslationAuthorizationGate(localController)"))
+        assertTrue(viewModelSource.contains("attemptAuthorizationGate.currentProvenance()"))
+        assertTrue(viewModelSource.contains("translationAuthGate.sendIfAuthorized("))
+        assertTrue(viewModelSource.contains("val authGate = TranslationAuthorizationGate(localKnowledgeControllerOrNull())"))
+        assertTrue(viewModelSource.split("authGate.sendIfAuthorized(").size - 1 >= 2)
+        assertTrue(viewModelSource.split("TranslationAuthorizationGate(").size - 1 >= 3)
+        assertTrue(viewModelSource.contains("knowledgeProvenance = deliveredProvenance"))
+        assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.isProvenanceAuthorized("))
+        assertTrue(viewModelSource.contains("recheck = { isTranslationRetryRequestValid(requestId, snapshot) }"))
     }
 }

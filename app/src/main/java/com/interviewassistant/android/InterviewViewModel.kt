@@ -1469,6 +1469,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         effectiveLanguage: String,
         preserveTerms: List<String>,
         requestChineseTranslation: Boolean,
+        knowledgeProvenance: AnswerPromptProvenance = AnswerPromptProvenance.EMPTY,
     ) {
         if (turnId.isBlank() || question.isBlank() || answer.isBlank() || effectiveLanguage != "en-US") return
         cancelTranslationRetryCalls()
@@ -1491,6 +1492,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             effectiveLanguage = effectiveLanguage,
             preserveTerms = preserveTerms,
             requestChineseTranslation = requestChineseTranslation,
+            knowledgeProvenance = knowledgeProvenance,
         )
     }
 
@@ -3107,6 +3109,20 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun retryTranslation() {
         val current = mutable.value
         val context = activeTranslationRetryContext
+        if (context != null &&
+            !LocalKnowledgeHistoryGuard.isProvenanceAuthorized(
+                context.knowledgeProvenance,
+                localKnowledgeControllerOrNull(),
+            )
+        ) {
+            val msg = "本地知识库授权已变更，无法重试上一轮翻译"
+            mutable.value = current.copy(
+                notice = msg,
+                translationRetryMessage = msg,
+                translationRetryBlocked = true,
+            )
+            return
+        }
         val contextCurrent = context != null && isTranslationRetryContextCurrent(context)
         val decision = TranslationRetryPolicy.plan(current, context, contextCurrent)
         if (!decision.allowed) {
@@ -3158,6 +3174,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (context.sessionGeneration != sessionTranslationGeneration.get()) return false
         if (!context.matchesActiveState(mutable.value)) return false
         if (isRequestSessionDeletedOrSwitched(context.requestSessionId, context.historyWriteToken)) return false
+        if (!LocalKnowledgeHistoryGuard.isProvenanceAuthorized(
+                context.knowledgeProvenance,
+                localKnowledgeControllerOrNull(),
+            )
+        ) {
+            return false
+        }
         val historyState = runCatching { historyController().state.value }.getOrNull()
         if (historyState != null) {
             if (historyState.liveSessionEpoch != context.requestSessionEpoch) return false
@@ -3195,6 +3218,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val creds = credentials()
         val prompt = BilingualTranslation.questionChineseTranslationPrompt(snapshot.preserveTerms)
+        val authGate = TranslationAuthorizationGate(localKnowledgeControllerOrNull()) {
+            snapshot.knowledgeProvenance
+        }
         val buffer = StringBuilder()
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         val onTok: (String) -> Unit = { token ->
@@ -3225,17 +3251,57 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 applyQuestionTranslationRetrySuccess(requestId, snapshot, parsed)
             }
         }
-        val call = runCatching {
-            requester(creds, prompt, snapshot.displayQuestion, onTok, onDone)
-        }.getOrElse { error ->
-            onDone(error.message ?: "题目中文释义请求失败")
-            null
+        var requesterFailed = false
+        val call = authGate.sendIfAuthorized(
+            recheck = { isTranslationRetryRequestValid(requestId, snapshot) },
+            send = {
+                runCatching {
+                    requester(creds, prompt, snapshot.displayQuestion, onTok, onDone)
+                }.onFailure { error ->
+                    requesterFailed = true
+                    onDone(error.message ?: "题目中文释义请求失败")
+                }.getOrNull()
+            },
+        )
+        if (call == null && !requesterFailed && !authGate.isAuthorizedNow()) {
+            markTranslationAuthorizationBlocked(requestId, snapshot)
+            return
         }
         if (isTranslationRetryRequestValid(requestId, snapshot)) {
             registerTranslationRetryCall(call)
         } else {
             runCatching { call?.cancel() }
         }
+    }
+
+    private fun markTranslationAuthorizationBlocked(requestId: Long, snapshot: TranslationRetryTurnContext) {
+        if (translationRetryRequestId.get() != requestId || activeTranslationRetryContext !== snapshot) return
+        val msg = "本地知识库授权已变更，翻译重试已停止"
+        val now = mutable.value
+        mutable.value = now.copy(
+            activeQuestionTranslationStatus = if (now.activeQuestionTranslationStatus == BilingualTranslationStatus.STREAMING) {
+                BilingualTranslationStatus.FAILED
+            } else {
+                now.activeQuestionTranslationStatus
+            },
+            activeQuestionTranslationError = if (now.activeQuestionTranslationStatus == BilingualTranslationStatus.STREAMING) {
+                msg
+            } else {
+                now.activeQuestionTranslationError
+            },
+            answerTranslationStatus = if (now.answerTranslationStatus == BilingualTranslationStatus.STREAMING) {
+                BilingualTranslationStatus.FAILED
+            } else {
+                now.answerTranslationStatus
+            },
+            answerTranslationError = if (now.answerTranslationStatus == BilingualTranslationStatus.STREAMING) {
+                msg
+            } else {
+                now.answerTranslationError
+            },
+            translationRetryMessage = msg,
+            translationRetryBlocked = true,
+        )
     }
 
     private fun markQuestionTranslationRetryFailed(
@@ -3298,6 +3364,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val creds = credentials()
         val prompt = BilingualTranslation.chineseFollowUpTranslationPrompt(snapshot.preserveTerms)
+        val authGate = TranslationAuthorizationGate(localKnowledgeControllerOrNull()) {
+            snapshot.knowledgeProvenance
+        }
         val lock = Any()
         val validated = java.util.TreeMap<Int, String>()
         val failedIndices = LinkedHashSet<Int>()
@@ -3366,11 +3435,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }
-            val call = runCatching {
-                requester(creds, prompt, paragraphText, onTok, onDone)
-            }.getOrElse { error ->
-                onDone(error.message ?: "中文对照请求失败")
-                null
+            var requesterFailed = false
+            val call = authGate.sendIfAuthorized(
+                recheck = { isTranslationRetryRequestValid(requestId, snapshot) },
+                send = {
+                    runCatching {
+                        requester(creds, prompt, paragraphText, onTok, onDone)
+                    }.onFailure { error ->
+                        requesterFailed = true
+                        onDone(error.message ?: "中文对照请求失败")
+                    }.getOrNull()
+                },
+            )
+            if (call == null && !requesterFailed && !authGate.isAuthorizedNow()) {
+                markTranslationAuthorizationBlocked(requestId, snapshot)
+                return
             }
             if (isTranslationRetryRequestValid(requestId, snapshot)) {
                 registerTranslationRetryCall(call)
@@ -3534,13 +3613,6 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             historyAuthorizationController,
         )
         val hasUnauthorizedLastTurn = current.history.isNotEmpty() && lastTurn == null
-        // Capture provenance from the history that is still authorized at request start. Even if
-        // the source is revoked while this answer streams, this answer was generated from it and
-        // must remain withheld from any later prompt together with the source turn.
-        val derivedProvenanceForRequest = LocalKnowledgeHistoryGuard.derivedProvenanceFor(
-            current.history,
-            historyAuthorizationController,
-        )
         val isFollowUp = lastTurn != null && FollowUpContextResolver.isShortFollowUp(displayQuestion, hasConversationContext = true)
         val retrievalQuery = FollowUpContextResolver.buildRetrievalQuery(displayQuestion, lastTurn)
         val baseFollowUpNote = FollowUpContextResolver.buildPromptFollowUpNote(displayQuestion, lastTurn)
@@ -3638,6 +3710,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             val localSources = localInjection.sources
             val localStatus = localInjection.status
             lateinit var attemptGate: AnswerAttemptAuthorizationGate
+            lateinit var translationAuthGate: TranslationAuthorizationGate
             if (!answerRequests.publishIfCurrent(id) {
                     mutable.value = mutable.value.copy(
                         remoteQuestionSources = sources,
@@ -3707,13 +3780,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             val liveStateBeforeRequest = mutable.value
             val rawHistoryBeforeRequest = liveStateBeforeRequest.history
             val semanticGuard = if (manualRequest) false else oralRecord?.frame?.requiresSemanticCheck == true
-            fun buildPromptWithLiveAuthorization(localContext: String): String {
+            // Render the prompt and its complete provenance together from the exact authorized
+            // history window that interviewPrompt actually includes (takeLast 4) plus the exact
+            // bounded local-knowledge injection. Called under the controller authorization lock
+            // from the attempt gate so validation, rendering and enqueue are atomic.
+            fun buildPromptWithLiveAuthorization(localInjection: KnowledgeAnswerInjection): RenderedAnswerPrompt {
                 val safeHistory = LocalKnowledgeHistoryGuard.authorizedHistory(
                     rawHistoryBeforeRequest,
                     localController,
                 )
                 val safeLastTurn = LocalKnowledgeHistoryGuard.followUpSourceTurn(
                     rawHistoryBeforeRequest,
+                    localController,
+                )
+                val derivedProvenance = LocalKnowledgeHistoryGuard.derivedProvenanceFor(
+                    safeHistory,
                     localController,
                 )
                 val safeBaseFollowUpNote = FollowUpContextResolver.buildPromptFollowUpNote(
@@ -3741,7 +3822,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     topK = 3,
                     maxChars = 6_000,
                 )
-                return interviewPrompt(
+                val prompt = interviewPrompt(
                     liveStateBeforeRequest.resume,
                     liveStateBeforeRequest.jd,
                     effectiveAnswerLanguage,
@@ -3753,10 +3834,25 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     spokenStyleSnapshot,
                     preserveTerms,
                     semanticNonQuestionGuard = semanticGuard,
-                    localKnowledgeContext = localContext,
+                    localKnowledgeContext = localInjection.context,
+                )
+                return RenderedAnswerPrompt(
+                    prompt = prompt,
+                    provenance = AnswerPromptProvenance(
+                        localKnowledgeSources = localInjection.sources,
+                        derivedKnowledgeSources = derivedProvenance.sources,
+                        derivedKnowledgeLibraryIds = derivedProvenance.libraryIds,
+                    ),
                 )
             }
-            var builtPrompt = buildPromptWithLiveAuthorization(localContext)
+            fun renderPromptWithLiveAuthorizationLocked(localInjection: KnowledgeAnswerInjection): RenderedAnswerPrompt {
+                val authorizationLock = localController?.authorizationLock
+                return if (authorizationLock != null) {
+                    synchronized(authorizationLock) { buildPromptWithLiveAuthorization(localInjection) }
+                } else {
+                    buildPromptWithLiveAuthorization(localInjection)
+                }
+            }
             // BIL-05 & BIL-10: Incremental paragraph-by-paragraph Chinese follow-up coordinator for English turns.
             // Streams English first with zero blocking; translation failures NEVER block or overwrite English.
             val translationRequester: LiveAnswerRequester? = if (!isBilingualEnglishTurn) {
@@ -3957,6 +4053,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 val hc = runCatching { historyController() }.getOrNull()
                 for ((paraIdx, paraText) in toDispatch) {
                     if (!isTranslationStillValid()) return
+                    var requesterFailed = false
                     val paraBuffer = StringBuilder()
                     val paragraphFinished = java.util.concurrent.atomic.AtomicBoolean(false)
                     val onTrTok: (String) -> Unit = { trTok ->
@@ -4015,36 +4112,51 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                         }
                     }
+                    val invokeRequester: () -> Call? = {
+                        runCatching {
+                            trRequester(requestCredentials, translationPrompt, paraText, onTrTok, onTrDone)
+                        }.onFailure { err ->
+                            requesterFailed = true
+                            onTrDone(err.message ?: "中文对照请求失败")
+                        }.getOrNull()
+                    }
                     val enqueuedCall = if (hc != null) {
                         hc.runIfLiveSessionNotDeletedOrSwitched(
                             sessionId = requestSessionId,
                             expectedSessionEpoch = requestSessionEpoch,
                         ) {
-                            if (!isTranslationStillValid()) {
-                                null
-                            } else {
-                                runCatching {
-                                    trRequester(requestCredentials, translationPrompt, paraText, onTrTok, onTrDone)
-                                }.onFailure { err ->
-                                    onTrDone(err.message ?: "中文对照请求失败")
-                                }.getOrNull()
-                            }
+                            translationAuthGate.sendIfAuthorized(
+                                recheck = { isTranslationStillValid() },
+                                send = invokeRequester,
+                            )
                         }
-                    } else if (isTranslationStillValid()) {
-                        runCatching {
-                            trRequester(requestCredentials, translationPrompt, paraText, onTrTok, onTrDone)
-                        }.onFailure { err ->
-                            onTrDone(err.message ?: "中文对照请求失败")
-                        }.getOrNull()
                     } else {
-                        null
+                        translationAuthGate.sendIfAuthorized(
+                            recheck = { isTranslationStillValid() },
+                            send = invokeRequester,
+                        )
                     }
-                    if (enqueuedCall != null) {
-                        if (isTranslationStillValid()) {
-                            translationScope.addCall(enqueuedCall)
-                        } else {
-                            runCatching { enqueuedCall.cancel() }
+                    if (enqueuedCall == null) {
+                        if (!isTranslationStillValid()) return
+                        if (!requesterFailed && !translationAuthGate.isAuthorizedNow()) {
+                            // Revocation blocks this and every remaining new translation paragraph.
+                            synchronized(translationScope.lock) {
+                                for ((pendingIdx, _) in toDispatch) {
+                                    if (pendingIdx < paraIdx) continue
+                                    if (translationScope.failedParagraphIndices.add(pendingIdx)) {
+                                        translationScope.completedParagraphCount++
+                                    }
+                                }
+                                translationScope.lastTranslationError = "本地知识库授权已变更，中文对照已停止"
+                            }
+                            publishTranslationProgress(persistToHistory = false)
+                            return
                         }
+                        if (!requesterFailed) return
+                    } else if (isTranslationStillValid()) {
+                        translationScope.addCall(enqueuedCall)
+                    } else {
+                        runCatching { enqueuedCall.cancel() }
                     }
                 }
             }
@@ -4261,6 +4373,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                             oralAnswers.clearActiveRequest()
                             transcriptQuestionDispatcher.onAnswerCompleted()
+                            // Record the provenance produced by the lock-protected prompt render of
+                            // the attempt that actually succeeded (direct injection + rendered
+                            // history window), never a pre-request snapshot or a truncated list.
+                            val deliveredProvenance = attemptGate.currentProvenance()
                             val deliveredState = liveHistorySaveCoordinator.completeAnswerDelivery(
                                 completed = completed,
                                 rawOutput = output,
@@ -4283,9 +4399,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 answerLanguage = effectiveAnswerLanguage,
                                 englishSpokenStyle = if (isBilingualEnglishTurn) spokenStyleSnapshot.wireValue else "",
                                 answerChineseOverride = persistedInitialChinese,
-                                localKnowledgeSources = attemptGate.currentInjection().sources,
-                                derivedKnowledgeSources = derivedProvenanceForRequest.sources,
-                                derivedKnowledgeLibraryIds = derivedProvenanceForRequest.libraryIds,
+                                localKnowledgeSources = deliveredProvenance.localKnowledgeSources,
+                                derivedKnowledgeSources = deliveredProvenance.derivedKnowledgeSources,
+                                derivedKnowledgeLibraryIds = deliveredProvenance.derivedKnowledgeLibraryIds,
                             )
                             val finalShortAnswer = finalParsed.shortAnswer.ifBlank { finalBody }
                             val finalShortChinese = finalParsed.shortChineseAnswer.ifBlank {
@@ -4331,6 +4447,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     effectiveLanguage = deliveredSnapshot.activeAnswerEffectiveLanguage,
                                     preserveTerms = preserveTerms,
                                     requestChineseTranslation = requestChineseTranslation,
+                                    knowledgeProvenance = deliveredProvenance,
                                 )
                             }
                             if (isBilingualEnglishTurn && !embeddedHandled) {
@@ -4391,38 +4508,35 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             // (including while suspended or inside the hook), rebuild the prompt without revoked
             // local knowledge material and publish the corrected source list.
             var finalLocalInjection = localInjection
-            if (localController != null) {
-                finalLocalInjection = KnowledgeAnswerInjectionResolver.beforeSend(localController, localInjection)
-                if (finalLocalInjection.context != localContext ||
-                    finalLocalInjection.sources != localSources ||
-                    finalLocalInjection.status != localStatus
-                ) {
-                    mutable.value = mutable.value.copy(
-                        localKnowledgeSources = finalLocalInjection.sources,
-                        localKnowledgeStatus = finalLocalInjection.status,
-                    )
+            val initialRendered: RenderedAnswerPrompt = if (localController != null) {
+                synchronized(localController.authorizationLock) {
+                    finalLocalInjection = KnowledgeAnswerInjectionResolver.beforeSend(localController, localInjection)
+                    buildPromptWithLiveAuthorization(finalLocalInjection)
                 }
-                if (finalLocalInjection.context != localContext) {
-                    mutable.value = mutable.value.copy(
-                        localKnowledgeSources = finalLocalInjection.sources,
-                        localKnowledgeStatus = finalLocalInjection.status,
-                    )
-                }
-                val refreshedBuiltPrompt = buildPromptWithLiveAuthorization(finalLocalInjection.context)
-                if (refreshedBuiltPrompt != builtPrompt) {
-                    builtPrompt = refreshedBuiltPrompt
-                }
+            } else {
+                buildPromptWithLiveAuthorization(finalLocalInjection)
             }
+            if (localController != null &&
+                (finalLocalInjection.context != localContext ||
+                    finalLocalInjection.sources != localSources ||
+                    finalLocalInjection.status != localStatus)
+            ) {
+                mutable.value = mutable.value.copy(
+                    localKnowledgeSources = finalLocalInjection.sources,
+                    localKnowledgeStatus = finalLocalInjection.status,
+                )
+            }
+            val builtPrompt = initialRendered.prompt
             val attemptAuthorizationGate = AnswerAttemptAuthorizationGate(
                 controller = localController,
                 initialInjection = finalLocalInjection,
-                initialPrompt = builtPrompt,
+                initialRendered = initialRendered,
                 isSessionValid = {
                     !isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken) &&
                         answerRequests.isCurrent(id)
                 },
-                buildPrompt = { latestLocalContext ->
-                    buildPromptWithLiveAuthorization(latestLocalContext)
+                renderPrompt = { nextInjection ->
+                    buildPromptWithLiveAuthorization(nextInjection)
                 },
                 onInjectionChanged = { nextInjection ->
                     main.post {
@@ -4436,6 +4550,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 },
             )
             attemptGate = attemptAuthorizationGate
+            translationAuthGate = TranslationAuthorizationGate(localController) {
+                attemptAuthorizationGate.currentProvenance()
+            }
             val requester: LiveAnswerRequester = answerRequesterForTest ?: { creds, prompt, q, onTok, onDone ->
                 oralAnswers.requestAnswer(
                     creds,

@@ -169,6 +169,11 @@ internal data class HistoryTurnRecord(
     val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
     /**
+     * False when decoding a legacy record whose source/library lists may have been truncated by
+     * the old 12/32 caps (no completeness marker present at the cap). Such turns fail closed.
+     */
+    val knowledgeProvenanceComplete: Boolean = true,
+    /**
      * SHA-256 hex digest of the last synced `MockInterviewSession.answers[q.id]` value (normalized).
      * Allows [InterviewHistoryController.syncMockSession] to distinguish unchanged legacy mock drafts
      * from genuine new mock answers without retaining plaintext of cleared answers.
@@ -191,6 +196,7 @@ internal fun HistoryTurnRecord.toInterviewTurn(): InterviewTurn = InterviewTurn(
     localKnowledgeSources = localKnowledgeSources,
     derivedKnowledgeSources = derivedKnowledgeSources,
     derivedKnowledgeLibraryIds = derivedKnowledgeLibraryIds,
+    knowledgeProvenanceComplete = knowledgeProvenanceComplete,
 )
 
 /**

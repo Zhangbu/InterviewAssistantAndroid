@@ -1,10 +1,37 @@
 package com.interviewassistant.android
 
 /**
+ * Provenance that contributed to one concrete answer prompt: the local-knowledge sources actually
+ * rendered into the prompt plus the direct/derived provenance of the history turns actually
+ * rendered in the bounded `previous_turns` window. Nothing is truncated: every source and library
+ * that influenced the prompt must remain verifiable after persistence and restart.
+ */
+internal data class AnswerPromptProvenance(
+    val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
+) {
+    val hasKnowledgeProvenance: Boolean
+        get() = localKnowledgeSources.isNotEmpty() ||
+            derivedKnowledgeSources.isNotEmpty() ||
+            derivedKnowledgeLibraryIds.isNotEmpty()
+
+    companion object {
+        val EMPTY = AnswerPromptProvenance()
+    }
+}
+
+internal data class RenderedAnswerPrompt(
+    val prompt: String,
+    val provenance: AnswerPromptProvenance = AnswerPromptProvenance.EMPTY,
+)
+
+/**
  * Enforces the post-revocation history boundary: any turn whose answer/question was produced with
  * material from a local-knowledge library (directly or through a follow-up chain) may only be
  * re-sent while every provenance source/library is still authorized. Turns without local-knowledge
- * provenance remain unrelated history and stay eligible.
+ * provenance remain unrelated history and stay eligible. Legacy history records whose provenance
+ * may have been truncated are withheld fail-closed once they carry provenance.
  */
 internal object LocalKnowledgeHistoryGuard {
     data class DerivedProvenance(
@@ -17,10 +44,24 @@ internal object LocalKnowledgeHistoryGuard {
             turn.derivedKnowledgeSources.isNotEmpty() ||
             turn.derivedKnowledgeLibraryIds.isNotEmpty()
         if (!hasProvenance) return true
+        if (!turn.knowledgeProvenanceComplete) return false
         if (controller == null) return false
         if (turn.localKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
         if (turn.derivedKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
         return turn.derivedKnowledgeLibraryIds.all { libraryId ->
+            controller.isLibraryAuthorizedForHistory(libraryId)
+        }
+    }
+
+    fun isProvenanceAuthorized(
+        provenance: AnswerPromptProvenance,
+        controller: LocalKnowledgeController?,
+    ): Boolean {
+        if (!provenance.hasKnowledgeProvenance) return true
+        if (controller == null) return false
+        if (provenance.localKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
+        if (provenance.derivedKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
+        return provenance.derivedKnowledgeLibraryIds.all { libraryId ->
             controller.isLibraryAuthorizedForHistory(libraryId)
         }
     }
@@ -36,26 +77,28 @@ internal object LocalKnowledgeHistoryGuard {
         history.lastOrNull()?.takeIf { turn -> isTurnAuthorized(turn, controller) }
 
     /**
-     * Every turn produced while authorized, provenance-bearing history was part of the prompt
+     * Every turn produced while authorized, provenance-bearing history was rendered into the prompt
      * inherits that provenance (including plain retellings and follow-up chains, not only short
-     * follow-ups). Turns generated after the source was revoked no longer see it and stay
-     * unrelated, as do turns without any local-knowledge provenance.
+     * follow-ups). Only the last [INTERVIEW_PROMPT_RENDERED_TURNS] authorized turns are actually
+     * rendered by [interviewPrompt], so provenance is aggregated from that exact window and is
+     * never truncated by a hard cap.
      */
     fun derivedProvenanceFor(
         history: List<InterviewTurn>,
         controller: LocalKnowledgeController?,
     ): DerivedProvenance {
+        val renderedTurns = authorizedHistory(history, controller).takeLast(INTERVIEW_PROMPT_RENDERED_TURNS)
         val sources = LinkedHashSet<KnowledgeSourceRef>()
         val libraryIds = LinkedHashSet<String>()
-        for (turn in authorizedHistory(history, controller)) {
+        for (turn in renderedTurns) {
             turn.localKnowledgeSources.forEach { source -> sources.add(source) }
             turn.derivedKnowledgeSources.forEach { source -> sources.add(source) }
             libraryIds.addAll(turn.knowledgeLibraryIds)
         }
         if (sources.isEmpty() && libraryIds.isEmpty()) return DerivedProvenance()
         return DerivedProvenance(
-            sources = sources.toList().take(20),
-            libraryIds = libraryIds.toList().take(32).toSet(),
+            sources = sources.toList(),
+            libraryIds = libraryIds.toSet(),
         )
     }
 }

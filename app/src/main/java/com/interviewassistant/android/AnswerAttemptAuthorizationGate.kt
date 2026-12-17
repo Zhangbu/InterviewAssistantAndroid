@@ -12,14 +12,43 @@ package com.interviewassistant.android
 internal class AnswerAttemptAuthorizationGate(
     private val controller: LocalKnowledgeController?,
     private val initialInjection: KnowledgeAnswerInjection,
-    private val initialPrompt: String,
+    initialRendered: RenderedAnswerPrompt,
     private val isSessionValid: () -> Boolean,
-    private val buildPrompt: (localKnowledgeContext: String) -> String,
+    private val renderPrompt: (KnowledgeAnswerInjection) -> RenderedAnswerPrompt,
     private val onInjectionChanged: (KnowledgeAnswerInjection) -> Unit,
 ) {
+    /**
+     * Backwards-compatible entry point for callers/tests that only care about prompt text and
+     * injection sources. Provenance then contains the actually rendered direct injection sources.
+     */
+    constructor(
+        controller: LocalKnowledgeController?,
+        initialInjection: KnowledgeAnswerInjection,
+        initialPrompt: String,
+        isSessionValid: () -> Boolean,
+        buildPrompt: (localKnowledgeContext: String) -> String,
+        onInjectionChanged: (KnowledgeAnswerInjection) -> Unit,
+    ) : this(
+        controller = controller,
+        initialInjection = initialInjection,
+        initialRendered = RenderedAnswerPrompt(
+            prompt = initialPrompt,
+            provenance = AnswerPromptProvenance(localKnowledgeSources = initialInjection.sources),
+        ),
+        isSessionValid = isSessionValid,
+        renderPrompt = { next ->
+            RenderedAnswerPrompt(
+                prompt = buildPrompt(next.context),
+                provenance = AnswerPromptProvenance(localKnowledgeSources = next.sources),
+            )
+        },
+        onInjectionChanged = onInjectionChanged,
+    )
+
     private val lock: Any = controller?.authorizationLock ?: Any()
     private var injection: KnowledgeAnswerInjection = initialInjection
-    private var latestPrompt: String = initialPrompt
+    private var latestPrompt: String = initialRendered.prompt
+    private var latestProvenance: AnswerPromptProvenance = initialRendered.provenance
     private var attemptCount: Int = 0
 
     /** Lock held continuously from attempt validation through `newCall`/`enqueue`. */
@@ -34,6 +63,7 @@ internal class AnswerAttemptAuthorizationGate(
     fun prepareAttempt(attemptIndex: Int): String? = synchronized(lock) {
         if (!isSessionValid()) {
             latestPrompt = ""
+            latestProvenance = AnswerPromptProvenance.EMPTY
             return null
         }
         refreshInjectionAndPromptLocked()
@@ -59,7 +89,12 @@ internal class AnswerAttemptAuthorizationGate(
             next.sources != injection.sources ||
             next.status != injection.status
         injection = next
-        latestPrompt = buildPrompt(next.context)
+        // Prompt text and its provenance are produced together under the authorization lock from
+        // the exact injected context and authorized history window that is rendered into the
+        // request body.
+        val rendered = renderPrompt(next)
+        latestPrompt = rendered.prompt
+        latestProvenance = rendered.provenance
         if (changed) onInjectionChanged(next)
         return latestPrompt
     }
@@ -67,6 +102,8 @@ internal class AnswerAttemptAuthorizationGate(
     fun currentInjection(): KnowledgeAnswerInjection = synchronized(lock) { injection }
 
     fun currentPrompt(): String = synchronized(lock) { latestPrompt }
+
+    fun currentProvenance(): AnswerPromptProvenance = synchronized(lock) { latestProvenance }
 
     fun preparedAttemptCount(): Int = synchronized(lock) { attemptCount }
 }

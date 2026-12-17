@@ -275,6 +275,7 @@ internal class LocalKnowledgeController(
     }
 
     fun setLibrarySelectedForSession(libraryId: String, selected: Boolean): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         if (current.libraries.none { it.id == libraryId }) return failResult("目标知识库不存在。")
         val selection = sessionSelectedLibraryIds.toMutableSet()
         if (selected) selection.add(libraryId) else selection.remove(libraryId)
@@ -295,6 +296,7 @@ internal class LocalKnowledgeController(
      * revision is bumped so any in-flight retrieval from the previous session is invalidated.
      */
     fun resetForNewSession(): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
         sessionSelectedLibraryIds = emptySet()
         accessRevision += 1
         _state.value = _state.value.copy(
@@ -747,7 +749,7 @@ internal class LocalKnowledgeController(
         KnowledgeSourceType.GITHUB -> {
             val repo = metadata["repo"].orEmpty().trim().trim('/').lowercase()
                 .ifBlank { githubRepoFromUri(sourceUri) }
-            val branch = metadata["branch"].orEmpty().trim().lowercase()
+            val branch = metadata["branch"].orEmpty().trim()
             "GITHUB|$repo|$branch|${sourcePath.trim()}"
         }
         KnowledgeSourceType.WEBPAGE -> "WEBPAGE|${sourceUri.trim().ifBlank { sourcePath.trim() }}"

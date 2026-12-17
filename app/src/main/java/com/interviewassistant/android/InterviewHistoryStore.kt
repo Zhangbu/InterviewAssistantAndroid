@@ -18,7 +18,10 @@ import java.security.MessageDigest
  * JSON codec for individual [InterviewHistorySession] records and [HistorySettings].
  */
 internal object InterviewHistoryCodec {
-    private const val MAX_KNOWLEDGE_SOURCES_PER_TURN: Int = 12
+    // Old codecs silently truncated provenance to these caps; records without the explicit
+    // completeness marker that reach either cap cannot be assumed complete and fail closed.
+    private const val LEGACY_TRUNCATED_SOURCES: Int = 12
+    private const val LEGACY_TRUNCATED_LIBRARY_IDS: Int = 32
 
     fun encodeSession(session: InterviewHistorySession): JSONObject = JSONObject().apply {
         put("schemaVersion", HistoryLimits.SCHEMA_VERSION)
@@ -141,16 +144,17 @@ internal object InterviewHistoryCodec {
         }
         if (turn.derivedKnowledgeLibraryIds.isNotEmpty()) {
             put("derivedKnowledgeLibraryIds", JSONArray().apply {
-                turn.derivedKnowledgeLibraryIds.take(32).forEach { libraryId ->
+                turn.derivedKnowledgeLibraryIds.forEach { libraryId ->
                     put(libraryId.take(80))
                 }
             })
         }
+        put("knowledgeProvenanceComplete", turn.knowledgeProvenanceComplete)
     }
 
     private fun encodeKnowledgeSources(sources: List<KnowledgeSourceRef>): JSONArray =
         JSONArray().apply {
-            sources.take(MAX_KNOWLEDGE_SOURCES_PER_TURN).forEach { source ->
+            sources.forEach { source ->
                 put(JSONObject().apply {
                     put("libraryId", source.libraryId.take(80))
                     put("libraryName", source.libraryName.take(80))
@@ -193,6 +197,29 @@ internal object InterviewHistoryCodec {
         } else {
             null
         }
+        val localSourcesArray = obj.optJSONArray("localKnowledgeSources")
+        val derivedSourcesArray = obj.optJSONArray("derivedKnowledgeSources")
+        val libraryIdsArray = obj.optJSONArray("derivedKnowledgeLibraryIds")
+        val malformedKnowledgeFields = listOf(
+            "localKnowledgeSources",
+            "derivedKnowledgeSources",
+            "derivedKnowledgeLibraryIds",
+        ).any { key -> obj.has(key) && !obj.isNull(key) && obj.optJSONArray(key) == null }
+        val decodedLocalSources = decodeLocalKnowledgeSources(localSourcesArray)
+        val decodedDerivedSources = decodeLocalKnowledgeSources(derivedSourcesArray)
+        val decodedLibraryIds = decodeKnowledgeLibraryIds(libraryIdsArray)
+        val decodedAllEntries = decodedLocalSources.size == (localSourcesArray?.length() ?: 0) &&
+            decodedDerivedSources.size == (derivedSourcesArray?.length() ?: 0) &&
+            decodedLibraryIds.size == (libraryIdsArray?.length() ?: 0)
+        val legacyTruncated = (localSourcesArray?.length() ?: 0) >= LEGACY_TRUNCATED_SOURCES ||
+            (derivedSourcesArray?.length() ?: 0) >= LEGACY_TRUNCATED_SOURCES ||
+            (libraryIdsArray?.length() ?: 0) >= LEGACY_TRUNCATED_LIBRARY_IDS
+        val declaredComplete = if (obj.has("knowledgeProvenanceComplete")) {
+            (obj.opt("knowledgeProvenanceComplete") as? Boolean) ?: false
+        } else {
+            !legacyTruncated
+        }
+        val provenanceComplete = declaredComplete && !malformedKnowledgeFields && decodedAllEntries
         return HistoryTurnRecord(
             id = id,
             timestampEpochMs = obj.optLong("timestampEpochMs", 0L).coerceAtLeast(0L),
@@ -207,16 +234,17 @@ internal object InterviewHistoryCodec {
             candidateAnswerSource = effectiveSource,
             candidateAnswerUpdatedAtEpochMs = updatedAt,
             mockAnswerDigest = obj.optString("mockAnswerDigest", "").takeIf(HistoryLimits::isValidMockAnswerDigest),
-            localKnowledgeSources = decodeLocalKnowledgeSources(obj.optJSONArray("localKnowledgeSources")),
-            derivedKnowledgeSources = decodeLocalKnowledgeSources(obj.optJSONArray("derivedKnowledgeSources")),
-            derivedKnowledgeLibraryIds = decodeKnowledgeLibraryIds(obj.optJSONArray("derivedKnowledgeLibraryIds")),
+            localKnowledgeSources = decodedLocalSources,
+            derivedKnowledgeSources = decodedDerivedSources,
+            derivedKnowledgeLibraryIds = decodedLibraryIds,
+            knowledgeProvenanceComplete = provenanceComplete,
         )
     }
 
     private fun decodeKnowledgeLibraryIds(array: JSONArray?): Set<String> {
         if (array == null) return emptySet()
         val result = LinkedHashSet<String>()
-        for (index in 0 until minOf(array.length(), 32)) {
+        for (index in 0 until array.length()) {
             val libraryId = HistoryLimits.sanitizeMeta(array.optString(index, ""))
             if (libraryId.isNotBlank()) result.add(libraryId.take(80))
         }
@@ -226,7 +254,7 @@ internal object InterviewHistoryCodec {
     private fun decodeLocalKnowledgeSources(array: JSONArray?): List<KnowledgeSourceRef> {
         if (array == null) return emptyList()
         val result = ArrayList<KnowledgeSourceRef>()
-        for (index in 0 until minOf(array.length(), MAX_KNOWLEDGE_SOURCES_PER_TURN)) {
+        for (index in 0 until array.length()) {
             val item = array.optJSONObject(index) ?: continue
             val libraryId = HistoryLimits.sanitizeMeta(item.optString("libraryId", ""))
             val documentId = HistoryLimits.sanitizeMeta(item.optString("documentId", ""))

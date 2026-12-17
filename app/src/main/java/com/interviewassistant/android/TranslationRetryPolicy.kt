@@ -23,6 +23,8 @@ internal data class TranslationRetryTurnContext(
     val effectiveLanguage: String,
     val preserveTerms: List<String>,
     val requestChineseTranslation: Boolean,
+    /** Lock-rendered provenance of the turn whose translation is being retried. */
+    val knowledgeProvenance: AnswerPromptProvenance = AnswerPromptProvenance.EMPTY,
 ) {
     /**
      * Late callbacks are valid only while the exact same question/turn is still the active UI

@@ -36,6 +36,11 @@ internal data class InterviewTurn(
     val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     /** Libraries whose material influenced this turn through follow-up inheritance. */
     val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
+    /**
+     * False only for legacy persisted turns whose provenance lists may have been capped by an older
+     * codec; such turns are withheld fail-closed as long as they carry any provenance.
+     */
+    val knowledgeProvenanceComplete: Boolean = true,
 ) {
     val knowledgeLibraryIds: Set<String>
         get() = buildSet {
@@ -44,6 +49,8 @@ internal data class InterviewTurn(
             addAll(derivedKnowledgeLibraryIds)
         }
 }
+
+internal const val INTERVIEW_PROMPT_RENDERED_TURNS: Int = 4
 
 internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) {
     INTERVIEW(1_200, 0),
@@ -175,7 +182,7 @@ internal fun interviewPrompt(
     val outputLanguage = if (isChineseOutput) "Use Simplified Chinese" else "Use English"
     // Never let a previous answer/utterance that echoed the synthetic local-knowledge block keep
     // injecting revoked local fragments through previous-turn context.
-    val previousTurns = history.takeLast(4)
+    val previousTurns = history.takeLast(INTERVIEW_PROMPT_RENDERED_TURNS)
         .joinToString("\n\n") { turn ->
             val safeQuestion = stripLocalKnowledgeReferenceBlocks(turn.question).take(600)
             val safeAnswer = stripLocalKnowledgeReferenceBlocks(turn.answer).take(900)

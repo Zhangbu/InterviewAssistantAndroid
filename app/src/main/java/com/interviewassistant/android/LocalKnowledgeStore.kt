@@ -38,17 +38,20 @@ internal object KnowledgeJsonCodec {
                 "Invalid local knowledge semanticSearchEnabled field"
             }
         }
-        val libraries = optionalArray(root, "libraries")?.let { array ->
+        // Mandatory v1 collections: a missing array must fail decoding (read-only recovery)
+        // instead of being mistaken for an empty library/document/chunk list that could overwrite
+        // the original file.
+        val libraries = requiredArray(root, "libraries").let { array ->
             (0 until array.length()).map { index -> decodeLibrary(arrayObject(array, index, "libraries")) }
-        }.orEmpty()
+        }
         return KnowledgePersistedState(
             libraries = libraries,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
         )
     }
 
-    private fun optionalArray(json: JSONObject, key: String): JSONArray? {
-        if (!json.has(key)) return null
+    private fun requiredArray(json: JSONObject, key: String): JSONArray {
+        require(json.has(key)) { "Missing local knowledge $key field" }
         val value = json.opt(key)
         require(value is JSONArray) { "Invalid local knowledge $key field: expected JSON array" }
         return value
@@ -88,11 +91,11 @@ internal object KnowledgeJsonCodec {
             enabled = json.optBoolean("enabled", true),
             createdAtEpochMs = json.optLong("createdAtEpochMs", 0L),
             updatedAtEpochMs = json.optLong("updatedAtEpochMs", 0L),
-            documents = optionalArray(json, "documents")?.let { array ->
+            documents = requiredArray(json, "documents").let { array ->
                 (0 until minOf(array.length(), KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY)).map { index ->
                     decodeDocument(id, arrayObject(array, index, "documents"))
                 }
-            }.orEmpty(),
+            },
         )
     }
 
@@ -125,11 +128,11 @@ internal object KnowledgeJsonCodec {
                 }
             }
         }
-        val chunks = optionalArray(json, "chunks")?.let { array ->
+        val chunks = requiredArray(json, "chunks").let { array ->
             (0 until minOf(array.length(), KnowledgeTextLimits.MAX_CHUNKS_PER_DOCUMENT)).map { index ->
                 decodeChunk(id, arrayObject(array, index, "chunks"))
             }
-        }.orEmpty()
+        }
         return KnowledgeDocument(
             id = id,
             title = json.optString("title").take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS),
