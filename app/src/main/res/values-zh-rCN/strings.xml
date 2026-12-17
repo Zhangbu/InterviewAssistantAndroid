@@ -520,6 +520,13 @@
     <string name="overlay_auto_height_off">自动增高：关</string>
     <string name="overlay_label_min_height">最小高度</string>
     <string name="overlay_label_height">高度</string>
+    <string name="overlay_label_font_size">字体大小</string>
+    <string name="overlay_privacy_on">防录屏/截屏：开</string>
+    <string name="overlay_privacy_off">防录屏/截屏：关</string>
+    <string name="overlay_history_prev">上一题</string>
+    <string name="overlay_history_next">下一题</string>
+    <string name="overlay_history_live">当前</string>
+    <string name="overlay_history_indicator">历史 %1$d/%2$d</string>
 
     <!-- Runtime capture and transcription states -->
     <string name="runtime_capture_not_started">尚未开始采集</string>
@@ -689,7 +696,6 @@
     <string name="live_trigger_pending_prefix">待触发的最新面试官问题：</string>
     <!-- LIVE-20 compact adaptive overlay -->
     <string name="overlay_action_more">更多</string>
-    <string name="overlay_label_font_size">字号</string>
     <string name="overlay_action_show_chinese">查看中文</string>
     <string name="overlay_action_hide_chinese">隐藏中文</string>
     <string name="overlay_action_history">历史</string>

@@ -42,16 +42,21 @@ class OverlayWindowManager(
     private val preferences = context.getSharedPreferences("overlay_customization", Context.MODE_PRIVATE)
     private var panelWidth = preferences.getInt("width", dp(380))
     private var panelHeight = preferences.getInt("height", dp(560))
+    private var panelX = preferences.getInt("pos_x", dp(16))
+    private var panelY = preferences.getInt("pos_y", dp(80))
     private var automaticHeight = preferences.getBoolean("automatic_height", true)
     private var renderedPanelHeight = panelHeight
     private var transparency = OverlayCustomization.clampTransparency(
         preferences.getFloat("transparency", 0.18f)
     )
+    private var answerFontSizeSp = OverlayCustomization.clampFontSizeSp(
+        preferences.getFloat("font_size_sp", OverlayCustomization.DEFAULT_FONT_SIZE_SP)
+    )
+    private var securePrivacy = preferences.getBoolean("secure_privacy", false)
     private var answerUpdatesPaused = false
     private var hasNewAnswerContent = false
     private var hasNewQuestion = false
     private var chineseVisible = preferences.getBoolean("chinese_visible", false)
-    private var answerTextSize = preferences.getFloat("answer_font_size", 15f).coerceIn(12f, 24f)
     private var moreMenuOpen = false
     private var lastBilingualVisible = false
     private var lastContentEnglish = false
@@ -117,6 +122,8 @@ class OverlayWindowManager(
         val retryDisabled: Boolean = false,
         val retryBlockedMessage: String = "",
     )
+    private var historyIndex: Int? = null
+    private var historyCount: Int = 0
 
     private var questionText: TextView? = null
     private var questionRawText: TextView? = null
@@ -136,6 +143,11 @@ class OverlayWindowManager(
     private var adjustPanel: LinearLayout? = null
     private var heightLabel: TextView? = null
     private var autoHeightControl: TextView? = null
+    private var privacyControl: TextView? = null
+    private var historyBar: LinearLayout? = null
+    private var historyPrevControl: TextView? = null
+    private var historyIndicatorControl: TextView? = null
+    private var historyNextControl: TextView? = null
     private var answerScrollView: ScrollView? = null
     private var answerLatestButton: TextView? = null
     private var pauseAnswerUpdatesControl: TextView? = null
@@ -168,7 +180,11 @@ class OverlayWindowManager(
                 WindowManager.LayoutParams.TYPE_PHONE
             }
             format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            flags = OverlayCustomization.windowFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                securePrivacy,
+                WindowManager.LayoutParams.FLAG_SECURE,
+            )
             val bounds = availableBounds()
             panelWidth = normalizedWidth(panelWidth, bounds.first)
             panelHeight = normalizedHeight(panelHeight, bounds.second)
@@ -176,8 +192,8 @@ class OverlayWindowManager(
             width = panelWidth
             height = renderedPanelHeight
             val initial = OverlayCustomization.initialPosition(
-                preferredX = dp(16),
-                preferredY = dp(80),
+                preferredX = panelX,
+                preferredY = panelY,
                 panelWidth = panelWidth,
                 panelHeight = renderedPanelHeight,
                 availableWidth = bounds.first,
@@ -192,6 +208,7 @@ class OverlayWindowManager(
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
+        var moved = false
         rootView.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -199,6 +216,7 @@ class OverlayWindowManager(
                     initialY = params?.y ?: 0
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -210,7 +228,17 @@ class OverlayWindowManager(
                     currentParams.y = OverlayCustomization.clampPosition(
                         initialY + (event.rawY - initialTouchY).toInt(), currentParams.height, bounds.second
                     )
+                    panelX = currentParams.x
+                    panelY = currentParams.y
+                    moved = true
                     overlayView?.let { windowManager.updateViewLayout(it, currentParams) }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        preferences.edit().putInt("pos_x", panelX).putInt("pos_y", panelY).apply()
+                    }
+                    moved = false
                     true
                 }
                 else -> false
@@ -297,6 +325,25 @@ class OverlayWindowManager(
             }
             addView(moreMenu)
 
+            historyBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isVisible = historyCount > 0
+                historyPrevControl = control(context.getString(R.string.overlay_history_prev), 0) {
+                    onHistoryPreviousCallback?.invoke()
+                }
+                historyIndicatorControl = control(historyIndicatorLabel(), 0) {
+                    onHistoryLatestCallback?.invoke()
+                }
+                historyNextControl = control(context.getString(R.string.overlay_history_next), 0) {
+                    onHistoryNextCallback?.invoke()
+                }
+                addView(historyPrevControl, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(historyIndicatorControl, LinearLayout.LayoutParams(0, -2, 1.3f))
+                addView(historyNextControl, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            addView(historyBar)
+
             adjustPanel = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBackground(cardColor, borderColor)
@@ -318,18 +365,24 @@ class OverlayWindowManager(
                 heightRow.removeViewAt(0)
                 heightRow.addView(heightLabel, 0)
                 addView(heightRow)
-                val fontLabel = context.getString(R.string.overlay_label_font_size)
-                addView(sliderRow(fontLabel, (answerTextSize - 12f).toInt(), 12, { progress ->
-                    setAnswerTextSize(12f + progress)
-                }) {
-                    "$fontLabel ${answerTextSize.toInt()} sp"
-                })
                 val transparencyLabel = context.getString(R.string.overlay_label_transparency)
                 addView(sliderRow(transparencyLabel, (transparency * 100).toInt(), 75, ::setTransparency) {
                     "$transparencyLabel ${(transparency * 100).toInt()}%"
                 })
+                val fontSizeLabel = context.getString(R.string.overlay_label_font_size)
+                val fontRange = (OverlayCustomization.MAX_FONT_SIZE_SP - OverlayCustomization.MIN_FONT_SIZE_SP).toInt()
+                addView(sliderRow(
+                    fontSizeLabel,
+                    (answerFontSizeSp - OverlayCustomization.MIN_FONT_SIZE_SP).toInt(),
+                    fontRange,
+                    ::setFontSizeProgress,
+                ) {
+                    "$fontSizeLabel ${answerFontSizeSp.toInt()} sp"
+                })
                 autoHeightControl = control(autoHeightLabel(), 112) { toggleAutomaticHeight() }
                 addView(autoHeightControl)
+                privacyControl = control(privacyLabel(), 112) { toggleSecurePrivacy() }
+                addView(privacyControl)
                 addView(control(context.getString(R.string.overlay_action_reset), 96) { resetCustomization() })
             }
             addView(adjustPanel)
@@ -376,7 +429,7 @@ class OverlayWindowManager(
             }
             questionText = TextView(context).apply {
                 text = context.getString(R.string.overlay_waiting_question)
-                textSize = 13f
+                textSize = OverlayCustomization.questionFontSizeSp(answerFontSizeSp)
                 setTextColor(primaryText)
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             }
@@ -463,7 +516,7 @@ class OverlayWindowManager(
             answerContentContainer.addView(englishHeaderText)
             answerText = TextView(context).apply {
                 text = context.getString(R.string.overlay_waiting_answer)
-                textSize = answerTextSize
+                textSize = answerFontSizeSp
                 setTextColor(primaryText)
                 setLineSpacing(dp(2).toFloat(), 1.0f)
                 setTextIsSelectable(false)
@@ -490,7 +543,7 @@ class OverlayWindowManager(
                 }
                 addView(chineseHeader)
                 chineseAnswerText = TextView(context).apply {
-                    textSize = (answerTextSize - 1f).coerceAtLeast(11f)
+                    textSize = OverlayCustomization.questionFontSizeSp(answerFontSizeSp)
                     setTextColor(secondaryText)
                     setLineSpacing(dp(2).toFloat(), 1.0f)
                     setTextIsSelectable(false)
@@ -604,14 +657,6 @@ class OverlayWindowManager(
         }
     }
 
-    private fun setAnswerTextSize(size: Float) {
-        answerTextSize = size.coerceIn(12f, 24f)
-        preferences.edit().putFloat("answer_font_size", answerTextSize).apply()
-        answerText?.textSize = answerTextSize
-        chineseAnswerText?.textSize = (answerTextSize - 1f).coerceAtLeast(11f)
-        scheduleAnswerHeightUpdate()
-    }
-
     private fun resizeWidth(progress: Int) {
         panelWidth = normalizedWidth(progress, availableBounds().first)
         persistCustomization()
@@ -650,18 +695,61 @@ class OverlayWindowManager(
         refreshBackgrounds()
     }
 
+    private fun setFontSizeProgress(progress: Int) {
+        answerFontSizeSp = OverlayCustomization.clampFontSizeSp(OverlayCustomization.MIN_FONT_SIZE_SP + progress)
+        persistCustomization()
+        answerText?.textSize = answerFontSizeSp
+        questionText?.textSize = OverlayCustomization.questionFontSizeSp(answerFontSizeSp)
+        chineseAnswerText?.textSize = OverlayCustomization.questionFontSizeSp(answerFontSizeSp)
+        scheduleAnswerHeightUpdate()
+    }
+
+    private fun toggleSecurePrivacy() {
+        securePrivacy = !securePrivacy
+        preferences.edit().putBoolean("secure_privacy", securePrivacy).apply()
+        privacyControl?.text = privacyLabel()
+        val current = params ?: return
+        current.flags = OverlayCustomization.windowFlags(
+            current.flags,
+            securePrivacy,
+            WindowManager.LayoutParams.FLAG_SECURE,
+        )
+        overlayView?.let { windowManager.updateViewLayout(it, current) }
+    }
+
+    private fun privacyLabel() = context.getString(
+        if (securePrivacy) R.string.overlay_privacy_on else R.string.overlay_privacy_off
+    )
+
     private fun resetCustomization() {
         val bounds = availableBounds()
         panelWidth = normalizedWidth(dp(380), bounds.first)
         panelHeight = normalizedHeight(dp(560), bounds.second)
+        panelX = dp(16)
+        panelY = dp(80)
         automaticHeight = true
         renderedPanelHeight = initialRenderedHeight(bounds.second)
         transparency = 0.18f
-        answerTextSize = 15f
+        answerFontSizeSp = OverlayCustomization.DEFAULT_FONT_SIZE_SP
         chineseVisible = false
-        preferences.edit().putBoolean("automatic_height", true)
-            .putBoolean("chinese_visible", false).apply()
+        securePrivacy = false
+        preferences.edit()
+            .putBoolean("automatic_height", true)
+            .putBoolean("chinese_visible", false)
+            .putBoolean("secure_privacy", false)
+            .putInt("pos_x", panelX)
+            .putInt("pos_y", panelY)
+            .apply()
         persistCustomization()
+        params?.let { current ->
+            current.x = OverlayCustomization.clampPosition(panelX, panelWidth, bounds.first)
+            current.y = OverlayCustomization.clampPosition(panelY, renderedPanelHeight, bounds.second)
+            current.flags = OverlayCustomization.windowFlags(
+                current.flags,
+                securePrivacy,
+                WindowManager.LayoutParams.FLAG_SECURE,
+            )
+        }
         resizeWindow()
         refreshBackgrounds()
         recreatePanel()
@@ -670,7 +758,8 @@ class OverlayWindowManager(
     private fun persistCustomization() {
         preferences.edit().putInt("width", panelWidth).putInt("height", panelHeight)
             .putFloat("transparency", transparency)
-            .putFloat("answer_font_size", answerTextSize).apply()
+            .putFloat("font_size_sp", answerFontSizeSp)
+            .apply()
     }
 
     private fun resizeWindow() {
@@ -820,6 +909,7 @@ class OverlayWindowManager(
         (reviewContent ?: latestContent)?.let { renderContent(it, preserveScroll = true) }
         refreshReviewControl()
         refreshLatestButton()
+        updateHistoryNavigation(historyIndex, historyCount)
     }
 
     private fun availableBounds(): Pair<Int, Int> {
@@ -1124,7 +1214,7 @@ class OverlayWindowManager(
         }
         answerLabelText?.isVisible = !compactLayout
         englishHeaderText?.isVisible = showBilingual && !compactLayout
-        answerText?.textSize = answerTextSize
+        answerText?.textSize = answerFontSizeSp
         answerText?.text = styledAnswer(displayAnswer)
         val hasChinese = showBilingual && displayChinese.isNotBlank()
         lastContentEnglish = content.effectiveLanguage == "en-US"
@@ -1135,7 +1225,7 @@ class OverlayWindowManager(
             chineseVisible = chineseVisible,
         )
         chineseToggleControl?.text = chineseToggleLabel()
-        chineseAnswerText?.textSize = (answerTextSize - 1f).coerceAtLeast(11f)
+        chineseAnswerText?.textSize = OverlayCustomization.questionFontSizeSp(answerFontSizeSp)
         chineseAnswerText?.text = styledAnswer(displayChinese)
         chineseAnswerText?.isVisible = showChineseNow && displayChinese.isNotBlank()
         chineseVisibilityToggle?.text = context.getString(
@@ -1282,6 +1372,28 @@ class OverlayWindowManager(
         refreshLatestButton()
     }
 
+    fun updateHistoryNavigation(index: Int?, total: Int) {
+        historyIndex = OverlayCustomization.clampHistoryCursor(index, total)
+        historyCount = total.coerceAtLeast(0)
+        historyBar?.isVisible = historyCount > 0
+        historyIndicatorControl?.text = historyIndicatorLabel()
+        val canStepPrev = historyCount > 0 && (historyIndex == null || historyIndex!! > 0)
+        val canStepNext = historyIndex != null
+        historyPrevControl?.isEnabled = canStepPrev
+        historyPrevControl?.alpha = if (canStepPrev) 1f else 0.4f
+        historyNextControl?.isEnabled = canStepNext
+        historyNextControl?.alpha = if (canStepNext) 1f else 0.4f
+    }
+
+    private fun historyIndicatorLabel(): String {
+        val index = historyIndex
+        return if (index == null || historyCount <= 0) {
+            context.getString(R.string.overlay_history_live)
+        } else {
+            context.getString(R.string.overlay_history_indicator, index + 1, historyCount)
+        }
+    }
+
     /**
      * Pause-isolation gate: when overlay updates are paused showing turn A while live state moved
      * to turn B, disable and explain the retry entry without issuing any request against B.
@@ -1371,6 +1483,7 @@ class OverlayWindowManager(
             retryDisabled = retryDisabled,
             retryBlockedMessage = retryBlockedMessage,
         )
+        updateHistoryNavigation(historyIndex, historyCount)
     }
 
     private fun scheduleAnswerHeightUpdate() {
@@ -1487,15 +1600,20 @@ class OverlayWindowManager(
     }
 
     private fun styledAnswer(answer: String): CharSequence {
-        val styled = SpannableString(answer)
-        val code = Regex("```[^\\n]*\\n([\\s\\S]*?)```|`([^`]+)`")
-        code.findAll(answer).forEach { match ->
-            val start = match.range.first
-            val end = match.range.last + 1
-            styled.setSpan(TypefaceSpan("monospace"), start, end, 0)
-            styled.setSpan(BackgroundColorSpan(if (isNightMode) 0xFF171D26.toInt() else 0xFFE5EAF0.toInt()),
-                start, end, 0)
-            styled.setSpan(StyleSpan(Typeface.NORMAL), start, end, 0)
+        val parsed = OverlayMarkdown.parse(answer)
+        val styled = SpannableString(parsed.text)
+        val codeBg = if (isNightMode) 0xFF171D26.toInt() else 0xFFE5EAF0.toInt()
+        for (span in parsed.spans) {
+            when (span.kind) {
+                OverlayTextSpanKind.BOLD -> {
+                    styled.setSpan(StyleSpan(Typeface.BOLD), span.start, span.end, 0)
+                }
+                OverlayTextSpanKind.INLINE_CODE, OverlayTextSpanKind.CODE_BLOCK -> {
+                    styled.setSpan(TypefaceSpan("monospace"), span.start, span.end, 0)
+                    styled.setSpan(BackgroundColorSpan(codeBg), span.start, span.end, 0)
+                    styled.setSpan(StyleSpan(Typeface.NORMAL), span.start, span.end, 0)
+                }
+            }
         }
         return styled
     }
@@ -1558,6 +1676,10 @@ class OverlayWindowManager(
 
     internal fun translationNoticeVisibleForTest(): Boolean =
         translationNoticeControl?.isVisible == true && !translationNoticeControl?.text.isNullOrBlank()
+
+    var onHistoryPreviousCallback: (() -> Unit)? = null
+    var onHistoryNextCallback: (() -> Unit)? = null
+    var onHistoryLatestCallback: (() -> Unit)? = null
 
     private fun answerUpdatesLabel() = context.getString(
         if (answerUpdatesPaused) R.string.overlay_action_resume_answer_updates

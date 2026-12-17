@@ -146,4 +146,25 @@ class MockInterviewCoreTest {
         assertEquals(emptyList<String>(), store.state.value.finalized)
         assertEquals("本地识别草稿", emitted.last().partial)
     }
+
+    @Test
+    fun parsersAcceptMarkdownFencedJsonAndPreambleWithoutRelaxingSchema() {
+        val rawQuestions = JSONObject().put("questions", JSONArray().put(JSONObject()
+            .put("id", "q1").put("text", "请介绍 Redis 持久化机制。").put("category", "technical"))).toString()
+        val fencedQuestions = "Here is the JSON:\n```json\n$rawQuestions\n```\n"
+        assertEquals("q1", parseMockInterviewQuestions(fencedQuestions, 1).single().id)
+
+        val questions = listOf(MockInterviewQuestion("q1", "Question", "technical"))
+        val rawReport = JSONObject().put("overallScore", 88).put("summary", "表达清晰")
+            .put("strengths", JSONArray().put("覆盖 RDB 与 AOF"))
+            .put("improvements", JSONArray().put("补充刷盘策略对比"))
+            .put("answers", JSONArray().put(JSONObject().put("questionId", "q1")
+                .put("score", 88).put("feedback", "重点明确")
+                .put("suggestedAnswer", "我会结合业务容忍度权衡 RDB 与 AOF。"))).toString()
+        val wrappedReport = "\uFEFF```\n$rawReport\n```"
+        assertEquals(88, parseMockInterviewReport(wrappedReport, questions).overallScore)
+
+        val fencedInvalidScore = "```json\n${JSONObject(rawReport).put("overallScore", 150)}\n```"
+        assertThrows(IllegalArgumentException::class.java) { parseMockInterviewReport(fencedInvalidScore, questions) }
+    }
 }
