@@ -80,30 +80,35 @@ internal class PublicOnlyKnowledgeDns(
             }
         }
 
+        private fun u8(byte: Byte): Int = byte.toInt() and 0xff
+
+        private fun u16(high: Byte, low: Byte): Int = (u8(high) shl 8) or u8(low)
+
+        // IPv4 global public unicast allowlist. Reject every IANA special-purpose/reserved,
+        // multicast, broadcast and 0/8 block; only ordinary unicast outside those blocks passes.
         private fun isPublicIpv4(bytes: ByteArray): Boolean {
-            val a = bytes[0].toInt() and 0xff
-            val b = bytes[1].toInt() and 0xff
-            val c = bytes[2].toInt() and 0xff
-            return when {
-                a == 0 || a == 10 || a == 127 -> false
-                a == 100 && b in 64..127 -> false // CGNAT 100.64.0.0/10
-                a == 169 && b == 254 -> false // link-local
-                a == 172 && b in 16..31 -> false
-                a == 192 && b == 0 && c == 0 -> false // IETF protocol assignments
-                a == 192 && b == 0 && c == 2 -> false // TEST-NET-1
-                a == 192 && b == 88 && c == 99 -> false // 6to4 relay
-                a == 192 && b == 168 -> false
-                a == 198 && (b == 18 || b == 19) -> false // benchmark
-                a == 198 && b == 51 && c == 100 -> false // TEST-NET-2
-                a == 203 && b == 0 && c == 113 -> false // TEST-NET-3
-                a >= 224 -> false // multicast + reserved + broadcast
-                else -> true
-            }
+            val a = u8(bytes[0])
+            val b = u8(bytes[1])
+            val c = u8(bytes[2])
+            if (a == 0 || a >= 224) return false // 0/8 "this network", multicast 224/4, reserved 240/4, broadcast
+            if (a == 10 || a == 127) return false // private-use, loopback
+            if (a == 100 && b in 64..127) return false // CGNAT 100.64.0.0/10
+            if (a == 169 && b == 254) return false // link-local 169.254.0.0/16
+            if (a == 172 && b in 16..31) return false // private-use 172.16.0.0/12
+            if (a == 192 && b == 0 && c == 0) return false // IETF protocol assignments 192.0.0.0/24
+            if (a == 192 && b == 0 && c == 2) return false // TEST-NET-1 192.0.2.0/24
+            if (a == 192 && b == 88 && c == 99) return false // deprecated 6to4 relay anycast 192.88.99.0/24
+            if (a == 192 && b == 168) return false // private-use 192.168.0.0/16
+            if (a == 198 && (b == 18 || b == 19)) return false // benchmarking 198.18.0.0/15
+            if (a == 198 && b == 51 && c == 100) return false // TEST-NET-2 198.51.100.0/24
+            if (a == 203 && b == 0 && c == 113) return false // TEST-NET-3 203.0.113.0/24
+            return true
         }
 
         fun isPublicTargetHost(host: String): Boolean {
             val lowered = host.lowercase(Locale.ROOT).trim().trim('[', ']')
-            if (lowered.isBlank() || lowered == "localhost" || lowered.endsWith(".localhost") ||
+            if (lowered.isBlank() || lowered.contains('%') ||
+                lowered == "localhost" || lowered.endsWith(".localhost") ||
                 lowered.endsWith(".local") || lowered == "localhost."
             ) return false
             if (lowered.contains(':')) {
@@ -137,42 +142,76 @@ internal class PublicOnlyKnowledgeDns(
             return Ipv4Octets(numbers[0], numbers[1], numbers[2], numbers[3])
         }
 
+        private data class Ipv6GlobalUnicastPrefix(val networkTop32: Int, val prefixLength: Int) {
+            fun contains(top32: Int): Boolean {
+                val mask = if (prefixLength == 0) 0 else -1 shl (32 - prefixLength)
+                return (top32 and mask) == (networkTop32 and mask)
+            }
+        }
+
+        // Fail-closed allowlist snapshot of IANA "IPv6 Global Unicast Address Space" (updated
+        // 2025-10-10): only explicitly ALLOCATED RIR/IANA global-unicast prefixes are accepted.
+        // Anything else is rejected, including unallocated/reserved space inside 2000::/3
+        // (2d00::/8, 2e00::/7, 3000::/5, 3800::/6, ...), IETF protocol assignments 2001::/23
+        // (Teredo, benchmarking, ORCHIDv2, DETs and protocol anycasts), 6to4 2002::/16,
+        // documentation 2001:db8::/32 and 3fff::/20, former 6bone 3ffe::/16, SRv6 5f00::/16,
+        // and all transition, translation, private, link-local and multicast ranges.
+        // Future IANA allocations require updating this table; unknown space fails closed.
+        private val IPV6_GLOBAL_UNICAST_PREFIXES = listOf(
+            Ipv6GlobalUnicastPrefix(0x20010200, 23), // 2001:200::/23 APNIC
+            Ipv6GlobalUnicastPrefix(0x20010400, 23), // 2001:400::/23 ARIN
+            Ipv6GlobalUnicastPrefix(0x20010600, 23), // 2001:600::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20010800, 22), // 2001:800::/22 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20010c00, 23), // 2001:c00::/23 APNIC
+            Ipv6GlobalUnicastPrefix(0x20010e00, 23), // 2001:e00::/23 APNIC
+            Ipv6GlobalUnicastPrefix(0x20011200, 23), // 2001:1200::/23 LACNIC
+            Ipv6GlobalUnicastPrefix(0x20011400, 22), // 2001:1400::/22 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20011800, 23), // 2001:1800::/23 ARIN
+            Ipv6GlobalUnicastPrefix(0x20011a00, 23), // 2001:1a00::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20011c00, 22), // 2001:1c00::/22 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20012000, 19), // 2001:2000::/19 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20014000, 23), // 2001:4000::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20014200, 23), // 2001:4200::/23 AFRINIC
+            Ipv6GlobalUnicastPrefix(0x20014400, 23), // 2001:4400::/23 APNIC
+            Ipv6GlobalUnicastPrefix(0x20014600, 23), // 2001:4600::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20014800, 23), // 2001:4800::/23 ARIN
+            Ipv6GlobalUnicastPrefix(0x20014a00, 23), // 2001:4a00::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20014c00, 23), // 2001:4c00::/23 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20015000, 20), // 2001:5000::/20 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x20018000, 19), // 2001:8000::/19 APNIC
+            Ipv6GlobalUnicastPrefix(0x2001a000, 20), // 2001:a000::/20 APNIC
+            Ipv6GlobalUnicastPrefix(0x2001b000, 20), // 2001:b000::/20 APNIC
+            Ipv6GlobalUnicastPrefix(0x20030000, 18), // 2003::/18 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x24000000, 12), // 2400::/12 APNIC
+            Ipv6GlobalUnicastPrefix(0x24100000, 12), // 2410::/12 APNIC
+            Ipv6GlobalUnicastPrefix(0x26000000, 12), // 2600::/12 ARIN
+            Ipv6GlobalUnicastPrefix(0x26100000, 23), // 2610::/23 ARIN
+            Ipv6GlobalUnicastPrefix(0x26200000, 23), // 2620::/23 ARIN
+            Ipv6GlobalUnicastPrefix(0x26300000, 12), // 2630::/12 ARIN
+            Ipv6GlobalUnicastPrefix(0x28000000, 12), // 2800::/12 LACNIC
+            Ipv6GlobalUnicastPrefix(0x2a000000, 12), // 2a00::/12 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x2a100000, 12), // 2a10::/12 RIPE NCC
+            Ipv6GlobalUnicastPrefix(0x2c000000, 12), // 2c00::/12 AFRINIC
+        )
+
         private fun isPublicIpv6(bytes: ByteArray): Boolean {
-            val allPrefixZero = (0 until 10).all { bytes[it].toInt() == 0 }
-            // IPv4-mapped ::ffff:a.b.c.d: compare raw unsigned bytes; Byte.toInt() sign-extends
-            // 0xff to -1, so comparing directly against 0x0f/0xff is wrong.
-            if (allPrefixZero &&
-                (bytes[10].toInt() and 0xff) == 0xff && (bytes[11].toInt() and 0xff) == 0xff
+            require(bytes.size == 16)
+            // IPv4-mapped ::ffff:a.b.c.d: validate the embedded IPv4 destination. Byte.toInt()
+            // sign-extends 0xff to -1, so use unsigned byte comparisons here and in the IPv4
+            // checks (the prior 0x0f/0xff signed comparison produced false positives).
+            if ((0 until 10).all { bytes[it].toInt() == 0 } &&
+                u8(bytes[10]) == 0xff && u8(bytes[11]) == 0xff
             ) {
                 return isPublicIpv4(bytes.copyOfRange(12, 16))
             }
-            // Unspecified ::, loopback ::1 and IPv4-compatible ::a.b.c.d are never public targets.
-            if ((0 until 12).all { bytes[it].toInt() == 0 }) return false
-            val first = ((bytes[0].toInt() and 0xff) shl 8) or (bytes[1].toInt() and 0xff)
-            if ((first and 0xfe00) == 0xfc00) return false // ULA fc00::/7
-            if ((first and 0xffc0) == 0xfe80) return false // link-local fe80::/10
-            if ((first and 0xffc0) == 0xfec0) return false // deprecated site-local fec0::/10
-            if ((first and 0xff00) == 0xff00) return false // multicast ff00::/8
-            if (first == 0x0100 && (2 until 8).all { bytes[it].toInt() == 0 }) return false // discard-only 100::/64
-            // Well-known NAT64 64:ff9b::/96 embeds an IPv4 destination in the low 32 bits.
-            if (first == 0x0064 && (bytes[2].toInt() and 0xff) == 0xff && (bytes[3].toInt() and 0xff) == 0x9b &&
-                (4 until 12).all { bytes[it].toInt() == 0 }
-            ) {
-                return isPublicIpv4(bytes.copyOfRange(12, 16))
-            }
-            // 6to4 2002::/16 embeds an IPv4 address in bytes 2..5.
-            if (first == 0x2002) return isPublicIpv4(bytes.copyOfRange(2, 6))
-            // Teredo 2001::/32 (obfuscated relay/client addresses) is not treated as a public target.
-            if (first == 0x2001 && bytes[2].toInt() == 0 && bytes[3].toInt() == 0) return false
-            if (first == 0x2001 && (bytes[2].toInt() and 0xff) == 0x0d && (bytes[3].toInt() and 0xff) == 0xb8) {
-                return false // documentation 2001:db8::/32
-            }
-            if (first == 0x2001 && (bytes[2].toInt() and 0xff) == 0x00 && (bytes[3].toInt() and 0xff) == 0x20) {
-                return false // ORCHIDv2 2001:20::/28
-            }
-            if (first == 0x3fff && ((bytes[2].toInt() and 0xff) shl 8 or (bytes[3].toInt() and 0xf0)) == 0) {
-                return false // documentation 3fff::/20
-            }
+            val first = u16(bytes[0], bytes[1])
+            // Only the 2000::/3 global-unicast address space is eligible, and within it only
+            // prefixes explicitly present in the IANA allocation allowlist above.
+            if ((first and 0xe000) != 0x2000) return false
+            val top32 = (first shl 16) or u16(bytes[2], bytes[3])
+            if (IPV6_GLOBAL_UNICAST_PREFIXES.none { it.contains(top32) }) return false
+            // 2001:db8::/32 documentation lies inside 2001:c00::/23 but is never a public target.
+            if (first == 0x2001 && u16(bytes[2], bytes[3]) == 0x0db8) return false
             return true
         }
     }

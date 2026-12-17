@@ -39,6 +39,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import javax.net.SocketFactory
 import kotlin.concurrent.thread
 
 class LocalKnowledgeTest {
@@ -90,6 +92,91 @@ class LocalKnowledgeTest {
     private fun directProxySelector(): ProxySelector = object : ProxySelector() {
         override fun select(uri: URI?): List<Proxy> = listOf(Proxy.NO_PROXY)
         override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+    }
+
+    // Offline round-4 boundary tables. Every entry is a numeric literal (no DNS) and normal
+    // public controls stay alongside special-purpose, reserved and transition ranges.
+    private val publicTargetSamples = listOf(
+        "1.1.1.1", "8.8.8.8", "93.184.216.34",
+        "100.63.255.255", "100.128.0.0",
+        "169.253.255.255", "169.255.0.0",
+        "172.15.255.255", "172.32.0.0",
+        "192.0.1.255", "192.0.3.0",
+        "192.167.255.255", "192.169.0.0",
+        "198.17.255.255", "198.20.0.0",
+        "198.51.101.0", "203.0.114.0",
+        "223.255.255.255",
+        "2001:200::1",
+        "2001:4860:4860::8888",
+        "2003::1",
+        "2404:6800:4003:c02::8a",
+        "2606:4700:4700::1111",
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "2a00:1450:400b:c02::64",
+    )
+
+    private val rejectedTargetSamples = listOf(
+        // IPv4 special-purpose, private, loopback, link-local, CGNAT, documentation,
+        // benchmarking, relay anycast, multicast, reserved and broadcast boundaries.
+        "0.0.0.0", "0.255.255.255",
+        "10.0.0.0", "10.255.255.255",
+        "100.64.0.0", "100.127.255.255",
+        "127.0.0.0", "127.255.255.255",
+        "169.254.0.0", "169.254.255.255",
+        "172.16.0.0", "172.31.255.255",
+        "192.0.0.0", "192.0.0.255",
+        "192.0.2.0", "192.0.2.255",
+        "192.88.99.0", "192.88.99.255",
+        "192.168.0.0", "192.168.255.255",
+        "198.18.0.0", "198.19.255.255",
+        "198.51.100.0", "198.51.100.255",
+        "203.0.113.0", "203.0.113.255",
+        "224.0.0.0", "239.255.255.255",
+        "240.0.0.0", "255.255.255.255",
+        // IPv6 unspecified, loopback, mapped-IPv4 specials, compatible, NAT64,
+        // discard/dummy, IETF protocol assignments, Teredo, benchmarking, ORCHIDv2, DETs,
+        // 6to4, documentation, unallocated/reserved space in 2000::/3, former 6bone,
+        // SRv6, ULA, link/site-local and multicast.
+        "::", "::1",
+        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1",
+        "::ffff:192.0.2.1", "::ffff:224.0.0.1",
+        "64:ff9b::7f00:1", "64:ff9b::5db8:d822", "64:ff9b:1::1",
+        "100::1", "100::ffff:ffff", "100:0:0:1::1",
+        "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:1::1", "2001:1ff:ffff::1", "2001:2::1", "2001:3::1",
+        "2001:4:112::1", "2001:10::1", "2001:20::1", "2001:30::1",
+        "2001:db8::1",
+        "2002::1", "2002:5db8:d822::1",
+        "2000::1", "2d00::1", "2e00::1", "3000::1", "3800::1",
+        "3ffe::1", "3fff::1", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "3fff:1000::1", "4000::1", "5f00::1",
+        "fc00::1", "fd00::1", "fe80::1", "fec0::1", "ff02::1",
+    )
+
+    private fun literalHost(address: String): String =
+        if (address.contains(':')) "[$address]" else address
+
+    private fun refusingSocketFactory(attempts: AtomicInteger): SocketFactory = object : SocketFactory() {
+        private fun refuse(): Socket {
+            attempts.incrementAndGet()
+            throw IOException("offline test: socket creation is forbidden")
+        }
+
+        override fun createSocket(): Socket = refuse()
+        override fun createSocket(host: String?, port: Int): Socket = refuse()
+        override fun createSocket(
+            host: String?,
+            port: Int,
+            localHost: InetAddress?,
+            localPort: Int,
+        ): Socket = refuse()
+        override fun createSocket(host: InetAddress?, port: Int): Socket = refuse()
+        override fun createSocket(
+            address: InetAddress?,
+            port: Int,
+            localAddress: InetAddress?,
+            localPort: Int,
+        ): Socket = refuse()
     }
 
     private fun testController(
@@ -1487,6 +1574,29 @@ class LocalKnowledgeTest {
         assertEquals(16, rawMappedPublic.address.size)
         assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(rawMappedPublic))
         assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName("::ffff:93.184.216.34")))
+        listOf(
+            intArrayOf(0, 0, 0, 0), intArrayOf(100, 64, 0, 1), intArrayOf(192, 0, 2, 1),
+            intArrayOf(198, 18, 0, 1), intArrayOf(224, 0, 0, 1), intArrayOf(255, 255, 255, 255),
+        ).forEach { octets ->
+            assertFalse(
+                "raw mapped IPv4 must reject ${octets.joinToString(".")}",
+                PublicOnlyKnowledgeDns.isPublicAddress(
+                    rawIpv4MappedAddress(octets[0], octets[1], octets[2], octets[3]),
+                ),
+            )
+        }
+        listOf(
+            intArrayOf(1, 1, 1, 1), intArrayOf(100, 63, 255, 255), intArrayOf(100, 128, 0, 0),
+            intArrayOf(172, 32, 0, 0), intArrayOf(198, 51, 101, 1), intArrayOf(203, 0, 114, 1),
+            intArrayOf(223, 255, 255, 255),
+        ).forEach { octets ->
+            assertTrue(
+                "raw mapped IPv4 must allow ${octets.joinToString(".")}",
+                PublicOnlyKnowledgeDns.isPublicAddress(
+                    rawIpv4MappedAddress(octets[0], octets[1], octets[2], octets[3]),
+                ),
+            )
+        }
 
         assertThrows(UnknownHostException::class.java) {
             PublicOnlyKnowledgeDns { listOf(rawMappedLoopback) }.lookup("mapped-private.example")
@@ -1501,6 +1611,209 @@ class LocalKnowledgeTest {
             assertFalse("expected rejected mapped host: $host", PublicOnlyKnowledgeDns.isPublicTargetHost(host))
         }
         assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("::ffff:93.184.216.34"))
+    }
+
+    // P1 KB-04 round 4: confirm the address classifier is a fail-closed allowlist. The table
+    // covers every IANA IPv4 special-purpose boundary and IPv6 special/reserved/transition
+    // families, including unallocated space inside 2000::/3 that the prior default-allow branch
+    // accepted, alongside normal public IPv4/IPv6 controls. All literals are parsed offline.
+    @Test
+    fun p1_publicAddressAllowlistRejectsSpecialReservedAndTransitionRangesTableDriven() {
+        publicTargetSamples.forEach { address ->
+            assertTrue(
+                "expected public address: $address",
+                PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName(address)),
+            )
+        }
+        rejectedTargetSamples.forEach { address ->
+            assertFalse(
+                "expected rejected address: $address",
+                PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName(address)),
+            )
+        }
+    }
+
+    // P1 KB-04 round 4: rejected targets must behave identically as URL literals, as DNS
+    // answers and as redirect hops, while public samples stay accepted on all three paths.
+    @Test
+    fun p1_publicTargetPolicyIsConsistentForLiteralsDnsAndRedirects() = runBlocking {
+        publicTargetSamples.forEach { address ->
+            assertTrue("expected accepted host: $address", PublicOnlyKnowledgeDns.isPublicTargetHost(address))
+            assertNotNull(
+                "expected accepted literal URL: $address",
+                OkHttpKnowledgeHttpClient.buildGetRequest("http://${literalHost(address)}/article"),
+            )
+            val resolved = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName(address)) }
+                .lookup("public-table.example")
+            assertEquals(1, resolved.size)
+        }
+        rejectedTargetSamples.forEach { address ->
+            assertFalse("expected rejected host: $address", PublicOnlyKnowledgeDns.isPublicTargetHost(address))
+            assertNull(
+                "expected rejected literal URL: $address",
+                OkHttpKnowledgeHttpClient.buildGetRequest("http://${literalHost(address)}/private"),
+            )
+            assertThrows(UnknownHostException::class.java) {
+                PublicOnlyKnowledgeDns { listOf(InetAddress.getByName(address)) }
+                    .lookup("blocked-table.example")
+            }
+        }
+
+        // Every rejected literal as a redirect Location is stopped after the first public hop;
+        // the fake client would fail the test if the blocked hop were ever requested.
+        rejectedTargetSamples.forEach { address ->
+            val startUrl = "https://example.com/start"
+            val blockedUrl = "https://${literalHost(address)}/private"
+            val calls = ArrayList<String>()
+            val importer = KnowledgeRemoteImporter(
+                FakeHttpClient { url, _, _ ->
+                    calls.add(url)
+                    if (url == startUrl) {
+                        KnowledgeHttpResult.Success(
+                            statusCode = 302,
+                            body = "",
+                            contentType = "text/html",
+                            location = blockedUrl,
+                        )
+                    } else {
+                        error("blocked redirect hop was requested: $url")
+                    }
+                },
+            )
+            val error = assertThrows(KnowledgeImportException::class.java) {
+                runBlocking { importer.importWebPage(startUrl) }
+            }
+            assertEquals("redirect literal $address", KnowledgeImportFailure.INVALID_INPUT, error.reason)
+            assertEquals("redirect literal $address", listOf(startUrl), calls)
+        }
+
+        // Zone-qualified IPv6 literals must never pass host validation.
+        listOf(
+            "fe80::1%eth0", "fe80::1%25eth0", "2001:4860:4860::8888%eth0",
+        ).forEach { address ->
+            assertFalse("expected rejected zone host: $address", PublicOnlyKnowledgeDns.isPublicTargetHost(address))
+            assertFalse(
+                "expected rejected bracketed zone host: [$address]",
+                PublicOnlyKnowledgeDns.isPublicTargetHost("[$address]"),
+            )
+            assertNull(
+                "expected rejected zone URL: $address",
+                OkHttpKnowledgeHttpClient.buildGetRequest("http://[$address]/a"),
+            )
+        }
+
+        // A public redirect control still imports offline when both hops are explicitly public.
+        val publicCalls = ArrayList<String>()
+        val publicImporter = KnowledgeRemoteImporter(
+            FakeHttpClient { url, _, _ ->
+                publicCalls.add(url)
+                when (url) {
+                    "https://example.com/start" -> KnowledgeHttpResult.Success(
+                        302, "", "text/html", location = "https://93.184.216.34/final",
+                    )
+                    "https://93.184.216.34/final" -> KnowledgeHttpResult.Success(
+                        200, "<html><body><p>PUBLIC_REDIRECT_CONTROL 公开重定向正文</p></body></html>", "text/html",
+                    )
+                    else -> error("unexpected public hop: $url")
+                }
+            },
+        )
+        val draft = publicImporter.importWebPage("https://example.com/start")
+        assertEquals(listOf("https://example.com/start", "https://93.184.216.34/final"), publicCalls)
+        assertEquals("https://93.184.216.34/final", draft.sourceUri)
+        assertTrue(draft.sections.any { it.text.contains("PUBLIC_REDIRECT_CONTROL") })
+    }
+
+    // P1 KB-04 round 4: verify zero network connections for rejected literals, DNS answers and
+    // redirect hops using an OkHttp client whose socket factory refuses and counts socket
+    // creation. A public positive control must reach the socket stage instead of being blocked.
+    @Test
+    fun p1_rejectedTargetsCauseZeroConnectionsAcrossLiteralDnsAndRedirectHops() = runBlocking {
+        val socketAttempts = AtomicInteger()
+        var resolvedAddress = InetAddress.getByName(rejectedTargetSamples.first())
+        val base = InterviewNetwork.client.newBuilder()
+            .proxySelector(directProxySelector())
+            .socketFactory(refusingSocketFactory(socketAttempts))
+            .build()
+        val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base)
+            .dns(PublicOnlyKnowledgeDns { listOf(resolvedAddress) })
+            .build()
+        val http = OkHttpKnowledgeHttpClient(client)
+
+        // Rejected IP literals fail at URL validation, before any call or socket.
+        rejectedTargetSamples.forEach { address ->
+            val result = http.get("http://${literalHost(address)}/private", 1_000, null)
+            assertTrue("literal $address should fail", result is KnowledgeHttpResult.Failure)
+            assertEquals(
+                "literal $address",
+                KnowledgeImportFailure.INVALID_INPUT,
+                (result as KnowledgeHttpResult.Failure).reason,
+            )
+        }
+        assertEquals(0, socketAttempts.get())
+
+        // Rejected DNS answers fail in the DNS stage for every table entry.
+        rejectedTargetSamples.forEach { address ->
+            resolvedAddress = InetAddress.getByName(address)
+            val result = http.get("http://blocked.example/private", 1_000, null)
+            assertTrue("dns $address should fail", result is KnowledgeHttpResult.Failure)
+            assertEquals(
+                "dns $address",
+                KnowledgeImportFailure.NETWORK,
+                (result as KnowledgeHttpResult.Failure).reason,
+            )
+        }
+        assertEquals(0, socketAttempts.get())
+
+        // Rejected DNS answers are also blocked when reached through a redirect hop.
+        val redirectCalls = Collections.synchronizedList(mutableListOf<String>())
+        val redirectBase = InterviewNetwork.client.newBuilder()
+            .proxySelector(directProxySelector())
+            .socketFactory(refusingSocketFactory(socketAttempts))
+            .addInterceptor { chain ->
+                val request = chain.request()
+                redirectCalls.add(request.url.toString())
+                if (request.url.host == "example.com") {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://blocked.example/final")
+                        .body("".toResponseBody("text/html".toMediaType()))
+                        .build()
+                } else {
+                    chain.proceed(request)
+                }
+            }
+            .build()
+        var redirectAddress = InetAddress.getByName(rejectedTargetSamples.first())
+        val redirectClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(redirectBase)
+            .dns(PublicOnlyKnowledgeDns { listOf(redirectAddress) })
+            .build()
+        val redirectImporter = KnowledgeRemoteImporter(OkHttpKnowledgeHttpClient(redirectClient))
+        rejectedTargetSamples.forEach { address ->
+            redirectAddress = InetAddress.getByName(address)
+            redirectCalls.clear()
+            val error = assertThrows(KnowledgeImportException::class.java) {
+                runBlocking { redirectImporter.importWebPage("https://example.com/start") }
+            }
+            assertEquals("redirect dns $address", KnowledgeImportFailure.NETWORK, error.reason)
+            assertEquals(
+                "redirect dns $address",
+                listOf("https://example.com/start", "https://blocked.example/final"),
+                redirectCalls.toList(),
+            )
+        }
+        assertEquals(0, socketAttempts.get())
+
+        // Positive control: a public target passes URL, proxy and DNS policy and reaches the
+        // (offline refusing) socket factory; no real socket or external host is ever touched.
+        resolvedAddress = InetAddress.getByName("93.184.216.34")
+        val publicResult = http.get("http://public.example/article", 1_000, null)
+        assertTrue(publicResult is KnowledgeHttpResult.Failure)
+        assertEquals(KnowledgeImportFailure.NETWORK, (publicResult as KnowledgeHttpResult.Failure).reason)
+        assertTrue("public target should reach socket stage", socketAttempts.get() > 0)
     }
 
     @Test
