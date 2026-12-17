@@ -84,8 +84,11 @@ internal class PublicOnlyKnowledgeDns(
 
         private fun u16(high: Byte, low: Byte): Int = (u8(high) shl 8) or u8(low)
 
-        // IPv4 global public unicast allowlist. Reject every IANA special-purpose/reserved,
-        // multicast, broadcast and 0/8 block; only ordinary unicast outside those blocks passes.
+        // IPv4 global public unicast allowlist. Reject every IANA IPv4 Special-Purpose Address
+        // Registry range (including the entries marked Globally Reachable=True: PCP/TURN/DNS-SD
+        // anycast inside 192.0.0.0/24, AS112-v4 192.31.196.0/24, AMT 192.52.193.0/24 and Direct
+        // Delegation AS112 Service 192.175.48.0/24), plus multicast, reserved, broadcast and 0/8;
+        // only ordinary unicast outside those blocks passes.
         private fun isPublicIpv4(bytes: ByteArray): Boolean {
             val a = u8(bytes[0])
             val b = u8(bytes[1])
@@ -97,8 +100,11 @@ internal class PublicOnlyKnowledgeDns(
             if (a == 172 && b in 16..31) return false // private-use 172.16.0.0/12
             if (a == 192 && b == 0 && c == 0) return false // IETF protocol assignments 192.0.0.0/24
             if (a == 192 && b == 0 && c == 2) return false // TEST-NET-1 192.0.2.0/24
+            if (a == 192 && b == 31 && c == 196) return false // special-purpose AS112-v4 192.31.196.0/24
+            if (a == 192 && b == 52 && c == 193) return false // special-purpose AMT 192.52.193.0/24
             if (a == 192 && b == 88 && c == 99) return false // deprecated 6to4 relay anycast 192.88.99.0/24
             if (a == 192 && b == 168) return false // private-use 192.168.0.0/16
+            if (a == 192 && b == 175 && c == 48) return false // special-purpose Direct Delegation AS112 192.175.48.0/24
             if (a == 198 && (b == 18 || b == 19)) return false // benchmarking 198.18.0.0/15
             if (a == 198 && b == 51 && c == 100) return false // TEST-NET-2 198.51.100.0/24
             if (a == 203 && b == 0 && c == 113) return false // TEST-NET-3 203.0.113.0/24

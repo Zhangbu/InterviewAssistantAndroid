@@ -94,7 +94,7 @@ class LocalKnowledgeTest {
         override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
     }
 
-    // Offline round-4 boundary tables. Every entry is a numeric literal (no DNS) and normal
+    // Offline round-4/5 boundary tables. Every entry is a numeric literal (no DNS) and normal
     // public controls stay alongside special-purpose, reserved and transition ranges.
     private val publicTargetSamples = listOf(
         "1.1.1.1", "8.8.8.8", "93.184.216.34",
@@ -102,7 +102,10 @@ class LocalKnowledgeTest {
         "169.253.255.255", "169.255.0.0",
         "172.15.255.255", "172.32.0.0",
         "192.0.1.255", "192.0.3.0",
+        "192.31.195.255", "192.31.197.0",
+        "192.52.192.255", "192.52.194.0",
         "192.167.255.255", "192.169.0.0",
+        "192.175.47.255", "192.175.49.0",
         "198.17.255.255", "198.20.0.0",
         "198.51.101.0", "203.0.114.0",
         "223.255.255.255",
@@ -117,7 +120,8 @@ class LocalKnowledgeTest {
 
     private val rejectedTargetSamples = listOf(
         // IPv4 special-purpose, private, loopback, link-local, CGNAT, documentation,
-        // benchmarking, relay anycast, multicast, reserved and broadcast boundaries.
+        // benchmarking, relay anycast, AS112/AMT/Direct Delegation AS112 special-purpose,
+        // multicast, reserved and broadcast boundaries.
         "0.0.0.0", "0.255.255.255",
         "10.0.0.0", "10.255.255.255",
         "100.64.0.0", "100.127.255.255",
@@ -126,8 +130,14 @@ class LocalKnowledgeTest {
         "172.16.0.0", "172.31.255.255",
         "192.0.0.0", "192.0.0.255",
         "192.0.2.0", "192.0.2.255",
+        // IANA IPv4 special-purpose /24s whose registry row is Globally Reachable=True but
+        // which are still excluded because the declared policy excludes all special-purpose
+        // ranges: AS112-v4, AMT and Direct Delegation AS112 Service.
+        "192.31.196.0", "192.31.196.255",
+        "192.52.193.0", "192.52.193.255",
         "192.88.99.0", "192.88.99.255",
         "192.168.0.0", "192.168.255.255",
+        "192.175.48.0", "192.175.48.255",
         "198.18.0.0", "198.19.255.255",
         "198.51.100.0", "198.51.100.255",
         "203.0.113.0", "203.0.113.255",
