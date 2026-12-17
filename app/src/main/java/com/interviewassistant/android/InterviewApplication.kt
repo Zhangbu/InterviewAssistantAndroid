@@ -30,6 +30,10 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
     internal val liveDiagnostics by lazy {
         LiveDiagnosticsRecorder(java.io.File(filesDir, "live_diagnostics"))
     }
+
+    internal val localKnowledgeController by lazy {
+        LocalKnowledgeController.create(this)
+    }
 }
 
 internal val Context.interviewSession: InterviewViewModel

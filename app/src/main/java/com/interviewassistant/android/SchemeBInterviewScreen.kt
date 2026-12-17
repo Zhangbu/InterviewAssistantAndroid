@@ -127,6 +127,7 @@ internal fun InterviewScreen(
     openNotificationSettings: () -> Unit = {},
     openOverlaySettings: () -> Unit = {},
     vocabularyController: TechnicalVocabularyController? = null,
+    localKnowledgeController: LocalKnowledgeController? = null,
     historyController: InterviewHistoryController? = null,
     pendingRestorePreview: HistoryBackupPreview? = null,
     historyBackupFeedback: String? = null,
@@ -385,6 +386,15 @@ internal fun InterviewScreen(
                             session.jd,
                             projects.documents.joinToString(" ") { it.text },
                         ).filter(String::isNotBlank).joinToString("\n"),
+                        onBack = { prepareSubPage = null },
+                    )
+                    return
+                }
+            }
+            "knowledge" -> {
+                localKnowledgeController?.let { controller ->
+                    LocalKnowledgeScreen(
+                        controller = controller,
                         onBack = { prepareSubPage = null },
                     )
                     return
@@ -667,6 +677,23 @@ internal fun InterviewScreen(
                             onClick = { prepareSubPage = "language_link" },
                             showDividerBelow = true,
                         )
+                        if (localKnowledgeController != null) {
+                            val knowledgeState by localKnowledgeController.state.collectAsState()
+                            SchemeBNavigationRow(
+                                title = stringResource(R.string.local_kb_nav_title),
+                                subtitle = if (knowledgeState.libraries.isEmpty()) {
+                                    stringResource(R.string.local_kb_nav_summary_empty)
+                                } else {
+                                    stringResource(
+                                        R.string.local_kb_nav_summary,
+                                        knowledgeState.selectedActiveLibraryCount,
+                                        knowledgeState.totalDocumentCount,
+                                    )
+                                },
+                                onClick = { prepareSubPage = "knowledge" },
+                                showDividerBelow = true,
+                            )
+                        }
                         if (vocabularyController != null) {
                             val vocabState by vocabularyController.state.collectAsState()
                             SchemeBNavigationRow(
@@ -1194,6 +1221,15 @@ internal fun SchemeBLiveTabContent(
                         )
                     }
 
+                    if (session.localKnowledgeStatus.isNotBlank()) {
+                        Text(
+                            text = session.localKnowledgeStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+
                     if (session.generating) {
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth(),
@@ -1338,6 +1374,28 @@ internal fun SchemeBLiveTabContent(
                         session.remoteQuestionSources.forEach { source ->
                             Text(
                                 text = "${source.title} · ${source.path}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkMuted,
+                            )
+                        }
+                    }
+
+                    if (session.localKnowledgeSources.isNotEmpty()) {
+                        HorizontalDivider(color = palette.borderHairline)
+                        Text(
+                            text = stringResource(R.string.local_kb_live_sources_title),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.inkSecondary,
+                        )
+                        session.localKnowledgeSources.distinctBy { source ->
+                            "${source.libraryId}|${source.documentId}|${source.locator}"
+                        }.forEach { source ->
+                            Text(
+                                text = buildString {
+                                    append(source.documentTitle.take(80))
+                                    append(" · ").append(source.libraryName.take(40))
+                                    if (source.locator.isNotBlank()) append(" · ").append(source.locator.take(80))
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.inkMuted,
                             )

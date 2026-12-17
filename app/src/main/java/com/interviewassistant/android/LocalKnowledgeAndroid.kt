@@ -1,0 +1,79 @@
+package com.interviewassistant.android
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
+internal class AndroidKnowledgePdfExtractor(context: Context) : KnowledgePdfExtractor {
+    private val appContext = context.applicationContext
+
+    override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> {
+        PDFBoxResourceLoader.init(appContext)
+        PDDocument.load(bytes).use { document ->
+            val pageCount = document.numberOfPages
+            if (pageCount <= 0) return emptyList()
+            val pages = ArrayList<ParsedPdfPage>()
+            for (pageNumber in 1..minOf(pageCount, MAX_PDF_PAGES)) {
+                val text = PDFTextStripper().apply {
+                    sortByPosition = true
+                    startPage = pageNumber
+                    endPage = pageNumber
+                }.getText(document)
+                if (text.isNotBlank()) pages.add(ParsedPdfPage(pageNumber, text))
+            }
+            return pages
+        }
+    }
+
+    private companion object {
+        const val MAX_PDF_PAGES = 80
+    }
+}
+
+internal object AndroidLocalFileReader {
+    fun read(context: Context, uri: Uri): Pair<String, ByteArray> {
+        val resolver = context.contentResolver
+        val displayName = try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }?.trim()?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.takeIf(String::isNotBlank)
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+            ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法读取所选文件的文件名。")
+        val bytes = try {
+            resolver.openInputStream(uri)?.use { input -> readLimited(input, KnowledgeTextLimits.MAX_LOCAL_FILE_BYTES) }
+        } catch (error: KnowledgeImportException) {
+            throw error
+        } catch (_: SecurityException) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法读取所选文件，请重新选择文件。")
+        } catch (_: Exception) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "读取本地文件失败，未导入。")
+        } ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法打开所选文件。")
+        return displayName.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS) to bytes
+    }
+
+    private fun readLimited(input: InputStream, limit: Int): ByteArray {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8_192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (output.size() + count > limit) {
+                throw KnowledgeImportException(
+                    KnowledgeImportFailure.TOO_LARGE,
+                    "文件超过 ${limit / (1024 * 1024)} MB 限制。",
+                )
+            }
+            output.write(buffer, 0, count)
+        }
+        return output.toByteArray()
+    }
+}

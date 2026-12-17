@@ -1,0 +1,632 @@
+package com.interviewassistant.android
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.coroutineContext
+
+internal sealed interface KnowledgeHttpResult {
+    data class Success(
+        val statusCode: Int,
+        val body: String,
+        val contentType: String = "",
+        val location: String = "",
+    ) : KnowledgeHttpResult
+
+    data class Failure(
+        val reason: KnowledgeImportFailure,
+        val httpStatus: Int? = null,
+    ) : KnowledgeHttpResult
+}
+
+internal interface KnowledgeHttpClient {
+    suspend fun get(url: String, maxBytes: Int, accept: String? = null): KnowledgeHttpResult
+}
+
+internal class OkHttpKnowledgeHttpClient(
+    private val callFactory: Call.Factory = defaultClient,
+) : KnowledgeHttpClient {
+    override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult {
+        val request = buildGetRequest(url, accept) ?: return KnowledgeHttpResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        return suspendCancellableCoroutine { continuation ->
+            val call = callFactory.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isActive) return
+                    val reason = if (e is SocketTimeoutException ||
+                        (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true)
+                    ) KnowledgeImportFailure.TIMEOUT else KnowledgeImportFailure.NETWORK
+                    continuation.resume(KnowledgeHttpResult.Failure(reason))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        if (!continuation.isActive) return
+                        val contentType = res.header("Content-Type").orEmpty()
+                        val status = res.code
+                        if (status !in 200..299) {
+                            continuation.resume(
+                                KnowledgeHttpResult.Success(
+                                    statusCode = status,
+                                    body = "",
+                                    contentType = contentType,
+                                    location = res.header("Location").orEmpty(),
+                                ),
+                            )
+                            return
+                        }
+                        val declaredLength = res.header("Content-Length")?.toLongOrNull()
+                        if (declaredLength != null && declaredLength > maxBytes) {
+                            continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
+                            return
+                        }
+                        try {
+                            val body = res.body
+                            if (body == null) {
+                                continuation.resume(KnowledgeHttpResult.Success(status, "", contentType))
+                                return
+                            }
+                            val output = ByteArrayOutputStream()
+                            val buffer = ByteArray(8_192)
+                            val input = body.byteStream()
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                if (output.size() + count > maxBytes) {
+                                    call.cancel()
+                                    if (continuation.isActive) {
+                                        continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
+                                    }
+                                    return
+                                }
+                                output.write(buffer, 0, count)
+                            }
+                            val text = output.toByteArray().toString(Charsets.UTF_8)
+                            if (continuation.isActive) {
+                                continuation.resume(KnowledgeHttpResult.Success(status, text, contentType))
+                            }
+                        } catch (error: IOException) {
+                            if (!continuation.isActive) return
+                            val reason = if (error is SocketTimeoutException) KnowledgeImportFailure.TIMEOUT
+                            else KnowledgeImportFailure.NETWORK
+                            continuation.resume(KnowledgeHttpResult.Failure(reason, status))
+                        } catch (error: Exception) {
+                            if (continuation.isActive) {
+                                continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.NETWORK, status))
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    companion object {
+        internal val defaultClient: OkHttpClient = InterviewNetwork.client.newBuilder()
+            // Redirects are resolved explicitly so every hop is validated as a public URL.
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        internal fun buildGetRequest(url: String, accept: String? = null): Request? {
+            val parsed = url.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme !in setOf("http", "https") || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                return null
+            }
+            val builder = Request.Builder()
+                .url(parsed)
+                .header("User-Agent", "InterviewAssistantAndroid-LocalKnowledge")
+            if (!accept.isNullOrBlank()) builder.header("Accept", accept)
+            // Public sources only: never attach Authorization, cookies or user credentials.
+            return builder.get().build()
+        }
+    }
+}
+
+internal data class GitHubRepoRef(
+    val owner: String,
+    val repo: String,
+    val branch: String? = null,
+)
+
+internal data class KnowledgeRemoteImportBatch(
+    val documents: List<KnowledgeDocumentDraft>,
+    val skippedPaths: List<String> = emptyList(),
+)
+
+internal class KnowledgeRemoteImporter(
+    private val http: KnowledgeHttpClient,
+    private val now: () -> Long = { System.currentTimeMillis() },
+    private val maxFiles: Int = KnowledgeTextLimits.MAX_IMPORT_FILES_GITHUB,
+    private val maxFileBytes: Int = KnowledgeTextLimits.MAX_GITHUB_FILE_BYTES,
+    private val maxTotalBytes: Int = KnowledgeTextLimits.MAX_GITHUB_TOTAL_BYTES,
+) {
+    suspend fun importGitHub(rawUrl: String): KnowledgeRemoteImportBatch {
+        val ref = parseGitHubUrl(rawUrl)
+        coroutineContext.ensureActive()
+        val apiBase = "https://api.github.com/repos/${ref.owner}/${ref.repo}"
+        val repoJson = fetchGitHubApiJson(apiBase, "GitHub 仓库信息")
+        if (repoJson.optBoolean("private", false)) {
+            throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "仅支持公开 GitHub 仓库，私有仓库不会导入。",
+            )
+        }
+        val repoFullName = repoJson.optString("full_name").ifBlank { "${ref.owner}/${ref.repo}" }
+        val defaultBranch = repoJson.optString("default_branch").trim()
+        val branch = ref.branch?.takeIf(String::isNotBlank) ?: defaultBranch
+        if (branch.isBlank()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 仓库响应缺少默认分支。")
+        }
+        val licenseJson = repoJson.optJSONObject("license")
+        val license = licenseJson?.optString("spdx_id").orEmpty().trim()
+            .takeUnless { it.isBlank() || it.equals("NOASSERTION", ignoreCase = true) }
+            ?: licenseJson?.optString("name").orEmpty().trim()
+        val licenseUrl = licenseJson?.optString("url").orEmpty().trim()
+
+        val commitJson = fetchGitHubApiJson(
+            "$apiBase/commits/${encodeSegment(branch)}",
+            "GitHub 提交信息",
+        )
+        val commitSha = commitJson.optString("sha").trim().lowercase(Locale.ROOT)
+        if (!Regex("[0-9a-f]{40}").matches(commitSha)) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 提交 SHA 无效，已中止导入。")
+        }
+        val treeSha = commitJson.optJSONObject("commit")?.optJSONObject("tree")?.optString("sha")
+            ?.trim()?.takeIf { Regex("[0-9a-fA-F]{40}").matches(it) } ?: commitSha
+        val treeJson = fetchGitHubApiJson(
+            "$apiBase/git/trees/$treeSha?recursive=1",
+            "GitHub 仓库文件树",
+        )
+        val tree = treeJson.optJSONArray("tree")
+            ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 文件树响应格式无效。")
+        val entries = ArrayList<Pair<String, Long?>>()
+        val excludedPaths = ArrayList<String>()
+        for (index in 0 until minOf(tree.length(), 20_000)) {
+            val item = tree.optJSONObject(index) ?: continue
+            if (item.optString("type") != "blob") continue
+            val path = item.optString("path").trim()
+            if (path.isBlank()) continue
+            if (isExcludedGitHubPath(path)) {
+                excludedPaths.add(path)
+                continue
+            }
+            val size = if (item.has("size")) item.optLong("size").takeIf { it > 0 } else null
+            if (size != null && size > maxFileBytes) {
+                excludedPaths.add(path)
+                continue
+            }
+            entries.add(path to size)
+        }
+        val selected = entries
+            .sortedWith(compareBy<Pair<String, Long?>> { githubPathPriority(it.first) }
+                .thenBy { it.first.length }
+                .thenBy { it.first })
+            .take(maxFiles)
+        if (selected.isEmpty()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "仓库中没有找到可导入的公开文本文件。")
+        }
+        val skippedPaths = ArrayList<String>()
+        skippedPaths.addAll(excludedPaths)
+        entries.filter { entry -> selected.none { it.first == entry.first } }.forEach { skippedPaths.add(it.first) }
+        if (treeContainsPath(tree, "docs/example.json")) skippedPaths.add("docs/example.json")
+
+        val drafts = ArrayList<KnowledgeDocumentDraft>()
+        var totalBytes = 0
+        for ((index, entry) in selected.withIndex()) {
+            val path = entry.first
+            coroutineContext.ensureActive()
+            val encodedPath = encodePath(path)
+            val rawUrl = "https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/$commitSha/$encodedPath"
+            val bisect = maxFileBytes
+            when (val result = http.get(rawUrl, bisect)) {
+                is KnowledgeHttpResult.Failure -> {
+                    if (result.reason == KnowledgeImportFailure.TOO_LARGE) {
+                        skippedPaths.add(path)
+                        continue
+                    }
+                    throwHttpFailure(result, "GitHub 原始文件")
+                }
+                is KnowledgeHttpResult.Success -> {
+                    if (result.statusCode == 404) {
+                        skippedPaths.add(path)
+                        continue
+                    }
+                    if (result.statusCode !in 200..299) {
+                        throw KnowledgeImportException(
+                            KnowledgeImportFailure.NETWORK,
+                            "GitHub 原始文件返回 HTTP ${result.statusCode}（${path.take(120)}）。",
+                            result.statusCode,
+                        )
+                    }
+                    val bytes = result.body.toByteArray(Charsets.UTF_8)
+                    if (totalBytes + bytes.size > maxTotalBytes) {
+                        skippedPaths.addAll(selected.drop(index).map { it.first })
+                        break
+                    }
+                    totalBytes += bytes.size
+                    try {
+                        val parsed = parseRepositoryFile(path, result.body)
+                        val htmlUrl = "https://github.com/${ref.owner}/${ref.repo}/blob/$commitSha/$encodedPath"
+                        val mergedMetadata = LinkedHashMap<String, String>()
+                        mergedMetadata.putAll(parsed.metadata)
+                        mergedMetadata["repo"] = repoFullName
+                        mergedMetadata["branch"] = branch
+                        mergedMetadata["commitSha"] = commitSha
+                        mergedMetadata["path"] = path
+                        if (license.isNotBlank()) mergedMetadata["license"] = license
+                        if (licenseUrl.isNotBlank()) mergedMetadata["licenseUrl"] = licenseUrl.take(400)
+                        val sections = parsed.sections.map { section ->
+                            val repoAttribution = run {
+                                val suffix = if (license.isNotBlank()) " · 许可：$license" else ""
+                                "GitHub ${repoFullName}@${commitSha.take(12)} · $path$suffix"
+                            }
+                            section.copy(
+                                attribution = if (section.attribution.isBlank()) {
+                                    repoAttribution
+                                } else {
+                                    "${section.attribution.take(260)} · $repoAttribution"
+                                }.take(400),
+                            )
+                        }
+                        drafts.add(
+                            KnowledgeDocumentDraft(
+                                title = documentTitleForRepositoryPath(path, parsed.suggestedTitle, repoFullName),
+                                sourceType = KnowledgeSourceType.GITHUB,
+                                sourceUri = htmlUrl,
+                                sourcePath = path,
+                                sections = sections,
+                                metadata = mergedMetadata,
+                                license = license,
+                                contentHash = contentHashForSections(sections),
+                                originalChars = parsed.originalChars,
+                            ),
+                        )
+                    } catch (_: KnowledgeImportException) {
+                        // One empty, unsupported or oversized file must not fail the whole repository import.
+                        skippedPaths.add(path)
+                    } catch (_: Exception) {
+                        skippedPaths.add(path)
+                    }
+                }
+            }
+        }
+        if (drafts.isEmpty()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "仓库中没有成功导入的文本文件。")
+        }
+        return KnowledgeRemoteImportBatch(drafts, skippedPaths.distinct())
+    }
+
+    suspend fun importWebPage(rawUrl: String): KnowledgeDocumentDraft {
+        var parsedUrl = validatePublicWebUrl(rawUrl)
+        val requestedUrl = parsedUrl.toString()
+        var redirectCount = 0
+        val success: KnowledgeHttpResult.Success
+        while (true) {
+            coroutineContext.ensureActive()
+            val result = http.get(
+                url = parsedUrl.toString(),
+                maxBytes = KnowledgeTextLimits.MAX_WEBPAGE_BYTES,
+                accept = "text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.1",
+            )
+            val current = when (result) {
+                is KnowledgeHttpResult.Failure -> throwHttpFailure(result, "网页")
+                is KnowledgeHttpResult.Success -> result
+            }
+            if (current.statusCode in 300..399 && current.location.isNotBlank()) {
+                if (redirectCount >= MAX_WEBPAGE_REDIRECTS) {
+                    throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "网页重定向次数过多，已中止导入。")
+                }
+                val resolved = parsedUrl.resolve(current.location.trim())
+                    ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "网页重定向地址无效，已中止导入。")
+                // Every redirect hop must still be a public, credential-free http/https URL.
+                parsedUrl = validatePublicWebUrl(resolved.toString())
+                redirectCount += 1
+                continue
+            }
+            if (current.statusCode !in 200..299) {
+                throw KnowledgeImportException(
+                    KnowledgeImportFailure.NETWORK,
+                    "网页返回 HTTP ${current.statusCode}，无法导入正文。",
+                    current.statusCode,
+                )
+            }
+            success = current
+            break
+        }
+        val url = parsedUrl.toString()
+        if (success.body.isBlank()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.EMPTY_CONTENT, "网页没有返回可提取的正文。")
+        }
+        val contentType = success.contentType.lowercase(Locale.ROOT)
+        val looksLikeHtml = contentType.contains("html") || contentType.contains("xml") ||
+            success.body.trimStart().let { it.startsWith("<") && (it.contains("<html", true) || it.contains("<body", true) || it.contains("<p", true) || it.contains("<div", true)) }
+        val fallbackTitle = parsedUrl.host
+        val parsed = if (looksLikeHtml) {
+            try {
+                KnowledgeHtmlExtractor.extract(success.body, fallbackTitle)
+            } catch (error: KnowledgeImportException) {
+                throw error
+            } catch (_: Exception) {
+                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "网页正文解析失败。")
+            }
+        } else {
+            KnowledgeDocumentParser.parsePlainText(fallbackTitle, success.body, "webpage-text")
+        }
+        val sections = parsed.sections.map { section ->
+            section.copy(
+                attribution = "网页正文 · $url",
+            )
+        }
+        return KnowledgeDocumentDraft(
+            title = parsed.suggestedTitle.ifBlank { fallbackTitle }
+                .take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS),
+            sourceType = KnowledgeSourceType.WEBPAGE,
+            sourceUri = url,
+            sourcePath = parsedUrl.host,
+            sections = sections,
+            metadata = parsed.metadata + mapOf(
+                "fetchedAtEpochMs" to now().toString(),
+                "contentType" to success.contentType.take(120),
+                "sourceUrl" to url,
+                "requestedUrl" to requestedUrl,
+            ),
+            license = "",
+            contentHash = contentHashForSections(sections),
+            originalChars = parsed.originalChars,
+        )
+    }
+
+    private fun parseRepositoryFile(path: String, content: String): ParsedKnowledgeContent {
+        val lower = path.lowercase(Locale.ROOT)
+        val fileName = path.substringAfterLast('/')
+        return when {
+            lower.endsWith(".md") || lower.endsWith(".markdown") -> {
+                KnowledgeDocumentParser.parseMarkdown(fileName.substringBeforeLast('.'), content, "repository-markdown")
+            }
+            lower.endsWith(".json") -> KnowledgeDocumentParser.parseJson(fileName.substringBeforeLast('.'), content)
+            lower.endsWith(".html") || lower.endsWith(".htm") -> {
+                KnowledgeHtmlExtractor.extract(content, path)
+            }
+            else -> {
+                val title = if (lower == "readme" || lower == "readme.md") "README" else fileName.substringBeforeLast('.').ifBlank { fileName }
+                KnowledgeDocumentParser.parsePlainText(title, content, lower.substringAfterLast('.', "text"))
+            }
+        }
+    }
+
+    private fun documentTitleForRepositoryPath(path: String, suggested: String, repoFullName: String): String {
+        val lower = path.lowercase(Locale.ROOT)
+        val repoName = repoFullName.substringAfterLast('/')
+        return when {
+            lower == "readme.md" || lower == "readme" -> "$repoName README"
+            suggested.isNotBlank() -> suggested
+            else -> path.substringAfterLast('/')
+        }.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS)
+    }
+
+    private suspend fun fetchGitHubApiJson(url: String, context: String): JSONObject {
+        val result = when (val fetched = http.get(url, maxBytes = 4 * 1024 * 1024, accept = "application/vnd.github+json")) {
+            is KnowledgeHttpResult.Failure -> throwHttpFailure(fetched, context)
+            is KnowledgeHttpResult.Success -> fetched
+        }
+        if (result.statusCode !in 200..299) {
+            val friendly = when (result.statusCode) {
+                404 -> "${context}不存在或非公开（HTTP 404）。"
+                403, 429 -> "GitHub 公共接口访问受限或触发限流（HTTP ${result.statusCode}），请稍后重试。"
+                else -> "${context}返回 HTTP ${result.statusCode}。"
+            }
+            throw KnowledgeImportException(KnowledgeImportFailure.NETWORK, friendly, result.statusCode)
+        }
+        return try {
+            JSONObject(result.body)
+        } catch (_: Exception) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "${context}响应格式无效。")
+        }
+    }
+
+    private fun throwHttpFailure(result: KnowledgeHttpResult.Failure, context: String): Nothing {
+        val message = when (result.reason) {
+            KnowledgeImportFailure.TIMEOUT -> "${context}请求超时，请检查网络后重试。"
+            KnowledgeImportFailure.TOO_LARGE -> "${context}内容超过大小限制。"
+            KnowledgeImportFailure.INVALID_INPUT -> "${context}地址无效。"
+            else -> "${context}网络请求失败，请检查网络连接。"
+        }
+        throw KnowledgeImportException(result.reason, message, result.httpStatus)
+    }
+
+    private fun parseGitHubUrl(rawUrl: String): GitHubRepoRef {
+        val trimmed = rawUrl.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "请输入公开 GitHub 仓库地址，例如 https://github.com/owner/repo。",
+            )
+        if (parsed.scheme != "https" || parsed.host.lowercase(Locale.ROOT) !in setOf("github.com", "www.github.com") ||
+            parsed.username.isNotEmpty() || parsed.password.isNotEmpty() || parsed.query != null || parsed.fragment != null
+        ) {
+            throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "仅支持公开的 https://github.com/owner/repo 仓库地址。",
+            )
+        }
+        val segments = parsed.pathSegments.filter { it.isNotBlank() }
+        if (segments.size < 2) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 地址缺少 owner 或 repo。")
+        }
+        val owner = segments[0].trim().removeSuffix(".git")
+        val repo = segments[1].trim().removeSuffix(".git")
+        if (!Regex("[A-Za-z0-9_.-]{1,100}").matches(owner) || owner == "." || owner == ".." ||
+            !Regex("[A-Za-z0-9_.-]{1,100}").matches(repo) || repo == "." || repo == ".."
+        ) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub owner 或 repo 名称无效。")
+        }
+        val branch = when {
+            segments.size == 2 -> null
+            segments.size >= 4 && segments[2] == "tree" -> segments.drop(3).joinToString("/").trim()
+            else -> throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "请输入仓库地址或分支地址（https://github.com/owner/repo/tree/branch）。",
+            )
+        }
+        if (segments.size >= 4 && segments[2] == "tree" && branch.isNullOrBlank()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "GitHub 分支地址缺少分支名称。")
+        }
+        return GitHubRepoRef(owner, repo, branch)
+    }
+
+    internal fun validatePublicWebUrl(rawUrl: String): HttpUrl {
+        val trimmed = rawUrl.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+            ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "请输入有效的网页地址（http/https）。")
+        if (parsed.scheme !in setOf("http", "https") || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "网页地址仅支持不含账号信息的 http/https 地址。")
+        }
+        val host = parsed.host.lowercase(Locale.ROOT)
+        if (host.isBlank() || isPrivateOrLocalHost(host)) {
+            throw KnowledgeImportException(
+                KnowledgeImportFailure.INVALID_INPUT,
+                "不支持导入本机或内网地址，仅可导入公开网页。",
+            )
+        }
+        return parsed.newBuilder().fragment(null).build()
+    }
+
+    private fun isPrivateOrLocalHost(host: String): Boolean {
+        val lowered = host.lowercase(Locale.ROOT).trim('[', ']')
+        if (lowered.isBlank()) return true
+        if (lowered == "localhost" || lowered.endsWith(".localhost") || lowered.endsWith(".local") ||
+            lowered == "localhost."
+        ) return true
+        if (lowered.contains(':')) return isPrivateOrLocalIpv6(lowered)
+        val ipv4 = parseIpv4(lowered)
+        if (ipv4 != null) {
+            val (a, b) = ipv4
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 100 && b in 64..127) ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                (a == 198 && (b == 18 || b == 19)) ||
+                a >= 224
+        }
+        return false
+    }
+
+    private fun parseIpv4(host: String): Pair<Int, Int>? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val numbers = parts.map { part ->
+            if (part.isEmpty() || part.length > 3 || part.any { !it.isDigit() }) return null
+            part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+        }
+        return numbers[0] to numbers[1]
+    }
+
+    private fun isPrivateOrLocalIpv6(host: String): Boolean {
+        if (host == "::" || host == "::1") return true
+        val mapped = host.substringAfter("::ffff:", "")
+        if (mapped.contains('.')) {
+            val ipv4 = parseIpv4(mapped) ?: return true
+            val (a, b) = ipv4
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 100 && b in 64..127) ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                a >= 224
+        }
+        val firstSegment = host.substringBefore(':')
+        if (firstSegment.isEmpty()) {
+            // Compressed prefix such as ::1 or ::abcd: handles only loopback/unspecified as local.
+            return host == "::1" || host == "::"
+        }
+        val firstHextet = firstSegment.toIntOrNull(16) ?: return true
+        return (firstHextet and 0xfe00) == 0xfc00 || // ULA fc00::/7
+            (firstHextet and 0xffc0) == 0xfe80 || // link-local fe80::/10
+            (firstHextet and 0xff00) == 0xff00 // multicast ff00::/8
+    }
+
+    private fun isExcludedGitHubPath(path: String): Boolean {
+        val lower = path.lowercase(Locale.ROOT)
+        if (lower == "docs/example.json" || lower == "example.json") return true
+        val segments = lower.split('/')
+        val excludedDirs = setOf("node_modules", "build", "dist", "target", "vendor", "__pycache__", ".gradle")
+        for (segment in segments) {
+            if (segment.isBlank() || segment == "." || segment == ".." || segment.startsWith(".")) return true
+            if (excludedDirs.contains(segment)) return true
+        }
+        val fileName = segments.last()
+        if (fileName == "id_rsa" || fileName == "id_dsa" || fileName == "id_ed25519" ||
+            fileName == ".env" || fileName == "google-services.json" ||
+            fileName.startsWith("secrets") || fileName.startsWith("credentials") ||
+            fileName.contains("private_key") || fileName.contains("private-key") ||
+            fileName.endsWith(".keystore") || fileName.endsWith(".jks") || fileName.endsWith(".pem") ||
+            fileName.endsWith(".key") || fileName.endsWith(".p12") || fileName.endsWith(".pfx")
+        ) return true
+        val extension = fileName.substringAfterLast('.', "")
+        val allowedExtensions = setOf(
+            "md", "markdown", "txt", "json", "yaml", "yml", "toml", "properties", "csv",
+            "kt", "kts", "java", "gradle", "xml", "html", "htm", "css", "js", "ts", "tsx", "jsx",
+            "py", "go", "rs", "c", "h", "cpp", "cc", "cs", "swift", "sql", "sh", "rb", "php",
+            "scala", "m", "vue", "svelte", "ini", "cfg", "conf",
+        )
+        val allowedBaseNames = setOf("readme", "readme.md", "readme.txt", "license", "license.md", "license.txt", "notice", "copying")
+        return !(extension in allowedExtensions || fileName in allowedBaseNames)
+    }
+
+    private fun githubPathPriority(path: String): Int {
+        val lower = path.lowercase(Locale.ROOT)
+        return when {
+            lower == "readme.md" || lower == "readme" -> 0
+            lower.startsWith("docs/") -> 1
+            lower.startsWith("data/") -> 2
+            else -> 3
+        }
+    }
+
+    private fun treeContainsPath(tree: JSONArray, path: String): Boolean {
+        for (index in 0 until minOf(tree.length(), 20_000)) {
+            if (tree.optJSONObject(index)?.optString("path")?.equals(path, ignoreCase = true) == true) return true
+        }
+        return false
+    }
+
+    private fun encodeSegment(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    private fun encodePath(path: String): String = path.split('/').joinToString("/") { encodeSegment(it) }
+
+    private fun contentHashForSections(sections: List<KnowledgeSection>): String {
+        val text = sections.joinToString("\n\n") { section ->
+            listOf(section.heading, section.text).filter(String::isNotBlank).joinToString("\n")
+        }
+        return KnowledgeHashing.sha256(KnowledgeHashing.normalizeForHash(text))
+    }
+
+    private companion object {
+        const val MAX_WEBPAGE_REDIRECTS = 3
+    }
+}

@@ -1,0 +1,183 @@
+package com.interviewassistant.android
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+internal interface LocalKnowledgeStorage {
+    fun load(): Result<KnowledgePersistedState>
+    fun save(state: KnowledgePersistedState): Result<Unit>
+}
+
+internal object KnowledgeJsonCodec {
+    private const val SCHEMA_VERSION = 1
+
+    fun encode(state: KnowledgePersistedState): String {
+        val root = JSONObject()
+        root.put("schemaVersion", SCHEMA_VERSION)
+        root.put("semanticSearchEnabled", state.semanticSearchEnabled)
+        root.put("sessionSelectedLibraryIds", JSONArray().apply {
+            state.sessionSelectedLibraryIds.sorted().forEach { put(it) }
+        })
+        root.put("libraries", JSONArray().apply {
+            state.libraries.forEach { put(encodeLibrary(it)) }
+        })
+        return root.toString()
+    }
+
+    fun decode(raw: String): KnowledgePersistedState {
+        val root = JSONObject(raw)
+        val version = root.optInt("schemaVersion", -1)
+        require(version == SCHEMA_VERSION) { "Unsupported local knowledge schema version: $version" }
+        val libraries = root.optJSONArray("libraries")?.let { array ->
+            (0 until array.length()).map { index -> decodeLibrary(array.getJSONObject(index)) }
+        }.orEmpty()
+        val libraryIds = libraries.map { it.id }.toSet()
+        val selected = root.optJSONArray("sessionSelectedLibraryIds")?.let { array ->
+            (0 until array.length()).mapNotNull { index ->
+                array.optString(index).takeIf { it.isNotBlank() && it in libraryIds }
+            }
+        }.orEmpty().toSet()
+        return KnowledgePersistedState(
+            libraries = libraries,
+            sessionSelectedLibraryIds = selected,
+            semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
+        )
+    }
+
+    private fun encodeLibrary(library: KnowledgeLibrary): JSONObject = JSONObject().apply {
+        put("id", library.id)
+        put("name", library.name)
+        put("description", library.description)
+        put("enabled", library.enabled)
+        put("createdAtEpochMs", library.createdAtEpochMs)
+        put("updatedAtEpochMs", library.updatedAtEpochMs)
+        put("documents", JSONArray().apply {
+            library.documents.forEach { put(encodeDocument(it)) }
+        })
+    }
+
+    private fun decodeLibrary(json: JSONObject): KnowledgeLibrary {
+        val id = json.getString("id").take(120)
+        return KnowledgeLibrary(
+            id = id,
+            name = json.optString("name").take(KnowledgeTextLimits.MAX_LIBRARY_NAME_CHARS),
+            description = json.optString("description").take(KnowledgeTextLimits.MAX_LIBRARY_DESCRIPTION_CHARS),
+            enabled = json.optBoolean("enabled", true),
+            createdAtEpochMs = json.optLong("createdAtEpochMs", 0L),
+            updatedAtEpochMs = json.optLong("updatedAtEpochMs", 0L),
+            documents = json.optJSONArray("documents")?.let { array ->
+                (0 until minOf(array.length(), KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY)).map { index ->
+                    decodeDocument(id, array.getJSONObject(index))
+                }
+            }.orEmpty(),
+        )
+    }
+
+    private fun encodeDocument(document: KnowledgeDocument): JSONObject = JSONObject().apply {
+        put("id", document.id)
+        put("title", document.title)
+        put("sourceType", document.sourceType.wire)
+        put("sourceUri", document.sourceUri)
+        put("sourcePath", document.sourcePath)
+        put("importedAtEpochMs", document.importedAtEpochMs)
+        put("contentHash", document.contentHash)
+        put("metadata", JSONObject().apply { document.metadata.forEach { (key, value) -> put(key, value) } })
+        put("license", document.license)
+        put("originalChars", document.originalChars)
+        put("chunks", JSONArray().apply {
+            document.chunks.forEach { put(encodeChunk(it)) }
+        })
+    }
+
+    private fun decodeDocument(libraryId: String, json: JSONObject): KnowledgeDocument {
+        val id = json.getString("id").take(120)
+        val metadataJson = json.optJSONObject("metadata")
+        val metadata = buildMap {
+            if (metadataJson != null) {
+                val keys = metadataJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = metadataJson.optString(key).take(500)
+                    if (key.isNotBlank() && value.isNotBlank()) put(key.take(80), value)
+                }
+            }
+        }
+        val chunks = json.optJSONArray("chunks")?.let { array ->
+            (0 until minOf(array.length(), KnowledgeTextLimits.MAX_CHUNKS_PER_DOCUMENT)).map { index ->
+                decodeChunk(id, array.getJSONObject(index))
+            }
+        }.orEmpty()
+        return KnowledgeDocument(
+            id = id,
+            title = json.optString("title").take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS),
+            sourceType = KnowledgeSourceType.fromWire(json.optString("sourceType")),
+            sourceUri = json.optString("sourceUri").take(1_000),
+            sourcePath = json.optString("sourcePath").take(500),
+            importedAtEpochMs = json.optLong("importedAtEpochMs", 0L),
+            contentHash = json.optString("contentHash").take(128),
+            chunks = chunks,
+            metadata = metadata,
+            license = json.optString("license").take(200),
+            originalChars = json.optInt("originalChars", 0).coerceAtLeast(0),
+        )
+    }
+
+    private fun encodeChunk(chunk: KnowledgeChunk): JSONObject = JSONObject().apply {
+        put("id", chunk.id)
+        put("chunkIndex", chunk.chunkIndex)
+        put("heading", chunk.heading)
+        put("locator", chunk.locator)
+        put("text", chunk.text)
+        if (chunk.page != null) put("page", chunk.page)
+        put("charStart", chunk.charStart)
+        put("charEnd", chunk.charEnd)
+        put("attribution", chunk.attribution)
+    }
+
+    private fun decodeChunk(documentId: String, json: JSONObject): KnowledgeChunk {
+        val chunkIndex = json.optInt("chunkIndex", 0).coerceAtLeast(0)
+        return KnowledgeChunk(
+            id = json.optString("id", "$documentId#$chunkIndex").take(160),
+            chunkIndex = chunkIndex,
+            heading = json.optString("heading").take(200),
+            locator = json.optString("locator").take(300),
+            text = json.optString("text").take(KnowledgeTextLimits.MAX_CHUNK_CHARS + 300),
+            page = if (json.has("page") && !json.isNull("page")) json.optInt("page", 0).takeIf { it > 0 } else null,
+            charStart = json.optInt("charStart", 0).coerceAtLeast(0),
+            charEnd = json.optInt("charEnd", 0).coerceAtLeast(0),
+            attribution = json.optString("attribution").take(400),
+        )
+    }
+}
+
+internal class JsonKnowledgeStorage(
+    private val file: File,
+) : LocalKnowledgeStorage {
+    override fun load(): Result<KnowledgePersistedState> = runCatching {
+        if (!file.exists()) return@runCatching KnowledgePersistedState()
+        if (file.length() > 40L * 1024 * 1024) error("本地知识库数据文件超过大小限制")
+        KnowledgeJsonCodec.decode(file.readText(StandardCharsets.UTF_8))
+    }
+
+    override fun save(state: KnowledgePersistedState): Result<Unit> = runCatching {
+        val directory = file.parentFile ?: error("本地知识库目录无效")
+        if (!directory.exists()) check(directory.mkdirs() || directory.exists()) { "无法创建本地知识库目录" }
+        val temp = File(directory, "${file.name}.tmp")
+        val bytes = KnowledgeJsonCodec.encode(state).toByteArray(StandardCharsets.UTF_8)
+        temp.writeBytes(bytes)
+        try {
+            Files.move(
+                temp.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+}

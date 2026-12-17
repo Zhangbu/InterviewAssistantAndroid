@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="local_kb_nav_title">Local knowledge base</string>
+    <string name="local_kb_nav_summary_empty">Manage multiple libraries and local retrieval</string>
+    <string name="local_kb_nav_summary" tools:ignore="PluralsCandidate">%1$d libraries in session · %2$d documents</string>
+    <string name="local_kb_live_sources_title">Local knowledge sources</string>
+    <string name="local_kb_page_title">Local Knowledge Base</string>
+    <string name="local_kb_local_only_banner">Local import and retrieval run on-device. Documents are never uploaded silently; only selected enabled libraries are used in this session.</string>
+    <string name="local_kb_importing">Importing…</string>
+    <string name="local_kb_libraries_title">Knowledge libraries</string>
+    <string name="local_kb_libraries_summary" tools:ignore="PluralsCandidate">%1$d libraries · %2$d documents · %3$d chunks</string>
+    <string name="local_kb_action_new_library">New library</string>
+    <string name="local_kb_empty_libraries">No knowledge library yet. Create one to start importing materials.</string>
+    <string name="local_kb_library_meta" tools:ignore="PluralsCandidate">%1$d docs · %2$d chunks · %3$s</string>
+    <string name="local_kb_status_enabled">Enabled</string>
+    <string name="local_kb_status_disabled">Disabled</string>
+    <string name="local_kb_action_select_session">Use in current session</string>
+    <string name="local_kb_target_current">Import target</string>
+    <string name="local_kb_action_use_for_import">Set as import target</string>
+    <string name="local_kb_action_disable">Disable</string>
+    <string name="local_kb_action_enable">Enable</string>
+    <string name="local_kb_action_edit">Edit</string>
+    <string name="local_kb_action_delete">Delete</string>
+    <string name="local_kb_empty_documents">No documents imported.</string>
+    <string name="local_kb_chunk_count" tools:ignore="PluralsCandidate">%1$d chunks</string>
+    <string name="local_kb_action_details">Source details</string>
+    <string name="local_kb_import_title">Import materials</string>
+    <string name="local_kb_import_target">Import target: %1$s</string>
+    <string name="local_kb_import_no_target">Create a library before importing.</string>
+    <string name="local_kb_import_formats_hint">Supported: PDF, Word (.docx), TXT, Markdown, JSON. Legacy .doc and scanned PDFs without text are not supported.</string>
+    <string name="local_kb_action_pick_file">Choose local file</string>
+    <string name="local_kb_action_import_github">Import public GitHub repository</string>
+    <string name="local_kb_field_github_url">Public GitHub URL</string>
+    <string name="local_kb_github_hint">Only public https://github.com/owner/repo addresses are read; private repositories and example files are excluded, and license/source metadata is kept.</string>
+    <string name="local_kb_action_start_github">Import from GitHub</string>
+    <string name="local_kb_action_import_web">Import public web page</string>
+    <string name="local_kb_field_web_url">Public web page URL</string>
+    <string name="local_kb_web_hint">Only public http/https pages are fetched. Local/intranet addresses, credentials, scripts and navigation chrome are excluded.</string>
+    <string name="local_kb_action_start_web">Import web page text</string>
+    <string name="local_kb_search_title">Test retrieval</string>
+    <string name="local_kb_search_subtitle">Runs only against enabled libraries selected for this session.</string>
+    <string name="local_kb_semantic_toggle">Local semantic search (optional)</string>
+    <string name="local_kb_search_label">Query</string>
+    <string name="local_kb_search_placeholder">e.g. Redis cache penetration</string>
+    <string name="local_kb_action_search">Search</string>
+    <string name="local_kb_action_searching">Searching…</string>
+    <string name="local_kb_action_cancel_import">Cancel import</string>
+    <string name="local_kb_search_empty">No matching chunks in the selected enabled libraries.</string>
+    <string name="local_kb_source_origin">Source: %1$s</string>
+    <string name="local_kb_remote_sync_title">Remote content sync</string>
+    <string name="local_kb_remote_sync_subtitle">Remote document sync depends on a server export interface that is not available yet. Local documents are never uploaded as a fallback.</string>
+    <string name="local_kb_remote_sync_dependency">Status: %1$s · Dependency: %2$s</string>
+    <string name="local_kb_action_check_remote_sync">Check remote sync availability</string>
+    <string name="local_kb_field_library_name">Library name</string>
+    <string name="local_kb_field_library_description">Description (optional)</string>
+    <string name="local_kb_action_save">Save</string>
+    <string name="local_kb_detail_library">Library: %1$s</string>
+    <string name="local_kb_detail_type">Type: %1$s</string>
+    <string name="local_kb_detail_chunks">Chunks: %1$d</string>
+    <string name="local_kb_detail_imported">Imported at (epoch ms): %1$d</string>
+    <string name="local_kb_detail_uri">Source URL: %1$s</string>
+    <string name="local_kb_detail_path">Source path: %1$s</string>
+    <string name="local_kb_detail_license">License: %1$s</string>
+    <string name="local_kb_detail_hash">Content hash: %1$s</string>
+    <string name="local_kb_dialog_create_title">New knowledge library</string>
+    <string name="local_kb_dialog_edit_title">Edit knowledge library</string>
+    <string name="local_kb_dialog_delete_library_title">Delete library “%1$s”?</string>
+    <string name="local_kb_dialog_delete_library_body">Its documents and chunks will be removed and no longer retrieved.</string>
+</resources>

@@ -67,6 +67,8 @@ internal data class InterviewState(
     val remoteQuestionStatus: String = "",
     val remoteHealthStatus: String = "",
     val remoteQuestionSources: List<RemoteQuestionSource> = emptyList(),
+    val localKnowledgeStatus: String = "",
+    val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     val spokenTriggerMode: SpokenTriggerMode = SpokenTriggerMode.HYBRID,
     val spokenTriggerWords: List<String> = SpokenTriggerWords.defaults,
     val spokenTriggerStatus: String = "",
@@ -1794,6 +1796,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private fun technicalVocabulary(): TechnicalVocabularyController =
         getApplication<InterviewApplication>().technicalVocabularyController
 
+    private fun localKnowledgeControllerOrNull(): LocalKnowledgeController? =
+        (getApplication<Application>() as? InterviewApplication)?.localKnowledgeController
+
     internal fun voiceprint(): VoiceprintController =
         getApplication<InterviewApplication>().voiceprintController
 
@@ -3041,6 +3046,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             showingOfflinePreview = true,
             remoteQuestionSources = emptyList(),
             remoteQuestionStatus = "",
+            localKnowledgeStatus = "",
+            localKnowledgeSources = emptyList(),
             notice = "离线示例（固定模拟回答）",
         )
     }
@@ -3594,6 +3601,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             remoteHealthStatus = if (cancelHealthCheck) "" else current.remoteHealthStatus,
             remoteQuestionStatus = if (current.remoteQuestionEnabled) "正在查找题库资料…" else "题库已关闭",
             remoteQuestionSources = emptyList(),
+            localKnowledgeStatus = if (localKnowledgeControllerOrNull() != null) "正在查找本地知识库…" else "",
+            localKnowledgeSources = emptyList(),
             notice = "",
             queuedQuestions = questions.size,
             pipelineStage = AssistPipelineStage.ANSWER_IN_FLIGHT,
@@ -3607,6 +3616,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val activeProjects = loadProjectDocuments().filter { it.text.isNotBlank() }
         val projectContext = ProjectRetrieval.retrieve(activeProjects, retrievalQuery, current.history, topK = 3, maxChars = 6_000)
         retrievalJob = viewModelScope.launch {
+            val localController = localKnowledgeControllerOrNull()
+            val localOutcome = if (localController != null) {
+                withContext(Dispatchers.Default) {
+                    runCatching { localController.retrieveForInterview(retrievalQuery, topK = 5) }.getOrNull()
+                }
+            } else null
             val retrieved = if (current.remoteQuestionEnabled) {
                 RemoteQuestionLibrary.retrieveWithin(retrievalQuery, baseUrl = current.remoteQuestionBaseUrl)
             } else null
@@ -3614,6 +3629,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             currentCoroutineContext().ensureActive()
             val remoteContext = retrieved?.context.orEmpty().take(6_000)
             val sources = retrieved?.sources.orEmpty()
+            val localContext = localOutcome?.context(6_000).orEmpty()
+            val localSources = localOutcome?.hits?.map { it.source }.orEmpty()
+            val localStatus = localOutcome?.interviewStatusText()
+                ?: if (localController == null) "" else "本地知识库未启用或无可用内容"
             if (!answerRequests.publishIfCurrent(id) {
                     mutable.value = mutable.value.copy(
                         remoteQuestionSources = sources,
@@ -3621,7 +3640,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             !current.remoteQuestionEnabled -> "题库已关闭"
                             remoteContext.isNotBlank() -> "题库引用 ${sources.size} 个来源"
                             else -> "题库暂不可用或无匹配，使用本地资料继续回答"
-                        })
+                        },
+                        localKnowledgeSources = localSources,
+                        localKnowledgeStatus = localStatus)
                 }) {
                 cancelTurnTranslationScope(translationScope)
                 return@launch
@@ -3703,6 +3724,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 spokenStyleSnapshot,
                 preserveTerms,
                 semanticNonQuestionGuard = if (manualRequest) false else oralRecord?.frame?.requiresSemanticCheck == true,
+                localKnowledgeContext = localContext,
             )
             // BIL-05 & BIL-10: Incremental paragraph-by-paragraph Chinese follow-up coordinator for English turns.
             // Streams English first with zero blocking; translation failures NEVER block or overwrite English.
@@ -4430,7 +4452,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             activeQuestionNeedsDetail = "", oralHistory = emptyList(), viewedQuestionId = null,
             skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
-            remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已停止回答",
+            remoteQuestionSources = emptyList(), remoteQuestionStatus = "",
+            localKnowledgeStatus = "", localKnowledgeSources = emptyList(), notice = "已停止回答",
             translationRetryMessage = "", translationRetryBlocked = false)
     }
 
@@ -4463,6 +4486,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             pipelineStage = if (mutable.value.autoAssist) transcript.stage else AssistPipelineStage.WAITING_FOR_SPEECH,
             remoteQuestionSources = emptyList(),
             remoteQuestionStatus = "",
+            localKnowledgeStatus = "",
+            localKnowledgeSources = emptyList(),
             notice = "已停止回答",
             translationRetryMessage = "",
             translationRetryBlocked = false,
@@ -4535,7 +4560,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 activeQuestionTranslationError = "",
                 skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
                 showingOfflinePreview = false, history = emptyList(),
-                remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话",
+                remoteQuestionSources = emptyList(), remoteQuestionStatus = "",
+                localKnowledgeStatus = "", localKnowledgeSources = emptyList(), notice = "已开始新会话",
                 translationRetryMessage = "", translationRetryBlocked = false),
         )
     }

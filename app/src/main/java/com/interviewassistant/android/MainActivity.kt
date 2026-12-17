@@ -657,6 +657,7 @@ class MainActivity : ComponentActivity() {
                                  .onFailure { overlayNotice(getString(R.string.notice_overlay_permission_open_failed)) }
                          },
                          vocabularyController = (application as InterviewApplication).technicalVocabularyController,
+                         localKnowledgeController = (application as InterviewApplication).localKnowledgeController,
                          historyController = historyController,
                          pendingRestorePreview = pendingRestorePreview,
                          historyBackupFeedback = historyBackupFeedback,
