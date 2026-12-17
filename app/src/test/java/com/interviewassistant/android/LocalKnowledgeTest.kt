@@ -32,11 +32,16 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.ProxySelector
 import java.net.ServerSocket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URLDecoder
 import java.net.UnknownHostException
 import java.util.Collections
@@ -71,6 +76,20 @@ class LocalKnowledgeTest {
 
     private class FakePdfExtractor(private val pages: List<ParsedPdfPage>) : KnowledgePdfExtractor {
         override fun extractPages(bytes: ByteArray): List<ParsedPdfPage> = pages
+    }
+
+    private fun rawIpv4MappedAddress(vararg octets: Int): InetAddress {
+        require(octets.size == 4)
+        val bytes = ByteArray(16)
+        bytes[10] = 0xFF.toByte()
+        bytes[11] = 0xFF.toByte()
+        octets.forEachIndexed { index, value -> bytes[12 + index] = value.toByte() }
+        return Inet6Address.getByAddress(null, bytes, -1)
+    }
+
+    private fun directProxySelector(): ProxySelector = object : ProxySelector() {
+        override fun select(uri: URI?): List<Proxy> = listOf(Proxy.NO_PROXY)
+        override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
     }
 
     private fun testController(
@@ -1448,6 +1467,42 @@ class LocalKnowledgeTest {
         assertNotNull(OkHttpKnowledgeHttpClient.buildGetRequest("https://example.com/article"))
     }
 
+    // P1 KB-04 round 3: IPv4-mapped IPv6 validation must use unsigned bytes and cover both
+    // normalized InetAddress instances and raw 16-byte Inet6Address instances. The previous
+    // test only used InetAddress.getByName("::ffff:127.0.0.1"), which the JVM normalizes to a
+    // 4-byte Inet4Address, so the broken 16-byte mapped branch was never exercised.
+    @Test
+    fun p1_publicOnlyDnsHandlesNormalizedAndRawIpv4MappedIpv6Addresses() {
+        val rawMappedLoopback = rawIpv4MappedAddress(127, 0, 0, 1)
+        assertTrue(rawMappedLoopback is Inet6Address)
+        assertEquals(16, rawMappedLoopback.address.size)
+        assertFalse(PublicOnlyKnowledgeDns.isPublicAddress(rawMappedLoopback))
+        assertFalse(PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName("::ffff:127.0.0.1")))
+        assertFalse(PublicOnlyKnowledgeDns.isPublicAddress(rawIpv4MappedAddress(10, 0, 0, 1)))
+        assertFalse(PublicOnlyKnowledgeDns.isPublicAddress(rawIpv4MappedAddress(169, 254, 169, 254)))
+        assertFalse(PublicOnlyKnowledgeDns.isPublicAddress(rawIpv4MappedAddress(192, 168, 1, 1)))
+
+        val rawMappedPublic = rawIpv4MappedAddress(93, 184, 216, 34)
+        assertTrue(rawMappedPublic is Inet6Address)
+        assertEquals(16, rawMappedPublic.address.size)
+        assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(rawMappedPublic))
+        assertTrue(PublicOnlyKnowledgeDns.isPublicAddress(InetAddress.getByName("::ffff:93.184.216.34")))
+
+        assertThrows(UnknownHostException::class.java) {
+            PublicOnlyKnowledgeDns { listOf(rawMappedLoopback) }.lookup("mapped-private.example")
+        }
+        val accepted = PublicOnlyKnowledgeDns { listOf(rawMappedPublic) }.lookup("mapped-public.example")
+        assertEquals(1, accepted.size)
+
+        listOf(
+            "::ffff:127.0.0.1", "[::ffff:127.0.0.1]", "::ffff:7f00:1",
+            "::ffff:10.0.0.1", "::ffff:a00:1",
+        ).forEach { host ->
+            assertFalse("expected rejected mapped host: $host", PublicOnlyKnowledgeDns.isPublicTargetHost(host))
+        }
+        assertTrue(PublicOnlyKnowledgeDns.isPublicTargetHost("::ffff:93.184.216.34"))
+    }
+
     @Test
     fun p2_isolatedOkHttpDnsRejectsLoopbackResolutionWithZeroServerRequests() = runBlocking {
         val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -1473,10 +1528,11 @@ class LocalKnowledgeTest {
 
             // 2. Hostname resolving to loopback via an isolated DNS stub fails closed in the DNS stage.
             val loopbackStub = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("127.0.0.1")) }
-            val isolated = InterviewNetwork.client.newBuilder()
+            val directBase = InterviewNetwork.client.newBuilder()
+                .proxySelector(directProxySelector())
+                .build()
+            val isolated = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(directBase)
                 .dns(loopbackStub)
-                .followRedirects(false)
-                .followSslRedirects(false)
                 .build()
             val dnsResult = OkHttpKnowledgeHttpClient(isolated).get("http://rebind.example:$port/private", 1_000, null)
             assertTrue(dnsResult is KnowledgeHttpResult.Failure)
@@ -1484,10 +1540,8 @@ class LocalKnowledgeTest {
 
             // 3. Hostname resolving to an intranet address is rejected the same way.
             val intranetStub = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("10.0.0.5")) }
-            val intranetClient = InterviewNetwork.client.newBuilder()
+            val intranetClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(directBase)
                 .dns(intranetStub)
-                .followRedirects(false)
-                .followSslRedirects(false)
                 .build()
             val intranetResult = OkHttpKnowledgeHttpClient(intranetClient)
                 .get("http://intranet.example:$port/private", 1_000, null)
@@ -2255,10 +2309,13 @@ class LocalKnowledgeTest {
         }
     }
 
-    // P2 KB-04: production knowledge client must not route around PublicOnly DNS via a proxy.
+    // P1 KB-04 round 3: respect the ambient/system proxy policy and fail closed (no request/DNS)
+    // whenever a proxy is configured, because the client cannot verify the proxy's actual target.
     @Test
-    fun p2_publicKnowledgeClientDisablesProxyBypassForPrivateTargets() = runBlocking {
-        assertEquals(Proxy.NO_PROXY, OkHttpKnowledgeHttpClient.defaultClient.proxy)
+    fun p1_systemProxyPolicyIsRespectedAndUnverifiableTargetsAreRejectedWithoutRequests() = runBlocking {
+        assertNull(OkHttpKnowledgeHttpClient.defaultClient.proxy)
+        assertTrue(OkHttpKnowledgeHttpClient.defaultClient.proxySelector is DirectOnlyKnowledgeProxySelector)
+
         val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         val proxyHits = AtomicInteger()
         thread(isDaemon = true) {
@@ -2281,34 +2338,199 @@ class LocalKnowledgeTest {
         }
         try {
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort))
+
+            // Explicit base proxy must be preserved (not stripped to NO_PROXY) and refused preflight.
             val proxiedBase = InterviewNetwork.client.newBuilder().proxy(proxy).build()
-            val privateDns = PublicOnlyKnowledgeDns { listOf(InetAddress.getByName("10.0.0.5")) }
-
-            // Isolated demonstration: with an ambient proxy, target DNS is skipped and the loopback
-            // proxy stub receives the forbidden target without any real network/intranet access.
-            val insecureClient = proxiedBase.newBuilder()
-                .dns(privateDns)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
-            val proxiedResult = OkHttpKnowledgeHttpClient(insecureClient)
-                .get("http://intranet.example/private", 1_000, null)
-            assertTrue(proxiedResult is KnowledgeHttpResult.Success)
-            assertEquals("PRIVATE_PROXY_SECRET", (proxiedResult as KnowledgeHttpResult.Success).body)
-            assertEquals(1, proxyHits.get())
-
-            // Production builder strips the proxy; target resolution must hit PublicOnly DNS and
-            // fail closed before any socket/proxy connection is opened.
+            val explicitDnsCalls = AtomicInteger()
             val secureClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(proxiedBase)
-                .dns(privateDns)
+                .dns(PublicOnlyKnowledgeDns {
+                    explicitDnsCalls.incrementAndGet()
+                    listOf(InetAddress.getByName("93.184.216.34"))
+                })
                 .build()
-            assertEquals(Proxy.NO_PROXY, secureClient.proxy)
-            val blockedResult = OkHttpKnowledgeHttpClient(secureClient)
+            assertEquals(proxy, secureClient.proxy)
+            val explicitResult = OkHttpKnowledgeHttpClient(secureClient)
                 .get("http://intranet.example/private", 1_000, null)
-            assertTrue(blockedResult is KnowledgeHttpResult.Failure)
-            assertEquals(KnowledgeImportFailure.NETWORK, (blockedResult as KnowledgeHttpResult.Failure).reason)
-            Thread.sleep(150)
-            assertEquals(1, proxyHits.get())
+            assertTrue(explicitResult is KnowledgeHttpResult.Failure)
+            assertEquals(KnowledgeImportFailure.PROXY_UNVERIFIABLE, (explicitResult as KnowledgeHttpResult.Failure).reason)
+            assertEquals(0, proxyHits.get())
+            assertEquals(0, explicitDnsCalls.get())
+
+            // System ProxySelector returning a proxy: both GitHub and webpage imports refuse.
+            val selectedUris = Collections.synchronizedList(mutableListOf<String>())
+            val systemProxySelector = object : ProxySelector() {
+                override fun select(uri: URI?): List<Proxy> {
+                    selectedUris.add(uri?.toString().orEmpty())
+                    return listOf(proxy)
+                }
+
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+            }
+            val systemDnsCalls = AtomicInteger()
+            val selectorClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(
+                InterviewNetwork.client.newBuilder().proxySelector(systemProxySelector).build(),
+            ).dns(PublicOnlyKnowledgeDns {
+                systemDnsCalls.incrementAndGet()
+                listOf(InetAddress.getByName("93.184.216.34"))
+            }).build()
+            val controller = testController(http = OkHttpKnowledgeHttpClient(selectorClient))
+            val gitHubLib = controller.createLibrary("系统代理-GitHub").getOrThrow()
+            val gitHubOutcome = controller.importGitHub(gitHubLib.id, "https://github.com/acme/kb") as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.PROXY_UNVERIFIABLE, gitHubOutcome.reason)
+            assertTrue(gitHubOutcome.message.contains("系统代理"))
+            assertTrue(gitHubOutcome.message.contains("未发送请求"))
+            val webLib = controller.createLibrary("系统代理-网页").getOrThrow()
+            val webOutcome = controller.importWebPage(webLib.id, "https://example.com/article") as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.PROXY_UNVERIFIABLE, webOutcome.reason)
+            assertTrue(webOutcome.message.contains("系统代理"))
+            assertTrue(webOutcome.message.contains("未发送请求"))
+
+            assertTrue(selectedUris.any { it.contains("api.github.com") })
+            assertTrue(selectedUris.any { it.contains("example.com/article") })
+            assertEquals(0, proxyHits.get())
+            assertEquals(0, systemDnsCalls.get())
+            assertEquals(0, controller.state.value.totalDocumentCount)
+        } finally {
+            runCatching { proxyServer.close() }
+        }
+    }
+
+    @Test
+    fun p1_redirectHopRechecksSystemProxyPolicyAndFailsClosedWithoutRequest() = runBlocking {
+        val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val proxyHits = AtomicInteger()
+        thread(isDaemon = true) {
+            try {
+                while (!proxyServer.isClosed) {
+                    val socket = proxyServer.accept()
+                    proxyHits.incrementAndGet()
+                    socket.close()
+                }
+            } catch (_: Exception) {
+                // Server closed during cleanup.
+            }
+        }
+        try {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort))
+            val redirectHost = "redirect-target.example"
+            val selector = object : ProxySelector() {
+                override fun select(uri: URI?): List<Proxy> =
+                    if (uri?.host == redirectHost) listOf(proxy) else listOf(Proxy.NO_PROXY)
+
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+            }
+            val observedUrls = Collections.synchronizedList(mutableListOf<String>())
+            val dnsCalls = AtomicInteger()
+            val base = InterviewNetwork.client.newBuilder()
+                .proxySelector(selector)
+                .addInterceptor { chain ->
+                    observedUrls.add(chain.request().url.toString())
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://$redirectHost/final")
+                        .body("".toResponseBody("text/html".toMediaType()))
+                        .build()
+                }
+                .build()
+            val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base)
+                .dns(PublicOnlyKnowledgeDns {
+                    dnsCalls.incrementAndGet()
+                    listOf(InetAddress.getByName("93.184.216.34"))
+                })
+                .build()
+            val controller = testController(http = OkHttpKnowledgeHttpClient(client))
+            val lib = controller.createLibrary("重定向代理").getOrThrow()
+            val outcome = controller.importWebPage(lib.id, "https://example.com/start") as KnowledgeImportOutcome.Failure
+            assertEquals(KnowledgeImportFailure.PROXY_UNVERIFIABLE, outcome.reason)
+            assertTrue(outcome.message.contains("未发送请求"))
+            assertEquals(listOf("https://example.com/start"), observedUrls)
+            assertEquals(0, proxyHits.get())
+            assertEquals(0, dnsCalls.get())
+            assertEquals(0, controller.state.value.totalDocumentCount)
+        } finally {
+            runCatching { proxyServer.close() }
+        }
+    }
+
+    @Test
+    fun p1_directSystemProxyPolicyStillAllowsPublicImportThroughPublicDns() = runBlocking {
+        val selectorCalls = AtomicInteger()
+        val selector = object : ProxySelector() {
+            override fun select(uri: URI?): List<Proxy> {
+                selectorCalls.incrementAndGet()
+                return listOf(Proxy.NO_PROXY)
+            }
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+        }
+        val base = InterviewNetwork.client.newBuilder()
+            .proxySelector(selector)
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body(
+                        "<html><body><p>DIRECT_PUBLIC_BODY 公开网页正文</p></body></html>"
+                            .toResponseBody("text/html".toMediaType()),
+                    )
+                    .build()
+            }
+            .build()
+        val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base).build()
+        val controller = testController(http = OkHttpKnowledgeHttpClient(client))
+        val lib = controller.createLibrary("直连公开").getOrThrow()
+        val outcome = controller.importWebPage(lib.id, "https://example.com/direct") as KnowledgeImportOutcome.Success
+        assertEquals(1, outcome.documents.size)
+        assertTrue(selectorCalls.get() >= 1)
+        val doc = controller.state.value.libraries.single().documents.single()
+        assertTrue(doc.chunks.any { it.text.contains("DIRECT_PUBLIC_BODY") })
+    }
+
+    @Test
+    fun p1_proxyPolicyIsRecheckedAtActualConnectionSelectionWithoutRequest() = runBlocking {
+        val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val proxyHits = AtomicInteger()
+        thread(isDaemon = true) {
+            try {
+                while (!proxyServer.isClosed) {
+                    val socket = proxyServer.accept()
+                    proxyHits.incrementAndGet()
+                    socket.close()
+                }
+            } catch (_: Exception) {
+                // Server closed during cleanup.
+            }
+        }
+        try {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort))
+            val selectCalls = AtomicInteger()
+            val statefulSelector = object : ProxySelector() {
+                override fun select(uri: URI?): List<Proxy> {
+                    val callIndex = selectCalls.incrementAndGet()
+                    return if (callIndex == 1) listOf(Proxy.NO_PROXY) else listOf(proxy)
+                }
+
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+            }
+            val dnsCalls = AtomicInteger()
+            val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(
+                InterviewNetwork.client.newBuilder().proxySelector(statefulSelector).build(),
+            ).dns(PublicOnlyKnowledgeDns {
+                dnsCalls.incrementAndGet()
+                listOf(InetAddress.getByName("93.184.216.34"))
+            }).build()
+            val result = OkHttpKnowledgeHttpClient(client).get("https://example.com/race", 1_000, null)
+            assertTrue(result is KnowledgeHttpResult.Failure)
+            assertEquals(KnowledgeImportFailure.PROXY_UNVERIFIABLE, (result as KnowledgeHttpResult.Failure).reason)
+            assertTrue(selectCalls.get() >= 2)
+            assertEquals(0, proxyHits.get())
+            assertEquals(0, dnsCalls.get())
         } finally {
             runCatching { proxyServer.close() }
         }

@@ -180,6 +180,7 @@ internal enum class KnowledgeImportFailure {
     INVALID_INPUT,
     NETWORK,
     TIMEOUT,
+    PROXY_UNVERIFIABLE,
     CANCELLED,
     BUSY,
     STORAGE_FAILURE,

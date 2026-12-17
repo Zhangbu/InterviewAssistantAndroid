@@ -18,7 +18,10 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.Locale
@@ -136,8 +139,11 @@ internal class PublicOnlyKnowledgeDns(
 
         private fun isPublicIpv6(bytes: ByteArray): Boolean {
             val allPrefixZero = (0 until 10).all { bytes[it].toInt() == 0 }
-            if (allPrefixZero && bytes[10].toInt() == 0x0f && bytes[11].toInt() == 0x0f) {
-                // IPv4-mapped ::ffff:a.b.c.d
+            // IPv4-mapped ::ffff:a.b.c.d: compare raw unsigned bytes; Byte.toInt() sign-extends
+            // 0xff to -1, so comparing directly against 0x0f/0xff is wrong.
+            if (allPrefixZero &&
+                (bytes[10].toInt() and 0xff) == 0xff && (bytes[11].toInt() and 0xff) == 0xff
+            ) {
                 return isPublicIpv4(bytes.copyOfRange(12, 16))
             }
             // Unspecified ::, loopback ::1 and IPv4-compatible ::a.b.c.d are never public targets.
@@ -172,20 +178,105 @@ internal class PublicOnlyKnowledgeDns(
     }
 }
 
+// InterruptedIOException (but not SocketTimeoutException) is a non-retryable IOException in
+// OkHttp's RetryAndFollowUpInterceptor, so an unsafe proxy selection fails immediately instead of
+// spinning until callTimeout.
+internal class KnowledgeProxyBlockedException(message: String) : InterruptedIOException(message)
+
+/**
+ * Wraps the ambient/system proxy policy without overriding it. Direct selections remain direct;
+ * any configured proxy (or an empty/undecidable selection) fails closed before connecting, because
+ * a proxy resolves and reaches the target itself and the client cannot verify its actual IP is public.
+ */
+internal class DirectOnlyKnowledgeProxySelector(
+    private val delegate: ProxySelector,
+) : ProxySelector() {
+    override fun select(uri: URI?): List<Proxy> {
+        if (uri == null) throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
+        val selected = try {
+            delegate.select(uri)
+        } catch (error: KnowledgeProxyBlockedException) {
+            throw error
+        } catch (_: Exception) {
+            throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
+        }
+        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+            throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
+        }
+        return listOf(Proxy.NO_PROXY)
+    }
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+        try {
+            delegate.connectFailed(uri, sa, ioe)
+        } catch (_: Exception) {
+            // Preserve the original connection failure; never mask it with selector bookkeeping.
+        }
+    }
+}
+
+internal object KnowledgeProxyPolicy {
+    /** Returns an explicit refusal reason when the ambient proxy route cannot be verified. */
+    fun blockMessage(client: OkHttpClient, url: HttpUrl): String? {
+        val explicitProxy = client.proxy
+        if (explicitProxy != null) {
+            return if (explicitProxy.type() == Proxy.Type.DIRECT) null else PROXY_UNVERIFIABLE_MESSAGE
+        }
+        val uri = try {
+            URI(url.toString())
+        } catch (_: Exception) {
+            return PROXY_UNVERIFIABLE_MESSAGE
+        }
+        val selected = try {
+            client.proxySelector.select(uri)
+        } catch (_: KnowledgeProxyBlockedException) {
+            return PROXY_UNVERIFIABLE_MESSAGE
+        } catch (_: Exception) {
+            return PROXY_UNVERIFIABLE_MESSAGE
+        }
+        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+            return PROXY_UNVERIFIABLE_MESSAGE
+        }
+        return null
+    }
+
+    private fun Throwable?.isKnowledgeProxyBlocked(): Boolean {
+        var current = this
+        while (current != null) {
+            if (current is KnowledgeProxyBlockedException) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    internal fun isProxyBlocked(error: Throwable): Boolean = (error as Throwable?).isKnowledgeProxyBlocked()
+}
+
+internal const val PROXY_UNVERIFIABLE_MESSAGE =
+    "检测到系统代理配置；经代理访问时客户端无法验证实际连接目标是否为公网地址，已拒绝导入且未发送请求。请关闭系统代理后重试。"
+
 internal class OkHttpKnowledgeHttpClient(
-    private val callFactory: Call.Factory = defaultClient,
+    private val client: OkHttpClient = defaultClient,
 ) : KnowledgeHttpClient {
     override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult {
         val request = buildGetRequest(url, accept) ?: return KnowledgeHttpResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        // Preflight the ambient proxy policy for every URL, including each explicit redirect hop.
+        if (KnowledgeProxyPolicy.blockMessage(client, request.url) != null) {
+            return KnowledgeHttpResult.Failure(KnowledgeImportFailure.PROXY_UNVERIFIABLE)
+        }
         return suspendCancellableCoroutine { continuation ->
-            val call = callFactory.newCall(request)
+            val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
-                    val reason = if (e is SocketTimeoutException ||
-                        (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true)
-                    ) KnowledgeImportFailure.TIMEOUT else KnowledgeImportFailure.NETWORK
+                    val reason = when {
+                        KnowledgeProxyPolicy.isProxyBlocked(e) -> KnowledgeImportFailure.PROXY_UNVERIFIABLE
+                        e is SocketTimeoutException ||
+                            (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true) ->
+                            KnowledgeImportFailure.TIMEOUT
+                        else -> KnowledgeImportFailure.NETWORK
+                    }
                     continuation.resume(KnowledgeHttpResult.Failure(reason))
                 }
 
@@ -255,14 +346,16 @@ internal class OkHttpKnowledgeHttpClient(
         internal fun publicOnlyClientBuilder(
             base: OkHttpClient = InterviewNetwork.client,
         ): OkHttpClient.Builder = base.newBuilder()
-            // Never route knowledge imports through ambient/system/OkHttp proxies: a proxy could
-            // resolve or connect to a private target without passing PublicOnlyKnowledgeDns.
-            .proxy(Proxy.NO_PROXY)
-            // Redirects are resolved explicitly so every hop is validated as a public URL.
+            // Respect the ambient/system proxy policy instead of overriding it with Proxy.NO_PROXY.
+            // When a proxy is configured we cannot verify the proxy's actual target address, so the
+            // wrapped selector fails closed before opening any connection (and preflight reports it).
+            .proxySelector(DirectOnlyKnowledgeProxySelector(base.proxySelector))
+            // Redirects are resolved explicitly so every hop is validated as a public URL and
+            // re-checks the ambient proxy policy.
             .followRedirects(false)
             .followSslRedirects(false)
-            // Every DNS lookup (including explicitly handled redirect hops) must resolve only to
-            // globally routable public addresses, blocking loopback/intranet/link-local rebinding.
+            // Every direct DNS lookup (including explicitly handled redirect hops) must resolve only
+            // to globally routable public addresses, blocking loopback/intranet/link-local rebinding.
             .dns(PublicOnlyKnowledgeDns())
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
@@ -601,6 +694,7 @@ internal class KnowledgeRemoteImporter(
             KnowledgeImportFailure.TIMEOUT -> "${context}请求超时，请检查网络后重试。"
             KnowledgeImportFailure.TOO_LARGE -> "${context}内容超过大小限制。"
             KnowledgeImportFailure.INVALID_INPUT -> "${context}地址无效。"
+            KnowledgeImportFailure.PROXY_UNVERIFIABLE -> "${context}检测到系统代理配置，无法验证实际连接目标是否为公网地址；已拒绝导入且未发送请求，请关闭系统代理后重试。"
             else -> "${context}网络请求失败，请检查网络连接。"
         }
         throw KnowledgeImportException(result.reason, message, result.httpStatus)
