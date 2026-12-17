@@ -79,6 +79,8 @@ class OverlayWindowManager(
         val questionTranslation: String,
         val answerChinese: String,
         val translationStatus: BilingualTranslationStatus,
+        val questionTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        val answerTranslationError: String = "",
         val effectiveLanguage: String,
         val oralStatus: OralQuestionStatus,
         val rawQuestion: String,
@@ -93,6 +95,9 @@ class OverlayWindowManager(
     )
 
     private var questionText: TextView? = null
+    private var questionRawText: TextView? = null
+    private var questionTranslationText: TextView? = null
+    private var translationNoticeControl: TextView? = null
     private var englishHeaderText: TextView? = null
     private var answerText: TextView? = null
     private var chineseSectionContainer: LinearLayout? = null
@@ -322,18 +327,53 @@ class OverlayWindowManager(
             }
             addView(transcriptControl)
 
-            questionText = TextView(context).apply {
-                text = context.getString(R.string.overlay_waiting_question)
-                textSize = 13f
-                setTextColor(primaryText)
-                maxLines = 2
+            val questionCard = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(6), dp(10), dp(6))
                 background = roundedBackground(cardColor, borderColor)
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                     topMargin = dp(6)
                 }
             }
-            addView(questionText)
+            questionText = TextView(context).apply {
+                text = context.getString(R.string.overlay_waiting_question)
+                textSize = 13f
+                setTextColor(primaryText)
+                maxLines = 2
+            }
+            questionCard.addView(questionText)
+            questionRawText = TextView(context).apply {
+                textSize = 11f
+                setTextColor(secondaryText)
+                setPadding(0, dp(4), 0, 0)
+                isVisible = false
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            questionCard.addView(questionRawText)
+            questionTranslationText = TextView(context).apply {
+                textSize = 12.5f
+                setTextColor(primaryText)
+                setPadding(0, dp(4), 0, 0)
+                isVisible = false
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            questionCard.addView(questionTranslationText)
+            addView(questionCard)
+
+            translationNoticeControl = TextView(context).apply {
+                textSize = 11f
+                setTextColor(primaryText)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                background = roundedBackground(cardColor, borderColor)
+                isClickable = true
+                isFocusable = true
+                isVisible = false
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(4)
+                }
+                setOnClickListener { onRetryTranslationCallback?.invoke() }
+            }
+            addView(translationNoticeControl)
 
             statusText = TextView(context).apply {
                 textSize = 10f
@@ -613,6 +653,12 @@ class OverlayWindowManager(
         fullPanel = createFullPanel()
         root.addView(fullPanel)
         updateCollapseState(isCollapsed)
+        val reviewContent = viewedQuestionId?.let { id ->
+            oralHistory.firstOrNull { it.id == id }?.let(::contentForReview)
+        }
+        (reviewContent ?: latestContent)?.let { renderContent(it, preserveScroll = true) }
+        refreshReviewControl()
+        refreshLatestButton()
     }
 
     private fun availableBounds(): Pair<Int, Int> {
@@ -680,6 +726,8 @@ class OverlayWindowManager(
         questionTranslation: String = "",
         answerChinese: String = "",
         translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        questionTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        answerTranslationError: String = "",
         effectiveLanguage: String = "zh-CN",
         oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
         rawQuestion: String = "",
@@ -703,6 +751,8 @@ class OverlayWindowManager(
             questionTranslation = questionTranslation,
             answerChinese = answerChinese,
             translationStatus = translationStatus,
+            questionTranslationStatus = questionTranslationStatus,
+            answerTranslationError = answerTranslationError,
             effectiveLanguage = effectiveLanguage,
             oralStatus = oralStatus,
             rawQuestion = rawQuestion,
@@ -792,15 +842,21 @@ class OverlayWindowManager(
     private fun renderContent(content: OverlayContent, preserveScroll: Boolean = false) {
         val cleanQuestion = content.question.substringAfterLast("\nQuestion: ").trim()
         val questionLabel = if (content.offlinePreview) context.getString(R.string.offline_preview_question) else cleanQuestion
+        val questionPresentation = OverlayDisplayPolicy.questionPresentation(
+            questionLabel = questionLabel,
+            rawQuestion = content.rawQuestion,
+            showRawQuestion = showRawQuestion,
+            questionTranslation = content.questionTranslation,
+        )
         val baseQuestion = if (questionLabel.isNotBlank()) context.getString(R.string.overlay_question_prefix, questionLabel)
             else context.getString(R.string.overlay_waiting_question)
-        val rawLine = if (showRawQuestion && content.rawQuestion.isNotBlank() && content.rawQuestion != cleanQuestion) {
-            "\n" + context.getString(R.string.asr_raw_transcript_inline, content.rawQuestion)
+        val rawText = if (questionPresentation.rawTranscriptLine.isNotBlank()) {
+            context.getString(R.string.asr_raw_transcript_inline, questionPresentation.rawTranscriptLine)
         } else ""
-        val displayQuestion = baseQuestion + rawLine + if (content.questionTranslation.isNotBlank() && questionLabel.isNotBlank()) {
-            "\n${context.getString(R.string.asr_bilingual_translation_inline, content.questionTranslation)}"
+        val translationText = if (questionPresentation.translationLine.isNotBlank()) {
+            context.getString(R.string.asr_bilingual_translation_inline, questionPresentation.translationLine)
         } else ""
-        val questionChanged = questionText?.text != displayQuestion
+        val questionChanged = questionText?.text?.toString() != baseQuestion
         val oldAnswer = answerText?.text?.toString().orEmpty()
         val displayAnswer = OverlayDisplayPolicy.displayAnswer(
             fullAnswer = content.answer,
@@ -842,7 +898,34 @@ class OverlayWindowManager(
         val answerChanged = oldAnswer != displayAnswer || oldChinese != displayChinese
         val wasAtLatest = isAtLatest()
         renderLiveRows(content)
-        questionText?.text = displayQuestion
+        questionText?.text = baseQuestion
+        questionRawText?.text = rawText
+        questionRawText?.isVisible = rawText.isNotBlank()
+        questionTranslationText?.text = translationText
+        questionTranslationText?.isVisible = translationText.isNotBlank()
+        val notice = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = content.questionTranslation,
+            questionTranslationStatus = content.questionTranslationStatus,
+            answerTranslationStatus = content.translationStatus,
+            hasAnswer = content.answer.isNotBlank() || content.answerShort.isNotBlank() || content.generating,
+            isReviewing = viewedQuestionId != null,
+        )
+        val noticeMessages = buildList {
+            if (notice.questionFailed) {
+                add(context.getString(R.string.bil_question_translation_failed_non_blocking))
+            }
+            if (notice.answerFailed) {
+                val base = context.getString(R.string.bil_translation_failed_non_blocking)
+                val detail = UiMessageLocalizer.render(context, content.answerTranslationError.trim()).trim()
+                add(if (detail.isNotBlank()) "$base $detail" else base)
+            }
+        }
+        val noticeText = if (noticeMessages.isEmpty()) "" else {
+            noticeMessages.joinToString(" ") + " · " + context.getString(R.string.bil_action_retry_translation)
+        }
+        translationNoticeControl?.text = noticeText
+        translationNoticeControl?.contentDescription = noticeText
+        translationNoticeControl?.isVisible = notice.visible && noticeText.isNotBlank()
         if (!preserveScroll) {
             if (questionChanged) {
                 hasNewAnswerContent = false
@@ -919,6 +1002,7 @@ class OverlayWindowManager(
         questionTranslation = item.questionTranslation,
         answerChinese = item.answerChinese,
         translationStatus = if (item.answerChinese.isNotBlank()) BilingualTranslationStatus.READY else BilingualTranslationStatus.IDLE,
+        questionTranslationStatus = if (item.questionTranslation.isNotBlank()) BilingualTranslationStatus.READY else BilingualTranslationStatus.IDLE,
         effectiveLanguage = latestContent?.effectiveLanguage ?: "zh-CN",
         oralStatus = item.status,
         rawQuestion = item.rawText,
@@ -1024,6 +1108,8 @@ class OverlayWindowManager(
         questionTranslation: String = "",
         answerChinese: String = "",
         translationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        questionTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
+        answerTranslationError: String = "",
         effectiveLanguage: String = "zh-CN",
         oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
         rawQuestion: String = "",
@@ -1067,6 +1153,8 @@ class OverlayWindowManager(
             questionTranslation = questionTranslation,
             answerChinese = answerChinese,
             translationStatus = translationStatus,
+            questionTranslationStatus = questionTranslationStatus,
+            answerTranslationError = answerTranslationError,
             effectiveLanguage = effectiveLanguage,
             oralStatus = oralStatus,
             rawQuestion = rawQuestion,
@@ -1228,6 +1316,7 @@ class OverlayWindowManager(
     var onStopGenerationCallback: (() -> Unit)? = null
     var onImmediateAnswerCallback: (() -> Unit)? = null
     var onToggleLocalMicCallback: (() -> Unit)? = null
+    var onRetryTranslationCallback: (() -> Unit)? = null
 
     internal fun createPanelForTest(): View = createFullPanel().also { fullPanel = it }
 
@@ -1257,6 +1346,12 @@ class OverlayWindowManager(
 
     internal fun chineseSectionVisibleForTest(): Boolean =
         chineseSectionContainer?.isVisible == true
+
+    internal fun questionTranslationVisibleForTest(): Boolean =
+        questionTranslationText?.isVisible == true && !questionTranslationText?.text.isNullOrBlank()
+
+    internal fun translationNoticeVisibleForTest(): Boolean =
+        translationNoticeControl?.isVisible == true && !translationNoticeControl?.text.isNullOrBlank()
 
     private fun answerUpdatesLabel() = context.getString(
         if (answerUpdatesPaused) R.string.overlay_action_resume_answer_updates

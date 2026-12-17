@@ -388,6 +388,52 @@ class BilingualTranslationTest {
     }
 
     @Test
+    fun completeAnswerDeliveryMarksQuestionTranslationReadyFailedOrNotNeeded() {
+        val coordinator = LiveHistorySaveCoordinator(isEnglishUiProvider = { false })
+        fun deliver(rawOutput: String, requestChineseTranslation: Boolean): InterviewState =
+            coordinator.completeAnswerDelivery(
+                completed = InterviewState(
+                    language = "en-US",
+                    activeAnswerEffectiveLanguage = "en-US",
+                    generating = true,
+                ),
+                rawOutput = rawOutput,
+                question = "How do you debug a latency spike?",
+                displayQuestion = "How do you debug a latency spike?",
+                requestChineseTranslation = requestChineseTranslation,
+                historyWriteToken = null,
+                turnStartedAt = 1_799_100_000_000L,
+                selectedResumeName = "Resume",
+                recordTurn = { _, _, _, _, _ -> LiveTurnRecordResult(LiveTurnRecordStatus.SAVED) },
+                answerLanguage = "en-US",
+                englishSpokenStyle = EnglishSpokenStyle.NATURAL.wireValue,
+            )
+
+        val ready = deliver(
+            "[中文释义] 你如何排查延迟飙升？\n[英文简答] I would check metrics first.\n[完整回答] I would check metrics first.\n[中文回答] 我会先检查指标。",
+            requestChineseTranslation = true,
+        )
+        assertEquals("你如何排查延迟飙升？", ready.activeQuestionTranslation)
+        assertEquals(BilingualTranslationStatus.READY, ready.activeQuestionTranslationStatus)
+
+        val failed = deliver(
+            "I would check metrics first without the translation header.",
+            requestChineseTranslation = true,
+        )
+        assertEquals("", failed.activeQuestionTranslation)
+        assertEquals(BilingualTranslationStatus.FAILED, failed.activeQuestionTranslationStatus)
+        assertTrue(failed.hasFailedTranslation())
+
+        val notNeeded = deliver(
+            "我会先检查监控指标。",
+            requestChineseTranslation = false,
+        )
+        assertEquals("", notNeeded.activeQuestionTranslation)
+        assertEquals(BilingualTranslationStatus.NOT_NEEDED, notNeeded.activeQuestionTranslationStatus)
+        assertFalse(notNeeded.hasFailedTranslation())
+    }
+
+    @Test
     fun bilAudit3PendingTurnChineseUpdateAndSeparateBackfillRetryWithPrivacyGuards() {
         val dir = java.io.File.createTempFile("bil-audit3-", "").apply {
             delete()

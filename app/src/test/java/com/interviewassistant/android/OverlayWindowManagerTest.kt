@@ -255,6 +255,150 @@ class OverlayWindowManagerTest {
     }
 
     @Test
+    fun overlayQuestionTranslationIsSeparateFromLongQuestionTextAndNeverTriggersQuestionReset() {
+        val longQuestion = "Compare how you would isolate a production latency regression across the API gateway, " +
+            "database connection pool, cache layer, and async consumers, then explain how you would validate the fix."
+        val translation = "请说明你会如何定位 API 网关、数据库连接池、缓存层和异步消费者中的线上延迟回退，并验证修复效果。"
+        val withChinese = OverlayDisplayPolicy.questionPresentation(
+            questionLabel = longQuestion,
+            rawQuestion = "raw question",
+            showRawQuestion = false,
+            questionTranslation = translation,
+        )
+        assertEquals(longQuestion, withChinese.questionBody)
+        assertEquals(translation, withChinese.translationLine)
+        assertFalse(withChinese.questionBody.contains(translation))
+        assertEquals("", withChinese.rawTranscriptLine)
+
+        // A late translation only changes translationLine; the identity used for questionChanged is unchanged.
+        val beforeTranslation = OverlayDisplayPolicy.questionPresentation(
+            questionLabel = longQuestion,
+            rawQuestion = "raw question",
+            showRawQuestion = false,
+            questionTranslation = "",
+        )
+        assertEquals("", beforeTranslation.translationLine)
+        assertEquals(beforeTranslation.questionBody, withChinese.questionBody)
+
+        val withRaw = OverlayDisplayPolicy.questionPresentation(
+            questionLabel = longQuestion,
+            rawQuestion = "raw question",
+            showRawQuestion = true,
+            questionTranslation = translation,
+        )
+        assertEquals("raw question", withRaw.rawTranscriptLine)
+        assertEquals(translation, withRaw.translationLine)
+        // Never attach a stale translation to a blank/waiting question.
+        val waiting = OverlayDisplayPolicy.questionPresentation("", "raw", true, translation)
+        assertEquals("", waiting.translationLine)
+        assertEquals("", waiting.rawTranscriptLine)
+    }
+
+    @Test
+    fun overlayTranslationFailureNoticeIsExplicitAndRetryableOnlyAfterActualFailure() {
+        val questionFailed = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "",
+            questionTranslationStatus = BilingualTranslationStatus.FAILED,
+            answerTranslationStatus = BilingualTranslationStatus.READY,
+            hasAnswer = true,
+        )
+        assertTrue(questionFailed.questionFailed)
+        assertFalse(questionFailed.answerFailed)
+        assertTrue(questionFailed.visible)
+        assertTrue(questionFailed.retryable)
+
+        val answerFailed = OverlayDisplayPolicy.translationNotice(
+            questionTranslation = "题目释义",
+            questionTranslationStatus = BilingualTranslationStatus.READY,
+            answerTranslationStatus = BilingualTranslationStatus.FAILED,
+            hasAnswer = true,
+        )
+        assertFalse(answerFailed.questionFailed)
+        assertTrue(answerFailed.answerFailed)
+        assertTrue(answerFailed.visible)
+        assertTrue(answerFailed.retryable)
+
+        // Streaming or intentionally-not-needed translations are not failures and show no notice.
+        assertFalse(
+            OverlayDisplayPolicy.translationNotice(
+                questionTranslation = "",
+                questionTranslationStatus = BilingualTranslationStatus.STREAMING,
+                answerTranslationStatus = BilingualTranslationStatus.STREAMING,
+                hasAnswer = true,
+            ).visible,
+        )
+        assertFalse(
+            OverlayDisplayPolicy.translationNotice(
+                questionTranslation = "",
+                questionTranslationStatus = BilingualTranslationStatus.NOT_NEEDED,
+                answerTranslationStatus = BilingualTranslationStatus.NOT_NEEDED,
+                hasAnswer = true,
+            ).visible,
+        )
+        assertFalse(
+            OverlayDisplayPolicy.translationNotice(
+                questionTranslation = "题目释义",
+                questionTranslationStatus = BilingualTranslationStatus.FAILED,
+                answerTranslationStatus = BilingualTranslationStatus.READY,
+                hasAnswer = true,
+            ).questionFailed,
+        )
+        assertFalse(
+            OverlayDisplayPolicy.translationNotice(
+                questionTranslation = "题目释义",
+                questionTranslationStatus = BilingualTranslationStatus.READY,
+                answerTranslationStatus = BilingualTranslationStatus.FAILED,
+                hasAnswer = false,
+            ).visible,
+        )
+        // Historical review only displays stored data; retry belongs to the active turn.
+        assertFalse(
+            OverlayDisplayPolicy.translationNotice(
+                questionTranslation = "",
+                questionTranslationStatus = BilingualTranslationStatus.FAILED,
+                answerTranslationStatus = BilingualTranslationStatus.FAILED,
+                hasAnswer = true,
+                isReviewing = true,
+            ).visible,
+        )
+    }
+
+    @Test
+    fun failedTranslationRetryEligibilityOnlyTriggersForActualFailures() {
+        assertFalse(InterviewState(activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE).hasFailedTranslation())
+        assertFalse(InterviewState(activeQuestionTranslationStatus = BilingualTranslationStatus.STREAMING).hasFailedTranslation())
+        assertFalse(InterviewState(activeQuestionTranslationStatus = BilingualTranslationStatus.NOT_NEEDED).hasFailedTranslation())
+        assertTrue(InterviewState(activeQuestionTranslationStatus = BilingualTranslationStatus.FAILED).hasFailedTranslation())
+        assertTrue(InterviewState(answerTranslationStatus = BilingualTranslationStatus.FAILED).hasFailedTranslation())
+        assertFalse(
+            InterviewState(
+                activeQuestionTranslation = "已有题目释义",
+                activeQuestionTranslationStatus = BilingualTranslationStatus.FAILED,
+            ).hasFailedTranslation(),
+        )
+    }
+
+    @Test
+    fun overlayContentKeyChangesWhenTranslationFailureStateChanges() {
+        fun key(questionTranslationStatus: String = "idle", answerTranslationError: String = "") = overlayContentKey(
+            question = "Why?",
+            questionTranslation = "",
+            answer = "Because.",
+            answerChinese = "",
+            translationStatus = "idle",
+            effectiveLanguage = "en-US",
+            generating = false,
+            status = "",
+            offlinePreview = false,
+            questionTranslationStatus = questionTranslationStatus,
+            answerTranslationError = answerTranslationError,
+        )
+        val baseline = key()
+        assertTrue(baseline != key(questionTranslationStatus = "failed"))
+        assertTrue(key(answerTranslationError = "network") != key(answerTranslationError = "quota"))
+    }
+
+    @Test
     fun fixedChromeReservesTranscriptAndMicRowsOutsideAnswerViewport() {
         // The measured/fallback chrome must keep the persistent immediate-answer row and new live
         // rows from squeezing the answer viewport.

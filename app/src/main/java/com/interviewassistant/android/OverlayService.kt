@@ -70,6 +70,8 @@ internal fun overlayContentKey(
     localMicConsent: Boolean = false,
     localMicActive: Boolean = false,
     localMicStatus: String = "",
+    questionTranslationStatus: String = "",
+    answerTranslationError: String = "",
 ): String = listOf(
     question,
     questionTranslation,
@@ -93,6 +95,8 @@ internal fun overlayContentKey(
     localMicConsent,
     localMicActive,
     localMicStatus,
+    questionTranslationStatus,
+    answerTranslationError,
 ).joinToString("\u0000")
 
 class OverlayService : Service() {
@@ -156,6 +160,7 @@ class OverlayService : Service() {
                 onStopGenerationCallback = ::stopAnswerGeneration
                 onImmediateAnswerCallback = ::triggerImmediateAnswer
                 onToggleLocalMicCallback = ::toggleLocalMic
+                onRetryTranslationCallback = ::retryTranslation
             }
             window.show()
             overlayWindow = window
@@ -192,6 +197,8 @@ class OverlayService : Service() {
             localMicConsent = state.localMicTriggerConsent,
             localMicActive = state.localMicTriggerActive,
             localMicStatus = state.localMicTriggerStatus,
+            questionTranslationStatus = state.activeQuestionTranslationStatus.name,
+            answerTranslationError = state.answerTranslationError,
         )
         if (answerUpdatesPaused) {
             hasPendingAnswer = key != renderedContentKey
@@ -210,6 +217,8 @@ class OverlayService : Service() {
             questionTranslation = state.activeQuestionTranslation,
             answerChinese = state.answerChinese,
             translationStatus = state.answerTranslationStatus,
+            questionTranslationStatus = state.activeQuestionTranslationStatus,
+            answerTranslationError = state.answerTranslationError,
             effectiveLanguage = state.activeAnswerEffectiveLanguage,
             oralStatus = state.oralStatus,
             rawQuestion = state.activeQuestionRaw,
@@ -242,6 +251,8 @@ class OverlayService : Service() {
                 questionTranslation = state.activeQuestionTranslation,
                 answerChinese = state.answerChinese,
                 translationStatus = state.answerTranslationStatus,
+                questionTranslationStatus = state.activeQuestionTranslationStatus,
+                answerTranslationError = state.answerTranslationError,
                 effectiveLanguage = state.activeAnswerEffectiveLanguage,
                 oralStatus = state.oralStatus,
                 rawQuestion = state.activeQuestionRaw,
@@ -306,6 +317,10 @@ class OverlayService : Service() {
 
     private fun toggleFullAnswer() {
         interviewSession.toggleFullAnswer()
+    }
+
+    private fun retryTranslation() {
+        interviewSession.retryTranslation()
     }
 
     private fun publishOverlayState() {

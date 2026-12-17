@@ -93,9 +93,62 @@ internal object OverlayCustomization {
 }
 
 /** LIVE-20 pure display policy: brief spoken English by default, Chinese reference opt-in, Chinese interviews unchanged. */
+internal data class OverlayQuestionPresentation(
+    val questionBody: String,
+    val rawTranscriptLine: String,
+    val translationLine: String,
+)
+
+internal data class OverlayTranslationNotice(
+    val questionFailed: Boolean = false,
+    val answerFailed: Boolean = false,
+) {
+    val visible: Boolean get() = questionFailed || answerFailed
+    val retryable: Boolean get() = visible
+}
+
 internal object OverlayDisplayPolicy {
     fun normalizedShortAnswer(fullAnswer: String, shortAnswer: String): String =
         shortAnswer.ifBlank { fullAnswer }
+
+    /**
+     * Question meaning is rendered in its own field so long wrapped English questions can never
+     * clip the Chinese translation behind a line-limited question TextView.
+     */
+    fun questionPresentation(
+        questionLabel: String,
+        rawQuestion: String,
+        showRawQuestion: Boolean,
+        questionTranslation: String,
+    ): OverlayQuestionPresentation {
+        val label = questionLabel.trim()
+        val raw = rawQuestion.trim()
+        val translation = questionTranslation.trim()
+        return OverlayQuestionPresentation(
+            questionBody = label,
+            rawTranscriptLine = if (showRawQuestion && label.isNotBlank() && raw.isNotBlank() && raw != label) raw else "",
+            translationLine = if (label.isNotBlank() && translation.isNotBlank()) translation else "",
+        )
+    }
+
+    /** Failure feedback stays visible even while the Chinese reference is collapsed by default. */
+    fun translationNotice(
+        questionTranslation: String,
+        questionTranslationStatus: BilingualTranslationStatus,
+        answerTranslationStatus: BilingualTranslationStatus,
+        hasAnswer: Boolean,
+        isReviewing: Boolean = false,
+    ): OverlayTranslationNotice {
+        if (isReviewing) return OverlayTranslationNotice()
+        val questionFailed = questionTranslation.isBlank() &&
+            questionTranslationStatus == BilingualTranslationStatus.FAILED
+        val answerFailed = hasAnswer &&
+            answerTranslationStatus == BilingualTranslationStatus.FAILED
+        return OverlayTranslationNotice(
+            questionFailed = questionFailed,
+            answerFailed = answerFailed,
+        )
+    }
 
     fun displayAnswer(fullAnswer: String, shortAnswer: String, showFullAnswer: Boolean): String {
         val short = normalizedShortAnswer(fullAnswer, shortAnswer)

@@ -39,6 +39,7 @@ internal data class InterviewState(
     val activeQuestionCorrections: List<AsrCorrectionSpan> = emptyList(),
     val activeQuestionIsFollowUp: Boolean = false,
     val activeQuestionTranslation: String = "",
+    val activeQuestionTranslationStatus: BilingualTranslationStatus = BilingualTranslationStatus.IDLE,
     val activeQuestionId: Long? = null,
     val activeQuestionRevision: Int = 1,
     val oralStatus: OralQuestionStatus = OralQuestionStatus.LISTENING,
@@ -103,6 +104,11 @@ internal data class InterviewState(
         pipelineStage = AssistPipelineStage.ANSWER_ERROR, answerRetryAttempt = 0, answerRetryMax = 0,
         answerRetryReason = "")
 }
+
+/** True only after an expected Chinese reference was actually marked failed (never during streaming). */
+internal fun InterviewState.hasFailedTranslation(): Boolean =
+    (activeQuestionTranslationStatus == BilingualTranslationStatus.FAILED && activeQuestionTranslation.isBlank()) ||
+        answerTranslationStatus == BilingualTranslationStatus.FAILED
 
 /** Latest live transcript line for the compact overlay strip: partial first, else latest non-self final. */
 internal fun latestLiveTranscript(transcript: TranscriptState): Pair<String, Boolean> {
@@ -301,6 +307,11 @@ internal class LiveHistorySaveCoordinator(
             answerChinese = finalChinese,
             answerError = "",
             activeQuestionTranslation = finalTranslation,
+            activeQuestionTranslationStatus = when {
+                !requestChineseTranslation -> BilingualTranslationStatus.NOT_NEEDED
+                finalTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                else -> BilingualTranslationStatus.FAILED
+            },
             activeAnswerEffectiveLanguage = answerLanguage,
             pipelineStage = AssistPipelineStage.ANSWER_DELIVERED,
             history = (completed.history + completedTurn).takeLast(30),
@@ -1613,6 +1624,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         activeQuestionCorrections = emptyList(),
                         activeQuestionIsFollowUp = false,
                         activeQuestionTranslation = "",
+                        activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                         showingOfflinePreview = false,
                         history = replacementTurns,
                         pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
@@ -2149,6 +2161,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     activeQuestionCorrections = emptyList(),
                     activeQuestionIsFollowUp = action.record.isFollowUp,
                     activeQuestionTranslation = "",
+                    activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                     activeQuestionId = action.record.id,
                     activeQuestionRevision = action.record.revision,
                     oralStatus = OralQuestionStatus.LISTENING,
@@ -2158,6 +2171,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answerShortChinese = "",
                     showFullAnswer = false,
                     answerChinese = "",
+                    answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                    answerTranslationError = "",
                     answerError = "",
                     generating = false,
                     pipelineStage = AssistPipelineStage.SPEECH_SEGMENT_READY,
@@ -2177,6 +2192,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     activeQuestionCorrections = emptyList(),
                     activeQuestionIsFollowUp = action.record.isFollowUp,
                     activeQuestionTranslation = "",
+                    activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                     activeQuestionId = action.record.id,
                     activeQuestionRevision = action.record.revision,
                     oralStatus = OralQuestionStatus.NEEDS_DETAIL,
@@ -2186,6 +2202,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answerShortChinese = "",
                     showFullAnswer = false,
                     answerChinese = "",
+                    answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                    answerTranslationError = "",
                     answerError = "",
                     generating = false,
                     pipelineStage = AssistPipelineStage.NOT_QUESTION,
@@ -2210,6 +2228,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     activeQuestionCorrections = emptyList(),
                     activeQuestionIsFollowUp = action.followUp,
                     activeQuestionTranslation = "",
+                    activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                     activeQuestionId = action.record.id,
                     activeQuestionRevision = action.record.revision,
                     oralStatus = OralQuestionStatus.ANSWERING,
@@ -2219,6 +2238,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answerShortChinese = "",
                     showFullAnswer = false,
                     answerChinese = "",
+                    answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                    answerTranslationError = "",
                     answerError = "",
                     generating = false,
                     pipelineStage = AssistPipelineStage.ANSWER_PENDING,
@@ -2259,6 +2280,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     activeQuestionCorrections = emptyList(),
                     activeQuestionIsFollowUp = record.isFollowUp,
                     activeQuestionTranslation = "",
+                    activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                     activeQuestionId = record.id,
                     activeQuestionRevision = record.revision,
                     oralStatus = OralQuestionStatus.ANSWERING,
@@ -2268,6 +2290,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     answerShortChinese = "",
                     showFullAnswer = false,
                     answerChinese = "",
+                    answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                    answerTranslationError = "",
                     answerError = "",
                     generating = false,
                     pipelineStage = AssistPipelineStage.ANSWER_PENDING,
@@ -2717,6 +2741,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             activeAnswerEffectiveLanguage = if (previewEnglish) "en-US" else "zh-CN",
             activeQuestion = "",
             activeQuestionTranslation = if (previewEnglish) "你会如何定位并验证线上性能瓶颈？" else "",
+            activeQuestionTranslationStatus = if (previewEnglish) BilingualTranslationStatus.READY else BilingualTranslationStatus.IDLE,
             showingOfflinePreview = true,
             remoteQuestionSources = emptyList(),
             remoteQuestionStatus = "",
@@ -2784,6 +2809,24 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun retryAnswer() {
         val current = mutable.value
         if (current.generating || current.answerError.isBlank() || current.activeQuestion.isBlank() || !configured()) return
+        transcriptQuestionDispatcher.onAnswerRetry()
+        startAnswer(
+            current.activeQuestion,
+            preservePartial = true,
+            oralQuestionIdParam = current.activeQuestionId,
+            oralRevisionParam = current.activeQuestionRevision,
+        )
+    }
+
+    /** Retries only when a question or answer Chinese reference actually failed; never blocks English. */
+    internal fun retryTranslation() {
+        val current = mutable.value
+        if (current.generating || current.activeQuestion.isBlank() || !configured()) return
+        if (!current.hasFailedTranslation() && current.answerError.isBlank()) return
+        if (current.answerError.isNotBlank()) {
+            retryAnswer()
+            return
+        }
         transcriptQuestionDispatcher.onAnswerRetry()
         startAnswer(
             current.activeQuestion,
@@ -2918,6 +2961,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             activeQuestionCorrections = matchedRaw.second,
             activeQuestionIsFollowUp = oralRecord?.isFollowUp == true || isFollowUp,
             activeQuestionTranslation = if (preservePartial) current.activeQuestionTranslation else "",
+            activeQuestionTranslationStatus = when {
+                !requestChineseTranslation -> BilingualTranslationStatus.NOT_NEEDED
+                preservePartial && current.activeQuestionTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                else -> BilingualTranslationStatus.STREAMING
+            },
             activeQuestionId = effectiveOralQuestionId,
             activeQuestionRevision = boundOralRevision,
             oralStatus = OralQuestionStatus.ANSWERING,
@@ -2994,6 +3042,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 BilingualTranslationStatus.NOT_NEEDED
                             },
                             answerTranslationError = "",
+                            activeQuestionTranslationStatus = when {
+                                !requestChineseTranslation -> BilingualTranslationStatus.NOT_NEEDED
+                                mutable.value.activeQuestionTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                                else -> BilingualTranslationStatus.STREAMING
+                            },
                         ))
                     }
                 }
@@ -3366,6 +3419,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 },
                                 activeQuestion = question,
                                 activeQuestionTranslation = parsed.questionTranslation.ifBlank { mutable.value.activeQuestionTranslation },
+                                activeQuestionTranslationStatus = when {
+                                    !requestChineseTranslation -> mutable.value.activeQuestionTranslationStatus
+                                    parsed.questionTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                                    else -> mutable.value.activeQuestionTranslationStatus
+                                },
                             ))
                         }
                         if (isBilingualEnglishTurn && !parsed.waitingForHeaderLine && parsed.embeddedChineseAnswer.isBlank()) {
@@ -3428,6 +3486,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     },
                                     answerTranslationError = "",
                                     activeQuestionTranslation = "",
+                                    activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                                     oralStatus = if (effectiveOralQuestionId != null) {
                                         OralQuestionStatus.SKIPPED
                                     } else {
@@ -3608,6 +3667,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                     } else {
                                         completed.spokenTriggerStatus
                                     },
+                                    answerTranslationStatus = if (isBilingualEnglishTurn) {
+                                        BilingualTranslationStatus.FAILED
+                                    } else {
+                                        completed.answerTranslationStatus
+                                    },
+                                    answerTranslationError = if (isBilingualEnglishTurn) {
+                                        completed.answerTranslationError.ifBlank { error.orEmpty() }
+                                    } else {
+                                        completed.answerTranslationError
+                                    },
+                                    activeQuestionTranslationStatus = when {
+                                        !requestChineseTranslation -> BilingualTranslationStatus.NOT_NEEDED
+                                        completed.activeQuestionTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                                        else -> BilingualTranslationStatus.FAILED
+                                    },
                                 ),
                             )
                         }
@@ -3670,6 +3744,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证").copy(
                         oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.FAILED else mutable.value.oralStatus,
                         spokenTriggerStatus = if (manualRequest) "回答失败：请求配置无效，请检查模型和凭证" else mutable.value.spokenTriggerStatus,
+                        answerTranslationStatus = if (isBilingualEnglishTurn) {
+                            BilingualTranslationStatus.FAILED
+                        } else {
+                            mutable.value.answerTranslationStatus
+                        },
+                        answerTranslationError = if (isBilingualEnglishTurn) {
+                            "请求配置无效，请检查模型和凭证"
+                        } else {
+                            mutable.value.answerTranslationError
+                        },
+                        activeQuestionTranslationStatus = when {
+                            !requestChineseTranslation -> BilingualTranslationStatus.NOT_NEEDED
+                            mutable.value.activeQuestionTranslation.isNotBlank() -> BilingualTranslationStatus.READY
+                            else -> BilingualTranslationStatus.FAILED
+                        },
                     ),
                 )
                 return@launch
@@ -3812,6 +3901,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 activeQuestion = "",
                 activeQuestionRaw = "", activeQuestionCorrections = emptyList(),
                 activeQuestionIsFollowUp = false, activeQuestionTranslation = "",
+                activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
                 skippedSelfCandidates = emptyList(), skippedSelfOverflowCount = 0,
                 showingOfflinePreview = false, history = emptyList(),
                 remoteQuestionSources = emptyList(), remoteQuestionStatus = "", notice = "已开始新会话"),

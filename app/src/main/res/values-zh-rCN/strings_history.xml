@@ -196,6 +196,8 @@
     <string name="bil_section_chinese_reference">中文对照回答（事实与数字一致）</string>
     <string name="bil_translation_streaming">中文对照正在逐段跟随生成…</string>
     <string name="bil_translation_failed_non_blocking">中文对照暂不可用，不影响上方英文建议回答。</string>
+    <string name="bil_question_translation_failed_non_blocking">题目中文释义暂不可用，不影响英文题目与建议回答。</string>
+    <string name="bil_action_retry_translation">重试翻译</string>
     <string name="bil_overlay_collapse_chinese">收起中文</string>
     <string name="bil_overlay_expand_chinese">展开中文</string>
     <string name="bil_overlay_english_label">英文口述建议</string>

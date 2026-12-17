@@ -196,6 +196,8 @@
     <string name="bil_section_chinese_reference">Chinese Reference Answer (Fact-Synced)</string>
     <string name="bil_translation_streaming">Translating Chinese reference paragraph by paragraph…</string>
     <string name="bil_translation_failed_non_blocking">Chinese reference is unavailable right now; your English suggestion above is unaffected.</string>
+    <string name="bil_question_translation_failed_non_blocking">Question Chinese meaning is unavailable right now; the English question and suggestion are unaffected.</string>
+    <string name="bil_action_retry_translation">Retry translation</string>
     <string name="bil_overlay_collapse_chinese">Hide CN</string>
     <string name="bil_overlay_expand_chinese">Show CN</string>
     <string name="bil_overlay_english_label">English Suggestion</string>
