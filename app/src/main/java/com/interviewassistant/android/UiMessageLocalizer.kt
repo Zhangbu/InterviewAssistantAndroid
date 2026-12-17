@@ -314,15 +314,93 @@ internal object UiMessageLocalizer {
         "不支持此文本服务协议" to R.string.runtime_answer_protocol_unsupported,
         "请求已取消，原资料和已有摘要已保留" to R.string.runtime_answer_resume_cancelled,
         "请求已取消，原 OCR 草稿和已有 JD 已保留" to R.string.runtime_answer_jd_cancelled,
+        "本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存" to R.string.runtime_local_mic_on,
+        "本地麦克风触发已关闭" to R.string.runtime_local_mic_off,
+        "当前为自动模式，未启用语音触发" to R.string.runtime_local_mic_auto_mode,
+        "请先确认本地麦克风触发授权" to R.string.runtime_local_mic_consent_required,
+        "未授予麦克风权限，请使用立即回答按钮" to R.string.runtime_local_mic_permission_missing,
+        "未授予麦克风权限，已使用立即回答按钮" to R.string.runtime_local_mic_permission_missing_stopped,
+        "未安装本地离线模型，请使用立即回答按钮" to R.string.runtime_local_mic_model_missing,
+        "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮" to R.string.runtime_local_mic_conflict,
+        "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_conflict_stopped,
+        "麦克风已静音，已降级为立即回答按钮" to R.string.runtime_local_mic_muted,
+        "麦克风已静音，已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_muted_stopped,
+        "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_foreground,
+        "应用退到后台，本地麦克风触发已安全停止（未声明麦克风前台服务）；返回应用后可重新开启，仍可使用立即回答按钮" to R.string.runtime_local_mic_background,
+        "当前设备不支持本地麦克风触发，请使用立即回答按钮" to R.string.runtime_local_mic_unsupported,
+        "无法占用麦克风，已降级为立即回答按钮" to R.string.runtime_local_mic_capture_failed,
+        "本地麦克风触发中断，已降级为立即回答按钮" to R.string.runtime_local_mic_interrupted,
+        "无法启动本地麦克风触发，请使用立即回答按钮" to R.string.runtime_local_mic_start_failed,
+        "无法启动本地麦克风触发，已使用立即回答按钮" to R.string.runtime_local_mic_start_failed_fallback,
+        "本地麦克风触发不可用，请使用立即回答按钮" to R.string.runtime_local_mic_unavailable,
+        "本地离线识别不可用，请使用立即回答按钮" to R.string.runtime_local_mic_offline_unavailable,
+        "自动辅助暂停中，本地麦克风触发未启动" to R.string.runtime_local_mic_auto_paused,
+        "上一次本地麦克风触发正在安全退出，退出后将自动重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_exiting_retry,
+        "上一次本地麦克风触发正在安全退出，请稍后重试；仍可使用立即回答按钮" to R.string.runtime_local_mic_exiting_wait,
+        "会话已停止，本地麦克风触发已安全停止" to R.string.runtime_local_mic_session_stopped,
+        "内置麦克风" to R.string.runtime_route_builtin,
+        "有线耳机麦克风" to R.string.runtime_route_wired,
+        "蓝牙耳机麦克风" to R.string.runtime_route_bluetooth,
+        "USB 耳机麦克风" to R.string.runtime_route_usb_headset,
+        "USB 麦克风" to R.string.runtime_route_usb_mic,
+        "其他输入设备" to R.string.runtime_route_other,
+        "默认输入" to R.string.runtime_route_unknown,
         "豆包 · 火山方舟" to R.string.runtime_provider_doubao,
         "通义千问 · 百炼" to R.string.runtime_provider_qwen,
         "腾讯会议" to R.string.runtime_meeting_tencent,
         "飞书" to R.string.runtime_meeting_feishu,
         "钉钉" to R.string.runtime_meeting_dingtalk,
         "通用 HTTPS 会议链接" to R.string.runtime_meeting_generic,
+        "正在生成回答，翻译重试已禁用，请等待生成完成" to R.string.runtime_translation_retry_generating,
+        "回答生成失败，请先重试回答；翻译重试仅适用于已生成的回答内容" to R.string.runtime_translation_retry_primary_failed,
+        "当前没有失败的中文翻译" to R.string.runtime_translation_retry_nothing_failed,
+        "当前题目或会话已变化，无法重试上一轮翻译" to R.string.runtime_translation_retry_stale_turn,
+        "请先完成服务配置后再重试翻译" to R.string.runtime_translation_retry_not_configured,
+        "题目已更新，暂停中无法重试上一轮翻译；请先恢复更新" to R.string.bil_translation_retry_stale_paused,
+        "翻译重试进行中，请稍候" to R.string.runtime_translation_retry_in_progress,
+        "SenseVoice FP32 高精度离线模型已就绪" to R.string.runtime_model_fp32_ready,
+        "正在校验并导入 FP32 model.onnx" to R.string.runtime_model_fp32_importing,
+        "请选择 SenseVoice 同架构 FP32 权重文件 model.onnx" to R.string.runtime_model_fp32_select_file,
+        "无法读取所选的 FP32 模型文件" to R.string.runtime_model_fp32_unreadable,
+        "正在安装或导入模型，请稍候切换" to R.string.runtime_model_busy_switching,
+        "模型切换失败" to R.string.runtime_model_switch_failed,
+        "已移除 FP32 模型并恢复默认 INT8 模型" to R.string.runtime_model_fp32_removed,
+        "请先安装默认 SenseVoice INT8 模型（提供词表 tokens.txt）" to R.string.runtime_model_fp32_need_int8_short,
+        "尚未导入并校验 FP32 model.onnx，请先通过系统文件选择器导入" to R.string.runtime_model_fp32_not_imported,
+        "请先安装默认 SenseVoice INT8 模型，以复用已校验的 tokens.txt 词表" to R.string.runtime_model_fp32_need_int8_import,
+        "缺少已校验的 tokens.txt 词表，请先修复默认模型" to R.string.runtime_model_fp32_missing_tokens,
+        "无法创建本地模型变体目录" to R.string.runtime_model_fp32_dir_failed,
+        "存储空间不足，导入 FP32 模型需要更多可用空间" to R.string.runtime_model_fp32_low_space,
+        "无法创建 FP32 模型暂存目录" to R.string.runtime_model_fp32_staging_failed,
+        "FP32 模型本地加载验证失败，已保留原可用模型" to R.string.runtime_model_fp32_load_failed,
+        "默认 INT8 SenseVoice 模型文件不完整，请重新安装" to R.string.runtime_model_int8_incomplete,
+        "FP32 权重不可用或校验未通过，已自动回退到默认 INT8 SenseVoice 模型" to R.string.runtime_model_fp32_fallback_unavailable,
+        "FP32 模型运行初始化失败，已自动回退到默认 INT8 SenseVoice 模型" to R.string.runtime_model_fp32_fallback_runtime,
+        "无法清理 FP32 旧模型备份" to R.string.runtime_model_fp32_backup_failed,
+        "录音过短，请清晰朗读 3 秒以上" to R.string.runtime_voiceprint_too_short,
+        "已确认启用本机已存声纹（仅限本次会话）" to R.string.runtime_voiceprint_session_confirmed,
+        "声纹注册已被取消或清除" to R.string.runtime_voiceprint_cancelled_or_cleared,
+        "本机声纹保存失败" to R.string.runtime_voiceprint_save_failed,
+        "声纹已在本机注册完成（仅存数值特征，不保存录音）" to R.string.runtime_voiceprint_enrolled,
+        "声纹注册失败，请重试" to R.string.runtime_voiceprint_enroll_failed,
+        "已清除本机声纹特征" to R.string.runtime_voiceprint_cleared,
+        "已取消声纹注册" to R.string.runtime_voiceprint_cancelled,
+        "请先停止正在进行的会议收音，再注册本人声纹" to R.string.runtime_voiceprint_stop_capture_first,
+        "请先授予麦克风权限后再注册本人声纹" to R.string.runtime_voiceprint_mic_permission,
+        "请用平时面试语速清晰朗读屏幕上的句子…" to R.string.runtime_voiceprint_reading_prompt,
+        "当前设备不支持 16 kHz 麦克风录音" to R.string.runtime_voiceprint_mic_unsupported,
+        "无法初始化麦克风录音" to R.string.runtime_voiceprint_mic_init_failed,
+        "无法开始麦克风录音" to R.string.runtime_voiceprint_mic_start_failed,
+        "声纹录制失败，请重试" to R.string.runtime_voiceprint_record_failed,
+        "未能删除本机声纹文件；已立即停用且重启不会自动启用旧档，请点击重试删除" to R.string.runtime_voiceprint_clear_failed,
+        "删除本机声纹文件或持久化删除标记失败；已立即停用且重启默认禁用旧档，请点击重试删除" to R.string.runtime_voiceprint_clear_state_failed,
     )
 
     private val formats = listOf(
+        Regex("""网络中断，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_network,
+        Regex("""请求超时，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_timeout,
+        Regex("""请求过于频繁，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_rate_limited,
+        Regex("""服务暂时不可用，正在自动重试（(\d+)/(\d+)）""") to R.string.runtime_answer_retry_server,
         Regex("""DeepSeek 转写失败 HTTP (\d+)""") to R.string.runtime_asr_deepseek_http,
         Regex("""豆包凭证未通过验证，请在服务设置中检查凭证（HTTP (\d+)）""") to R.string.runtime_asr_doubao_http_auth,
         Regex("""豆包连接失败（HTTP (\d+)）""") to R.string.runtime_asr_doubao_http,
@@ -358,6 +436,7 @@ internal object UiMessageLocalizer {
         Regex("""(.+) 请求失败（HTTP (\d+)）""") to R.string.runtime_answer_http,
         Regex("""(.+) 未返回响应内容""") to R.string.runtime_answer_empty_response,
         Regex("""(.+) 响应处理中断，请检查网络""") to R.string.runtime_answer_network_interrupted,
+        Regex("""有效人声不足（需至少 ([0-9.]+) 秒），请在安静环境下清晰朗读""") to R.string.runtime_voiceprint_insufficient_speech,
     )
 
     fun render(context: Context, message: String): String = render(message) { resource, args ->
@@ -370,6 +449,11 @@ internal object UiMessageLocalizer {
     private fun renderLine(line: String, resolve: (Int, Array<out Any>) -> String): String {
         if (line.none { it in '\u3400'..'\u9fff' }) return line
         resources[line]?.let { return resolve(it, emptyArray()) }
+        routeChangedPattern.matchEntire(line)?.let { match ->
+            val from = renderLine(match.groupValues[1], resolve)
+            val to = renderLine(match.groupValues[2], resolve)
+            return resolve(R.string.runtime_local_mic_route_changed, arrayOf(from, to))
+        }
         for ((pattern, resource) in formats) {
             val match = pattern.matchEntire(line) ?: continue
             return resolve(resource, match.groupValues.drop(1).toTypedArray())
@@ -398,9 +482,11 @@ internal object UiMessageLocalizer {
         "识别失败：" to R.string.runtime_ocr_error_detail,
     )
     private val directoryHttpError = Regex("""(已阻止模型目录重定向|目录鉴权失败，请检查文本 Key 与账号权限|此地址未提供受支持的模型目录，请手动填写模型 ID|目录请求受限，请稍后重试|模型目录请求失败)（HTTP (\d+)）。""")
+    private val routeChangedPattern = Regex("""检测到输入设备已切换（(.+?) → (.+?)），已安全停止本地麦克风并降级为立即回答按钮""")
     private val detailSuffixes = mapOf(
         "，已暂停，请检查配置或额度" to R.string.runtime_asr_paused_detail,
         "，请检查服务设置后重试" to R.string.runtime_asr_retry_detail,
+        "；可继续使用立即回答按钮" to R.string.runtime_suffix_immediate_fallback,
     )
 }
 

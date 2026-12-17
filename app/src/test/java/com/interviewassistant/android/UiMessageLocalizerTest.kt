@@ -34,6 +34,96 @@ class UiMessageLocalizerTest {
         }
     }
 
+    @Test fun localizesAnswerRetryStatusWithAttemptCounts() {
+        val expected = mapOf(
+            "TIMEOUT" to R.string.runtime_answer_retry_timeout,
+            "RATE_LIMITED" to R.string.runtime_answer_retry_rate_limited,
+            "HTTP_SERVER" to R.string.runtime_answer_retry_server,
+            "NETWORK" to R.string.runtime_answer_retry_network,
+        )
+        expected.forEach { (reason, expectedResource) ->
+            UiMessageLocalizer.render(answerRetryStatusLabel(1, 2, reason)) { resource, args ->
+                assertEquals(expectedResource, resource)
+                assertEquals(listOf("1", "2"), args.map { it.toString() })
+                "localized"
+            }
+        }
+    }
+
+    @Test fun localizesForegroundBackgroundAndRouteChangeLocalMicStatuses() {
+        val cases = listOf(
+            "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮" to
+                R.string.runtime_local_mic_foreground,
+            "应用退到后台，本地麦克风触发已安全停止（未声明麦克风前台服务）；返回应用后可重新开启，仍可使用立即回答按钮" to
+                R.string.runtime_local_mic_background,
+            "麦克风已静音，已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_muted_stopped,
+            "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮" to
+                R.string.runtime_local_mic_conflict_stopped,
+        )
+        cases.forEach { (message, expectedResource) ->
+            UiMessageLocalizer.render(message) { resource, _ ->
+                assertEquals(expectedResource, resource)
+                "localized"
+            }
+        }
+
+        val localizedRoute = UiMessageLocalizer.render(
+            "检测到输入设备已切换（内置麦克风 → 有线耳机麦克风），已安全停止本地麦克风并降级为立即回答按钮",
+        ) { resource, args ->
+            when (resource) {
+                R.string.runtime_route_builtin -> "built-in mic"
+                R.string.runtime_route_wired -> "wired headset mic"
+                R.string.runtime_local_mic_route_changed -> "Input device changed (${args[0]} → ${args[1]})"
+                else -> error("Unexpected message resource $resource")
+            }
+        }
+        assertEquals("Input device changed (built-in mic → wired headset mic)", localizedRoute)
+    }
+
+    @Test fun localizesTranslationRetryBlockedFeedback() {
+        val cases = listOf(
+            "正在生成回答，翻译重试已禁用，请等待生成完成" to R.string.runtime_translation_retry_generating,
+            "回答生成失败，请先重试回答；翻译重试仅适用于已生成的回答内容" to R.string.runtime_translation_retry_primary_failed,
+            "当前没有失败的中文翻译" to R.string.runtime_translation_retry_nothing_failed,
+            "当前题目或会话已变化，无法重试上一轮翻译" to R.string.runtime_translation_retry_stale_turn,
+            "请先完成服务配置后再重试翻译" to R.string.runtime_translation_retry_not_configured,
+            "题目已更新，暂停中无法重试上一轮翻译；请先恢复更新" to R.string.bil_translation_retry_stale_paused,
+            "翻译重试进行中，请稍候" to R.string.runtime_translation_retry_in_progress,
+        )
+        cases.forEach { (message, expectedResource) ->
+            val rendered = UiMessageLocalizer.render(message) { resource, _ ->
+                assertEquals(expectedResource, resource)
+                "localized"
+            }
+            assertEquals("localized", rendered)
+        }
+    }
+
+    @Test fun localizesV007Fp32AndVoiceprintRuntimeMessages() {
+        val exactMessages = listOf(
+            "SenseVoice FP32 高精度离线模型已就绪" to R.string.runtime_model_fp32_ready,
+            "正在校验并导入 FP32 model.onnx" to R.string.runtime_model_fp32_importing,
+            "FP32 权重不可用或校验未通过，已自动回退到默认 INT8 SenseVoice 模型" to R.string.runtime_model_fp32_fallback_unavailable,
+            "FP32 模型运行初始化失败，已自动回退到默认 INT8 SenseVoice 模型" to R.string.runtime_model_fp32_fallback_runtime,
+            "已移除 FP32 模型并恢复默认 INT8 模型" to R.string.runtime_model_fp32_removed,
+            "录音过短，请清晰朗读 3 秒以上" to R.string.runtime_voiceprint_too_short,
+            "声纹已在本机注册完成（仅存数值特征，不保存录音）" to R.string.runtime_voiceprint_enrolled,
+            "请先停止正在进行的会议收音，再注册本人声纹" to R.string.runtime_voiceprint_stop_capture_first,
+            "未能删除本机声纹文件；已立即停用且重启不会自动启用旧档，请点击重试删除" to R.string.runtime_voiceprint_clear_failed,
+        )
+        exactMessages.forEach { (message, expectedResource) ->
+            UiMessageLocalizer.render(message) { resource, _ ->
+                assertEquals(expectedResource, resource)
+                "localized"
+            }
+        }
+        UiMessageLocalizer.render("有效人声不足（需至少 1.6 秒），请在安静环境下清晰朗读") { resource, args ->
+            assertEquals(R.string.runtime_voiceprint_insufficient_speech, resource)
+            assertEquals("1.6", args.single())
+            "localized"
+        }
+    }
+
     private fun render(message: String): String = UiMessageLocalizer.render(message) { resource, args ->
         when (resource) {
             R.string.runtime_capture_not_started -> "Capture has not started"

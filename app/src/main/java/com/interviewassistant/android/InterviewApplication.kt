@@ -21,6 +21,15 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
     internal val voiceprintController by lazy {
         VoiceprintController.create(this)
     }
+
+    internal val historyController by lazy {
+        InterviewHistoryController.create(this)
+    }
+
+    /** LIVE-11 local-only, explicit diagnostics (default OFF, bounded retention). */
+    internal val liveDiagnostics by lazy {
+        LiveDiagnosticsRecorder(java.io.File(filesDir, "live_diagnostics"))
+    }
 }
 
 internal val Context.interviewSession: InterviewViewModel

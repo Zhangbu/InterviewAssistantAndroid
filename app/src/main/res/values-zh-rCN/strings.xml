@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">面试助手</string>
 
@@ -347,6 +347,41 @@
     <string name="asr_option_doubao">豆包语音</string>
     <string name="asr_option_local">本地离线</string>
     <string name="settings_local_asr_privacy">模型只在本机运行。使用本地模式时，音频仅在本机转写。</string>
+    <string name="speech_route_title">语音识别协同方式</string>
+    <string name="speech_route_local">仅本地</string>
+    <string name="speech_route_online">仅在线</string>
+    <string name="speech_route_smart">智能协同</string>
+    <string name="speech_route_dual">双路对照</string>
+    <string name="speech_route_privacy_note">仅本地：音频不出本机。仅在线/智能协同/双路对照：当前语音片段会发送到所选在线 ASR 服务并可能产生费用；填写文本模型密钥不会自动开启在线音频。协同/对照在本地模型或在线服务不可用时会回退到可用通路并明确提示。</string>
+    <string name="speech_route_missing_online">尚未配置在线复核服务；本地实时采集仍可使用，疑难片段无法复核时回退本地。</string>
+    <string name="speech_route_live_title">语音协同状态</string>
+    <string name="speech_route_local_label">本地实时</string>
+    <string name="speech_route_online_label">在线复核</string>
+    <string name="speech_route_selected_label">最终选择</string>
+    <string name="diag_rec_title">口语录音诊断（LIVE-11）</string>
+    <string name="diag_rec_privacy">默认关闭。仅从现有识别音频流记录本次会话（不另开麦克风）；不会保存密钥、简历资料正文、提示词或原始错误响应，系统普通日志不写入转写正文。本机会话文件仅为当前语音片段保留原始/纠错转写摘要用于对照，不自动上传，可查看、播放、手动导出压缩包并随时删除；录制受时长和体积限制。仅录本人语音或获同意测试语音。</string>
+    <string name="diag_rec_start">开始诊断录音</string>
+    <string name="diag_rec_stop">停止诊断录音</string>
+    <string name="diag_rec_active">诊断录音中（仅本机）</string>
+    <string name="diag_rec_start_confirm_title">开始本地诊断录音？</string>
+    <string name="diag_rec_start_confirm_body">将只在本机记录当前识别音频，并受时长与体积上限限制；需先开始音频采集与转写。确认继续？</string>
+    <string name="diag_rec_delete_confirm_title">删除诊断记录？</string>
+    <string name="diag_rec_delete_confirm_body">将永久删除本机全部诊断 WAV 分片、清单与事件。</string>
+    <string name="diag_rec_export">导出压缩包</string>
+    <string name="diag_rec_delete">删除记录</string>
+    <string name="diag_rec_capture_required">请先开始音频采集并进入转写后再开始诊断。</string>
+    <string name="diag_rec_status">%1$d 个分片 · %2$d 字节 · 丢弃 %3$d 帧 · %4$d 条事件</string>
+    <string name="diag_rec_export_done">诊断记录已导出。</string>
+    <string name="diag_rec_export_failed">诊断记录导出失败。</string>
+    <string name="diag_rec_start_failed">诊断录音启动失败，请等待恢复或清理完成后再试。</string>
+    <string name="diag_rec_export_requires_stop">录制中不能导出。请先停止诊断录音，并等待 WAV 头、清单与事件完成落盘。</string>
+    <string name="diag_rec_delete_failed">删除失败，本机诊断记录已保留，可重试删除。</string>
+    <string name="diag_rec_delete_done">诊断记录已删除。</string>
+    <string name="diag_rec_stop_failed">停止失败或文件未能完成落盘，诊断可能仍在录制，请重试。</string>
+    <string name="diag_rec_incomplete">已恢复异常退出中断的未完成诊断记录：WAV 长度、清单与事件已在本机修复并标记为不完整。</string>
+    <string name="diag_rec_recovery_failed">发现无法无损迁移或严格校验失败的诊断残留，已保留原始文件；可查看或删除后重试。</string>
+    <string name="diag_rec_partial_delete">上次删除未完成，已按磁盘剩余文件刷新状态；可重试删除。</string>
+    <string name="speech_route_fallback_failed">在线复核失败；本地实时可用时将保留本地结果。</string>
     <string name="asr_lang_auto">自动</string>
     <string name="asr_lang_zh">中文</string>
     <string name="asr_lang_en">英语</string>
@@ -458,6 +493,17 @@
     <string name="overlay_action_resume_answer_updates">恢复答案更新</string>
     <string name="overlay_action_stop_generation">停止生成</string>
     <string name="overlay_action_latest">有新内容 · 回到最新</string>
+<string name="overlay_action_new_question">有新题 · 回到最新</string>
+<string name="overlay_action_raw">原文</string>
+<string name="overlay_action_raw_hide">收起原文</string>
+<string name="overlay_action_review_previous">回看旧题</string>
+<string name="overlay_action_return_latest">返回最新题</string>
+<string name="overlay_phase_listening">还在听…</string>
+<string name="overlay_phase_needs_detail">待补充</string>
+<string name="overlay_phase_answering">正在回答…</string>
+<string name="overlay_phase_completed">已完成</string>
+<string name="overlay_phase_failed">回答失败</string>
+    <string name="overlay_phase_skipped">已忽略非问题</string>
     <string name="overlay_action_adjust">调整</string>
     <string name="overlay_action_collapse">收起</string>
     <string name="overlay_label_width">宽度</string>
@@ -467,11 +513,20 @@
     <string name="overlay_label_answer">回答</string>
     <string name="overlay_waiting_answer">等待回答…</string>
     <string name="overlay_generating_answer">正在生成回答…</string>
+    <string name="overlay_review_waiting">等待在线复核…</string>
+    <string name="overlay_review_fallback">在线复核失败，已回退本地结果</string>
     <string name="overlay_question_prefix">问题：%1$s</string>
     <string name="overlay_auto_height_on">自动增高：开</string>
     <string name="overlay_auto_height_off">自动增高：关</string>
     <string name="overlay_label_min_height">最小高度</string>
     <string name="overlay_label_height">高度</string>
+    <string name="overlay_label_font_size">字体大小</string>
+    <string name="overlay_privacy_on">防录屏/截屏：开</string>
+    <string name="overlay_privacy_off">防录屏/截屏：关</string>
+    <string name="overlay_history_prev">上一题</string>
+    <string name="overlay_history_next">下一题</string>
+    <string name="overlay_history_live">当前</string>
+    <string name="overlay_history_indicator">历史 %1$d/%2$d</string>
 
     <!-- Runtime capture and transcription states -->
     <string name="runtime_capture_not_started">尚未开始采集</string>
@@ -622,4 +677,35 @@
     <string name="ui_b_model_asr_save_cta">保存语音转写配置</string>
     <string name="ui_b_settings_general_title">界面语言、远端题库与更新</string>
     <string name="ui_b_settings_saved_notice">配置已保存</string>
+    <string name="bil_section_short_english_answer">口语简答（英文）</string>
+    <string name="bil_section_full_english_answer">完整回答（英文）</string>
+    <string name="bil_section_short_chinese_answer">对应中文简答</string>
+    <string name="bil_action_show_full_answer">显示全文</string>
+    <string name="bil_action_collapse_full_answer">收起全文</string>
+    <!-- LIVE-19 Spoken trigger -->
+    <string name="live_trigger_section_title">语音触发与立即回答</string>
+    <string name="live_trigger_mode_auto">自动</string>
+    <string name="live_trigger_mode_spoken">仅触发</string>
+    <string name="live_trigger_mode_hybrid">混合</string>
+    <string name="live_trigger_words_label">触发词（逗号分隔）</string>
+    <string name="live_trigger_immediate_answer">立即回答最新问题</string>
+    <string name="live_trigger_local_mic">本地麦克风触发（默认关闭）</string>
+    <string name="live_trigger_local_mic_on">本地麦克风触发：已开启</string>
+    <string name="live_trigger_local_mic_off">本地麦克风触发：已关闭</string>
+    <string name="live_trigger_local_mic_hint">需明确授权。音频仅在本机处理，不上传、不保存；冲突时自动停止并降级为按钮。</string>
+    <string name="live_trigger_pending_prefix">待触发的最新面试官问题：</string>
+    <!-- LIVE-20 compact adaptive overlay -->
+    <string name="overlay_action_more">更多</string>
+    <string name="overlay_action_show_chinese">查看中文</string>
+    <string name="overlay_action_hide_chinese">隐藏中文</string>
+    <string name="overlay_action_history">历史</string>
+<string name="overlay_transcript_label_idle">实时转写</string>
+<string name="overlay_transcript_label_partial">实时转写 · 临时</string>
+<string name="overlay_transcript_label_final">实时转写 · 定稿</string>
+<string name="overlay_transcript_placeholder">等待对方讲话…</string>
+<string name="overlay_transcript_expand">展开实时转写</string>
+<string name="overlay_transcript_collapse">收起实时转写</string>
+<string name="overlay_mic_off">本地麦克风：未授权（默认关闭） · 点按开启</string>
+<string name="overlay_mic_on">本地麦克风：已开启（仅本机内存处理） · 点按关闭</string>
+<string name="overlay_mic_consented_inactive">本地麦克风：已授权但未运行 · 点按关闭</string>
 </resources>

@@ -150,9 +150,17 @@ internal class OfflineAsrTranscription(
                     } else {
                         List(current.finalized.size) { SpeakerIdentity.UNCERTAIN }
                     }
+                    val now = System.currentTimeMillis()
+                    val alignedTimestamps = if (current.finalizedTimestamps.size == current.finalized.size) {
+                        current.finalizedTimestamps
+                    } else {
+                        List(current.finalized.size) { now }
+                    }
                     current.copy(
                         finalized = (current.finalized + utterance).takeLast(100),
                         finalizedSpeakers = (alignedSpeakers + speaker).takeLast(100),
+                        finalizedTimestamps = (alignedTimestamps + now).takeLast(100),
+                        source = TranscriptEntrySource.LOCAL_ASR,
                         lastSpeaker = speaker,
                         finalizedCount = current.finalizedCount + 1,
                         partial = "",

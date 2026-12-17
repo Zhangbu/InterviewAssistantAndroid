@@ -17,7 +17,11 @@ import okhttp3.Call
 
 internal class MockInterviewViewModel(application: Application) : AndroidViewModel(application) {
     private val store = MockInterviewSessionStore(application)
-    private val saved = runCatching { store.load() }.getOrDefault(emptyList())
+    internal var historyControllerOverride: InterviewHistoryController? = null
+    internal var persistLegacyMockSession: (MockInterviewSession) -> Unit = store::save
+    private fun historyController(): InterviewHistoryController? =
+        historyControllerOverride ?: (getApplication<Application>() as? InterviewApplication)?.historyController
+    private val saved = runCatching { loadVisibleMockSessions() }.getOrDefault(emptyList())
     private var session = saved.firstOrNull() ?: MockInterviewSession()
     private val mutable = MutableStateFlow(MockInterviewUiState())
     val state = mutable.asStateFlow()
@@ -40,8 +44,49 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     private var meetingActive = false
     private var initializeMaterialDefaults = saved.isEmpty()
     private var generationSourceSession: MockInterviewSession? = null
+    private var pendingSaveRetryToken: HistoryWriteToken? = null
+    private var pendingSaveRequiresToken: Boolean = false
 
-    init { publish(history = saved) }
+    private sealed class SaveSessionOutcome {
+        data object Saved : SaveSessionOutcome()
+        data object PolicyRejected : SaveSessionOutcome()
+        data class StorageFailed(val uiError: MockInterviewUiError) : SaveSessionOutcome()
+
+        val storageError: MockInterviewUiError?
+            get() = (this as? StorageFailed)?.uiError
+    }
+
+    init {
+        publish(history = saved)
+        historyController()?.let { hc ->
+            viewModelScope.launch {
+                hc.state.collect { historyState ->
+                    syncWithHistoryState(historyState)
+                }
+            }
+        }
+    }
+
+    internal fun syncWithHistoryState(historyState: InterviewHistoryUiState) {
+        val currentMockHistoryId = InterviewHistoryController.mockSessionHistoryId(session.id)
+        if (currentMockHistoryId in historyState.deletedSessionTombstones) {
+            cancelRequest(persist = false)
+            stopRecording()
+            session = MockInterviewSession(settings = session.settings)
+        }
+        val visible = runCatching { loadVisibleMockSessions(historyState.deletedSessionTombstones) }.getOrDefault(emptyList())
+        if (visible.map { it.id to it.updatedAt } != state.value.history.map { it.sessionId to it.updatedAtMillis } ||
+            currentMockHistoryId in historyState.deletedSessionTombstones
+        ) {
+            publish(history = visible)
+        }
+    }
+
+    private fun loadVisibleMockSessions(
+        tombstones: Set<String> = historyController()?.state?.value?.deletedSessionTombstones.orEmpty(),
+    ): List<MockInterviewSession> = store.load().filterNot { item ->
+        InterviewHistoryController.mockSessionHistoryId(item.id) in tombstones
+    }
 
     fun refresh(materialState: InterviewState, projectState: ProjectLibraryState, captureActive: Boolean,
                 modelReady: Boolean, textCredentials: Credentials) {
@@ -129,6 +174,17 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                 MockInterviewRetryAction.EVALUATE_ANSWERS -> evaluate(interview)
                 MockInterviewRetryAction.START_RECORDING, MockInterviewRetryAction.LOAD_HISTORY,
                 MockInterviewRetryAction.RESUME_SESSION -> onExternal(action)
+                MockInterviewRetryAction.SAVE_SESSION -> {
+                    when (val outcome = saveSessionDetailed(session, pendingSaveRetryToken, requireWriteToken = pendingSaveRequiresToken)) {
+                        SaveSessionOutcome.Saved -> publish(error = null)
+                        SaveSessionOutcome.PolicyRejected -> {
+                            pendingSaveRetryToken = null
+                            pendingSaveRequiresToken = false
+                            publish(error = null)
+                        }
+                        is SaveSessionOutcome.StorageFailed -> publish(error = outcome.uiError)
+                    }
+                }
                 MockInterviewRetryAction.NONE -> Unit
             }
             MockInterviewAction.DismissError -> publish(error = null)
@@ -206,6 +262,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         val operationId = requestGate.begin()
         val sourceSession = session
         val previous = mockInterviewSessionForGeneration(sourceSession)
+        val writeToken = historyController()?.captureMockWriteToken(previous.id)
+        val sourceWriteToken = historyController()?.captureMockWriteToken(sourceSession.id)
         generationSourceSession = sourceSession.takeIf { previous.id != it.id }
         val settings = previous.settings
         val interviewConfig = interview.state.value
@@ -234,17 +292,22 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                     main.post {
                         if (!requestGate.isCurrent(operationId) || session.id != previous.id) return@post
                         result.onSuccess { questions ->
-                            generationSourceSession?.let(::saveSession)
+                            generationSourceSession?.let { saveSessionDetailed(it, sourceWriteToken, requireWriteToken = true) }
                             session = previous.copy(stage = MockInterviewStage.ANSWERING, questions = questions,
                                 answers = emptyMap(), report = null, ragReference = reference)
                             generationSourceSession = null
-                            save(); publish(submitting = false, error = null, notice = outcome.notice())
+                            val saveOutcome = saveSessionDetailed(session, writeToken, requireWriteToken = true)
+                            publish(submitting = false, error = saveOutcome.storageError, notice = outcome.notice())
                         }.onFailure {
                             session = generationSourceSession ?: sessionAfterGenerateCancelled(previous)
                             generationSourceSession = null
-                            save()
+                            val saveOutcome = saveSessionDetailed(
+                                session,
+                                if (session.id == sourceSession.id) sourceWriteToken else writeToken,
+                                requireWriteToken = true,
+                            )
                             publish(submitting = false,
-                                error = MockInterviewUiError(it.message ?: "题目生成失败",
+                                error = saveOutcome.storageError ?: MockInterviewUiError(it.message ?: "题目生成失败",
                                     retryAction = MockInterviewRetryAction.GENERATE_QUESTIONS), notice = outcome.notice())
                         }
                         this@MockInterviewViewModel.request = null
@@ -260,9 +323,13 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                 .onFailure {
                     session = generationSourceSession ?: sessionAfterGenerateCancelled(session)
                     generationSourceSession = null
-                    save()
+                    val saveOutcome = saveSessionDetailed(
+                        session,
+                        if (session.id == sourceSession.id) sourceWriteToken else writeToken,
+                        requireWriteToken = true,
+                    )
                     publish(submitting = false,
-                        error = MockInterviewUiError(it.message ?: "题目生成失败",
+                        error = saveOutcome.storageError ?: MockInterviewUiError(it.message ?: "题目生成失败",
                             retryAction = MockInterviewRetryAction.GENERATE_QUESTIONS), notice = outcome.notice())
                 }
         }
@@ -273,6 +340,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         cancelRequest()
         val operationId = requestGate.begin()
         val previous = session
+        val writeToken = historyController()?.captureMockWriteToken(previous.id)
         val settings = previous.settings
         val interviewConfig = interview.state.value
         val credentials = interview.credentials()
@@ -293,12 +361,13 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                         result.onSuccess { report ->
                             session = session.copy(stage = MockInterviewStage.REPORT, report = report,
                                 ragReference = cachedReference)
-                            save(); publish(submitting = false, error = null)
+                            val saveOutcome = saveSessionDetailed(session, writeToken, requireWriteToken = true)
+                            publish(submitting = false, error = saveOutcome.storageError)
                         }.onFailure {
                             session = previous.copy(stage = MockInterviewStage.ANSWERING, answers = session.answers)
-                            save()
+                            val saveOutcome = saveSessionDetailed(session, writeToken, requireWriteToken = true)
                             publish(submitting = false,
-                                error = MockInterviewUiError(it.message ?: "评估失败",
+                                error = saveOutcome.storageError ?: MockInterviewUiError(it.message ?: "评估失败",
                                     retryAction = MockInterviewRetryAction.EVALUATE_ANSWERS))
                         }
                         request = null
@@ -311,7 +380,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         }
     }
 
-    private fun cancelRequest() {
+    private fun cancelRequest(persist: Boolean = true) {
         cancelQuestionBankPreparation()
         requestGate.invalidate()
         ragJob?.cancel(); ragJob = null
@@ -322,7 +391,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         }
         if (session.stage == MockInterviewStage.GENERATING) session = sessionAfterGenerateCancelled(session)
         if (session.stage == MockInterviewStage.EVALUATING) session = session.retryAt(MockInterviewStage.ANSWERING)
-        save(); publish(submitting = false, notice = null)
+        if (persist) save()
+        publish(submitting = false, notice = null)
     }
 
     private fun updateSettings(settings: MockInterviewSettings) {
@@ -371,6 +441,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         }
 
         val generation = ++preparationGeneration
+        val prepWriteToken = historyController()?.captureMockWriteToken(expectedSessionId)
         preparationBindingKey = bindingKey
         publish(isPreparingQuestionBank = true, notice = "正在准备题库；本次只发送岗位与JD技术关键词（最长2分钟）。")
         preparationJob = viewModelScope.launch {
@@ -384,8 +455,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             if (outcome is MockInterviewRagOutcome.Hit) {
                 preparedRagCache.put(bindingKey, query, outcome)
                 session = session.copy(ragReference = MockInterviewRagReference(bindingKey, outcome.context, outcome.sources))
-                save()
-                publish(isPreparingQuestionBank = false, notice = "题库已准备就绪；出题时会复用本场命中结果。")
+                val saveOutcome = saveSessionDetailed(session, prepWriteToken, requireWriteToken = true)
+                publish(isPreparingQuestionBank = false, error = saveOutcome.storageError, notice = "题库已准备就绪；出题时会复用本场命中结果。")
             } else {
                 publish(isPreparingQuestionBank = false, notice = outcome.notice())
             }
@@ -417,21 +488,103 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         return mockInterviewRagBindingKey(sessionId, settings, config.remoteQuestionEnabled,
             config.remoteQuestionBaseUrl, providerId, provider?.model, provider?.baseUrl, provider?.protocol)
     }
-    private fun savedSession(id: String) = runCatching { store.load().firstOrNull { it.id == id } }.getOrNull()
-    private fun deleteSession(id: String) { runCatching { store.delete(id) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "删除失败")) }; publish(history = runCatching { store.load() }.getOrDefault(emptyList())) }
-    private fun save() { runCatching { store.save(session) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "历史保存失败")) } }
-
-    private fun saveSession(value: MockInterviewSession) {
-        runCatching { store.save(value) }.onFailure {
-            publish(error = MockInterviewUiError(it.message ?: "历史保存失败"))
+    private fun savedSession(id: String) = runCatching { loadVisibleMockSessions().firstOrNull { it.id == id } }.getOrNull()
+    private fun deleteSession(id: String) {
+        val hc = historyController()
+        if (hc != null) {
+            val deleted = hc.deleteSession(InterviewHistoryController.mockSessionHistoryId(id), exactMockId = id)
+            if (!deleted) {
+                publish(error = MockInterviewUiError(hc.state.value.lastError ?: "删除失败"))
+            }
+        } else {
+            runCatching { store.delete(id) }.onFailure { publish(error = MockInterviewUiError(it.message ?: "删除失败")) }
         }
+        publish(history = runCatching { loadVisibleMockSessions() }.getOrDefault(emptyList()))
+    }
+
+    internal fun persistMockSessionForTest(
+        value: MockInterviewSession,
+        writeToken: HistoryWriteToken? = null,
+        requireWriteToken: Boolean = false,
+    ): Boolean = saveSession(value, writeToken, requireWriteToken)
+
+    internal fun persistAsyncMockSessionForTest(
+        value: MockInterviewSession,
+        writeToken: HistoryWriteToken?,
+    ): Boolean = saveSession(value, writeToken, requireWriteToken = true)
+
+    private fun save(
+        writeToken: HistoryWriteToken? = null,
+        requireWriteToken: Boolean = false,
+    ): Boolean = saveSession(session, writeToken, requireWriteToken)
+
+    private fun saveSession(
+        value: MockInterviewSession,
+        writeToken: HistoryWriteToken? = null,
+        requireWriteToken: Boolean = false,
+    ): Boolean = saveSessionDetailed(value, writeToken, requireWriteToken) == SaveSessionOutcome.Saved
+
+    private fun saveSessionDetailed(
+        value: MockInterviewSession,
+        writeToken: HistoryWriteToken? = null,
+        requireWriteToken: Boolean = false,
+    ): SaveSessionOutcome {
+        val hc = historyController()
+        if (hc != null) {
+            // Atomically check permission + write token, persist legacy SharedPreferences, and sync unified history
+            // under InterviewHistoryController's lock so concurrent OFF / OFF->ON / delete / restore cannot race,
+            // and async null tokens (requireWriteToken=true, writeToken=null) are strictly rejected fail-closed.
+            val result = hc.persistMockSessionAtomically(
+                mockSession = value,
+                token = writeToken,
+                requireToken = requireWriteToken,
+                persistLegacy = persistLegacyMockSession,
+            )
+            return result.fold(
+                onSuccess = { persisted ->
+                    if (persisted) {
+                        pendingSaveRetryToken = null
+                        pendingSaveRequiresToken = false
+                        SaveSessionOutcome.Saved
+                    } else {
+                        SaveSessionOutcome.PolicyRejected
+                    }
+                },
+                onFailure = { err ->
+                    pendingSaveRetryToken = writeToken
+                    pendingSaveRequiresToken = requireWriteToken
+                    val uiError = MockInterviewUiError(
+                        err.message ?: "历史保存失败",
+                        retryAction = MockInterviewRetryAction.SAVE_SESSION,
+                    )
+                    publish(error = uiError)
+                    SaveSessionOutcome.StorageFailed(uiError)
+                },
+            )
+        }
+        val legacyResult = runCatching { persistLegacyMockSession(value) }
+        return legacyResult.fold(
+            onSuccess = {
+                pendingSaveRetryToken = null
+                pendingSaveRequiresToken = false
+                SaveSessionOutcome.Saved
+            },
+            onFailure = { err ->
+                val uiError = MockInterviewUiError(
+                    err.message ?: "历史保存失败",
+                    retryAction = MockInterviewRetryAction.SAVE_SESSION,
+                )
+                publish(error = uiError)
+                SaveSessionOutcome.StorageFailed(uiError)
+            },
+        )
     }
 
     private fun publish(tab: MockInterviewTab = state.value.activeTab, questionIndex: Int = state.value.currentQuestionIndex,
                         confirmed: Set<String> = state.value.confirmedQuestionIds, recording: MockInterviewRecordingState = state.value.recording,
                          submitting: Boolean = state.value.isSubmitting, error: MockInterviewUiError? = state.value.error,
                          notice: String? = state.value.notice, isPreparingQuestionBank: Boolean = state.value.isPreparingQuestionBank,
-                         history: List<MockInterviewSession> = runCatching { store.load() }.getOrDefault(emptyList())) {
+                         history: List<MockInterviewSession> = runCatching { loadVisibleMockSessions() }.getOrDefault(emptyList())) {
         val options = MockInterviewUiSettings(role = session.settings.role, questionCount = session.settings.questionCount,
             language = session.settings.language, jobDescription = session.settings.jobDescription,
             selectedResumeId = session.settings.resumeId, selectedProjectIds = session.settings.projectIds,

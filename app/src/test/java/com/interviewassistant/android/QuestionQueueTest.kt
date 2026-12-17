@@ -90,6 +90,103 @@ class QuestionQueueTest {
         assertNull(queue.next())
     }
 
+    @Test fun recognizesEnglishTopicPromptsAndDoesNotReplayThemAsDuplicates() {
+        val queue = QuestionQueue()
+        queue.collect(listOf("What type is string?"), 1)
+        assertEquals("What type is string?", queue.next())
+
+        val topicPrompt = "Principles of Hahma."
+        queue.collect(listOf("What type is string?", topicPrompt), 2)
+        assertEquals(topicPrompt, queue.next())
+        assertNull(queue.next())
+
+        queue.collect(listOf("What type is string?", topicPrompt, topicPrompt), 3)
+        assertNull(queue.next())
+
+        listOf(
+            "We discussed the principles of HashMap.",
+            "I explained the principles of HashMap.",
+            "The principles of HashMap are important.",
+        ).forEach {
+            assertFalse("Should not auto-submit reported speech: $it", isUsefulQuestion(it))
+        }
+    }
+
+    @Test fun englishTopicPromptStillHonorsSelfSpeakerSkipAndExplicitRecovery() {
+        val queue = QuestionQueue()
+        val result = queue.collectCorrected(
+            finals = listOf("Principles of HashMap."),
+            count = 1,
+            contextHints = "",
+            speakers = listOf(SpeakerIdentity.SELF),
+            skipSelfSpeaker = true,
+        )
+
+        assertEquals(SpeechDecision.SELF_SPEAKER_SKIPPED, result.single().decision)
+        assertNull(queue.next())
+        assertEquals("Principles of HashMap.", queue.confirmSkippedSelfCandidate(1)?.correctedText)
+        assertEquals("Principles of HashMap.", queue.next())
+    }
+
+    @Test fun freshEnglishTopicPromptRecoversAfterPreviousRequestFailure() {
+        val dispatcher = TranscriptQuestionDispatcher(QuestionQueue())
+        val calls = mutableListOf<String>()
+        dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("What type is string?"), finalizedCount = 1),
+            autoAssist = true,
+            contextHints = "",
+            isGenerating = { false },
+            submitAnswer = { calls += it },
+        )
+        dispatcher.onAnswerFailed()
+
+        dispatcher.collect(
+            transcript = TranscriptState(
+                active = true,
+                finalized = listOf("What type is string?", "Principles of HashMap."),
+                finalizedCount = 2,
+            ),
+            autoAssist = true,
+            contextHints = "",
+            isGenerating = { false },
+            canSubmit = { false },
+            submitAnswer = { calls += it },
+        )
+
+        assertEquals(listOf("What type is string?", "Principles of HashMap."), calls)
+        assertTrue(dispatcher.recentEvents().any { it.kind == AutoQuestionEventKind.RECOVERED_AFTER_ERROR })
+    }
+
+    @Test fun englishTopicPromptDispatchesAsANewQuestionAfterThePreviousAnswer() {
+        val dispatcher = TranscriptQuestionDispatcher(QuestionQueue())
+        val calls = mutableListOf<String>()
+        var generating = false
+
+        dispatcher.collect(
+            transcript = TranscriptState(active = true, finalized = listOf("What type is string?"), finalizedCount = 1),
+            autoAssist = true,
+            contextHints = "",
+            isGenerating = { generating },
+            submitAnswer = { calls += it; generating = true },
+        )
+        assertEquals(listOf("What type is string?"), calls)
+
+        generating = false
+        dispatcher.collect(
+            transcript = TranscriptState(
+                active = true,
+                finalized = listOf("What type is string?", "Principles of HashMap."),
+                finalizedCount = 2,
+            ),
+            autoAssist = true,
+            contextHints = "",
+            isGenerating = { generating },
+            submitAnswer = { calls += it; generating = true },
+        )
+
+        assertEquals(listOf("What type is string?", "Principles of HashMap."), calls)
+    }
+
     @Test fun transcriptStoreFinalDrainsThroughTheQueueIntoOneFakeAnswerCall() {
         TranscriptStore.clear()
         val initialCount = TranscriptStore.state.value.finalizedCount

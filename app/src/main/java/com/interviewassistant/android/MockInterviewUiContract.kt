@@ -130,6 +130,7 @@ internal enum class MockInterviewRetryAction {
     START_RECORDING,
     LOAD_HISTORY,
     RESUME_SESSION,
+    SAVE_SESSION,
 }
 
 @Immutable

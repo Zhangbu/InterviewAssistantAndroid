@@ -1,0 +1,214 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 历史中心与状态 -->
+    <string name="history_hub_title">面试历史与复盘</string>
+    <string name="history_hub_subtitle">按场次保存在本机私有目录，重启应用不丢失。点击任意场次可逐题回顾、复盘或导出。</string>
+    <string name="history_status_recording_on">记录已开启</string>
+    <string name="history_status_recording_off">已关闭记录 · 不落盘</string>
+    <string name="history_status_timeline_on">时间线已授权</string>
+    <string name="history_status_timeline_off">仅存问答（时间线未授权）</string>
+    <string name="history_action_settings_backup">隐私与备份</string>
+    <string name="history_action_new_session">开始新场次</string>
+    <string name="history_action_edit_meta">编辑信息</string>
+    <string name="history_active_session_label">当前实战场次</string>
+    <string name="history_active_session_none">尚未产生当前实战场次，开始实时辅助或编辑场次信息即可记录。</string>
+    <string name="history_recording_off_banner">已关闭历史记录落盘。新的实战问答、模拟同步和转写均不再写入本机历史文件。</string>
+
+    <!-- 全文搜索与筛选 (HIS-07) -->
+    <string name="history_search_label">全文搜索（公司、岗位、题目、AI 建议、本人回答、转写、复盘）</string>
+    <string name="history_search_clear">清除</string>
+    <string name="history_filter_all">全部</string>
+    <string name="history_filter_live">实战</string>
+    <string name="history_filter_mock">模拟</string>
+    <string name="history_search_count">找到 %1$d 场匹配记录</string>
+    <string name="history_search_empty">未找到包含该关键词的面试记录。</string>
+    <string name="history_empty_list">暂无已保存的面试场次。开启记录后，实战面试和模拟面试会自动按场次保留在此。</string>
+    <string name="history_match_hits">命中 %1$d 处</string>
+    <string name="history_field_metadata">场次信息</string>
+    <string name="history_field_question">题目</string>
+    <string name="history_field_ai_suggestion">AI 建议</string>
+    <string name="history_field_candidate_answer">本人回答</string>
+    <string name="history_field_transcript">转写时间线</string>
+    <string name="history_field_ai_review">AI 复盘</string>
+
+    <!-- 场次卡片与默认标题 (HIS-01, HIS-02) -->
+    <string name="history_default_live_title">实战面试记录</string>
+    <string name="history_default_mock_title">模拟面试记录</string>
+    <string name="history_kind_live">实战</string>
+    <string name="history_kind_mock">模拟</string>
+    <string name="history_session_counts">%1$d 题 · 已补录本人回答 %2$d/%1$d</string>
+    <string name="history_badge_reviewed">已 AI 复盘</string>
+    <string name="history_badge_timeline_count">时间线 %1$d 条</string>
+
+    <!-- 场次信息编辑 (HIS-02) -->
+    <string name="history_meta_dialog_title">编辑场次信息</string>
+    <string name="history_meta_company_label">公司名称</string>
+    <string name="history_meta_position_label">应聘岗位</string>
+    <string name="history_meta_round_label">面试轮次（如：技术一面 / 二面 / HR 面）</string>
+    <string name="history_meta_save">保存</string>
+    <string name="history_meta_saved_notice">场次信息已更新。</string>
+
+    <!-- 详情页标签与操作 -->
+    <string name="history_detail_back">历史</string>
+    <string name="history_detail_tab_questions">逐题回顾</string>
+    <string name="history_detail_tab_review">整场复盘</string>
+    <string name="history_detail_tab_timeline">转写时间线</string>
+    <string name="history_action_export">导出</string>
+    <string name="history_action_delete_session">删除</string>
+
+    <!-- 逐题回顾与严格区分 AI 建议 / 本人回答 (HIS-05, HIS-06) -->
+    <string name="history_q_progress">第 %1$d / %2$d 题</string>
+    <string name="history_q_prev">上一题</string>
+    <string name="history_q_next">下一题</string>
+    <string name="history_q_empty">本场暂未记录问答题目。</string>
+    <string name="history_ai_suggestion_heading">AI 建议回答</string>
+    <string name="history_ai_suggestion_badge">AI 建议 · 非本人实际作答</string>
+    <string name="history_ai_suggestion_empty">本题未记录 AI 建议回答。</string>
+    <string name="history_candidate_answer_heading">本人实际回答</string>
+    <string name="history_candidate_badge_recorded">已记录本人回答</string>
+    <string name="history_candidate_badge_missing">未记录本人实际回答</string>
+    <string name="history_candidate_answer_empty">尚未记录本人实际回答。AI 复盘不会假设你照读了上方的 AI 建议；可点击下方按钮补录你当时的真实回答。</string>
+    <string name="history_action_add_candidate_answer">补录本人回答</string>
+    <string name="history_action_edit_candidate_answer">编辑本人回答</string>
+    <string name="history_candidate_dialog_title">补录 / 编辑本人实际回答</string>
+    <string name="history_candidate_dialog_hint">填写你在面试中实际说出的回答要点。留空则标记为无本人作答证据，AI 复盘不会推断本题表现。</string>
+    <string name="history_candidate_dialog_field">本人实际回答</string>
+    <string name="history_candidate_saved_notice">本人实际回答已保存。</string>
+    <string name="history_candidate_source_manual">手动补录</string>
+    <string name="history_candidate_source_mock">模拟面试作答</string>
+    <string name="history_candidate_source_transcript">已确认本人转写</string>
+    <string name="history_q_review_heading">本题 AI 复盘反馈</string>
+    <string name="history_q_review_evidence_recorded">基于本人回答评估</string>
+    <string name="history_q_review_evidence_missing">无本人作答证据 · 不推断发挥</string>
+    <string name="history_q_review_improvements">改进建议</string>
+    <string name="history_q_review_followups">可能追问</string>
+
+    <!-- 整场 AI 复盘 (HIS-04, HIS-06) -->
+    <string name="history_review_card_title">整场 AI 复盘</string>
+    <string name="history_review_card_subtitle">仅在你主动点击下方按钮后，使用已配置的文本 AI 模型生成复盘，可能产生服务费用。</string>
+    <string name="history_review_provider_label">当前模型：%1$s</string>
+    <string name="history_review_provider_missing">尚未配置文本 AI 模型，请先前往「模型配置」完成设置。</string>
+    <string name="history_review_no_evidence_warning">提示：本场有 %1$d/%2$d 题尚未记录本人实际回答。复盘时不会将 AI 建议当作你的真实作答，无证据题目禁止推断临场表现。</string>
+    <string name="history_review_action_generate">生成整场 AI 复盘</string>
+    <string name="history_review_action_regenerate">重新生成复盘</string>
+    <string name="history_review_action_cancel">取消复盘</string>
+    <string name="history_review_generating">正在生成整场 AI 复盘…</string>
+    <string name="history_review_summary_heading">整场总评</string>
+    <string name="history_review_evidence_heading">证据边界说明</string>
+    <string name="history_review_strengths_heading">亮点（基于已记录本人回答）</string>
+    <string name="history_review_gaps_heading">薄弱点与风险</string>
+    <string name="history_review_actions_heading">后续改进计划</string>
+    <string name="history_review_empty">点击上方「生成整场 AI 复盘」即可按已配置模型生成结构化复盘报告。</string>
+
+    <!-- 转写时间线 (HIS-03) -->
+    <string name="history_timeline_card_title">转写时间线</string>
+    <string name="history_timeline_unauthorized_notice">保存转写时间线默认关闭。仅在你明确开启授权后，后续定稿语音才会附带时间戳、转写来源与说话人标签保存在本机。</string>
+    <string name="history_timeline_empty_authorized">已授权保存转写时间线。本场新增的定稿语音将按时间与来源记录在此。</string>
+    <string name="history_timeline_open_settings">管理时间线授权</string>
+    <string name="history_source_local_asr">本地 SenseVoice</string>
+    <string name="history_source_doubao_asr">豆包转写</string>
+    <string name="history_source_deepseek_asr">DeepSeek 转写</string>
+    <string name="history_source_manual">手动输入</string>
+    <string name="history_source_mock_mic">模拟麦克风</string>
+    <string name="history_speaker_self">本人</string>
+    <string name="history_speaker_other">对方</string>
+    <string name="history_speaker_uncertain">未区分</string>
+
+    <!-- SAF 导出 (HIS-08) -->
+    <string name="history_export_dialog_title">导出本场记录</string>
+    <string name="history_export_privacy_hint">通过系统文件选择器（SAF）保存为明文文件（无需存储权限）。导出文件绝不包含 API Key 或本地密钥。</string>
+    <string name="history_export_markdown">完整 Markdown (.md)</string>
+    <string name="history_export_pdf">分页中文 PDF (.pdf)</string>
+    <string name="history_export_json">完整 JSON (.json)</string>
+    <string name="history_export_success">导出成功（%1$s）。</string>
+    <string name="history_export_pdf_success">PDF 导出成功（共 %1$d 页）。</string>
+    <string name="history_export_failed">导出失败：%1$s</string>
+    <string name="history_export_session_missing">该面试场次已删除或不存在</string>
+
+    <!-- 删除确认 (HIS-10) -->
+    <string name="history_delete_dialog_title">确认删除该场次？</string>
+    <string name="history_delete_dialog_text">将从本机永久删除「%1$s」，立即取消进行中的复盘，且异步回调不会将其复活。</string>
+    <string name="history_delete_confirm">确认永久删除</string>
+    <string name="history_deleted_notice">已删除该面试场次。</string>
+
+    <!-- 隐私、保留期限与跨设备备份设置 (HIS-03, HIS-09, HIS-10) -->
+    <string name="history_settings_title">历史隐私与跨设备备份</string>
+    <string name="history_settings_recording_title">本机保存面试历史</string>
+    <string name="history_settings_recording_desc">关闭后立即停止向本机写入新的实战与模拟历史记录，进行中的异步回调也不会写入或复活已删场次。</string>
+    <string name="history_settings_timeline_title">明确授权保存转写时间线</string>
+    <string name="history_settings_timeline_desc">默认关闭，需你显式开启。开启后，后续定稿语音将附带时间戳、转写来源与说话人保存在本机；关闭后不再新增时间线记录。</string>
+    <string name="history_settings_retention_title">历史保留期限</string>
+    <string name="history_settings_retention_desc">超过所选保留期限的历史场次会自动从本机清除。</string>
+    <string name="history_retention_7d">7 天</string>
+    <string name="history_retention_30d">30 天</string>
+    <string name="history_retention_90d">90 天</string>
+    <string name="history_retention_forever">永久保留</string>
+    <string name="history_retention_purged_notice">保留期限已更新，已自动清理 %1$d 场过期记录。</string>
+    <string name="history_retention_updated_notice">保留期限已更新。</string>
+
+    <!-- 跨设备备份与恢复 (HIS-09) -->
+    <string name="history_backup_card_title">跨设备可恢复备份</string>
+    <string name="history_backup_privacy_warning">隐私提示：备份 JSON 为未加密明文，包含场次信息、问答、本人补录回答、AI 复盘及已授权转写时间线，绝不包含 API Key、无线调试密钥或本机声纹。请妥善保管备份文件，迁移后及时清理临时副本。</string>
+    <string name="history_backup_action_export">导出完整备份 (JSON)</string>
+    <string name="history_backup_action_import">从备份恢复</string>
+    <string name="history_backup_export_confirm_title">明文备份隐私提示</string>
+    <string name="history_backup_export_confirm_body">即将导出包含 %1$d 场面试记录的未加密明文 JSON 备份（不含 API Key 与本地密钥）。请确认保存位置安全后继续。</string>
+    <string name="history_backup_export_confirm_action">继续选择保存位置</string>
+    <string name="history_backup_export_success">备份导出成功（共 %1$d 场）。</string>
+    <string name="history_backup_export_failed">备份导出失败：%1$s</string>
+    <string name="history_backup_import_preview_title">确认恢复并合并备份</string>
+    <string name="history_backup_import_preview_body">备份来源版本：%1$s\n备份场次数：%2$d\n• 新增场次：%3$d\n• 幂等合并：%4$d\n• 已一致跳过：%5$d\n\n采用幂等合并，校验或写入异常时原有数据不会被破坏。</string>
+    <string name="history_backup_import_confirm_action">确认恢复合并</string>
+    <string name="history_backup_restoring">正在恢复备份，请稍候…</string>
+    <string name="history_backup_import_success">备份恢复完成：新增 %1$d 场，合并 %2$d 场，未变 %3$d 场。</string>
+    <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
+    <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>
+    <string name="history_action_retry_pending_cleanup">重试待完成清理</string>
+    <string name="history_action_retry_privacy_sync">重试保存隐私关闭设置</string>
+    <string name="history_live_status_saved">已保存到面试历史</string>
+    <string name="history_live_status_not_recorded">未写入面试历史（已关闭记录或场次已切换）</string>
+    <string name="history_live_save_failed_title">本场历史写入失败（%1$d 条未落盘）</string>
+    <string name="history_live_save_failed_body">本机存储写入失败。已生成的回答与已授权转写时间线已安全暂存，点击下方重试落盘，不会重复请求模型或产生重复记录。</string>
+    <string name="history_live_action_retry_save">重试保存到历史</string>
+    <string name="history_live_restore_blocked_title">因备份恢复未完成暂未保存到历史（%1$d 条未落盘）</string>
+    <string name="history_live_restore_blocked_retry_save_body">存在未完成的备份恢复回滚，当前问答或转写暂未写入历史。点击下方先完成恢复重试并安全补存，不会重复请求模型或产生重复记录。</string>
+    <string name="history_live_restore_blocked_recover_only_body">记录产生时备份恢复回滚尚未完成，未签发场次写入令牌，不会自动跨场补写。请先完成下方恢复重试以恢复后续记录。</string>
+    <string name="history_live_action_retry_restore_and_save">重试恢复并保存</string>
+    <string name="history_live_transcript_save_failed_title">转写时间线写入失败（%1$d 条未落盘）</string>
+    <string name="history_live_transcript_overflow_title">已丢失 %1$d 条较早转写（不可恢复）</string>
+    <string name="history_live_transcript_overflow_body">转写缓冲或待重试队列已达容量上限，较早的已授权转写已溢出丢弃且无法通过重试恢复；当前及后续语音将继续正常保存。</string>
+    <string name="history_live_transcript_overflow_detail_upstream">转写事件缓冲达到上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
+    <string name="history_live_transcript_overflow_detail_retry_queue">待重试转写队列已达上限（%1$d 条），较早的 %2$d 条已授权转写已丢失且不可恢复。</string>
+    <string name="history_live_transcript_overflow_detail_mixed">转写事件缓冲（上限 %1$d 条）与待重试转写队列（上限 %2$d 条）均发生溢出：缓冲丢失 %3$d 条、待重试队列丢失 %4$d 条（共 %5$d 条已丢失且不可恢复）。</string>
+
+    <!-- 英中双语面试辅助 (BIL-01..BIL-10) -->
+    <string name="bil_lang_mode_label">面试语言模式</string>
+    <string name="bil_lang_mode_zh">中文</string>
+    <string name="bil_lang_mode_en">英文</string>
+    <string name="bil_lang_mode_auto">自动识别</string>
+    <string name="bil_spoken_style_label">英文口述风格</string>
+    <string name="bil_style_simple_spoken">简单口语</string>
+    <string name="bil_style_natural">自然</string>
+    <string name="bil_style_professional">专业</string>
+    <string name="bil_badge_english_answer">英文双语</string>
+    <string name="bil_badge_chinese_answer">中文</string>
+    <string name="bil_section_english_answer">英文口述建议（可直接说出口）</string>
+    <string name="bil_section_chinese_reference">中文对照回答（事实与数字一致）</string>
+    <string name="bil_translation_streaming">中文对照正在逐段跟随生成…</string>
+    <string name="bil_translation_failed_non_blocking">中文对照暂不可用，不影响上方英文建议回答。</string>
+    <string name="bil_question_translation_failed_non_blocking">题目中文释义暂不可用，不影响英文题目与建议回答。</string>
+    <string name="bil_action_retry_translation">重试翻译</string>
+    <string name="bil_translation_retry_stale_paused">题目已更新，暂停中无法重试上一轮翻译；请先恢复更新</string>
+    <string name="runtime_translation_retry_generating">正在生成回答，翻译重试已禁用，请等待生成完成</string>
+    <string name="runtime_translation_retry_primary_failed">回答生成失败，请先重试回答；翻译重试仅适用于已生成的回答内容</string>
+    <string name="runtime_translation_retry_nothing_failed">当前没有失败的中文翻译</string>
+    <string name="runtime_translation_retry_stale_turn">当前题目或会话已变化，无法重试上一轮翻译</string>
+    <string name="runtime_translation_retry_not_configured">请先完成服务配置后再重试翻译</string>
+    <string name="runtime_translation_retry_in_progress">翻译重试进行中，请稍候</string>
+    <string name="bil_overlay_collapse_chinese">收起中文</string>
+    <string name="bil_overlay_expand_chinese">展开中文</string>
+    <string name="bil_overlay_english_label">英文口述建议</string>
+    <string name="bil_overlay_chinese_label">中文对照回答</string>
+    <string name="bil_history_english_ai_label">英文口述建议（AI 建议）</string>
+    <string name="bil_history_chinese_ai_label">中文对照回答（AI 建议）</string>
+</resources>

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Interview Assistant</string>
 
@@ -347,6 +347,41 @@
     <string name="asr_option_doubao">Doubao ASR</string>
     <string name="asr_option_local">Local offline</string>
     <string name="settings_local_asr_privacy">The model runs on-device only. Audio stays local in offline mode.</string>
+    <string name="speech_route_title">Speech recognition route</string>
+    <string name="speech_route_local">Local only</string>
+    <string name="speech_route_online">Online only</string>
+    <string name="speech_route_smart">Smart collaboration</string>
+    <string name="speech_route_dual">Dual-path compare</string>
+    <string name="speech_route_privacy_note">Local only: audio never leaves this device. Online / smart / dual: the current speech segment is sent to the selected online ASR service and may incur charges. Entering a text model key does not enable online audio by itself. Smart/dual fall back to the available path with a visible notice when the local model or online service is unavailable.</string>
+    <string name="speech_route_missing_online">Online review is not configured; local realtime capture stays active and missing online fragments fall back locally.</string>
+    <string name="speech_route_live_title">Speech collaboration</string>
+    <string name="speech_route_local_label">Local realtime</string>
+    <string name="speech_route_online_label">Online review</string>
+    <string name="speech_route_selected_label">Selected result</string>
+    <string name="diag_rec_title">Spoken diagnostics (LIVE-11)</string>
+    <string name="diag_rec_privacy">Default off. Only records the current session from the existing recognition audio stream (never opens another microphone). Keys, résumé profile text, prompts and raw error bodies are never stored; normal system logs never contain transcript text. Local session files keep the current segment\'s raw/corrected transcript excerpts only for side-by-side review, stay on this device, can be exported manually as a zip and can be deleted at any time. Duration and size are bounded. Use only with your own voice or with consent.</string>
+    <string name="diag_rec_start">Start diagnostics</string>
+    <string name="diag_rec_stop">Stop diagnostics</string>
+    <string name="diag_rec_active">Recording diagnostics (local only)</string>
+    <string name="diag_rec_start_confirm_title">Start local diagnostics?</string>
+    <string name="diag_rec_start_confirm_body">This records the current recognition audio locally and is limited by time and size. Capture must already be running. Continue?</string>
+    <string name="diag_rec_delete_confirm_title">Delete diagnostic records?</string>
+    <string name="diag_rec_delete_confirm_body">All local diagnostic WAV segments, manifest and events will be permanently deleted.</string>
+    <string name="diag_rec_export">Export zip</string>
+    <string name="diag_rec_delete">Delete records</string>
+    <string name="diag_rec_capture_required">Start audio capture and transcription before starting diagnostics.</string>
+    <string name="diag_rec_status">%1$d segments · %2$d bytes · %3$d dropped frames · %4$d events</string>
+    <string name="diag_rec_export_done">Diagnostics exported.</string>
+    <string name="diag_rec_export_failed">Diagnostics export failed.</string>
+    <string name="diag_rec_start_failed">Diagnostics could not start. Wait for recovery/cleanup to finish and try again.</string>
+    <string name="diag_rec_export_requires_stop">Stop diagnostics before exporting. Wait for WAV headers, manifest and events to finish saving; export is disabled while recording.</string>
+    <string name="diag_rec_delete_failed">Delete failed. Local diagnostic records are kept; you can retry.</string>
+    <string name="diag_rec_delete_done">Diagnostic records deleted.</string>
+    <string name="diag_rec_stop_failed">Stop failed or files could not be finalized; diagnostics may still be recording. Please retry.</string>
+    <string name="diag_rec_incomplete">Recovered an interrupted recording after an abnormal exit. WAV lengths, manifest and events were repaired locally and marked incomplete.</string>
+    <string name="diag_rec_recovery_failed">A diagnostic residual could not be migrated losslessly or strictly validated. Original files were preserved; inspect or delete to retry.</string>
+    <string name="diag_rec_partial_delete">The last delete did not finish. The state was refreshed from the files remaining on disk; you can retry delete.</string>
+    <string name="speech_route_fallback_failed">Online review failed; local realtime result is used when available.</string>
     <string name="asr_lang_auto">Auto</string>
     <string name="asr_lang_zh">Chinese</string>
     <string name="asr_lang_en">English</string>
@@ -458,6 +493,17 @@
     <string name="overlay_action_resume_answer_updates">Resume answer updates</string>
     <string name="overlay_action_stop_generation">Stop generating</string>
     <string name="overlay_action_latest">New content · Latest</string>
+<string name="overlay_action_new_question">New question · Latest</string>
+<string name="overlay_action_raw">Original transcript</string>
+<string name="overlay_action_raw_hide">Hide original</string>
+<string name="overlay_action_review_previous">Review previous</string>
+<string name="overlay_action_return_latest">Back to latest</string>
+<string name="overlay_phase_listening">Listening…</string>
+<string name="overlay_phase_needs_detail">Needs details</string>
+<string name="overlay_phase_answering">Answering…</string>
+<string name="overlay_phase_completed">Completed</string>
+<string name="overlay_phase_failed">Answer failed</string>
+    <string name="overlay_phase_skipped">Ignored (not a question)</string>
     <string name="overlay_action_adjust">Adjust</string>
     <string name="overlay_action_collapse">Hide</string>
     <string name="overlay_label_width">Width</string>
@@ -467,11 +513,20 @@
     <string name="overlay_label_answer">Answer</string>
     <string name="overlay_waiting_answer">Waiting for answer…</string>
     <string name="overlay_generating_answer">Generating answer…</string>
+    <string name="overlay_review_waiting">Waiting for online review…</string>
+    <string name="overlay_review_fallback">Online review failed; using local result</string>
     <string name="overlay_question_prefix">Q: %1$s</string>
     <string name="overlay_auto_height_on">Auto height: On</string>
     <string name="overlay_auto_height_off">Auto height: Off</string>
     <string name="overlay_label_min_height">Min height</string>
     <string name="overlay_label_height">Height</string>
+    <string name="overlay_label_font_size">Font size</string>
+    <string name="overlay_privacy_on">Privacy shield (no capture): On</string>
+    <string name="overlay_privacy_off">Privacy shield (no capture): Off</string>
+    <string name="overlay_history_prev">Prev</string>
+    <string name="overlay_history_next">Next</string>
+    <string name="overlay_history_live">Live</string>
+    <string name="overlay_history_indicator">History %1$d/%2$d</string>
 
     <!-- Runtime capture and transcription states -->
     <string name="runtime_capture_not_started">Capture has not started</string>
@@ -622,4 +677,35 @@
     <string name="ui_b_model_asr_save_cta">Save Voice ASR Config</string>
     <string name="ui_b_settings_general_title">App Language, Question Bank &amp; Updates</string>
     <string name="ui_b_settings_saved_notice">Configuration saved</string>
+    <string name="bil_section_short_english_answer">Spoken short answer (English)</string>
+    <string name="bil_section_full_english_answer">Full answer (English)</string>
+    <string name="bil_section_short_chinese_answer">Chinese matching short answer</string>
+    <string name="bil_action_show_full_answer">Show full answer</string>
+    <string name="bil_action_collapse_full_answer">Collapse to short answer</string>
+    <!-- LIVE-19 Spoken trigger -->
+    <string name="live_trigger_section_title">Spoken trigger &amp; immediate answer</string>
+    <string name="live_trigger_mode_auto">Auto</string>
+    <string name="live_trigger_mode_spoken">Trigger only</string>
+    <string name="live_trigger_mode_hybrid">Hybrid</string>
+    <string name="live_trigger_words_label">Trigger words (comma separated)</string>
+    <string name="live_trigger_immediate_answer">Answer latest question now</string>
+    <string name="live_trigger_local_mic">Local mic trigger (default off)</string>
+    <string name="live_trigger_local_mic_on">Local mic trigger: on</string>
+    <string name="live_trigger_local_mic_off">Local mic trigger: off</string>
+    <string name="live_trigger_local_mic_hint">Requires explicit consent. Audio is processed only on this device, never uploaded or saved; it stops on conflict and falls back to the button.</string>
+    <string name="live_trigger_pending_prefix">Pending interviewer question: </string>
+    <!-- LIVE-20 compact adaptive overlay -->
+    <string name="overlay_action_more">More</string>
+    <string name="overlay_action_show_chinese">Show Chinese</string>
+    <string name="overlay_action_hide_chinese">Hide Chinese</string>
+    <string name="overlay_action_history">History</string>
+<string name="overlay_transcript_label_idle">Live transcript</string>
+<string name="overlay_transcript_label_partial">Live transcript · interim</string>
+<string name="overlay_transcript_label_final">Live transcript · final</string>
+<string name="overlay_transcript_placeholder">Waiting for the other speaker…</string>
+<string name="overlay_transcript_expand">Expand live transcript</string>
+<string name="overlay_transcript_collapse">Collapse live transcript</string>
+<string name="overlay_mic_off">Local mic: off (explicit consent needed) · Tap to enable</string>
+<string name="overlay_mic_on">Local mic: on (in-memory only) · Tap to turn off</string>
+<string name="overlay_mic_consented_inactive">Local mic: authorized, not running · Tap to turn off</string>
 </resources>

@@ -1,5 +1,10 @@
 package com.interviewassistant.android
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -55,7 +61,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Main Scheme B Interview Screen:
@@ -118,6 +127,15 @@ internal fun InterviewScreen(
     openNotificationSettings: () -> Unit = {},
     openOverlaySettings: () -> Unit = {},
     vocabularyController: TechnicalVocabularyController? = null,
+    historyController: InterviewHistoryController? = null,
+    pendingRestorePreview: HistoryBackupPreview? = null,
+    historyBackupFeedback: String? = null,
+    historyRestoreInProgress: Boolean = false,
+    onExportHistorySession: (InterviewHistorySession, HistoryExportFormat) -> Unit = { _, _ -> },
+    onRequestHistoryBackupExport: () -> Unit = {},
+    onRequestHistoryBackupImport: () -> Unit = {},
+    onConfirmHistoryBackupRestore: () -> Unit = {},
+    onDismissHistoryBackupRestore: () -> Unit = {},
 ) {
     val palette = schemeBColors()
     var previewResumeId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -194,6 +212,8 @@ internal fun InterviewScreen(
 
     var page by rememberSaveable { mutableStateOf("prepare") }
     var prepareSubPage by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedHistorySessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showHistorySettings by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(page) {
         if (page != "prepare") {
             interview.cancelJdOcr(preserveDraft = true)
@@ -204,7 +224,6 @@ internal fun InterviewScreen(
     var mediaSelected by rememberSaveable { mutableStateOf(false) }
     val audioSource = if (mediaSelected) "MEDIA" else phoneSource
     var startNotices by remember { mutableStateOf(emptyList<String>()) }
-    var confirmClear by remember { mutableStateOf(false) }
     var showDetails by rememberSaveable { mutableStateOf(false) }
 
     SchemeBJdOcrDialogs(
@@ -217,31 +236,6 @@ internal fun InterviewScreen(
             showSettings = true
         },
     )
-
-    if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text(stringResource(R.string.dialog_clear_history_title)) },
-            text = { Text(stringResource(R.string.dialog_clear_history_text), style = MaterialTheme.typography.bodyMedium) },
-            confirmButton = {
-                TextButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    onClick = {
-                        interview.setAutoAssist(false)
-                        interview.resetInterview()
-                        confirmClear = false
-                    },
-                ) {
-                    Text(stringResource(R.string.action_confirm_clear_history), color = palette.semanticDangerInk)
-                }
-            },
-            dismissButton = {
-                TextButton(modifier = Modifier.heightIn(min = 48.dp), onClick = { confirmClear = false }) {
-                    Text(stringResource(R.string.action_keep))
-                }
-            },
-        )
-    }
 
     if (startNotices.isNotEmpty()) {
         AlertDialog(
@@ -287,6 +281,35 @@ internal fun InterviewScreen(
                 openUpdates()
             },
             onDismiss = { showSettings = false },
+        )
+        return
+    }
+
+    // Full-screen History Privacy & Cross-Device Backup Settings
+    if (showHistorySettings && historyController != null) {
+        HistorySettingsScreen(
+            historyController = historyController,
+            pendingRestorePreview = pendingRestorePreview,
+            backupFeedback = historyBackupFeedback,
+            onRequestBackupExport = onRequestHistoryBackupExport,
+            onRequestBackupImport = onRequestHistoryBackupImport,
+            onConfirmBackupRestore = onConfirmHistoryBackupRestore,
+            onDismissBackupRestore = onDismissHistoryBackupRestore,
+            onBack = { showHistorySettings = false },
+            restoreInProgress = historyRestoreInProgress,
+        )
+        return
+    }
+
+    // Full-screen History Session Detail & Review
+    if (selectedHistorySessionId != null && historyController != null) {
+        HistorySessionDetailScreen(
+            sessionId = selectedHistorySessionId!!,
+            historyController = historyController,
+            credentials = interview.credentials(),
+            onExportSession = onExportHistorySession,
+            onOpenPrivacySettings = { showHistorySettings = true },
+            onBack = { selectedHistorySessionId = null },
         )
         return
     }
@@ -379,13 +402,20 @@ internal fun InterviewScreen(
     val credentials = interview.credentials()
     val activeModelLabel = selectedTextModelLabel(credentials) ?: stringResource(R.string.status_not_configured)
     val activeLangLabel = stringResource(
-        if (session.language == "zh-CN") R.string.answer_language_mandarin
-        else R.string.answer_language_english,
+        when (InterviewLanguageMode.fromWire(session.language)) {
+            InterviewLanguageMode.ZH_CN -> R.string.bil_lang_mode_zh
+            InterviewLanguageMode.EN_US -> R.string.bil_lang_mode_en
+            InterviewLanguageMode.AUTO -> R.string.bil_lang_mode_auto
+        },
     )
-    val asrModeLabel = when (credentials.speechProviderId) {
-        LOCAL_ASR_ID -> stringResource(R.string.asr_option_local)
-        DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
-        else -> "DeepSeek ASR"
+    val asrModeLabel = when (selectedSpeechRouteMode(credentials)) {
+        SpeechRouteMode.LOCAL_ONLY -> stringResource(R.string.asr_option_local)
+        SpeechRouteMode.SMART_HYBRID -> stringResource(R.string.speech_route_smart)
+        SpeechRouteMode.DUAL_COMPARE -> stringResource(R.string.speech_route_dual)
+        SpeechRouteMode.ONLINE_ONLY -> when (onlineSpeechProviderId(credentials)) {
+            DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
+            else -> "DeepSeek ASR"
+        }
     }
 
     Column(
@@ -469,7 +499,14 @@ internal fun InterviewScreen(
                 ) {
                     // Single Hero Start Card (01-home: only ONE primary start CTA)
                     SchemeBCard {
-                        val readyForAssist = captureSetupReady && (credentials.speechProviderId != LOCAL_ASR_ID || offlineModelInstalled)
+                        val speechRoute = selectedSpeechRouteMode(credentials)
+                        val speechReady = when (speechRoute) {
+                            SpeechRouteMode.LOCAL_ONLY -> offlineModelInstalled
+                            SpeechRouteMode.ONLINE_ONLY -> onlineAsrConfigurationError(credentials) == null
+                            SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE ->
+                                offlineModelInstalled || onlineAsrConfigurationError(credentials) == null
+                        }
+                        val readyForAssist = captureSetupReady && speechReady
                         when {
                             session.autoAssist -> SchemeBStatusPill(
                                 label = stringResource(R.string.ui_b_home_live_active_badge),
@@ -685,7 +722,7 @@ internal fun InterviewScreen(
                     overlayError = overlayError,
                     assistStarting = assistStarting,
                     assistStartError = assistStartError,
-                    isLocalAsr = credentials.speechProviderId == LOCAL_ASR_ID,
+                    isLocalAsr = selectedSpeechProvider(credentials) == LOCAL_ASR_ID,
                     showDetails = showDetails,
                     onToggleDetails = { showDetails = !showDetails },
                     beginAssist = ::beginAssist,
@@ -700,74 +737,38 @@ internal fun InterviewScreen(
             }
 
             else -> {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    SchemeBCard(
-                        title = stringResource(R.string.section_history_title),
-                        subtitle = stringResource(R.string.section_history_subtitle),
+                if (historyController != null) {
+                    HistoryTabContent(
+                        historyController = historyController,
+                        liveSessionBusy = session.generating || session.autoAssist,
+                        onStartNewLiveSession = {
+                            interview.setAutoAssist(false)
+                            interview.resetInterview()
+                        },
+                        onOpenSession = { selectedHistorySessionId = it },
+                        onOpenSettings = { showHistorySettings = true },
+                        noticeText = session.notice,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        if (session.history.isEmpty()) {
+                        SchemeBCard(
+                            title = stringResource(R.string.section_history_title),
+                            subtitle = stringResource(R.string.section_history_subtitle),
+                        ) {
                             Text(
                                 text = stringResource(R.string.placeholder_no_history),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.inkSecondary,
-                                modifier = Modifier.padding(vertical = 8.dp),
-                            )
-                        }
-                        session.history.asReversed().forEachIndexed { index, turn ->
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.surfaceSubtle,
-                                border = BorderStroke(1.dp, palette.borderHairline),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = "${session.history.size - index}. ${turn.question}",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.inkPrimary,
-                                    )
-                                    if (turn.questionTranslation.isNotBlank()) {
-                                        Text(
-                                            text = stringResource(R.string.asr_bilingual_translation_inline, turn.questionTranslation),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.accentIris,
-                                        )
-                                    }
-                                    if (turn.rawQuestion.isNotBlank() && turn.rawQuestion != turn.question.substringAfterLast("\nQuestion: ").trim()) {
-                                        Text(
-                                            text = stringResource(R.string.asr_raw_transcript_inline, turn.rawQuestion),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.inkMuted,
-                                        )
-                                    }
-                                    SchemeBFormattedAnswer(text = turn.answer)
-                                }
-                            }
-                        }
-                        if (session.history.isNotEmpty()) {
-                            SchemeBDangerButton(
-                                text = stringResource(R.string.action_clear_history),
-                                enabled = !session.generating && !session.autoAssist,
-                                onClick = { confirmClear = true },
-                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
-
-                    if (session.notice.isNotBlank()) {
-                        NoticeSurface(runtimeMessage(session.notice))
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
         }
@@ -776,7 +777,7 @@ internal fun InterviewScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SchemeBLiveTabContent(
+internal fun SchemeBLiveTabContent(
     session: InterviewState,
     capture: CaptureState,
     transcript: TranscriptState,
@@ -800,6 +801,12 @@ private fun SchemeBLiveTabContent(
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
+    val uiContext = LocalContext.current
+    val localMicPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        interview.setLocalMicTriggerEnabled(true)
+    }
     val scope = rememberCoroutineScope()
     val answerScrollState = rememberScrollState()
 
@@ -846,6 +853,105 @@ private fun SchemeBLiveTabContent(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val liveContext = LocalContext.current
+        val liveDiagnostics = (liveContext.applicationContext as? InterviewApplication)?.liveDiagnostics
+        var showsDiagnosticsIndicator by remember { mutableStateOf(liveDiagnostics?.isRecording() == true) }
+        LaunchedEffect(liveDiagnostics) {
+            while (true) {
+                delay(500)
+                showsDiagnosticsIndicator = liveDiagnostics?.isRecording() == true
+            }
+        }
+        if (showsDiagnosticsIndicator) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.semanticDangerBg,
+                border = BorderStroke(1.dp, palette.semanticDangerBorder),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "● " + stringResource(R.string.diag_rec_active),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.semanticDanger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    TextButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = {
+                            scope.launch {
+                                val succeeded = withContext(Dispatchers.IO) {
+                                    liveDiagnostics?.let { runCatching { it.stop("live_page_stop") }.isSuccess } ?: false
+                                }
+                                val snapshot = liveDiagnostics?.snapshot()
+                                showsDiagnosticsIndicator = snapshot?.recording == true
+                                val ok = succeeded && snapshot != null && !snapshot.recording &&
+                                    (snapshot.exportReady || snapshot.finalizing)
+                                if (!ok) {
+                                    Toast.makeText(liveContext, liveContext.getString(R.string.diag_rec_stop_failed), Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                    ) { Text(stringResource(R.string.diag_rec_stop)) }
+                }
+            }
+        }
+        val speechRouteState by SpeechRouteRuntime.state.collectAsState()
+        if (speechRouteState.mode == SpeechRouteMode.SMART_HYBRID || speechRouteState.mode == SpeechRouteMode.DUAL_COMPARE ||
+            speechRouteState.fallbackNotice.isNotBlank()) {
+            val latestComparison = speechRouteState.comparisons.lastOrNull()
+            SchemeBCard(
+                title = stringResource(R.string.speech_route_live_title),
+                subtitle = speechRouteState.providerLabel.ifBlank {
+                    stringResource(when (speechRouteState.mode) {
+                        SpeechRouteMode.SMART_HYBRID -> R.string.speech_route_smart
+                        SpeechRouteMode.DUAL_COMPARE -> R.string.speech_route_dual
+                        SpeechRouteMode.LOCAL_ONLY -> R.string.speech_route_local
+                        SpeechRouteMode.ONLINE_ONLY -> R.string.speech_route_online
+                    })
+                },
+            ) {
+                if (speechRouteState.fallbackNotice.isNotBlank()) {
+                    Text(
+                        text = speechRouteState.fallbackNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticWarning,
+                    )
+                }
+                if (latestComparison != null) {
+                    Text(
+                        text = stringResource(R.string.speech_route_local_label) + "：" + latestComparison.localText.ifBlank { "—" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    if (latestComparison.onlineText.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.speech_route_online_label) + "：" + latestComparison.onlineText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.speech_route_selected_label) + "：" +
+                            latestComparison.selectedText.ifBlank { "—" } +
+                            if (latestComparison.notice.isNotBlank()) " · " + latestComparison.notice else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkPrimary,
+                    )
+                } else if (speechRouteState.fallbackNotice.isBlank()) {
+                    Text(
+                        text = runtimeMessage(transcript.status),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+        }
+
         // 1. Parallel 3-Pipeline Status Row (triple-encoded: icon + text + solid/dashed border)
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
@@ -905,6 +1011,19 @@ private fun SchemeBLiveTabContent(
             }
         }
 
+        if (session.liveHistorySaveStatus == LiveHistorySaveStatus.STORAGE_FAILED ||
+            session.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+        ) {
+            LiveHistorySaveAlertCard(
+                session = session,
+                onRetry = { interview.retryUnsavedHistorySaves() },
+            )
+        }
+
+        if (session.droppedTranscriptEntryCount > 0) {
+            LiveTranscriptOverflowBannerCard(session = session)
+        }
+
         // 2. Scrollable Answer Card (occupies remaining height; never pushes bottom action bar off-screen)
         Surface(
             modifier = Modifier
@@ -942,7 +1061,26 @@ private fun SchemeBLiveTabContent(
                         fontWeight = FontWeight.Bold,
                         color = palette.inkPrimary,
                     )
-                    if (!session.showingOfflinePreview && session.activeQuestionTranslation.isNotBlank()) {
+                    if (!session.showingOfflinePreview && (session.autoAssist || session.activeQuestion.isNotBlank())) {
+                        val phaseText = stringResource(
+                            when (session.oralStatus) {
+                                OralQuestionStatus.LISTENING -> R.string.overlay_phase_listening
+                                OralQuestionStatus.NEEDS_DETAIL -> R.string.overlay_phase_needs_detail
+                                OralQuestionStatus.ANSWERING -> R.string.overlay_phase_answering
+                                OralQuestionStatus.COMPLETED -> R.string.overlay_phase_completed
+                                OralQuestionStatus.FAILED -> R.string.overlay_phase_failed
+                                OralQuestionStatus.SUPERSEDED -> R.string.overlay_phase_completed
+                                OralQuestionStatus.SKIPPED -> R.string.overlay_phase_skipped
+                            },
+                        )
+                        val detailSuffix = session.activeQuestionNeedsDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        Text(
+                            text = phaseText + detailSuffix,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (session.oralStatus == OralQuestionStatus.NEEDS_DETAIL) palette.semanticDangerInk else palette.accentIris,
+                        )
+                    }
+                    if (session.activeQuestionTranslation.isNotBlank()) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
@@ -1034,6 +1172,20 @@ private fun SchemeBLiveTabContent(
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
 
+                    when (session.liveHistorySaveStatus) {
+                        LiveHistorySaveStatus.SAVED -> Text(
+                            text = stringResource(R.string.history_live_status_saved),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkSecondary,
+                        )
+                        LiveHistorySaveStatus.PRIVACY_SKIPPED -> Text(
+                            text = stringResource(R.string.history_live_status_not_recorded),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted,
+                        )
+                        else -> Unit
+                    }
+
                     if (session.remoteQuestionStatus.isNotBlank()) {
                         Text(
                             text = runtimeMessage(session.remoteQuestionStatus),
@@ -1050,10 +1202,131 @@ private fun SchemeBLiveTabContent(
                         )
                     }
 
+                    val isBilingualAnswerView = (
+                        session.activeAnswerEffectiveLanguage == "en-US" ||
+                            session.answerChinese.isNotBlank() ||
+                            session.answerShortChinese.isNotBlank()
+                        ) && (
+                        session.answer.isNotBlank() ||
+                            session.answerShort.isNotBlank() ||
+                            session.generating ||
+                            session.answerChinese.isNotBlank() ||
+                            session.answerTranslationStatus == BilingualTranslationStatus.STREAMING ||
+                            session.answerTranslationStatus == BilingualTranslationStatus.FAILED
+                        )
+                    val showingFullAnswer = session.showFullAnswer
+                    val visibleShortAnswer = session.answerShort.ifBlank { session.answer }
+                    if (isBilingualAnswerView) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SchemeBStatusPill(
+                                label = stringResource(R.string.bil_badge_english_answer),
+                                tone = SchemeBStatusTone.IRIS,
+                            )
+                            val styleLabelRes = when (session.englishSpokenStyle) {
+                                EnglishSpokenStyle.SIMPLE_SPOKEN -> R.string.bil_style_simple_spoken
+                                EnglishSpokenStyle.NATURAL -> R.string.bil_style_natural
+                                EnglishSpokenStyle.PROFESSIONAL -> R.string.bil_style_professional
+                            }
+                            SchemeBStatusPill(
+                                label = stringResource(styleLabelRes),
+                                tone = SchemeBStatusTone.MUTED_DASHED,
+                            )
+                        }
+                        Text(
+                            text = stringResource(
+                                if (showingFullAnswer) R.string.bil_section_full_english_answer
+                                else R.string.bil_section_short_english_answer,
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentIris,
+                        )
+                    }
+
                     SchemeBFormattedAnswer(
-                        text = session.answer,
+                        text = when {
+                            showingFullAnswer -> session.answer
+                            isBilingualAnswerView -> visibleShortAnswer
+                            else -> visibleShortAnswer
+                        },
                         placeholder = stringResource(R.string.placeholder_answer_empty),
                     )
+
+                    if (isBilingualAnswerView && !showingFullAnswer) {
+                        val shortChinese = session.answerShortChinese.ifBlank {
+                            if (session.answerShortChinese.isBlank() && session.answerChinese.isNotBlank()) session.answerChinese else ""
+                        }
+                        if (shortChinese.isNotBlank()) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.surfaceSubtle,
+                                border = BorderStroke(1.dp, palette.borderHairline),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.bil_section_short_chinese_answer),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accentIris,
+                                    )
+                                    SchemeBFormattedAnswer(text = shortChinese)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isBilingualAnswerView && showingFullAnswer) {
+                        BilingualChineseReferenceCard(
+                            chineseAnswer = session.answerChinese,
+                            status = session.answerTranslationStatus,
+                            errorDetail = session.answerTranslationError,
+                        )
+                    }
+
+                    if (session.answer.isNotBlank()) {
+                        SchemeBSecondaryButton(
+                            text = stringResource(
+                                if (showingFullAnswer) R.string.bil_action_collapse_full_answer
+                                else R.string.bil_action_show_full_answer,
+                            ),
+                            onClick = interview::toggleFullAnswer,
+                            modifier = Modifier.fillMaxWidth(),
+                            irisTint = !showingFullAnswer,
+                        )
+                    }
+
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.live_trigger_immediate_answer),
+                        enabled = !session.generating,
+                        irisTint = true,
+                        onClick = interview::triggerImmediateAnswer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    )
+                    if (session.spokenTriggerMode != SpokenTriggerMode.AUTO && session.localMicTriggerStatus.isNotBlank()) {
+                        Text(
+                            text = session.localMicTriggerStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                    if (session.spokenTriggerStatus.isNotBlank()) {
+                        Text(
+                            text = session.spokenTriggerStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.accentIris,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
 
                     if (session.remoteQuestionSources.isNotEmpty()) {
                         HorizontalDivider(color = palette.borderHairline)
@@ -1148,14 +1421,35 @@ private fun SchemeBLiveTabContent(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkMuted,
                                 )
+                                Text(
+                                    text = stringResource(R.string.bil_lang_mode_label),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.inkSecondary,
+                                )
                                 SchemeBSegmentedControl(
                                     options = listOf(
-                                        "zh-CN" to stringResource(R.string.answer_language_mandarin),
-                                        "en-US" to stringResource(R.string.answer_language_english),
+                                        InterviewLanguageMode.ZH_CN.wireValue to stringResource(R.string.bil_lang_mode_zh),
+                                        InterviewLanguageMode.EN_US.wireValue to stringResource(R.string.bil_lang_mode_en),
+                                        InterviewLanguageMode.AUTO.wireValue to stringResource(R.string.bil_lang_mode_auto),
                                     ),
-                                    selected = if (session.language == "zh-CN") "zh-CN" else "en-US",
+                                    selected = InterviewLanguageMode.fromWire(session.language).wireValue,
                                     enabled = !assistStarting,
                                     onSelect = changeLanguage,
+                                )
+                                Text(
+                                    text = stringResource(R.string.bil_spoken_style_label),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.inkSecondary,
+                                )
+                                SchemeBSegmentedControl(
+                                    options = listOf(
+                                        EnglishSpokenStyle.SIMPLE_SPOKEN.wireValue to stringResource(R.string.bil_style_simple_spoken),
+                                        EnglishSpokenStyle.NATURAL.wireValue to stringResource(R.string.bil_style_natural),
+                                        EnglishSpokenStyle.PROFESSIONAL.wireValue to stringResource(R.string.bil_style_professional),
+                                    ),
+                                    selected = session.englishSpokenStyle.wireValue,
+                                    enabled = true,
+                                    onSelect = { wire -> interview.setEnglishSpokenStyle(EnglishSpokenStyle.fromWire(wire)) },
                                 )
                                 if (capture.running) {
                                     SchemeBDangerButton(
@@ -1238,6 +1532,100 @@ private fun SchemeBLiveTabContent(
                                         text = transcript.partial,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = palette.inkSecondary,
+                                    )
+                                }
+
+                                HorizontalDivider(color = palette.borderHairline)
+                                Text(
+                                    text = stringResource(R.string.live_trigger_section_title),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.inkPrimary,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    SpokenTriggerMode.entries.forEach { mode ->
+                                        val selected = session.spokenTriggerMode == mode
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { interview.setSpokenTriggerMode(mode) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) palette.accentIrisSoft else palette.surfaceCard,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) palette.accentIrisBorder else palette.borderHairline,
+                                            ),
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    when (mode) {
+                                                        SpokenTriggerMode.AUTO -> R.string.live_trigger_mode_auto
+                                                        SpokenTriggerMode.SPOKEN_TRIGGER -> R.string.live_trigger_mode_spoken
+                                                        SpokenTriggerMode.HYBRID -> R.string.live_trigger_mode_hybrid
+                                                    },
+                                                ),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (selected) palette.accentIris else palette.inkPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                var triggerWordsDraft by rememberSaveable(session.spokenTriggerMode) {
+                                    mutableStateOf(SpokenTriggerWords.format(session.spokenTriggerWords))
+                                }
+                                OutlinedTextField(
+                                    value = triggerWordsDraft,
+                                    onValueChange = {
+                                        triggerWordsDraft = it
+                                        interview.setSpokenTriggerWords(it)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text(stringResource(R.string.live_trigger_words_label)) },
+                                    singleLine = true,
+                                    enabled = session.spokenTriggerMode != SpokenTriggerMode.AUTO,
+                                )
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (session.localMicTriggerConsent) {
+                                                interview.setLocalMicTriggerEnabled(false)
+                                            } else if (uiContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                                PackageManager.PERMISSION_GRANTED) {
+                                                interview.setLocalMicTriggerEnabled(true)
+                                            } else {
+                                                localMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (session.localMicTriggerConsent) palette.accentIrisSoft else palette.surfaceCard,
+                                    border = BorderStroke(1.dp, palette.borderHairline),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (session.localMicTriggerConsent) R.string.live_trigger_local_mic_on
+                                            else R.string.live_trigger_local_mic_off,
+                                        ),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.inkPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    )
+                                }
+                                Text(
+                                    text = stringResource(R.string.live_trigger_local_mic_hint),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkSecondary,
+                                )
+                                if (session.pendingTriggerQuestion.isNotBlank()) {
+                                    Text(
+                                        text = stringResource(R.string.live_trigger_pending_prefix) + session.pendingTriggerQuestion,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkPrimary,
                                     )
                                 }
 
@@ -1554,5 +1942,186 @@ private fun NoticeSurface(text: String) {
             style = MaterialTheme.typography.bodyMedium,
             color = palette.inkPrimary,
         )
+    }
+}
+
+@Composable
+internal fun LiveHistorySaveAlertCard(
+    session: InterviewState,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val isRestoreBlocked = session.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED
+    val count = session.unsavedHistoryTurnCount.coerceAtLeast(1)
+    val transcriptOnlyFailed = !isRestoreBlocked &&
+        session.unsavedTranscriptEntryCount > 0 &&
+        session.unsavedTranscriptEntryCount == session.unsavedHistoryTurnCount
+    val title = when {
+        isRestoreBlocked -> stringResource(R.string.history_live_restore_blocked_title, count)
+        transcriptOnlyFailed -> stringResource(R.string.history_live_transcript_save_failed_title, count)
+        else -> stringResource(R.string.history_live_save_failed_title, count)
+    }
+    val body = when {
+        !isRestoreBlocked -> stringResource(R.string.history_live_save_failed_body)
+        session.unsavedHistoryCanRetrySave -> stringResource(R.string.history_live_restore_blocked_retry_save_body)
+        else -> stringResource(R.string.history_live_restore_blocked_recover_only_body)
+    }
+    val actionLabel = when {
+        !isRestoreBlocked -> stringResource(R.string.history_live_action_retry_save)
+        session.unsavedHistoryCanRetrySave -> stringResource(R.string.history_live_action_retry_restore_and_save)
+        else -> stringResource(R.string.history_action_retry_restore_recovery)
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(14.dp),
+        color = palette.semanticDangerBg,
+        border = BorderStroke(1.dp, palette.semanticDangerBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.semanticDangerInk,
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.semanticDangerInk,
+            )
+            if (session.liveHistorySaveError.isNotBlank()) {
+                Text(
+                    text = session.liveHistorySaveError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.semanticDangerInk,
+                )
+            }
+            SchemeBSecondaryButton(
+                text = actionLabel,
+                onClick = onRetry,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun LiveTranscriptOverflowBannerCard(
+    session: InterviewState,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val dropped = session.droppedTranscriptEntryCount.coerceAtLeast(1)
+    val upstream = session.droppedUpstreamTranscriptCount
+    val retryQueue = session.droppedRetryQueueTranscriptCount
+    val localizedDetail = when {
+        upstream > 0 && retryQueue > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_mixed,
+            TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS,
+            HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION,
+            upstream,
+            retryQueue,
+            dropped,
+        )
+        upstream > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_upstream,
+            TranscriptStore.MAX_QUEUED_TIMELINE_EVENTS,
+            upstream,
+        )
+        retryQueue > 0 -> stringResource(
+            R.string.history_live_transcript_overflow_detail_retry_queue,
+            HistoryLimits.MAX_TIMELINE_ENTRIES_PER_SESSION,
+            retryQueue,
+        )
+        else -> session.transcriptOverflowWarning
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(14.dp),
+        color = palette.semanticDangerBg,
+        border = BorderStroke(1.dp, palette.semanticDangerBorder),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.history_live_transcript_overflow_title, dropped),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.semanticDangerInk,
+            )
+            Text(
+                text = stringResource(R.string.history_live_transcript_overflow_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.semanticDangerInk,
+            )
+            if (localizedDetail.isNotBlank()) {
+                Text(
+                    text = localizedDetail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.semanticDangerInk,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun BilingualChineseReferenceCard(
+    chineseAnswer: String,
+    status: BilingualTranslationStatus,
+    errorDetail: String = "",
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = palette.surfaceSubtle,
+        border = BorderStroke(1.dp, palette.borderHairline),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.bil_section_chinese_reference),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.inkSecondary,
+            )
+            if (chineseAnswer.isNotBlank()) {
+                SchemeBFormattedAnswer(text = chineseAnswer)
+            }
+            if (status == BilingualTranslationStatus.STREAMING) {
+                Text(
+                    text = stringResource(R.string.bil_translation_streaming),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accentIris,
+                )
+            } else if (status == BilingualTranslationStatus.FAILED) {
+                Text(
+                    text = stringResource(R.string.bil_translation_failed_non_blocking),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                )
+                if (errorDetail.isNotBlank()) {
+                    Text(
+                        text = runtimeMessage(errorDetail),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                    )
+                }
+            }
+        }
     }
 }

@@ -146,4 +146,95 @@ class MockInterviewCoreTest {
         assertEquals(emptyList<String>(), store.state.value.finalized)
         assertEquals("本地识别草稿", emitted.last().partial)
     }
+
+    @Test
+    fun parsersAcceptMarkdownFencedJsonAndPreambleWithoutRelaxingSchema() {
+        val rawQuestions = JSONObject().put("questions", JSONArray().put(JSONObject()
+            .put("id", "q1").put("text", "请介绍 Redis 持久化机制。").put("category", "technical"))).toString()
+        val fencedQuestions = "Here is the JSON:\n```json\n$rawQuestions\n```\n"
+        assertEquals("q1", parseMockInterviewQuestions(fencedQuestions, 1).single().id)
+
+        val questions = listOf(MockInterviewQuestion("q1", "Question", "technical"))
+        val rawReport = JSONObject().put("overallScore", 88).put("summary", "表达清晰")
+            .put("strengths", JSONArray().put("覆盖 RDB 与 AOF"))
+            .put("improvements", JSONArray().put("补充刷盘策略对比"))
+            .put("answers", JSONArray().put(JSONObject().put("questionId", "q1")
+                .put("score", 88).put("feedback", "重点明确")
+                .put("suggestedAnswer", "我会结合业务容忍度权衡 RDB 与 AOF。"))).toString()
+        val wrappedReport = "\uFEFF```\n$rawReport\n```"
+        assertEquals(88, parseMockInterviewReport(wrappedReport, questions).overallScore)
+
+        val fencedInvalidScore = "```json\n${JSONObject(rawReport).put("overallScore", 150)}\n```"
+        assertThrows(IllegalArgumentException::class.java) { parseMockInterviewReport(fencedInvalidScore, questions) }
+    }
+
+    @Test
+    fun jsonExtractionRejectsTopLevelArraysAndAmbiguousObjectsAndSelectsUniqueValidJsonFence() {
+        val questionObject = JSONObject().put("questions", JSONArray().put(JSONObject()
+            .put("id", "q1").put("text", "请说明一次技术决策。").put("category", "technical")))
+        val rawQuestions = questionObject.toString()
+        val arrayPayload = JSONArray().put(questionObject).toString()
+
+        assertThrows(IllegalArgumentException::class.java) { extractJsonObjectPayload(arrayPayload) }
+        assertThrows(IllegalArgumentException::class.java) { parseMockInterviewQuestions(arrayPayload, 1) }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseMockInterviewQuestions("```json\n$arrayPayload\n```\n", 1)
+        }
+        // A malformed top-level array must not donate its nested object as the payload.
+        assertThrows(IllegalArgumentException::class.java) {
+            parseMockInterviewQuestions("```json\n[${questionObject}\n```\n", 1)
+        }
+
+        val questions = listOf(MockInterviewQuestion("q1", "Question", "technical"))
+        val validReport = JSONObject().put("overallScore", 88).put("summary", "表达清晰")
+            .put("strengths", JSONArray().put("说明了验证步骤"))
+            .put("improvements", JSONArray().put("补充结果指标"))
+            .put("answers", JSONArray().put(JSONObject().put("questionId", "q1")
+                .put("score", 88).put("feedback", "重点明确").put("suggestedAnswer", "我会先验证再上线。")))
+        assertThrows(IllegalArgumentException::class.java) {
+            parseMockInterviewReport(JSONArray().put(validReport).toString(), questions)
+        }
+
+        val secondQuestionObject = JSONObject().put("questions", JSONArray().put(JSONObject()
+            .put("id", "q2").put("text", "第二个问题").put("category", "behavioral")))
+        assertThrows(IllegalArgumentException::class.java) {
+            parseMockInterviewQuestions("$rawQuestions\n$secondQuestionObject", 1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseMockInterviewQuestions("```json\n$rawQuestions\n```\n```json\n$secondQuestionObject\n```", 1)
+        }
+
+        val uniqueFenceAmongMultiple = """
+            说明文字在这里。
+            ```text
+            scratch {not: valid json} and [broken
+            ```
+            ```json
+            $rawQuestions
+            ```
+        """.trimIndent()
+        assertEquals("q1", parseMockInterviewQuestions(uniqueFenceAmongMultiple, 1).single().id)
+
+        val arrayFenceThenObjectFence = """
+            ```json
+            ${JSONArray().put(JSONObject().put("note", "not the payload")).toString()}
+            ```
+            ```json
+            $rawQuestions
+            ```
+        """.trimIndent()
+        assertEquals("q1", parseMockInterviewQuestions(arrayFenceThenObjectFence, 1).single().id)
+
+        val bracesInString = JSONObject().put("questions", JSONArray().put(JSONObject()
+            .put("id", "q1").put("text", "Use {braces} and [brackets] safely.").put("category", "technical")))
+        val withSurroundingProse = "Prefix note\n$bracesInString\nTrailing note"
+        assertEquals(
+            "Use {braces} and [brackets] safely.",
+            parseMockInterviewQuestions(withSurroundingProse, 1).single().text,
+        )
+
+        // Strict validation must still accept ordinary JSON numbers, literals and escapes.
+        val ordinaryJson = """{"a":-1.5e2,"b":true,"c":null,"d":[1,0],"e":"quote \" slash \\"}"""
+        assertEquals(ordinaryJson, extractJsonObjectPayload(ordinaryJson))
+    }
 }

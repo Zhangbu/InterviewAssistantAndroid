@@ -1,0 +1,214 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- History hub & status -->
+    <string name="history_hub_title">Interview History &amp; Review</string>
+    <string name="history_hub_subtitle">Saved per session on-device across restarts. Tap any session to review, edit, or export.</string>
+    <string name="history_status_recording_on">Recording ON</string>
+    <string name="history_status_recording_off">Recording OFF · Not saving</string>
+    <string name="history_status_timeline_on">Timeline authorized</string>
+    <string name="history_status_timeline_off">Q&amp;A only (Timeline OFF)</string>
+    <string name="history_action_settings_backup">Privacy &amp; Backup</string>
+    <string name="history_action_new_session">New session</string>
+    <string name="history_action_edit_meta">Edit info</string>
+    <string name="history_active_session_label">Active live session</string>
+    <string name="history_active_session_none">No active live session yet. Start live assist or edit metadata to begin one.</string>
+    <string name="history_recording_off_banner">History recording is turned off. New questions, answers, and transcripts will not be written to disk.</string>
+
+    <!-- Search & filters (HIS-07) -->
+    <string name="history_search_label">Search all history (company, role, questions, answers, transcripts, reviews)</string>
+    <string name="history_search_clear">Clear</string>
+    <string name="history_filter_all">All</string>
+    <string name="history_filter_live">Live</string>
+    <string name="history_filter_mock">Mock</string>
+    <string name="history_search_count">%1$d matching session(s)</string>
+    <string name="history_search_empty">No matching sessions found for this query.</string>
+    <string name="history_empty_list">No saved interview sessions yet. Completed live and mock sessions will appear here when recording is enabled.</string>
+    <string name="history_match_hits">%1$d hit(s)</string>
+    <string name="history_field_metadata">Metadata</string>
+    <string name="history_field_question">Question</string>
+    <string name="history_field_ai_suggestion">AI suggestion</string>
+    <string name="history_field_candidate_answer">My answer</string>
+    <string name="history_field_transcript">Transcript</string>
+    <string name="history_field_ai_review">AI review</string>
+
+    <!-- Session card & defaults (HIS-01, HIS-02) -->
+    <string name="history_default_live_title">Live Interview Session</string>
+    <string name="history_default_mock_title">Mock Interview Session</string>
+    <string name="history_kind_live">Live</string>
+    <string name="history_kind_mock">Mock</string>
+    <string name="history_session_counts">%1$d Qs · %2$d/%1$d my answers</string>
+    <string name="history_badge_reviewed">AI Reviewed</string>
+    <string name="history_badge_timeline_count">%1$d timeline lines</string>
+
+    <!-- Metadata editor dialog (HIS-02) -->
+    <string name="history_meta_dialog_title">Edit Session Info</string>
+    <string name="history_meta_company_label">Company</string>
+    <string name="history_meta_position_label">Position / Role</string>
+    <string name="history_meta_round_label">Round (e.g. Tech Round 1, HM, HR)</string>
+    <string name="history_meta_save">Save</string>
+    <string name="history_meta_saved_notice">Session info updated.</string>
+
+    <!-- Session detail tabs & actions -->
+    <string name="history_detail_back">History</string>
+    <string name="history_detail_tab_questions">Questions</string>
+    <string name="history_detail_tab_review">AI Review</string>
+    <string name="history_detail_tab_timeline">Timeline</string>
+    <string name="history_action_export">Export</string>
+    <string name="history_action_delete_session">Delete</string>
+
+    <!-- Question-by-question review & strict evidence separation (HIS-05, HIS-06) -->
+    <string name="history_q_progress">Question %1$d of %2$d</string>
+    <string name="history_q_prev">Previous</string>
+    <string name="history_q_next">Next</string>
+    <string name="history_q_empty">No questions recorded in this session yet.</string>
+    <string name="history_ai_suggestion_heading">AI Suggested Answer</string>
+    <string name="history_ai_suggestion_badge">AI Suggestion · Not your actual answer</string>
+    <string name="history_ai_suggestion_empty">No AI suggestion recorded for this question.</string>
+    <string name="history_candidate_answer_heading">My Actual Answer</string>
+    <string name="history_candidate_badge_recorded">Recorded evidence</string>
+    <string name="history_candidate_badge_missing">No answer recorded</string>
+    <string name="history_candidate_answer_empty">Not recorded yet. AI review will not assume you said the AI suggestion above. Add what you actually answered for accurate review.</string>
+    <string name="history_action_add_candidate_answer">Add my answer</string>
+    <string name="history_action_edit_candidate_answer">Edit my answer</string>
+    <string name="history_candidate_dialog_title">Record My Actual Answer</string>
+    <string name="history_candidate_dialog_hint">Enter what you actually said during the interview. Leaving it empty marks this question as having no candidate answer evidence.</string>
+    <string name="history_candidate_dialog_field">My actual answer</string>
+    <string name="history_candidate_saved_notice">Saved your actual answer.</string>
+    <string name="history_candidate_source_manual">Manual supplement</string>
+    <string name="history_candidate_source_mock">Mock interview answer</string>
+    <string name="history_candidate_source_transcript">Confirmed self transcript</string>
+    <string name="history_q_review_heading">AI Question Feedback</string>
+    <string name="history_q_review_evidence_recorded">Evaluated on recorded answer</string>
+    <string name="history_q_review_evidence_missing">No answer evidence · Not inferred</string>
+    <string name="history_q_review_improvements">Improvement tips</string>
+    <string name="history_q_review_followups">Likely follow-ups</string>
+
+    <!-- Whole-session AI review (HIS-04, HIS-06) -->
+    <string name="history_review_card_title">Whole-Session AI Review</string>
+    <string name="history_review_card_subtitle">Runs only when you explicitly tap the button below using your configured text AI model. May incur provider charges.</string>
+    <string name="history_review_provider_label">Model: %1$s</string>
+    <string name="history_review_provider_missing">No text AI model configured. Configure one in Settings first.</string>
+    <string name="history_review_no_evidence_warning">Note: %1$d of %2$d questions do not have your actual answer recorded. AI review will NOT infer that you delivered the AI suggestions.</string>
+    <string name="history_review_action_generate">Generate AI Review</string>
+    <string name="history_review_action_regenerate">Regenerate AI Review</string>
+    <string name="history_review_action_cancel">Cancel Review</string>
+    <string name="history_review_generating">Generating whole-session AI review…</string>
+    <string name="history_review_summary_heading">Overall Summary</string>
+    <string name="history_review_evidence_heading">Evidence Boundary</string>
+    <string name="history_review_strengths_heading">Strengths (Evidence-Backed)</string>
+    <string name="history_review_gaps_heading">Gaps &amp; Risks</string>
+    <string name="history_review_actions_heading">Next Action Items</string>
+    <string name="history_review_empty">Tap "Generate AI Review" above when you want an AI post-interview analysis of this session.</string>
+
+    <!-- Transcript timeline (HIS-03) -->
+    <string name="history_timeline_card_title">Transcript Timeline</string>
+    <string name="history_timeline_unauthorized_notice">Transcript timeline persistence is OFF by default. Enable explicit authorization in Privacy &amp; Backup to save timestamped, source-attributed transcripts for future speech.</string>
+    <string name="history_timeline_empty_authorized">Timeline authorization is ON. New finalized speech in this live session will appear here with timestamps and ASR source.</string>
+    <string name="history_timeline_open_settings">Manage Timeline Authorization</string>
+    <string name="history_source_local_asr">Local SenseVoice</string>
+    <string name="history_source_doubao_asr">Doubao ASR</string>
+    <string name="history_source_deepseek_asr">DeepSeek ASR</string>
+    <string name="history_source_manual">Manual Input</string>
+    <string name="history_source_mock_mic">Mock Mic</string>
+    <string name="history_speaker_self">Self</string>
+    <string name="history_speaker_other">Interviewer</string>
+    <string name="history_speaker_uncertain">Uncertain</string>
+
+    <!-- Export dialog (HIS-08) -->
+    <string name="history_export_dialog_title">Export Session</string>
+    <string name="history_export_privacy_hint">Exports are saved as plaintext files via Android Storage Access Framework (no storage permission required). API keys and device secrets are never included.</string>
+    <string name="history_export_markdown">Full Markdown (.md)</string>
+    <string name="history_export_pdf">Paginated PDF (.pdf)</string>
+    <string name="history_export_json">Structured JSON (.json)</string>
+    <string name="history_export_success">Exported successfully (%1$s).</string>
+    <string name="history_export_pdf_success">Exported PDF successfully (%1$d page(s)).</string>
+    <string name="history_export_failed">Export failed: %1$s</string>
+    <string name="history_export_session_missing">Session was deleted or no longer exists</string>
+
+    <!-- Delete confirmation (HIS-10) -->
+    <string name="history_delete_dialog_title">Delete this session?</string>
+    <string name="history_delete_dialog_text">This permanently deletes "%1$s" from this device, cancels any in-flight review, and prevents late callbacks from restoring it.</string>
+    <string name="history_delete_confirm">Delete permanently</string>
+    <string name="history_deleted_notice">Session deleted.</string>
+
+    <!-- Privacy, Retention & Cross-Device Backup Settings (HIS-03, HIS-09, HIS-10) -->
+    <string name="history_settings_title">History Privacy &amp; Backup</string>
+    <string name="history_settings_recording_title">Save Interview History Locally</string>
+    <string name="history_settings_recording_desc">When turned off, live and mock sessions stop writing to disk immediately and in-flight callbacks will not create or update history files.</string>
+    <string name="history_settings_timeline_title">Authorize Transcript Timeline Storage</string>
+    <string name="history_settings_timeline_desc">Opt-in only (OFF by default). When enabled, finalized speech is saved locally with timestamps, ASR source, and speaker label. Disabling stops saving new timeline entries.</string>
+    <string name="history_settings_retention_title">Retention Period</string>
+    <string name="history_settings_retention_desc">Sessions older than the selected period are automatically purged from this device.</string>
+    <string name="history_retention_7d">7 days</string>
+    <string name="history_retention_30d">30 days</string>
+    <string name="history_retention_90d">90 days</string>
+    <string name="history_retention_forever">Keep forever</string>
+    <string name="history_retention_purged_notice">Retention updated. Purged %1$d expired session(s).</string>
+    <string name="history_retention_updated_notice">Retention period updated.</string>
+
+    <!-- Cross-device backup & restore (HIS-09) -->
+    <string name="history_backup_card_title">Cross-Device Backup &amp; Restore</string>
+    <string name="history_backup_privacy_warning">Privacy notice: Backup JSON files are unencrypted plaintext containing your interview sessions, questions, candidate answers, AI reviews, and authorized transcripts. API keys, ADB keys, and voiceprints are NEVER included. Store backups securely and delete temporary copies after transfer.</string>
+    <string name="history_backup_action_export">Export Backup (JSON)</string>
+    <string name="history_backup_action_import">Restore from Backup</string>
+    <string name="history_backup_export_confirm_title">Plaintext Backup Privacy Warning</string>
+    <string name="history_backup_export_confirm_body">The exported JSON backup is unencrypted plaintext containing %1$d interview session(s). It never includes API keys or device secrets. Continue to choose a save location?</string>
+    <string name="history_backup_export_confirm_action">Continue Export</string>
+    <string name="history_backup_export_success">Backup exported (%1$d session(s)).</string>
+    <string name="history_backup_export_failed">Backup export failed: %1$s</string>
+    <string name="history_backup_import_preview_title">Confirm Backup Restore</string>
+    <string name="history_backup_import_preview_body">Source app version: %1$s\nIncoming sessions: %2$d\n• New to add: %3$d\n• Existing to merge: %4$d\n• Already identical: %5$d\n\nRestoring uses idempotent merge. If any error occurs, existing data stays intact.</string>
+    <string name="history_backup_import_confirm_action">Restore &amp; Merge</string>
+    <string name="history_backup_restoring">Restoring backup…</string>
+    <string name="history_backup_import_success">Restore complete: %1$d added, %2$d merged, %3$d unchanged.</string>
+    <string name="history_backup_import_failed">Backup validation or restore failed (existing data untouched): %1$s</string>
+    <string name="history_action_retry_restore_recovery">Retry Restore Recovery</string>
+    <string name="history_action_retry_pending_cleanup">Retry Pending Cleanup</string>
+    <string name="history_action_retry_privacy_sync">Retry Saving Privacy Settings</string>
+    <string name="history_live_status_saved">Saved to interview history</string>
+    <string name="history_live_status_not_recorded">History not saved (recording off or session changed)</string>
+    <string name="history_live_save_failed_title">Live history write failed (%1$d unsaved)</string>
+    <string name="history_live_save_failed_body">Storage write failed. Your generated answers and authorized transcript entries are preserved in memory; tap below to retry saving without re-requesting the model or creating duplicates.</string>
+    <string name="history_live_action_retry_save">Retry Save to History</string>
+    <string name="history_live_restore_blocked_title">Live history not saved (%1$d blocked by pending restore)</string>
+    <string name="history_live_restore_blocked_retry_save_body">Interrupted backup restore recovery is pending. Retry recovery and save locally without re-requesting the model or creating duplicates.</string>
+    <string name="history_live_restore_blocked_recover_only_body">Interrupted backup restore recovery was pending when this record started, so no session write token was issued. Complete restore recovery below before saving future records.</string>
+    <string name="history_live_action_retry_restore_and_save">Retry Recovery &amp; Save</string>
+    <string name="history_live_transcript_save_failed_title">Transcript timeline write failed (%1$d unsaved)</string>
+    <string name="history_live_transcript_overflow_title">%1$d earlier transcript(s) lost (non-recoverable)</string>
+    <string name="history_live_transcript_overflow_body">The transcript buffer or retry queue reached capacity, so earlier authorized entries were dropped and cannot be recovered by retry. Current and subsequent speech will continue saving normally.</string>
+    <string name="history_live_transcript_overflow_detail_upstream">Transcript event buffer reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
+    <string name="history_live_transcript_overflow_detail_retry_queue">Pending transcript retry queue reached its cap (%1$d entries); %2$d earlier authorized transcript entry(s) were permanently lost and cannot be recovered.</string>
+    <string name="history_live_transcript_overflow_detail_mixed">Both the transcript buffer (%1$d cap) and retry queue (%2$d cap) overflowed: %3$d lost in buffer and %4$d lost in retry queue (%5$d total, permanently lost and non-recoverable).</string>
+
+    <!-- Bilingual English-Chinese Assist (BIL-01..BIL-10) -->
+    <string name="bil_lang_mode_label">Interview Language Mode</string>
+    <string name="bil_lang_mode_zh">Chinese</string>
+    <string name="bil_lang_mode_en">English</string>
+    <string name="bil_lang_mode_auto">Auto</string>
+    <string name="bil_spoken_style_label">English Spoken Style</string>
+    <string name="bil_style_simple_spoken">Simple Spoken</string>
+    <string name="bil_style_natural">Natural</string>
+    <string name="bil_style_professional">Professional</string>
+    <string name="bil_badge_english_answer">EN · Bilingual</string>
+    <string name="bil_badge_chinese_answer">ZH</string>
+    <string name="bil_section_english_answer">English Spoken Suggestion</string>
+    <string name="bil_section_chinese_reference">Chinese Reference Answer (Fact-Synced)</string>
+    <string name="bil_translation_streaming">Translating Chinese reference paragraph by paragraph…</string>
+    <string name="bil_translation_failed_non_blocking">Chinese reference is unavailable right now; your English suggestion above is unaffected.</string>
+    <string name="bil_question_translation_failed_non_blocking">Question Chinese meaning is unavailable right now; the English question and suggestion are unaffected.</string>
+    <string name="bil_action_retry_translation">Retry translation</string>
+    <string name="bil_translation_retry_stale_paused">The question changed while updates are paused; resume updates before retrying the previous translation.</string>
+    <string name="runtime_translation_retry_generating">Generating the answer. Translation retry is disabled until generation finishes.</string>
+    <string name="runtime_translation_retry_primary_failed">Answer generation failed. Retry the answer first; translation retry only applies to generated answer content.</string>
+    <string name="runtime_translation_retry_nothing_failed">There is no failed Chinese translation right now.</string>
+    <string name="runtime_translation_retry_stale_turn">The current question or session changed; the previous turn\'s translation cannot be retried.</string>
+    <string name="runtime_translation_retry_not_configured">Finish service configuration before retrying translation.</string>
+    <string name="runtime_translation_retry_in_progress">Translation retry is already in progress. Please wait.</string>
+    <string name="bil_overlay_collapse_chinese">Hide CN</string>
+    <string name="bil_overlay_expand_chinese">Show CN</string>
+    <string name="bil_overlay_english_label">English Suggestion</string>
+    <string name="bil_overlay_chinese_label">Chinese Reference</string>
+    <string name="bil_history_english_ai_label">English Spoken Suggestion (AI)</string>
+    <string name="bil_history_chinese_ai_label">Chinese Reference Answer (AI)</string>
+</resources>

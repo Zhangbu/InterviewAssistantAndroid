@@ -39,7 +39,13 @@ The Prepare screen exposes a Local Technical Vocabulary entry backed by one appl
 - **Management Screen Entrypoint**: `TechnicalVocabularyScreen(controller, sessionMaterialText, onBack, onExportJsonToExternal, onRequestExternalImportJson)`
 - **Post-ASR Normalization Entrypoint**: `TechnicalVocabularyIntegration.normalizeTranscript(text, entries, contextHints)` or `TechnicalVocabularyIntegration.normalizeWithOptionalLegacy(text, entries, contextHints, ::normalizeTechnicalTerms)`
 
+### 4.1 Spoken technical terms, self-introduction and manual correction
+
+- Conservative aliases normalize `JUC`, `J U C`, and `j.u.c` to canonical `JUC` within word boundaries while keeping the original raw transcript (`TranscriptState.finalized` and raw correction text) inspectable. Word-boundary guards prevent rewriting ordinary English words such as `true` or `Jack` into `JUC`.
+- When recognition is low-confidence or a correction is wrong, edit the question in the Live **transcription and manual input** area and submit it; manual submission prefers the newest typed question and is not overridden by an old transcript or previous question.
+- Spoken opening requests such as `Self-introduction`, `The first question, please do a self-introduction in English.`, and `Please introduce yourself in English.` are recognized as general/project questions so they are not ignored and manually re-submitted against an old question.
+
 ## 5. Known Limits
 
 1. Local post-ASR conservative corrections only; no hotwords are injected into the SenseVoice model. Phonetic aliases require user confirmation and technical context.
-2. The integrated candidate passed offline compilation, unit tests, assemble, and lint; it has not been installed on a device, and `connectedAndroidTest` was not run.
+2. The integrated candidate passed offline compilation, unit tests, assemble, and lint; it has not been installed on a device, and `connectedAndroidTest` was not run. The JUC/self-introduction changes were verified by JVM regressions and compilation only; real-device/accents ASR output and a full paid answer flow after manual correction have not been verified on a physical device.

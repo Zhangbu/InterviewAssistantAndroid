@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -342,6 +344,32 @@ class AsrReadAloudCalibrationTest {
         assertEquals("circlecle数据库跟PostgreSQL数据库的区别。", afterDelete.correctedText)
     }
 
+    private fun awaitUninterruptibly(latch: CountDownLatch, timeoutMs: Long): Boolean {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var interrupted = false
+        try {
+            while (true) {
+                val remainingNanos = deadlineNanos - System.nanoTime()
+                if (remainingNanos <= 0L) return latch.count == 0L
+                try {
+                    return latch.await(remainingNanos, TimeUnit.NANOSECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun awaitStopOrInterrupt(latch: CountDownLatch, timeoutMs: Long): Boolean {
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            true
+        }
+    }
+
     @Test
     fun cancelBeforeCaptureStartsPreventsRecordingAndWipesPcm() {
         val dir = tempFolder.newFolder("vocab-cal-cancel-before-start")
@@ -351,6 +379,7 @@ class AsrReadAloudCalibrationTest {
         val pcmWiped = CountDownLatch(1)
         val pcmAllZero = AtomicBoolean(false)
         val captureEnteredCount = AtomicInteger(0)
+        val backgroundFailure = AtomicReference<Throwable?>(null)
 
         val controller = AsrCalibrationController(
             vocabularyController = vocab,
@@ -363,8 +392,16 @@ class AsrReadAloudCalibrationTest {
                 Result.success(0)
             },
             beforeAcquireCaptureHook = {
-                reachedBeforeCapture.countDown()
-                assertTrue(allowProceed.await(5, TimeUnit.SECONDS))
+                try {
+                    reachedBeforeCapture.countDown()
+                    assertTrue(
+                        "Timed out waiting for allowProceed in cancelBeforeCaptureStarts",
+                        awaitUninterruptibly(allowProceed, 5_000L),
+                    )
+                } catch (t: Throwable) {
+                    backgroundFailure.compareAndSet(null, t)
+                    throw t
+                }
             },
             onPcmWipedHook = { _, allZero ->
                 pcmAllZero.set(allZero)
@@ -378,10 +415,55 @@ class AsrReadAloudCalibrationTest {
         allowProceed.countDown()
 
         assertTrue(pcmWiped.await(5, TimeUnit.SECONDS))
+        backgroundFailure.get()?.let { throw AssertionError("Background assertion failed", it) }
         assertEquals("Cancelled thread must NEVER start recording", 0, captureEnteredCount.get())
         assertTrue("Transient PCM buffer must be wiped to zeros", pcmAllZero.get())
         assertEquals(AsrCalibrationPhase.IDLE, controller.state.value.phase)
         assertEquals(null, controller.currentActiveCaptureGenerationForTest())
+    }
+
+    private fun captureExclusiveLockOf(controller: AsrCalibrationController): ReentrantLock {
+        val field = AsrCalibrationController::class.java.getDeclaredField("captureExclusiveLock")
+        field.isAccessible = true
+        return field.get(controller) as ReentrantLock
+    }
+
+    /**
+     * Proves deterministically that [contendingThread] is genuinely blocked waiting on [exclusiveLock]
+     * while session 1 is still parked inside release(), rather than merely relying on a pre-lock
+     * notification or sleep. Fails fast if session 2 enters capture concurrently or exits early.
+     */
+    private fun awaitLockContentionOrFailFast(
+        exclusiveLock: ReentrantLock,
+        contendingThread: Thread,
+        session2EnteredCapture: AtomicBoolean,
+        maxConcurrentRecorders: AtomicInteger,
+        backgroundFailure: AtomicReference<Throwable?>,
+        timeoutMs: Long = 5_000L,
+    ) {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadlineNanos) {
+            backgroundFailure.get()?.let {
+                throw AssertionError("Background assertion failed while waiting for lock contention", it)
+            }
+            if (session2EnteredCapture.get() || maxConcurrentRecorders.get() > 1) {
+                throw AssertionError(
+                    "Session 2 entered capture concurrently while session 1 was still releasing " +
+                        "(maxConcurrentRecorders=${maxConcurrentRecorders.get()})",
+                )
+            }
+            if (exclusiveLock.isLocked && exclusiveLock.hasQueuedThread(contendingThread)) {
+                return
+            }
+            if (!contendingThread.isAlive) {
+                throw AssertionError("Session 2 thread terminated without queueing on captureExclusiveLock")
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1))
+        }
+        throw AssertionError(
+            "Timed out after ${timeoutMs}ms waiting for session 2 thread (${contendingThread.state}) " +
+                "to queue on captureExclusiveLock (isLocked=${exclusiveLock.isLocked})",
+        )
     }
 
     @Test
@@ -393,14 +475,30 @@ class AsrReadAloudCalibrationTest {
         val enteringRelease1 = CountDownLatch(1)
         val allowRelease1 = CountDownLatch(1)
         val release1Done = AtomicBoolean(false)
+        val session2ReachedCaptureGate = CountDownLatch(1)
+        val session2ThreadRef = AtomicReference<Thread?>(null)
+        val session2EnteredCapture = AtomicBoolean(false)
         val session2Started = AtomicBoolean(false)
         val session2Done = CountDownLatch(1)
+        val bothGenerationsWiped = CountDownLatch(2)
         val activeRecorders = AtomicInteger(0)
         val maxConcurrentRecorders = AtomicInteger(0)
         val releasedHandles = AtomicInteger(0)
         val wipedResults = CopyOnWriteArrayList<Pair<Long, Boolean>>()
+        val wipedGenerationIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+        val backgroundFailure = AtomicReference<Throwable?>(null)
         val sampleAudio = voicedPcmSamples(1.0)
         val callIndex = AtomicInteger(0)
+        val hookCallIndex = AtomicInteger(0)
+
+        fun recordBackgroundAssertion(block: () -> Unit) {
+            try {
+                block()
+            } catch (t: Throwable) {
+                backgroundFailure.compareAndSet(null, t)
+                throw t
+            }
+        }
 
         val controller = AsrCalibrationController(
             vocabularyController = vocab,
@@ -414,8 +512,17 @@ class AsrReadAloudCalibrationTest {
             },
             hasMicPermission = { true },
             isCaptureConflictActive = { false },
+            beforeAcquireCaptureHook = {
+                if (hookCallIndex.incrementAndGet() == 2) {
+                    session2ThreadRef.set(Thread.currentThread())
+                    session2ReachedCaptureGate.countDown()
+                }
+            },
             startAudioCapture = { session ->
                 val runNum = callIndex.incrementAndGet()
+                if (runNum == 2) {
+                    session2EnteredCapture.set(true)
+                }
                 val stopLatch = CountDownLatch(1)
                 val handle = object : CalibrationAudioHandle {
                     override fun stop() {
@@ -423,12 +530,19 @@ class AsrReadAloudCalibrationTest {
                         if (runNum == 1) session1Stopped.countDown()
                     }
                     override fun release() {
-                        if (runNum == 1) {
-                            enteringRelease1.countDown()
-                            assertTrue(allowRelease1.await(5, TimeUnit.SECONDS))
-                            release1Done.set(true)
+                        recordBackgroundAssertion {
+                            if (runNum == 1) {
+                                enteringRelease1.countDown()
+                                // Native AudioRecord.release() is non-interruptible; keep release blocked
+                                // even if cancel()'s Thread.interrupt() arrives during release().
+                                assertTrue(
+                                    "Timed out waiting for allowRelease1 during simulated release()",
+                                    awaitUninterruptibly(allowRelease1, 5_000L),
+                                )
+                                release1Done.set(true)
+                            }
+                            releasedHandles.incrementAndGet()
                         }
-                        releasedHandles.incrementAndGet()
                     }
                 }
                 if (!session.tryAttach(handle)) {
@@ -438,56 +552,213 @@ class AsrReadAloudCalibrationTest {
                 val concurrent = activeRecorders.incrementAndGet()
                 maxConcurrentRecorders.accumulateAndGet(concurrent, ::maxOf)
                 try {
-                    if (runNum == 1) {
-                        session1Attached.countDown()
-                        // Hold recording open until cancel/restart signals stop()
-                        assertTrue(stopLatch.await(5, TimeUnit.SECONDS))
-                    } else {
-                        assertTrue("Session 2 must NOT start before session 1 finishes releasing", release1Done.get())
-                        session2Started.set(true)
-                        session.onChunk(sampleAudio, sampleAudio.size)
+                    recordBackgroundAssertion {
+                        if (runNum == 1) {
+                            session1Attached.countDown()
+                            // Hold recording open until cancel/restart signals stop() or interrupt()
+                            assertTrue(
+                                "Timed out waiting for session 1 stop signal",
+                                awaitStopOrInterrupt(stopLatch, 5_000L),
+                            )
+                        } else {
+                            assertTrue(
+                                "Session 2 must NOT start before session 1 finishes releasing",
+                                release1Done.get(),
+                            )
+                            assertEquals(
+                                "Expected strict mutual exclusion across capture + release",
+                                1,
+                                maxConcurrentRecorders.get(),
+                            )
+                            session2Started.set(true)
+                            session.onChunk(sampleAudio, sampleAudio.size)
+                        }
                     }
                     Result.success(sampleAudio.size)
                 } finally {
-                    activeRecorders.decrementAndGet()
-                    handle.stop()
-                    handle.release()
-                    session.detach(handle)
-                    if (runNum == 2) session2Done.countDown()
+                    // Keep activeRecorders incremented until handle.release() has finished (and before lock unlock)
+                    // so any overlap during release() is caught as concurrent == 2.
+                    try {
+                        try {
+                            handle.stop()
+                        } finally {
+                            handle.release()
+                        }
+                    } finally {
+                        activeRecorders.decrementAndGet()
+                        session.detach(handle)
+                        if (runNum == 2) session2Done.countDown()
+                    }
                 }
             },
-            onPcmWipedHook = { gen, allZero -> wipedResults.add(gen to allZero) },
+            onPcmWipedHook = { gen, allZero ->
+                wipedResults.add(gen to allZero)
+                if (wipedGenerationIds.add(gen)) {
+                    bothGenerationsWiped.countDown()
+                }
+            },
         )
+        val captureExclusiveLock = captureExclusiveLockOf(controller)
 
-        assertTrue(controller.startReading())
-        assertTrue(session1Attached.await(5, TimeUnit.SECONDS))
+        try {
+            assertTrue(controller.startReading())
+            assertTrue(session1Attached.await(5, TimeUnit.SECONDS))
 
-        // Rapid restart while session 1's release() is blocked: caller thread MUST NOT block!
-        val restartStartMs = System.nanoTime()
-        assertTrue(controller.restartReading())
-        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - restartStartMs)
-        assertTrue("restartReading() must not block caller thread (took ${elapsedMs}ms)", elapsedMs < 500L)
+            // Rapid restart while session 1's release() is blocked: caller thread MUST NOT block!
+            val restartStartMs = System.nanoTime()
+            assertTrue(controller.restartReading())
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - restartStartMs)
+            assertTrue("restartReading() must not block caller thread (took ${elapsedMs}ms)", elapsedMs < 500L)
 
-        // Session 1 enters release() and stays blocked -> session 2 MUST NOT acquire mic concurrently
-        assertTrue(session1Stopped.await(5, TimeUnit.SECONDS))
-        assertTrue(enteringRelease1.await(5, TimeUnit.SECONDS))
-        Thread.sleep(80)
-        assertFalse("Session 2 started before session 1 released mic!", session2Started.get())
+            // Deterministically verify session 1 is blocked inside release() AND session 2's worker thread
+            // is genuinely queued contending on the SAME captureExclusiveLock before releasing allowRelease1.
+            assertTrue(session1Stopped.await(5, TimeUnit.SECONDS))
+            assertTrue(enteringRelease1.await(5, TimeUnit.SECONDS))
+            assertTrue(session2ReachedCaptureGate.await(5, TimeUnit.SECONDS))
+            val session2Thread = session2ThreadRef.get()
+            assertNotNull("Expected session 2 worker thread to be captured", session2Thread)
+            awaitLockContentionOrFailFast(
+                exclusiveLock = captureExclusiveLock,
+                contendingThread = session2Thread!!,
+                session2EnteredCapture = session2EnteredCapture,
+                maxConcurrentRecorders = maxConcurrentRecorders,
+                backgroundFailure = backgroundFailure,
+            )
+            assertTrue("Expected captureExclusiveLock to remain held during release()", captureExclusiveLock.isLocked)
+            assertTrue(
+                "Expected session 2 thread to be queued on captureExclusiveLock",
+                captureExclusiveLock.hasQueuedThread(session2Thread),
+            )
+            assertFalse("Session 2 entered capture before session 1 released mic!", session2EnteredCapture.get())
+            assertFalse("Session 2 started before session 1 released mic!", session2Started.get())
+            assertEquals("Session 1 must still be counted active while inside release()", 1, activeRecorders.get())
+            assertEquals(1, maxConcurrentRecorders.get())
 
-        // Allow session 1 to finish releasing -> session 2 now runs and reaches REVIEW
-        allowRelease1.countDown()
-        assertTrue(session2Done.await(5, TimeUnit.SECONDS))
+            // Allow session 1 to finish releasing -> session 2 now runs, reaches REVIEW, and both workers wipe PCM.
+            allowRelease1.countDown()
+            assertTrue(session2Done.await(5, TimeUnit.SECONDS))
+            assertTrue("Timed out waiting for both generations to wipe PCM", bothGenerationsWiped.await(5, TimeUnit.SECONDS))
+            backgroundFailure.get()?.let { throw AssertionError("Background thread assertion failed", it) }
 
-        val deadline = System.currentTimeMillis() + 5_000L
-        while (controller.state.value.phase != AsrCalibrationPhase.REVIEW && System.currentTimeMillis() < deadline) {
-            Thread.sleep(20)
+            assertEquals(AsrCalibrationPhase.REVIEW, controller.state.value.phase)
+            assertTrue(release1Done.get())
+            assertTrue(session2Started.get())
+            assertEquals(0, activeRecorders.get())
+            assertEquals(1, maxConcurrentRecorders.get())
+            assertEquals(2, releasedHandles.get())
+            assertEquals(1, controller.state.value.candidates.size)
+            assertEquals("circlecle", controller.state.value.candidates.single().observedText)
+            assertEquals("Expected exactly 2 wipe callbacks", 2, wipedResults.size)
+            assertEquals("Expected 2 distinct generations wiped", 2, wipedGenerationIds.size)
+            assertTrue("Expected all wiped PCM buffers to be all-zero", wipedResults.all { it.second })
+        } finally {
+            allowRelease1.countDown()
         }
-        assertEquals(AsrCalibrationPhase.REVIEW, controller.state.value.phase)
-        assertEquals(1, maxConcurrentRecorders.get())
-        assertEquals(2, releasedHandles.get())
-        assertEquals(1, controller.state.value.candidates.size)
-        assertEquals("circlecle", controller.state.value.candidates.single().observedText)
-        assertTrue("Expected both generations to wipe PCM", wipedResults.size >= 2 && wipedResults.all { it.second })
+    }
+
+    @Test
+    fun unserializedCaptureNegativeControlIsDeterministicallyDetectedByContentionHarness() {
+        // Isolated test-only negative control: uses the exact same activeRecorders-across-release and
+        // awaitLockContentionOrFailFast harness against an unserialized 2-thread runner (missing lock)
+        // to prove missing serialization is deterministically caught regardless of thread scheduling.
+        val fakeUnusedLock = ReentrantLock()
+        val enteringRelease1 = CountDownLatch(1)
+        val allowRelease1 = CountDownLatch(1)
+        val session2ReachedGate = CountDownLatch(1)
+        val session2EnteredCapture = AtomicBoolean(false)
+        val activeRecorders = AtomicInteger(0)
+        val maxConcurrentRecorders = AtomicInteger(0)
+        val backgroundFailure = AtomicReference<Throwable?>(null)
+
+        val worker1 = Thread({
+            val c = activeRecorders.incrementAndGet()
+            maxConcurrentRecorders.accumulateAndGet(c, ::maxOf)
+            try {
+                enteringRelease1.countDown()
+                awaitUninterruptibly(allowRelease1, 5_000L)
+            } finally {
+                activeRecorders.decrementAndGet()
+            }
+        }, "NegativeControl-Session1")
+
+        val worker2 = Thread({
+            // Missing lock acquisition: enters capture concurrently while worker1 is still in release()!
+            session2ReachedGate.countDown()
+            session2EnteredCapture.set(true)
+            val c = activeRecorders.incrementAndGet()
+            maxConcurrentRecorders.accumulateAndGet(c, ::maxOf)
+            try {
+                if (c > 1) {
+                    backgroundFailure.compareAndSet(null, AssertionError("Detected concurrent capture overlap (count=$c)"))
+                }
+            } finally {
+                activeRecorders.decrementAndGet()
+            }
+        }, "NegativeControl-Session2")
+
+        var detectedFailure: AssertionError? = null
+        try {
+            worker1.start()
+            assertTrue(enteringRelease1.await(5, TimeUnit.SECONDS))
+            worker2.start()
+            assertTrue(session2ReachedGate.await(5, TimeUnit.SECONDS))
+            try {
+                awaitLockContentionOrFailFast(
+                    exclusiveLock = fakeUnusedLock,
+                    contendingThread = worker2,
+                    session2EnteredCapture = session2EnteredCapture,
+                    maxConcurrentRecorders = maxConcurrentRecorders,
+                    backgroundFailure = backgroundFailure,
+                    timeoutMs = 500L,
+                )
+            } catch (expected: AssertionError) {
+                detectedFailure = expected
+            }
+        } finally {
+            allowRelease1.countDown()
+            worker1.join(5_000L)
+            worker2.join(5_000L)
+        }
+
+        assertNotNull("Expected unserialized negative control to fail contention harness", detectedFailure)
+        assertTrue(
+            "Expected overlap count == 2 or immediate contention failure, got maxConcurrent=${maxConcurrentRecorders.get()}",
+            maxConcurrentRecorders.get() == 2 || detectedFailure != null,
+        )
+        assertEquals(0, activeRecorders.get())
+
+        // Sub-case 2 (delayed scheduling with missing lock): even if worker2 stalls right after reaching
+        // the gate and does NOT acquire fakeUnusedLock, the harness refuses to release allowRelease1 and fails!
+        val delayedGate = CountDownLatch(1)
+        val releaseDelayedWorker = CountDownLatch(1)
+        val delayedEntered = AtomicBoolean(false)
+        val delayedMax = AtomicInteger(1)
+        val delayedFailure = AtomicReference<Throwable?>(null)
+        val delayedWorker = Thread({
+            delayedGate.countDown()
+            awaitUninterruptibly(releaseDelayedWorker, 5_000L)
+        }, "NegativeControl-DelayedNoLock")
+        var delayedDetected: AssertionError? = null
+        try {
+            delayedWorker.start()
+            assertTrue(delayedGate.await(5, TimeUnit.SECONDS))
+            try {
+                awaitLockContentionOrFailFast(
+                    exclusiveLock = fakeUnusedLock,
+                    contendingThread = delayedWorker,
+                    session2EnteredCapture = delayedEntered,
+                    maxConcurrentRecorders = delayedMax,
+                    backgroundFailure = delayedFailure,
+                    timeoutMs = 100L,
+                )
+            } catch (expected: AssertionError) {
+                delayedDetected = expected
+            }
+        } finally {
+            releaseDelayedWorker.countDown()
+            delayedWorker.join(5_000L)
+        }
+        assertNotNull("Delayed missing-lock worker must ALSO fail contention harness", delayedDetected)
     }
 
     @Test
@@ -497,8 +768,10 @@ class AsrReadAloudCalibrationTest {
         val staleSessionRef = AtomicReference<CalibrationCaptureSession>()
         val handle1Ref = AtomicReference<CalibrationAudioHandle>()
         val handle2Stopped = AtomicBoolean(false)
+        val session1Captured = CountDownLatch(1)
         val session2Attached = CountDownLatch(1)
         val session2StopLatch = CountDownLatch(1)
+        val backgroundFailure = AtomicReference<Throwable?>(null)
         val callNum = AtomicInteger(0)
 
         val controller = AsrCalibrationController(
@@ -513,38 +786,43 @@ class AsrReadAloudCalibrationTest {
             hasMicPermission = { true },
             isCaptureConflictActive = { false },
             startAudioCapture = { session ->
-                val run = callNum.incrementAndGet()
-                if (run == 1) {
-                    staleSessionRef.set(session)
-                    val h1 = object : CalibrationAudioHandle {
-                        override fun stop() = Unit
-                        override fun release() = Unit
-                    }
-                    handle1Ref.set(h1)
-                    assertTrue(session.tryAttach(h1))
-                    session.detach(h1)
-                    Result.success(0)
-                } else {
-                    val h2 = object : CalibrationAudioHandle {
-                        override fun stop() {
-                            handle2Stopped.set(true)
-                            session2StopLatch.countDown()
+                try {
+                    val run = callNum.incrementAndGet()
+                    if (run == 1) {
+                        staleSessionRef.set(session)
+                        val h1 = object : CalibrationAudioHandle {
+                            override fun stop() = Unit
+                            override fun release() = Unit
                         }
-                        override fun release() = Unit
+                        handle1Ref.set(h1)
+                        assertTrue(session.tryAttach(h1))
+                        session.detach(h1)
+                        session1Captured.countDown()
+                        Result.success(0)
+                    } else {
+                        val h2 = object : CalibrationAudioHandle {
+                            override fun stop() {
+                                handle2Stopped.set(true)
+                                session2StopLatch.countDown()
+                            }
+                            override fun release() = Unit
+                        }
+                        assertTrue(session.tryAttach(h2))
+                        session2Attached.countDown()
+                        assertTrue(awaitStopOrInterrupt(session2StopLatch, 5_000L))
+                        session.detach(h2)
+                        Result.success(0)
                     }
-                    assertTrue(session.tryAttach(h2))
-                    session2Attached.countDown()
-                    assertTrue(session2StopLatch.await(5, TimeUnit.SECONDS))
-                    session.detach(h2)
-                    Result.success(0)
+                } catch (t: Throwable) {
+                    backgroundFailure.compareAndSet(null, t)
+                    throw t
                 }
             },
         )
 
         // Run session 1 then cancel & start session 2
         assertTrue(controller.startReading())
-        val deadline = System.currentTimeMillis() + 5_000L
-        while (staleSessionRef.get() == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertTrue(session1Captured.await(5, TimeUnit.SECONDS))
         assertTrue(controller.restartReading())
         assertTrue(session2Attached.await(5, TimeUnit.SECONDS))
 
@@ -564,6 +842,7 @@ class AsrReadAloudCalibrationTest {
         // finishAndAnalyze() must still stop handle2 cleanly!
         controller.finishAndAnalyze()
         assertTrue(session2StopLatch.await(5, TimeUnit.SECONDS))
+        backgroundFailure.get()?.let { throw AssertionError("Background thread assertion failed", it) }
         assertTrue("Active session 2 handle must still receive stop()", handle2Stopped.get())
     }
 

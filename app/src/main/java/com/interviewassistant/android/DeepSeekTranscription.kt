@@ -127,9 +127,17 @@ internal class DeepSeekTranscription(
                     } else {
                         List(it.finalized.size) { SpeakerIdentity.UNCERTAIN }
                     }
+                    val now = System.currentTimeMillis()
+                    val alignedTimestamps = if (it.finalizedTimestamps.size == it.finalized.size) {
+                        it.finalizedTimestamps
+                    } else {
+                        List(it.finalized.size) { now }
+                    }
                     it.copy(status = "DeepSeek 连续收听中",
                         finalized = (it.finalized + recognized).takeLast(100),
                         finalizedSpeakers = (alignedSpeakers + recognizedSpeaker).takeLast(100),
+                        finalizedTimestamps = (alignedTimestamps + now).takeLast(100),
+                        source = TranscriptEntrySource.DEEPSEEK_ASR,
                         lastSpeaker = recognizedSpeaker,
                         finalizedCount = it.finalizedCount + 1,
                         partial = "", stage = AssistPipelineStage.TRANSCRIPT_FINALIZED)

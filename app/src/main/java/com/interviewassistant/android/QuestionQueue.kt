@@ -10,6 +10,7 @@ internal enum class QuestionReason {
     NONE, QUESTION_MARK, DISCUSSION_PROMPT, DEFINITION, COMPARISON, RELATION_OR_DIFFERENCE,
     ENGLISH_INTERROGATIVE, ENGLISH_AUXILIARY, ENGLISH_IMPERATIVE, ENGLISH_FOLLOWUP, ENGLISH_SEMANTIC_QUESTION,
     MANDARIN_PROMPT, MANDARIN_INTERROGATIVE, MANDARIN_REQUEST, MANDARIN_SEMANTIC_QUESTION, MANDARIN_FOLLOWUP,
+    ENGLISH_TOPIC_PROMPT, MANDARIN_TOPIC_PROMPT,
 }
 
 internal data class SpeechClassification(
@@ -26,6 +27,10 @@ internal data class QueuedQuestion(
     val automatic: Boolean,
     val isFollowUp: Boolean = false,
     val dedupKey: String? = null,
+    val questionId: Long? = null,
+    val revision: Int = 1,
+    val rawText: String = "",
+    val inheritedContext: String = "",
 )
 
 /**
@@ -342,9 +347,37 @@ internal class QuestionQueue(
         }
     }
 
+    /** Drops all still-queued automatic questions (used when an explicit new question supersedes them). */
+    fun clearQueued() = synchronized(lock) {
+        pending.clear()
+    }
+
     /** Explicit manual submissions bypass the conservative speech classifier and duplicate suppression. */
     fun enqueue(text: String) = synchronized(lock) {
         enqueueLocked(text, null, automatic = false, isFollowUp = false, dedupKey = null)
+    }
+
+    /**
+     * Enqueues a question accepted by the spoken question session with stable id/revision metadata.
+     * A newer revision replaces any still-queued older revision of the same question id.
+     */
+    fun enqueueOral(question: OralQuestionRecord, finalIndex: Long? = null) = synchronized(lock) {
+        pending.removeAll { it.questionId == question.id && it.revision != question.revision }
+        val text = question.displayText.ifBlank { question.rawText }
+        pending.addLast(
+            QueuedQuestion(
+                prompt = text,
+                finalIndex = finalIndex,
+                enqueuedAtMs = nowMs(),
+                automatic = true,
+                isFollowUp = question.isFollowUp,
+                dedupKey = "oral:${question.id}:${question.revision}",
+                questionId = question.id,
+                revision = question.revision,
+                rawText = question.rawText,
+                inheritedContext = question.inheritedContext,
+            ),
+        )
     }
 
     private fun enqueueLocked(
@@ -444,6 +477,17 @@ internal class TranscriptQuestionDispatcher(
     private val questions: QuestionQueue,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val diagnostics: (AutoQuestionEvent) -> Unit = {},
+    private val oralSession: SpokenQuestionSession? = null,
+    private val onOralAction: (OralSessionAction) -> Unit = {},
+    private val triggerCoordinator: SpokenTriggerCoordinator = SpokenTriggerCoordinator(),
+    private val liveDiagnostics: (
+        kind: LiveDiagnosticEventKind,
+        finalIndex: Long?,
+        chars: Int,
+        outcome: String,
+        rawText: String,
+        correctedText: String,
+    ) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     val size get() = questions.size
     private val events = ArrayDeque<AutoQuestionEvent>()
@@ -454,6 +498,113 @@ internal class TranscriptQuestionDispatcher(
     private var lastDispatchedDedupKey: String? = null
 
     fun currentDispatchedDedupKey(): String? = lastDispatchedDedupKey
+    @Volatile
+    private var lastDispatchedQuestion: QueuedQuestion? = null
+    private var oralConsumed = 0L
+    private val processedFinalTexts = LinkedHashMap<Long, String>()
+    private val recordByFinalIndex = LinkedHashMap<Long, Long>()
+
+    fun currentDispatchedQuestion(): QueuedQuestion? = lastDispatchedQuestion
+    fun hasOralSession(): Boolean = oralSession != null
+    fun oralSession(): SpokenQuestionSession? = oralSession
+
+    fun baseline(count: Long) {
+        questions.baseline(count)
+        oralConsumed = count
+        processedFinalTexts.clear()
+        recordByFinalIndex.clear()
+        triggerCoordinator.reset()
+        // Transcript entries that existed before this baseline are never eligible for manual fallback.
+        triggerCoordinator.markConsumed(count)
+    }
+
+    fun resetOralSession(preserveConsumed: Boolean = false) {
+        oralSession?.reset()
+        lastDispatchedDedupKey = null
+        lastDispatchedQuestion = null
+        processedFinalTexts.clear()
+        recordByFinalIndex.clear()
+        if (preserveConsumed) triggerCoordinator.pause() else triggerCoordinator.reset()
+    }
+
+    /** Standalone immediate-answer fallback (LIVE-19): answers the latest complete fragment. */
+    fun triggerImmediateAnswer(
+        mode: SpokenTriggerMode,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+    ): TriggerDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
+
+    /**
+     * Unified explicit manual answer path shared by the main-screen submit and the overlay
+     * immediate-answer button:
+     * - a non-blank [typedQuestion] wins and bypasses automatic classification/semantic skipping;
+     * - otherwise the latest complete unanswered interviewer fragment is consumed, including topics
+     *   the automatic pipeline ignored;
+     * - when automatic collection is paused and no pending fragment exists, falls back to the latest
+     *   finalized interviewer transcript newer than the last answered index, never an old answered one.
+     */
+    fun submitManual(
+        typedQuestion: String?,
+        transcript: TranscriptState?,
+        mode: SpokenTriggerMode,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+        correctedFinalized: List<String>? = null,
+    ): TriggerDecision {
+        val typed = typedQuestion?.trim().orEmpty()
+        val topicCutoff = transcript?.let { minOf(oralConsumed, it.finalizedCount) }
+        triggerCoordinator.onTopicChanged(topicKey, cutoffFinalIndex = topicCutoff)
+        if (typed.isNotEmpty()) {
+            return triggerCoordinator.onManualQuestion(typed, null, inFlight, topicKey, nowMs)
+        }
+        val pendingDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
+        if (pendingDecision.submitted ||
+            (pendingDecision.reason != TriggerRejectReason.NO_PENDING_FRAGMENT &&
+                pendingDecision.reason != TriggerRejectReason.STALE) ||
+            inFlight ||
+            transcript == null
+        ) {
+            return pendingDecision
+        }
+        val consumed = triggerCoordinator.lastConsumedFinalIndex()
+        val texts = correctedFinalized?.takeIf { it.size == transcript.finalized.size } ?: transcript.finalized
+        for (index in texts.indices.reversed()) {
+            val text = texts[index].trim()
+            if (text.isEmpty()) continue
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            if (finalIndex <= 0L) continue
+            if (consumed != null && finalIndex <= consumed) break
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            if (speaker == SpeakerIdentity.SELF) continue
+            if (!triggerCoordinator.isCompleteFragmentForManual(text)) continue
+            return triggerCoordinator.onManualQuestion(text, finalIndex, inFlight, topicKey, nowMs)
+        }
+        return pendingDecision
+    }
+
+    /** Called when the active manual/automatic answer completed successfully. */
+    fun onAnswerCompleted() = triggerCoordinator.onAnswerCompleted()
+
+    /** Releases manual duplicate/consumption bookkeeping when a manual answer failed or stopped. */
+    fun onManualAnswerFailed() = triggerCoordinator.onManualAnswerFailed()
+
+    /** Local microphone trigger channel entry (audio already transcribed locally, never uploaded/stored). */
+    fun onVerifiedUserTrigger(
+        text: String,
+        mode: SpokenTriggerMode,
+        triggerWords: List<String>,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+    ): TriggerDecision = triggerCoordinator.onVerifiedUserTrigger(
+        text = text, mode = mode, triggerWords = triggerWords, inFlight = inFlight,
+        topicKey = topicKey, nowMs = nowMs,
+    )
+
+    fun pendingTriggerText(nowMs: Long = nowMs()): String? = triggerCoordinator.latestPendingText(nowMs)
+    fun pendingTriggerCount(nowMs: Long = nowMs()): Int = triggerCoordinator.pendingCount(nowMs)
 
     /** Most recent privacy-safe events (bounded) for offline tests and Debug export. */
     fun recentEvents(): List<AutoQuestionEvent> = events.toList()
@@ -477,18 +628,44 @@ internal class TranscriptQuestionDispatcher(
         hasConversationContext: Boolean = recentConversationContext.isNotBlank(),
         topicContextKey: String = "",
         skipSelfSpeaker: Boolean = false,
+        triggerMode: SpokenTriggerMode = SpokenTriggerMode.AUTO,
+        triggerWords: List<String> = SpokenTriggerWords.defaults,
+        onTriggerDecision: (TriggerDecision) -> Unit = {},
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
+            val previousConsumed = oralConsumed
             if (transcript.finalizedCount != lastBaselineCount) {
                 lastBaselineCount = transcript.finalizedCount
                 emit(AutoQuestionEvent(AutoQuestionEventKind.BASELINE, finalIndex = transcript.finalizedCount,
                     blockedBy = if (!autoAssist) AutoQuestionBlock.PAUSED else AutoQuestionBlock.INACTIVE))
             }
             questions.baseline(transcript.finalizedCount)
+            oralConsumed = transcript.finalizedCount
+            // Keep the answered-position index so pausing/resuming cannot re-answer an old question,
+            // and keep manual failure bookkeeping; only clear pending fragments/topic/trigger state.
+            triggerCoordinator.pause()
+            triggerCoordinator.onTopicChanged(topicContextKey, cutoffFinalIndex = previousConsumed)
             return emptyList()
         }
         lastBaselineCount = Long.MIN_VALUE
+        if (oralSession != null) {
+            return collectOral(
+                transcript,
+                contextHints,
+                vocabularyEntries,
+                recentConversationContext,
+                hasConversationContext,
+                skipSelfSpeaker,
+                isGenerating,
+                canSubmit,
+                topicContextKey,
+                triggerMode,
+                triggerWords,
+                onTriggerDecision,
+                submitAnswer,
+            )
+        }
         val results = questions.collectCorrected(
             transcript.finalized,
             transcript.finalizedCount,
@@ -511,6 +688,218 @@ internal class TranscriptQuestionDispatcher(
         return results
     }
 
+    private fun collectOral(
+        transcript: TranscriptState,
+        contextHints: String,
+        vocabularyEntries: List<TechnicalVocabularyEntry>,
+        recentConversationContext: String,
+        hasConversationContext: Boolean,
+        skipSelfSpeaker: Boolean,
+        isGenerating: () -> Boolean,
+        canSubmit: () -> Boolean,
+        topicContextKey: String,
+        triggerMode: SpokenTriggerMode,
+        triggerWords: List<String>,
+        onTriggerDecision: (TriggerDecision) -> Unit,
+        submitAnswer: (String) -> Unit,
+    ): List<SpeechClassification> {
+        val session = oralSession ?: return emptyList()
+        val results = ArrayList<SpeechClassification>()
+        var triggerSubmitted = false
+        val previousConsumed = oralConsumed
+        triggerCoordinator.onTopicChanged(topicContextKey, cutoffFinalIndex = previousConsumed)
+        val added = (transcript.finalizedCount - oralConsumed)
+            .coerceIn(0, transcript.finalized.size.toLong()).toInt()
+        oralConsumed = transcript.finalizedCount
+        val newFinalIndices = HashSet<Long>()
+        for (index in transcript.finalized.size - added until transcript.finalized.size) {
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            val rawText = transcript.rawFinalizedAt(index).trim().ifBlank { transcript.finalized[index].trim() }
+            val displayText = transcript.finalized[index].trim()
+            if (rawText.isEmpty() && displayText.isEmpty()) continue
+            val onlineSelected = displayText.isNotBlank() && displayText != rawText
+            val corrected = if (onlineSelected) displayText else runCatching {
+                normalizeTechnicalTerms(displayText.ifBlank { rawText }, contextHints, vocabularyEntries, recentConversationContext)
+            }.getOrDefault(displayText.ifBlank { rawText }).trim()
+            liveDiagnostics(LiveDiagnosticEventKind.TRANSCRIPTION_FINALIZED, finalIndex, rawText.length, "finalized",
+                rawText, corrected)
+            if (displayText.isNotEmpty() && displayText != rawText) {
+                liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                    kotlin.math.abs(displayText.length - rawText.length), "online_selected", rawText, displayText)
+            } else if (corrected != rawText) {
+                liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                    kotlin.math.abs(corrected.length - rawText.length), "local_conservative", rawText, corrected)
+            }
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
+            val triggerDecision = triggerCoordinator.onFinalizedUtterance(
+                text = corrected,
+                finalIndex = finalIndex,
+                speaker = speaker,
+                mode = triggerMode,
+                triggerWords = triggerWords,
+                inFlight = isGenerating() || triggerSubmitted,
+                topicKey = topicContextKey,
+                nowMs = nowMs(),
+                verifiedUser = false,
+            )
+            if (!triggerDecision.submitted &&
+                triggerDecision.reason != TriggerRejectReason.NONE &&
+                triggerDecision.reason != TriggerRejectReason.MODE_AUTO &&
+                triggerDecision.reason != TriggerRejectReason.NOT_TRIGGER) {
+                onTriggerDecision(triggerDecision)
+            }
+            if (triggerDecision.submitted) {
+                onTriggerDecision(triggerDecision)
+                triggerSubmitted = true
+                triggerCoordinator.onAnswerStarted(finalIndex)
+                results += SpeechClassification(finalIndex, SpeechDecision.QUESTION,
+                    QuestionReason.MANDARIN_SEMANTIC_QUESTION, triggerDecision.question.length)
+                submitAnswer(triggerDecision.question)
+                continue
+            }
+            // Trigger utterances (e.g. "OK", "OK next") must never enter the automatic question pipeline.
+            if (triggerDecision.triggerText.isNotEmpty()) continue
+            if (!triggerMode.usesAutomaticQuestions) continue
+            val actions = session.ingest(
+                text = corrected,
+                nowMs = nowMs(),
+                contextHints = contextHints,
+                isSelfSpeaker = selfSpeaker,
+                hasConversationContext = hasConversationContext,
+                rawText = rawText,
+            )
+            newFinalIndices += finalIndex
+            processedFinalTexts[finalIndex] = corrected
+            rememberRecordForFinal(finalIndex, actions)
+            val decision = when {
+                selfSpeaker -> SpeechDecision.SELF_SPEAKER_SKIPPED
+                actions.any { it is OralSessionAction.Submit || it is OralSessionAction.Update || it is OralSessionAction.Reanswer } ->
+                    SpeechDecision.QUESTION
+                actions.any { it is OralSessionAction.Wait } -> SpeechDecision.BUFFERED_FRAGMENT
+                actions.any { it is OralSessionAction.Duplicate } -> SpeechDecision.DUPLICATE_RECENT
+                actions.any { it is OralSessionAction.Ignore && it.reason == "filler" } -> SpeechDecision.FILLER
+                else -> SpeechDecision.BACKGROUND
+            }
+            val reason = if (decision == SpeechDecision.QUESTION) QuestionReason.MANDARIN_SEMANTIC_QUESTION else QuestionReason.NONE
+            results += SpeechClassification(finalIndex, decision, reason, corrected.length)
+            handleOralActions(actions, finalIndex)
+        }
+        // In-place online corrections for already-collected finals: re-judge once without raising finalizedCount.
+        if (triggerMode.usesAutomaticQuestions) for (index in transcript.finalized.indices.reversed()) {
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            if (finalIndex in newFinalIndices) continue
+            val previousProcessed = processedFinalTexts[finalIndex] ?: continue
+            val rawText = transcript.rawFinalizedAt(index).trim().ifBlank { transcript.finalized[index].trim() }
+            val displayText = transcript.finalized[index].trim()
+            if (displayText.isEmpty()) continue
+            val onlineSelected = displayText != rawText
+            val corrected = if (onlineSelected) displayText else runCatching {
+                normalizeTechnicalTerms(displayText, contextHints, vocabularyEntries, recentConversationContext)
+            }.getOrDefault(displayText).trim()
+            if (corrected.isEmpty() || corrected == previousProcessed) continue
+            processedFinalTexts[finalIndex] = corrected
+            liveDiagnostics(LiveDiagnosticEventKind.CORRECTION_APPLIED, finalIndex,
+                kotlin.math.abs(corrected.length - rawText.length), "online_selected", rawText, corrected)
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            val selfSpeaker = skipSelfSpeaker && speaker == SpeakerIdentity.SELF
+            val actions = session.correctFromTranscript(
+                recordId = recordByFinalIndex[finalIndex],
+                correctedText = corrected,
+                rawText = rawText,
+                nowMs = nowMs(),
+                contextHints = contextHints,
+                isSelfSpeaker = selfSpeaker,
+            )
+            rememberRecordForFinal(finalIndex, actions)
+            val decision = when {
+                selfSpeaker -> SpeechDecision.SELF_SPEAKER_SKIPPED
+                actions.any { it is OralSessionAction.Submit || it is OralSessionAction.Update || it is OralSessionAction.Reanswer } ->
+                    SpeechDecision.QUESTION
+                actions.any { it is OralSessionAction.Wait } -> SpeechDecision.BUFFERED_FRAGMENT
+                actions.any { it is OralSessionAction.Duplicate } -> SpeechDecision.DUPLICATE_RECENT
+                actions.any { it is OralSessionAction.Ignore && it.reason == "filler" } -> SpeechDecision.FILLER
+                else -> SpeechDecision.BACKGROUND
+            }
+            val reason = if (decision == SpeechDecision.QUESTION) QuestionReason.MANDARIN_SEMANTIC_QUESTION else QuestionReason.NONE
+            results += SpeechClassification(finalIndex, decision, reason, corrected.length)
+            handleOralActions(actions, finalIndex)
+        }
+        if (triggerMode.usesAutomaticQuestions && !triggerSubmitted) {
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+        }
+        return results
+    }
+
+    private fun rememberRecordForFinal(finalIndex: Long, actions: List<OralSessionAction>) {
+        val id = actions.asSequence().mapNotNull { action ->
+            when (action) {
+                is OralSessionAction.Submit -> action.record.id
+                is OralSessionAction.Update -> action.record.id
+                is OralSessionAction.Reanswer -> action.record.id
+                is OralSessionAction.Wait -> action.record.id
+                is OralSessionAction.NeedsDetail -> action.record.id
+                else -> null
+            }
+        }.firstOrNull()
+        if (id != null) recordByFinalIndex[finalIndex] = id
+    }
+
+    private fun handleOralActions(actions: List<OralSessionAction>, finalIndex: Long?) {
+        for (action in actions) {
+            onOralAction(action)
+            when (action) {
+                is OralSessionAction.Submit -> questions.enqueueOral(action.record, finalIndex)
+                is OralSessionAction.Update ->
+                    if (action.previousRevision != action.record.revision) questions.enqueueOral(action.record, finalIndex)
+                is OralSessionAction.Reanswer -> questions.enqueueOral(action.record, finalIndex)
+                else -> Unit
+            }
+        }
+    }
+
+    /** Expires bounded waits / processes pending segment state for the oral session. */
+    fun tickOral(
+        nowMsOverride: Long? = null,
+        isGenerating: () -> Boolean = { false },
+        canSubmit: () -> Boolean = { true },
+        submitAnswer: (String) -> Unit = {},
+    ): List<OralSessionAction> {
+        val session = oralSession ?: return emptyList()
+        val actions = session.tick(nowMsOverride ?: nowMs())
+        if (actions.isNotEmpty()) handleOralActions(actions, null)
+        dispatchOral(isGenerating, canSubmit, submitAnswer)
+        return actions
+    }
+
+    private fun dispatchOral(
+        isGenerating: () -> Boolean,
+        canSubmit: () -> Boolean,
+        submitAnswer: (String) -> Unit,
+    ) {
+        if (questions.size == 0) return
+        if (isGenerating()) {
+            emitHeld(AutoQuestionBlock.GENERATING)
+            return
+        }
+        lastHeld = null
+        val item = questions.nextQueued() ?: return
+        lastDispatchedDedupKey = item.dedupKey
+        lastDispatchedQuestion = item
+        triggerCoordinator.onAnswerStarted(item.finalIndex)
+        val now = nowMs()
+        val failedAt = answerFailedAtMs
+        emit(AutoQuestionEvent(
+            AutoQuestionEventKind.DISPATCHED,
+            finalIndex = item.finalIndex,
+            queueSize = questions.size,
+            waitMs = (now - item.enqueuedAtMs).coerceAtLeast(0),
+            sinceErrorMs = if (!canSubmit() && failedAt != null) (now - failedAt).coerceAtLeast(0) else null,
+        ))
+        answerFailedAtMs = null
+        submitAnswer(item.prompt)
+    }
+
     fun flushExpiredFragments(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
@@ -518,6 +907,17 @@ internal class TranscriptQuestionDispatcher(
         topicContextKey: String = "",
         submitAnswer: (String) -> Unit,
     ): SpeechClassification? {
+        if (oralSession != null) {
+            val actions = oralSession.tick(nowMs())
+            if (actions.isNotEmpty()) handleOralActions(actions, null)
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+            val waitOrDetail = actions.lastOrNull()
+            return when (waitOrDetail) {
+                is OralSessionAction.Submit -> SpeechClassification(0, SpeechDecision.QUESTION, QuestionReason.MANDARIN_SEMANTIC_QUESTION, waitOrDetail.record.displayText.length)
+                is OralSessionAction.NeedsDetail -> SpeechClassification(0, SpeechDecision.BACKGROUND, QuestionReason.NONE, waitOrDetail.record.displayText.length)
+                else -> null
+            }
+        }
         val flushed = questions.flushExpiredFragments(hasConversationContext, topicContextKey) ?: return null
         emit(AutoQuestionEvent(AutoQuestionEventKind.CLASSIFIED, flushed.finalIndex, flushed.decision, flushed.reason,
             flushed.charCount, queueSize = questions.size))
@@ -530,7 +930,13 @@ internal class TranscriptQuestionDispatcher(
         isGenerating: () -> Boolean,
         canSubmit: () -> Boolean = { true },
         submitAnswer: (String) -> Unit,
-    ) = dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
+    ) {
+        if (oralSession != null) {
+            dispatchOral(isGenerating, canSubmit, submitAnswer)
+        } else {
+            dispatch(isGenerating, canSubmit, submitAnswer, allowAfterError = false)
+        }
+    }
 
     /** Called when the current answer failed, so its exact question key may be asked again without affecting other keys. */
     fun onAnswerFailed(dedupKey: String? = lastDispatchedDedupKey) {
@@ -540,6 +946,9 @@ internal class TranscriptQuestionDispatcher(
             lastDispatchedDedupKey = null
         }
         lastHeld = null
+        // A failed manual request restores its pending fragment and duplicate window so the user can
+        // retry explicitly; automatic failures only release the last submitted trigger duplicate.
+        triggerCoordinator.onAnswerFailed(restoreManual = true)
         emit(AutoQuestionEvent(AutoQuestionEventKind.ANSWER_FAILED, queueSize = questions.size,
             blockedBy = AutoQuestionBlock.ANSWER_ERROR))
     }
@@ -560,6 +969,7 @@ internal class TranscriptQuestionDispatcher(
         if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
             lastDispatchedDedupKey = null
         }
+        triggerCoordinator.onAnswerFailed(restoreManual = true)
     }
 
     private fun dispatch(
@@ -581,6 +991,7 @@ internal class TranscriptQuestionDispatcher(
         lastHeld = null
         val item = questions.nextQueued() ?: return
         lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
+        triggerCoordinator.onAnswerStarted(item.finalIndex)
         val now = nowMs()
         val failedAt = answerFailedAtMs
         emit(AutoQuestionEvent(
@@ -669,6 +1080,67 @@ private val englishSemanticQuestion = Regex(
     "(?:^(?:in|when|if|suppose|given|for)\\b.{2,65}\\b(?:how|what|why|which|would you|do you|can you|could you)\\b|" +
         "\\b(?:tell me about|walk me through|talk me through|what's the difference|what is the difference|how does .{1,40} work|any idea how)\\b)",
 )
+private val englishTopicPrompt = Regex(
+    "^(?:the\\s+)?(?:principles|fundamentals|internals|architecture|working|concept|purpose|" +
+        "internal\\s+(?:structure|implementation|mechanism)|underlying\\s+(?:principles?|structure|implementation|mechanism)|" +
+        "implementation|mechanism|data\\s+structure)\\s+of\\s+.{2,}$",
+    RegexOption.IGNORE_CASE,
+)
+
+/** "HashMap principles" / "HashMap internal structure": a short technical subject followed by a topic noun. */
+private val englishTrailingTopicPrompt = Regex(
+    "^(?:the\\s+)?(?:[a-z0-9][a-z0-9+#._-]*\\s+){1,4}?" +
+        "(?:principles?|fundamentals|internals|internal\\s+(?:structure|implementation|mechanism|workings?)|" +
+        "underlying\\s+(?:principles?|structure|implementation|mechanism)|implementation(?:\\s+details)?|" +
+        "mechanism|architecture|data\\s+structure|working\\s+principles?)$",
+)
+
+/** Pronouns, possessives, courtesy and function words that make a short noun phrase a statement, not a topic prompt. */
+private val englishTopicSubjectBlocker = Regex(
+    "\\b(?:i|we|you|he|she|they|it|my|our|your|his|her|their|its|this|that|these|those|thanks?|please|" +
+        "for|with|about|from|to|by|and|or|but|so|very|really|just|good|great|nice|bad|not|no|" +
+        "discussed|explained|mentioned|covered|learned|studied|read|said|talked|know|knew)\\b",
+)
+
+private val repeatedLatinLetters = Regex("([a-z])\\1+")
+
+/**
+ * Collapses ASR letter stutter ("princiipples" -> "principles") for cue matching ONLY. Callers always try the
+ * original text first, so legitimate double letters ("tell", "commit") never lose a match; the transcript itself
+ * is never rewritten.
+ */
+private fun squeezeRepeatedLetters(value: String): String = value.replace(repeatedLatinLetters, "$1")
+
+private fun isEnglishTopicPrompt(value: String): Boolean {
+    if (englishTopicSubjectBlocker.containsMatchIn(value)) return false
+    if (englishDeclarativePredicate.containsMatchIn(value)) return false
+    if (englishTopicPrompt.matches(value)) return true
+    if (value.split(Regex("\\s+")).size > 6) return false
+    return englishTrailingTopicPrompt.matches(value)
+}
+
+/** "HashMap 的底层原理" / "Redis 持久化的实现原理": a short (mixed) technical subject followed by a topic noun. */
+private val chineseTopicNounPrompt = Regex(
+    "^(?:那么|那|再|请|然后)?\\s*([\\p{IsHan}a-z0-9+#._-][\\p{IsHan}a-z0-9+#._ -]{0,29}?)\\s*的?\\s*" +
+        "(?:底层实现原理|底层原理|实现原理|工作原理|核心原理|设计原理|底层实现|底层数据结构|底层结构|内部结构|数据结构|" +
+        "实现机制|底层机制|工作机制|原理|机制)$",
+)
+
+/** Statement markers only (function words), so technical terms containing 用/会/在 (应用层, 会话, ...) are not rejected. */
+private val chineseTopicSubjectBlocker = Regex(
+    "^(?:这|它|他|她)|是|了|我|咱们|你们|已经|刚才|之前|其实|所以|因为|总之",
+)
+
+private fun isChineseTopicNounPrompt(value: String): Boolean {
+    if (value.none { it in '\u4E00'..'\u9FFF' }) return false
+    val match = chineseTopicNounPrompt.matchEntire(value) ?: return false
+    val subject = match.groupValues[1].trim()
+    return subject.isNotEmpty() && !chineseTopicSubjectBlocker.containsMatchIn(subject)
+}
+private val englishDeclarativePredicate = Regex(
+    "\\b(?:is|are|was|were|has|have|had|works?|uses?|provides?|means?|includes?|supports?|contains?|allows?|requires?)\\b",
+    RegexOption.IGNORE_CASE,
+)
 
 private val incompleteLeadInPrefix = Regex(
     "^(?:如果|假如|假设|要是|万一|关于|对于|针对|比如|比如说|那如果|那关于|还有就是|在你(?:刚才提到|简历里?|这个项目|上个项目))",
@@ -741,10 +1213,20 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
     if (chineseDefinitionQuestion.matches(value) && !reportedSpeech.containsMatchIn(value)) return QuestionReason.DEFINITION
     if (containsChineseComparisonQuestion(value)) return QuestionReason.COMPARISON
     if (containsRelationOrDifferenceQuestion(value)) return QuestionReason.RELATION_OR_DIFFERENCE
-    if (Regex("^(?:(?:and|but|so|then|also|okay|ok)[, ]+)*(?:what|why|how|when|where|which|who|whose|whom)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_INTERROGATIVE
-    if (Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_AUXILIARY
-    if (Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_IMPERATIVE
+    val squeezed = squeezeRepeatedLetters(value)
+    fun cue(regex: Regex) = regex.containsMatchIn(value) || (squeezed != value && regex.containsMatchIn(squeezed))
+    if (cue(englishInterrogativeCue)) return QuestionReason.ENGLISH_INTERROGATIVE
+    if (cue(englishAuxiliaryCue)) return QuestionReason.ENGLISH_AUXILIARY
+    if (cue(englishImperativeCue)) return QuestionReason.ENGLISH_IMPERATIVE
+    if (OralQuestionAnalyzer.isEnglishInterviewPrompt(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:go on|continue|any alternatives|any trade.?offs|for example|an example|more details)\\b").containsMatchIn(value)) return QuestionReason.ENGLISH_FOLLOWUP
+    val blockedEnglishTopic = englishTopicSubjectBlocker.containsMatchIn(value)
+    if (!blockedEnglishTopic && englishTopicPrompt.matches(value) && !englishDeclarativePredicate.containsMatchIn(value)) {
+        return QuestionReason.ENGLISH_SEMANTIC_QUESTION
+    }
+    if (!blockedEnglishTopic && (isEnglishTopicPrompt(value) || (squeezed != value && isEnglishTopicPrompt(squeezed)))) {
+        return QuestionReason.ENGLISH_TOPIC_PROMPT
+    }
     if (englishSemanticQuestion.containsMatchIn(value)) return QuestionReason.ENGLISH_SEMANTIC_QUESTION
     if (Regex("^(?:我们想了解一下|想了解一下|请结合|结合一个实际案例|如果让你|假设让你|你能不能|能不能请你|能否请你)").containsMatchIn(value)) return QuestionReason.MANDARIN_PROMPT
     if (Regex("^(?:那|那么|所以|再|你|您|请|能否|能不能|可以|可否|有没有|是否|为什么|为何|怎么|如何|什么|哪|谁|多少|几)").containsMatchIn(value) &&
@@ -757,9 +1239,14 @@ internal fun classifyQuestion(text: String, hasConversationContext: Boolean = fa
         ) {
             return QuestionReason.MANDARIN_SEMANTIC_QUESTION
         }
+        if (isChineseTopicNounPrompt(value)) return QuestionReason.MANDARIN_TOPIC_PROMPT
     }
     return QuestionReason.NONE
 }
+
+private val englishInterrogativeCue = Regex("^(?:(?:and|but|so|then|also|okay|ok)[, ]+)*(?:what|why|how|when|where|which|who|whose|whom)\\b")
+private val englishAuxiliaryCue = Regex("^(?:(?:and|but|so|then|also)[, ]+)*(?:can|could|would|will|do|does|did|have|has|is|are|was|were|should)\\b")
+private val englishImperativeCue = Regex("^(?:please[, ]+)?(?:explain|describe|compare|discuss|design|implement|write|solve|show|tell|walk|give|elaborate|expand|clarify|justify|demonstrate|introduce)\\b")
 
 private val comparisonEntity = "[\\p{IsHan}A-Za-z0-9+#._-]+(?:\\s+[A-Za-z0-9+#._-]+){0,3}"
 private val comparisonReportedSpeech = Regex(
