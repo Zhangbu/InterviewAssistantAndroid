@@ -95,6 +95,58 @@ class OverlayWindowManagerTest {
         assertEquals("stop_overlay", OverlayService.ACTION_STOP)
         assertEquals("update_overlay", OverlayService.ACTION_UPDATE)
         assertEquals("stop_generation", OverlayService.ACTION_STOP_GENERATION)
+        assertEquals("immediate_answer", OverlayService.ACTION_IMMEDIATE_ANSWER)
+    }
+
+    @Test
+    fun overlayActionRouter_routesImmediateAnswerToProductionCallbackExactlyOnce() {
+        val calls = mutableListOf<String>()
+        val callbacks = OverlayActionCallbacks(
+            show = { calls += "show" },
+            hide = { calls += "hide" },
+            stop = { calls += "stop" },
+            stopGeneration = { calls += "stopGeneration" },
+            immediateAnswer = { calls += "immediateAnswer" },
+            refreshLocale = { calls += "refreshLocale" },
+        )
+        assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_IMMEDIATE_ANSWER, callbacks))
+        assertEquals(listOf("immediateAnswer"), calls)
+        // The overlay "stop generation" action stays separate from immediate answer.
+        assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_STOP_GENERATION, callbacks))
+        assertEquals(listOf("immediateAnswer", "stopGeneration"), calls)
+        assertFalse(OverlayActionRouter.dispatch("unknown_action", callbacks))
+        assertFalse(OverlayActionRouter.dispatch(null, callbacks))
+        assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun persistentImmediateAnswerRowIsReservedOutsideAnswerViewportEvenOnSmallScreens() {
+        // Fallback chrome includes the persistent row (e.g. 180 + 52 + 4 = 236px); measured layout
+        // uses panel height minus scroll viewport so the row is never squeezed into answer text.
+        assertEquals(236, OverlayCustomization.fixedChromeHeight(0, 0, 236))
+        assertEquals(190, OverlayCustomization.fixedChromeHeight(500, 310, 236))
+        // A long answer on a 300px-high small landscape screen still caps at 82% (246px), leaving
+        // the persistent row reserved and never pushing the panel beyond the viewport.
+        val available = 300
+        val fixedChrome = 236
+        val answerHeight = 900
+        val height = OverlayCustomization.automaticHeight(
+            baselineHeight = fixedChrome,
+            renderedAnswerHeight = answerHeight,
+            baselineAnswerHeight = fixedChrome - fixedChrome,
+            availableHeight = available,
+        )
+        assertTrue(height <= OverlayCustomization.automaticHeightLimit(available))
+        assertTrue(height <= available)
+        assertTrue(height >= fixedChrome)
+        // The reserved action row still keeps the answer viewport clear.
+        val layout = OverlayCustomization.oralOverlayLayout(
+            panelHeight = height,
+            reservedActionRowPx = 56,
+            buttonCount = 3,
+            answerTextPx = answerHeight,
+        )
+        assertTrue(layout.answerViewportBottom <= height - 48)
     }
 
     @Test

@@ -1302,32 +1302,30 @@ internal fun SchemeBLiveTabContent(
                         )
                     }
 
-                    if (session.spokenTriggerMode != SpokenTriggerMode.AUTO) {
-                        SchemeBSecondaryButton(
-                            text = stringResource(R.string.live_trigger_immediate_answer),
-                            enabled = session.autoAssist && !session.generating,
-                            irisTint = true,
-                            onClick = interview::triggerImmediateAnswer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.live_trigger_immediate_answer),
+                        enabled = !session.generating,
+                        irisTint = true,
+                        onClick = interview::triggerImmediateAnswer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    )
+                    if (session.spokenTriggerMode != SpokenTriggerMode.AUTO && session.localMicTriggerStatus.isNotBlank()) {
+                        Text(
+                            text = session.localMicTriggerStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
-                        if (session.localMicTriggerStatus.isNotBlank()) {
-                            Text(
-                                text = session.localMicTriggerStatus,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            )
-                        }
-                        if (session.spokenTriggerStatus.isNotBlank()) {
-                            Text(
-                                text = session.spokenTriggerStatus,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.accentIris,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            )
-                        }
+                    }
+                    if (session.spokenTriggerStatus.isNotBlank()) {
+                        Text(
+                            text = session.spokenTriggerStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.accentIris,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
 
                     if (session.remoteQuestionSources.isNotEmpty()) {

@@ -22,6 +22,28 @@ data class OverlayState(
     val hasPendingAnswer: Boolean = false,
 )
 
+internal data class OverlayActionCallbacks(
+    val show: () -> Unit = {},
+    val hide: () -> Unit = {},
+    val stop: () -> Unit = {},
+    val stopGeneration: () -> Unit = {},
+    val immediateAnswer: () -> Unit = {},
+    val refreshLocale: () -> Unit = {},
+)
+
+/** Pure production action routing shared by OverlayService and JVM wiring tests. */
+internal object OverlayActionRouter {
+    fun dispatch(action: String?, callbacks: OverlayActionCallbacks): Boolean = when (action) {
+        OverlayService.ACTION_SHOW -> { callbacks.show(); true }
+        OverlayService.ACTION_HIDE -> { callbacks.hide(); true }
+        OverlayService.ACTION_STOP -> { callbacks.stop(); true }
+        OverlayService.ACTION_STOP_GENERATION -> { callbacks.stopGeneration(); true }
+        OverlayService.ACTION_IMMEDIATE_ANSWER -> { callbacks.immediateAnswer(); true }
+        OverlayService.ACTION_REFRESH_LOCALE -> { callbacks.refreshLocale(); true }
+        else -> false
+    }
+}
+
 class OverlayService : Service() {
     private var overlayWindow: OverlayWindowManager? = null
     private val scope = MainScope()
@@ -43,23 +65,32 @@ class OverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_SHOW -> showOverlay()
-            ACTION_HIDE -> hideOverlay()
-            ACTION_STOP -> stopOverlay()
-            ACTION_UPDATE -> {
-                val updatedAnswer = intent.getStringExtra("answer").orEmpty()
-                updateContent(interviewSession.state.value.copy(
-                    activeQuestion = intent.getStringExtra("question").orEmpty(),
-                    answer = updatedAnswer,
-                    answerShort = updatedAnswer,
-                    showFullAnswer = false,
-                    generating = intent.getBooleanExtra("generating", false),
-                ), intent.getStringExtra("status").orEmpty())
+        val action = intent?.action
+        val handled = OverlayActionRouter.dispatch(
+            action,
+            OverlayActionCallbacks(
+                show = ::showOverlay,
+                hide = ::hideOverlay,
+                stop = { stopOverlay() },
+                stopGeneration = ::stopAnswerGeneration,
+                immediateAnswer = ::triggerImmediateAnswer,
+                refreshLocale = ::refreshLocale,
+            ),
+        )
+        if (!handled) {
+            when (action) {
+                ACTION_UPDATE -> {
+                    val updatedAnswer = intent.getStringExtra("answer").orEmpty()
+                    updateContent(interviewSession.state.value.copy(
+                        activeQuestion = intent.getStringExtra("question").orEmpty(),
+                        answer = updatedAnswer,
+                        answerShort = updatedAnswer,
+                        showFullAnswer = false,
+                        generating = intent.getBooleanExtra("generating", false),
+                    ), intent.getStringExtra("status").orEmpty())
+                }
+                else -> stopSelf()
             }
-            ACTION_STOP_GENERATION -> interviewSession.stopAnswerGeneration()
-            ACTION_REFRESH_LOCALE -> refreshLocale()
-            else -> stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -71,6 +102,7 @@ class OverlayService : Service() {
                 onCloseCallback = { stopOverlay() }
                 onPauseCallback = ::toggleAnswerUpdates
                 onStopGenerationCallback = ::stopAnswerGeneration
+                onImmediateAnswerCallback = ::triggerImmediateAnswer
             }
             window.show()
             overlayWindow = window
@@ -196,6 +228,10 @@ class OverlayService : Service() {
         interviewSession.stopAnswerGeneration()
     }
 
+    private fun triggerImmediateAnswer() {
+        interviewSession.triggerImmediateAnswer()
+    }
+
     private fun toggleFullAnswer() {
         interviewSession.toggleFullAnswer()
     }
@@ -291,6 +327,7 @@ class OverlayService : Service() {
         const val ACTION_STOP = "stop_overlay"
         const val ACTION_UPDATE = "update_overlay"
         const val ACTION_STOP_GENERATION = "stop_generation"
+        const val ACTION_IMMEDIATE_ANSWER = "immediate_answer"
         const val ACTION_REFRESH_LOCALE = "refresh_overlay_locale"
 
         private const val OVERLAY_CHANNEL = "interview_overlay"

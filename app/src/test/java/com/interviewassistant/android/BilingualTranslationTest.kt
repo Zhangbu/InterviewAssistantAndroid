@@ -1379,4 +1379,38 @@ class BilingualTranslationTest {
         assertFalse(inline.isNonQuestion)
         assertTrue(inline.answerBody.contains("[非问题]"))
     }
+
+    @Test
+    fun manualRequestBypassesNonQuestionMarkerAndKeepsAnswerContent() {
+        val manualFinal = BilingualTranslation.parseStreamingResponse(
+            "[非问题]\n[英文简答]HashMap uses buckets.\n[完整回答]HashMap stores entries in buckets.",
+            expectTranslationHeader = false,
+            isFinal = true,
+            allowNonQuestionMarker = false,
+        )
+        assertFalse(manualFinal.isNonQuestion)
+        assertFalse(manualFinal.awaitingMarker)
+        assertTrue(manualFinal.answerBody.contains("HashMap stores entries in buckets"))
+        assertTrue(manualFinal.shortAnswer.contains("HashMap uses buckets"))
+
+        val manualHeader = BilingualTranslation.parseStreamingResponse(
+            "[中文释义] HashMap 如何工作\n[非问题] HashMap 使用桶数组。",
+            expectTranslationHeader = true,
+            isFinal = true,
+            allowNonQuestionMarker = false,
+        )
+        assertFalse(manualHeader.isNonQuestion)
+        assertEquals("HashMap 如何工作", manualHeader.questionTranslation)
+        assertTrue(manualHeader.answerBody.contains("HashMap 使用桶数组"))
+
+        // Even a marker-only manual response is not swallowed as an automatic skip.
+        val markerOnly = BilingualTranslation.parseStreamingResponse(
+            "[非问题]",
+            expectTranslationHeader = false,
+            isFinal = true,
+            allowNonQuestionMarker = false,
+        )
+        assertFalse(markerOnly.isNonQuestion)
+        assertEquals("", markerOnly.answerBody)
+    }
 }

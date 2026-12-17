@@ -17,6 +17,12 @@ class Live01ShortTopicQuestionTest {
         "Redis cluster failover mechanism.",
         "Internal structure of ConcurrentHashMap.",
         "Expllain HashMap.",
+        "Abstract classes and interfaces.",
+        "Abstract classes and interfaces",
+        "Interfaces and abstract classes.",
+        "Classes, interfaces and inheritance.",
+        "Encapsulation, inheritance and polymorphism.",
+        "Compare abstract classes and interfaces.",
     )
 
     private val chinesePositives = listOf(
@@ -53,6 +59,14 @@ class Live01ShortTopicQuestionTest {
         "面试官讲了 Redis 的持久化机制",
         "今天天气不错",
         "我之前负责订单系统",
+        "The system and the service.",
+        "The design and the structure.",
+        "A model and a view.",
+        "The meeting starts soon.",
+        "Coffee and tea.",
+        "The weather is nice today.",
+        "I like abstract classes and interfaces.",
+        "Our team discussed classes and interfaces.",
     )
 
     @Test fun shortTopicPromptsAreRecognizedWithoutQuestionMarks() {

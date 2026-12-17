@@ -1429,9 +1429,16 @@ internal object BilingualTranslation {
         rawOutput: String,
         expectTranslationHeader: Boolean,
         isFinal: Boolean = false,
+        allowNonQuestionMarker: Boolean = true,
     ): BilingualAnswerSplit {
         if (rawOutput.isEmpty()) {
             return BilingualAnswerSplit(questionTranslation = "", answerBody = "", shortAnswer = "")
+        }
+        if (!allowNonQuestionMarker) {
+            // Explicit manual requests bypass the automatic semantic non-question skip: never
+            // swallow the answer or return isNonQuestion, and strip any stray leading marker.
+            val cleaned = stripLeadingNonQuestionMarker(rawOutput)
+            return parseStructuredAnswer(cleaned, expectTranslationHeader, isFinal, allowNonQuestionMarker = false)
         }
         // LIVE-14: a model semantic-fallback skip starts with the non-question marker and nothing else.
         // While the marker is still streaming (or complete but potentially followed by more tokens),
@@ -1453,6 +1460,13 @@ internal object BilingualTranslation {
         return parseStructuredAnswer(rawOutput, expectTranslationHeader, isFinal)
     }
 
+    private fun stripLeadingNonQuestionMarker(rawOutput: String): String {
+        val trimmed = rawOutput.trimStart('\r', '\n', ' ', '\t')
+        val markerLength = nonQuestionTagLength(trimmed)
+        if (markerLength <= 0) return rawOutput
+        return trimmed.substring(markerLength).trimStart('\r', '\n', ' ', '\t', ':', '：')
+    }
+
     private fun nonQuestionTagLength(text: String): Int {
         for (tag in nonQuestionTags) {
             if (text.startsWith(tag, ignoreCase = true)) return tag.length
@@ -1464,6 +1478,7 @@ internal object BilingualTranslation {
         rawOutput: String,
         expectTranslationHeader: Boolean,
         isFinal: Boolean,
+        allowNonQuestionMarker: Boolean = true,
     ): BilingualAnswerSplit {
         if (!expectTranslationHeader) {
             val parsedBody = parseStructuredBody(rawOutput)
@@ -1493,6 +1508,17 @@ internal object BilingualTranslation {
                 ""
             }
             val bodyTrimmed = rawBody.trimStart(' ', '\t', '\r', '\n')
+            if (!allowNonQuestionMarker) {
+                val parsedBody = parseStructuredBody(stripLeadingNonQuestionMarker(bodyTrimmed))
+                return BilingualAnswerSplit(
+                    questionTranslation = translation,
+                    answerBody = parsedBody.fullBody,
+                    embeddedChineseAnswer = parsedBody.embeddedChinese,
+                    shortAnswer = parsedBody.shortAnswer,
+                    shortChineseAnswer = parsedBody.shortChineseAnswer,
+                    hasStructuredShort = parsedBody.hasStructuredShort,
+                )
+            }
             val bodyMarker = nonQuestionTagLength(bodyTrimmed)
             if (bodyMarker > 0) {
                 return if (isFinal) {

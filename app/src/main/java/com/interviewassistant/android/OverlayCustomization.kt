@@ -63,6 +63,18 @@ internal object OverlayCustomization {
     fun clampDimension(value: Int, minimum: Int, maximum: Int): Int =
         value.coerceIn(minimum.coerceAtMost(maximum), maximum)
 
+    /**
+     * Fixed overlay chrome (header/actions plus the persistent immediate-answer row) that must stay
+     * reserved below the answer viewport. When laid out, the real non-scroll height wins; otherwise
+     * the computed fallback (which includes the persistent row) is used.
+     */
+    fun fixedChromeHeight(panelHeight: Int, scrollHeight: Int, fallbackChromeHeight: Int): Int =
+        if (panelHeight > 0 && scrollHeight > 0) {
+            (panelHeight - scrollHeight).coerceAtLeast(0)
+        } else {
+            fallbackChromeHeight.coerceAtLeast(0)
+        }
+
     fun clampPosition(value: Int, panelSize: Int, availableSize: Int): Int =
         value.coerceIn(0, (availableSize - panelSize).coerceAtLeast(0))
 

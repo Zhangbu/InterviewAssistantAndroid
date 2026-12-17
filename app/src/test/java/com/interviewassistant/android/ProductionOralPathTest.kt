@@ -691,6 +691,133 @@ class ProductionOralPathTest {
         }
     }
 
+    @Test
+    fun live19ManualImmediateAnswerAnswersThreeConsecutiveQuestionsOnceAndBypassesNonQuestionSkip() {
+        val answers = listOf(
+            "First manual answer.",
+            "[非问题] Second manual answer.",
+            "Third manual answer.",
+            "Typed manual answer.",
+            "Fourth transcript answer.",
+        )
+        val transport = RecordingTransport { index, request ->
+            val answer = answers.getOrNull(index - 1) ?: error("unexpected extra network request #$index")
+            sseResponse(request, answer)
+        }
+        var now = 10_000L
+        val queue = QuestionQueue(nowMs = { now })
+        val session = SpokenQuestionSession()
+        val dispatcher = TranscriptQuestionDispatcher(queue, nowMs = { now }, oralSession = session)
+        val coordinator = SpokenAnswerRequestCoordinator(session, dispatcher, nowMs = { now })
+        val finals = mutableListOf<String>()
+        val speakers = mutableListOf<SpeakerIdentity>()
+        val parsedAnswers = mutableListOf<String>()
+        fun state() = TranscriptState(
+            active = true,
+            finalized = finals.toList(),
+            finalizedSpeakers = speakers.toList(),
+            finalizedCount = finals.size.toLong(),
+        )
+        fun manual(typed: String? = null): TriggerDecision {
+            val decision = dispatcher.submitManual(
+                typedQuestion = typed,
+                transcript = state(),
+                mode = SpokenTriggerMode.AUTO,
+                inFlight = false,
+                topicKey = "turn:0",
+                nowMs = now,
+            )
+            if (!decision.submitted) return decision
+            val started = coordinator.begin(null, 1, false, null)
+            val systemPrompt = interviewPrompt(
+                resume = "",
+                jd = "",
+                language = "en-US",
+                history = emptyList(),
+                semanticNonQuestionGuard = false,
+            )
+            assertFalse(systemPrompt.contains(BilingualTranslation.NON_QUESTION_TAG))
+            val output = StringBuilder()
+            var error: String? = "not-called"
+            val done = CountDownLatch(1)
+            coordinator.requestAnswer(
+                credentials = Credentials(deepSeekKey = "offline-test"),
+                systemPrompt = systemPrompt,
+                question = decision.question,
+                onToken = { token -> output.append(token) },
+                onDone = { failure ->
+                    error = failure
+                    if (failure == null) {
+                        val parsed = BilingualTranslation.parseStreamingResponse(
+                            output.toString(),
+                            expectTranslationHeader = false,
+                            isFinal = true,
+                            allowNonQuestionMarker = false,
+                        )
+                        assertFalse(parsed.isNonQuestion)
+                        parsedAnswers += parsed.answerBody.trim()
+                        coordinator.complete(started.gateId, started.requestId, parsed.answerBody)
+                    }
+                    done.countDown()
+                },
+                requestClient = transport.client,
+            )
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertNull(error)
+            dispatcher.onAnswerCompleted()
+            return decision
+        }
+
+        try {
+            // Three consecutive interviewer questions, one manual press each: exactly one request
+            // per question, newest only, no cross-talk, and no old question re-sent afterwards.
+            val questions = listOf(
+                "What is JVM?",
+                "How does GC work?",
+                "Explain abstract classes and interfaces.",
+            )
+            questions.forEachIndexed { i, question ->
+                now += 1_000L
+                finals += question
+                speakers += SpeakerIdentity.OTHER
+                val decision = manual()
+                assertTrue("manual answer should submit: $question", decision.submitted)
+                assertEquals(question, decision.question)
+                assertEquals("manual", decision.source)
+            }
+            assertEquals(questions, transport.requests.map { request ->
+                val messages = JSONObject(request.bodyText()).getJSONArray("messages")
+                messages.getJSONObject(messages.length() - 1).getString("content")
+            })
+            assertEquals(listOf("First manual answer.", "Second manual answer.", "Third manual answer."), parsedAnswers)
+            assertEquals(3, transport.count)
+            val repeated = manual()
+            assertFalse(repeated.submitted)
+            assertEquals(TriggerRejectReason.NO_PENDING_FRAGMENT, repeated.reason)
+            assertEquals(3, transport.count)
+
+            // Main-screen typed text wins over the latest transcript; the overlay button can still
+            // answer the unconsumed transcript question afterwards.
+            now += 1_000L
+            finals += "What is a deadlock?"
+            speakers += SpeakerIdentity.OTHER
+            val typed = manual("Explain Redis persistence.")
+            assertTrue(typed.submitted)
+            assertEquals("Explain Redis persistence.", typed.question)
+            val overlay = manual()
+            assertTrue(overlay.submitted)
+            assertEquals("What is a deadlock?", overlay.question)
+            assertEquals(5, transport.count)
+            assertEquals(
+                listOf("Typed manual answer.", "Fourth transcript answer."),
+                parsedAnswers.drop(3),
+            )
+            awaitNoActiveRequests()
+        } finally {
+            transport.shutdown()
+        }
+    }
+
     // ---- Test harnesses ----
 
     private class Dispatched(

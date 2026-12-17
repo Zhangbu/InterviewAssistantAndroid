@@ -64,6 +64,7 @@ class OverlayWindowManager(
     private var reviewControl: TextView? = null
     private var fullAnswerToggleControl: TextView? = null
     private var chineseVisibilityToggle: TextView? = null
+    private var immediateAnswerControl: TextView? = null
     private var moreMenu: LinearLayout? = null
 
     private data class OverlayContent(
@@ -421,6 +422,17 @@ class OverlayWindowManager(
             }
             bottomControls.addView(answerLatestButton, LinearLayout.LayoutParams(0, -2, 1f))
             addView(bottomControls)
+            // LIVE-19: persistent immediate-answer action, always visible in the expanded panel and
+            // placed in its own reserved row (never inside "more", never overlapping answer text).
+            immediateAnswerControl = control(context.getString(R.string.live_trigger_immediate_answer), 0) {
+                onImmediateAnswerCallback?.invoke()
+            }.apply {
+                minHeight = dp(44)
+                setTypeface(typeface, Typeface.BOLD)
+                contentDescription = context.getString(R.string.live_trigger_immediate_answer)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
+            }
+            addView(immediateAnswerControl)
         }
     }
 
@@ -980,9 +992,16 @@ class OverlayWindowManager(
         // The viewport's top includes the laid-out chrome above it, even at zero height.
         val viewport = scroll.parent as FrameLayout
         val viewportTop = panel.top + card.top + viewport.top + scroll.top
-        val fixedHeight = viewportTop + scroll.marginBottom + card.paddingBottom +
-            card.marginBottom + panel.paddingBottom + panel.marginBottom + root.paddingBottom +
-            scroll.paddingTop + scroll.paddingBottom
+        // Fixed chrome includes the reserved persistent immediate-answer row below the answer card,
+        // so automatic height growth never squeezes or overlaps the answer viewport.
+        val fixedHeight = OverlayCustomization.fixedChromeHeight(
+            panelHeight = panel.height,
+            scrollHeight = scroll.height,
+            fallbackChromeHeight = viewportTop + scroll.marginBottom + card.paddingBottom +
+                card.marginBottom + panel.paddingBottom + panel.marginBottom + root.paddingBottom +
+                scroll.paddingTop + scroll.paddingBottom +
+                (immediateAnswerControl?.height ?: 0) + dp(4),
+        )
         // ScrollView lays out the content container at its full wrapped height independently of the viewport.
         val contentChild = scroll.getChildAt(0) ?: text
         val answerHeight = contentChild.height + contentChild.marginTop + contentChild.marginBottom
@@ -1095,8 +1114,24 @@ class OverlayWindowManager(
     var onCloseCallback: (() -> Unit)? = null
     var onPauseCallback: (() -> Unit)? = null
     var onStopGenerationCallback: (() -> Unit)? = null
+    var onImmediateAnswerCallback: (() -> Unit)? = null
 
     internal fun createPanelForTest(): View = createFullPanel().also { fullPanel = it }
+
+    internal fun immediateAnswerVisibleForTest(): Boolean =
+        immediateAnswerControl?.isVisible == true && immediateAnswerControl?.parent === fullPanel
+
+    internal fun immediateAnswerInsideMoreMenuForTest(): Boolean =
+        moreMenu?.let { menu -> immediateAnswerControl?.let { control -> isDescendantOf(menu, control) } } == true
+
+    private fun isDescendantOf(parent: View, child: View): Boolean {
+        var current: android.view.ViewParent? = child.parent
+        while (current != null) {
+            if (current === parent) return true
+            current = current.parent
+        }
+        return false
+    }
 
     internal fun chineseAnswerVisibleForTest(): Boolean =
         chineseSectionContainer?.isVisible == true && chineseAnswerText?.isVisible == true

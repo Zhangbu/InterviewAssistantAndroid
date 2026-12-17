@@ -514,15 +514,17 @@ internal class TranscriptQuestionDispatcher(
         processedFinalTexts.clear()
         recordByFinalIndex.clear()
         triggerCoordinator.reset()
+        // Transcript entries that existed before this baseline are never eligible for manual fallback.
+        triggerCoordinator.markConsumed(count)
     }
 
-    fun resetOralSession() {
+    fun resetOralSession(preserveConsumed: Boolean = false) {
         oralSession?.reset()
         lastDispatchedDedupKey = null
         lastDispatchedQuestion = null
         processedFinalTexts.clear()
         recordByFinalIndex.clear()
-        triggerCoordinator.reset()
+        if (preserveConsumed) triggerCoordinator.pause() else triggerCoordinator.reset()
     }
 
     /** Standalone immediate-answer fallback (LIVE-19): answers the latest complete fragment. */
@@ -532,6 +534,60 @@ internal class TranscriptQuestionDispatcher(
         topicKey: String,
         nowMs: Long = nowMs(),
     ): TriggerDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
+
+    /**
+     * Unified explicit manual answer path shared by the main-screen submit and the overlay
+     * immediate-answer button:
+     * - a non-blank [typedQuestion] wins and bypasses automatic classification/semantic skipping;
+     * - otherwise the latest complete unanswered interviewer fragment is consumed, including topics
+     *   the automatic pipeline ignored;
+     * - when automatic collection is paused and no pending fragment exists, falls back to the latest
+     *   finalized interviewer transcript newer than the last answered index, never an old answered one.
+     */
+    fun submitManual(
+        typedQuestion: String?,
+        transcript: TranscriptState?,
+        mode: SpokenTriggerMode,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long = nowMs(),
+        correctedFinalized: List<String>? = null,
+    ): TriggerDecision {
+        val typed = typedQuestion?.trim().orEmpty()
+        val topicCutoff = transcript?.let { minOf(oralConsumed, it.finalizedCount) }
+        triggerCoordinator.onTopicChanged(topicKey, cutoffFinalIndex = topicCutoff)
+        if (typed.isNotEmpty()) {
+            return triggerCoordinator.onManualQuestion(typed, null, inFlight, topicKey, nowMs)
+        }
+        val pendingDecision = triggerCoordinator.onManualImmediateAnswer(mode, inFlight, topicKey, nowMs)
+        if (pendingDecision.submitted ||
+            pendingDecision.reason != TriggerRejectReason.NO_PENDING_FRAGMENT ||
+            inFlight ||
+            transcript == null
+        ) {
+            return pendingDecision
+        }
+        val consumed = triggerCoordinator.lastConsumedFinalIndex()
+        val texts = correctedFinalized?.takeIf { it.size == transcript.finalized.size } ?: transcript.finalized
+        for (index in texts.indices.reversed()) {
+            val text = texts[index].trim()
+            if (text.isEmpty()) continue
+            val finalIndex = transcript.finalizedCount - (transcript.finalized.size - index) + 1
+            if (finalIndex <= 0L) continue
+            if (consumed != null && finalIndex <= consumed) break
+            val speaker = transcript.finalizedSpeakers.getOrNull(index) ?: SpeakerIdentity.UNCERTAIN
+            if (speaker == SpeakerIdentity.SELF) continue
+            if (!triggerCoordinator.isCompleteFragmentForManual(text)) continue
+            return triggerCoordinator.onManualQuestion(text, finalIndex, inFlight, topicKey, nowMs)
+        }
+        return pendingDecision
+    }
+
+    /** Called when the active manual/automatic answer completed successfully. */
+    fun onAnswerCompleted() = triggerCoordinator.onAnswerCompleted()
+
+    /** Releases manual duplicate/consumption bookkeeping when a manual answer failed or stopped. */
+    fun onManualAnswerFailed() = triggerCoordinator.onManualAnswerFailed()
 
     /** Local microphone trigger channel entry (audio already transcribed locally, never uploaded/stored). */
     fun onVerifiedUserTrigger(
@@ -577,6 +633,7 @@ internal class TranscriptQuestionDispatcher(
         submitAnswer: (String) -> Unit,
     ): List<SpeechClassification> {
         if (!autoAssist || !transcript.active) {
+            val previousConsumed = oralConsumed
             if (transcript.finalizedCount != lastBaselineCount) {
                 lastBaselineCount = transcript.finalizedCount
                 emit(AutoQuestionEvent(AutoQuestionEventKind.BASELINE, finalIndex = transcript.finalizedCount,
@@ -584,6 +641,10 @@ internal class TranscriptQuestionDispatcher(
             }
             questions.baseline(transcript.finalizedCount)
             oralConsumed = transcript.finalizedCount
+            // Keep the answered-position index so pausing/resuming cannot re-answer an old question,
+            // and keep manual failure bookkeeping; only clear pending fragments/topic/trigger state.
+            triggerCoordinator.pause()
+            triggerCoordinator.onTopicChanged(topicContextKey, cutoffFinalIndex = previousConsumed)
             return emptyList()
         }
         lastBaselineCount = Long.MIN_VALUE
@@ -644,6 +705,8 @@ internal class TranscriptQuestionDispatcher(
         val session = oralSession ?: return emptyList()
         val results = ArrayList<SpeechClassification>()
         var triggerSubmitted = false
+        val previousConsumed = oralConsumed
+        triggerCoordinator.onTopicChanged(topicContextKey, cutoffFinalIndex = previousConsumed)
         val added = (transcript.finalizedCount - oralConsumed)
             .coerceIn(0, transcript.finalized.size.toLong()).toInt()
         oralConsumed = transcript.finalizedCount
@@ -882,6 +945,9 @@ internal class TranscriptQuestionDispatcher(
             lastDispatchedDedupKey = null
         }
         lastHeld = null
+        // A failed manual request restores its pending fragment and duplicate window so the user can
+        // retry explicitly; automatic failures only release the last submitted trigger duplicate.
+        triggerCoordinator.onAnswerFailed(restoreManual = true)
         emit(AutoQuestionEvent(AutoQuestionEventKind.ANSWER_FAILED, queueSize = questions.size,
             blockedBy = AutoQuestionBlock.ANSWER_ERROR))
     }
@@ -902,6 +968,7 @@ internal class TranscriptQuestionDispatcher(
         if (dedupKey == null || lastDispatchedDedupKey == dedupKey) {
             lastDispatchedDedupKey = null
         }
+        triggerCoordinator.onAnswerFailed(restoreManual = true)
     }
 
     private fun dispatch(
@@ -923,6 +990,7 @@ internal class TranscriptQuestionDispatcher(
         lastHeld = null
         val item = questions.nextQueued() ?: return
         lastDispatchedDedupKey = if (item.automatic) item.dedupKey else null
+        triggerCoordinator.onAnswerStarted(item.finalIndex)
         val now = nowMs()
         val failedAt = answerFailedAtMs
         emit(AutoQuestionEvent(

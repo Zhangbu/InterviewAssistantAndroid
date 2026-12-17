@@ -158,6 +158,17 @@ internal class SpokenTriggerCoordinator(
     private var lastTriggerAtMs: Long = 0L
     private var lastConsumedFinalIndex: Long? = null
     private val recentQuestions = ArrayDeque<Pair<String, Long>>()
+    private var lastSubmittedQuestion: String? = null
+    private var lastManual: ManualRequest? = null
+
+    private data class ManualRequest(
+        val question: String,
+        val finalIndex: Long?,
+        val previousConsumed: Long?,
+        val topicKey: String,
+        val receivedAtMs: Long,
+        val restorePending: Boolean,
+    )
 
     fun reset() = synchronized(lock) {
         pending.clear()
@@ -166,18 +177,96 @@ internal class SpokenTriggerCoordinator(
         lastTriggerAtMs = 0L
         lastConsumedFinalIndex = null
         recentQuestions.clear()
+        lastSubmittedQuestion = null
+        lastManual = null
     }
 
-    fun onTopicChanged(newTopicKey: String) = synchronized(lock) {
+    fun lastConsumedFinalIndex(): Long? = synchronized(lock) { lastConsumedFinalIndex }
+
+    /**
+     * Pauses collection without forgetting answered transcript positions: pending fragments, topic
+     * and trigger bookkeeping are cleared so an old question is never re-answered after resume,
+     * while [lastConsumedFinalIndex] (and an in-flight manual request for failure restore) stays.
+     */
+    fun pause() = synchronized(lock) {
+        pending.clear()
+        lastTriggerFingerprint = ""
+        lastTriggerAtMs = 0L
+    }
+
+    fun markConsumed(finalIndex: Long?) = synchronized(lock) {
+        if (finalIndex == null) return@synchronized
+        lastConsumedFinalIndex = maxOf(lastConsumedFinalIndex ?: Long.MIN_VALUE, finalIndex)
+        pending.removeAll { it.finalIndex != null && it.finalIndex <= finalIndex }
+    }
+
+    /** Allows an immediate manual retry after the same manual answer failed or was stopped. */
+    fun onManualAnswerFailed() = onAnswerFailed(restoreManual = true)
+
+    /** Clears retry bookkeeping once an answer completed successfully; duplicate suppression stays. */
+    fun onAnswerCompleted() = synchronized(lock) {
+        lastManual = null
+        lastSubmittedQuestion = null
+    }
+
+    /**
+     * Called when an answer request fails or is stopped. A failed manual request releases its
+     * duplicate-window entry and restores the pending fragment (and consumed index) so the user can
+     * retry it explicitly; automatic failures only release the last submitted trigger duplicate.
+     */
+    fun onAnswerFailed(restoreManual: Boolean = false) = synchronized(lock) {
+        val manual = lastManual
+        if (restoreManual && manual != null) {
+            recentQuestions.removeAll { it.first == normalizeQuestionKey(manual.question) }
+            if (manual.finalIndex != null) {
+                lastConsumedFinalIndex = manual.previousConsumed
+                pending.removeAll { it.finalIndex != null && it.finalIndex == manual.finalIndex }
+                if (manual.restorePending) {
+                    pending.addFirst(
+                        PendingTriggerFragment(
+                            manual.finalIndex,
+                            manual.question,
+                            manual.topicKey,
+                            manual.receivedAtMs,
+                        ),
+                    )
+                    while (pending.size > MAX_PENDING_FRAGMENTS) pending.removeLast()
+                }
+            }
+        }
+        lastSubmittedQuestion?.let { recentQuestions.removeAll { entry -> entry.first == normalizeQuestionKey(it) } }
+        lastSubmittedQuestion = null
+        lastTriggerFingerprint = ""
+        lastTriggerAtMs = 0L
+        lastManual = null
+    }
+
+    fun onTopicChanged(newTopicKey: String, cutoffFinalIndex: Long? = null) = synchronized(lock) {
         if (newTopicKey != topicKey) {
             topicKey = newTopicKey
             pending.clear()
+            // Transcript entries that existed before the topic change belong to the old topic and
+            // are never eligible for manual fallback after switching topics.
+            if (cutoffFinalIndex != null) {
+                lastConsumedFinalIndex = maxOf(lastConsumedFinalIndex ?: Long.MIN_VALUE, cutoffFinalIndex)
+            }
         }
     }
 
     fun latestPendingText(nowMs: Long): String? = synchronized(lock) {
         pruneExpiredLocked(nowMs)
         pending.lastOrNull()?.text
+    }
+
+    fun latestPendingFinalIndex(nowMs: Long): Long? = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        pending.lastOrNull()?.finalIndex
+    }
+
+    /** Manual transcript fallback accepts only complete, non-filler interviewer fragments. */
+    fun isCompleteFragmentForManual(text: String): Boolean {
+        val cleaned = cleanFragment(text)
+        return cleaned.isNotEmpty() && !isFillerOnly(cleaned) && isCompleteFragment(cleaned)
     }
 
     fun pendingCount(nowMs: Long): Int = synchronized(lock) {
@@ -318,22 +407,25 @@ internal class SpokenTriggerCoordinator(
         )
     }
 
-    /** Standalone immediate-answer fallback button: no trigger word required. */
+    /**
+     * Standalone immediate-answer fallback button: no trigger word required. Works in every mode
+     * (including AUTO) because it is an explicit user action; it consumes the latest complete
+     * unanswered fragment, including topics the automatic pipeline ignored.
+     */
     fun onManualImmediateAnswer(
         mode: SpokenTriggerMode,
         inFlight: Boolean,
         topicKey: String,
         nowMs: Long,
     ): TriggerDecision = synchronized(lock) {
-        if (mode == SpokenTriggerMode.AUTO) {
-            return@synchronized TriggerDecision(false, reason = TriggerRejectReason.MODE_AUTO)
-        }
-        if (inFlight) return@synchronized TriggerDecision(false, reason = TriggerRejectReason.CONCURRENT)
+        if (inFlight) return@synchronized TriggerDecision(false, reason = TriggerRejectReason.CONCURRENT,
+            source = "manual")
         if (this.topicKey.isNotBlank() && this.topicKey != topicKey) pending.clear()
         this.topicKey = topicKey
         pruneExpiredLocked(nowMs)
         val fragment = pending.lastOrNull()
-            ?: return@synchronized TriggerDecision(false, reason = TriggerRejectReason.NO_PENDING_FRAGMENT)
+            ?: return@synchronized TriggerDecision(false, reason = TriggerRejectReason.NO_PENDING_FRAGMENT,
+                source = "manual")
         val consumed = lastConsumedFinalIndex
         if (fragment.finalIndex != null && consumed != null && fragment.finalIndex <= consumed) {
             pending.removeAll { it === fragment }
@@ -348,9 +440,63 @@ internal class SpokenTriggerCoordinator(
                 reason = TriggerRejectReason.DUPLICATE, source = "manual")
         }
         rememberQuestionLocked(question, nowMs)
+        lastManual = ManualRequest(
+            question = question,
+            finalIndex = fragment.finalIndex,
+            previousConsumed = consumed,
+            topicKey = topicKey,
+            receivedAtMs = fragment.receivedAtMs,
+            restorePending = true,
+        )
         fragment.finalIndex?.let { lastConsumedFinalIndex = maxOf(lastConsumedFinalIndex ?: Long.MIN_VALUE, it) }
         TriggerDecision(true, question = question, reason = TriggerRejectReason.NONE,
             usedPendingFragment = true, sourceFinalIndex = fragment.finalIndex, source = "manual")
+    }
+
+    /**
+     * Explicit manual question (typed on the main screen or the latest unanswered transcript):
+     * bypasses automatic classification, semantic skipping and trigger-mode gating, while still
+     * rejecting busy/duplicate/stale/empty requests.
+     */
+    fun onManualQuestion(
+        question: String,
+        finalIndex: Long?,
+        inFlight: Boolean,
+        topicKey: String,
+        nowMs: Long,
+    ): TriggerDecision = synchronized(lock) {
+        if (inFlight) return@synchronized TriggerDecision(false, question = question,
+            reason = TriggerRejectReason.CONCURRENT, source = "manual", sourceFinalIndex = finalIndex)
+        if (this.topicKey.isNotBlank() && this.topicKey != topicKey) pending.clear()
+        this.topicKey = topicKey
+        pruneExpiredLocked(nowMs)
+        val cleaned = cleanFragment(question)
+        if (cleaned.isEmpty()) return@synchronized TriggerDecision(false, reason = TriggerRejectReason.EMPTY_REQUEST,
+            source = "manual")
+        val consumed = lastConsumedFinalIndex
+        if (finalIndex != null && consumed != null && finalIndex <= consumed) {
+            return@synchronized TriggerDecision(false, question = cleaned, reason = TriggerRejectReason.STALE,
+                source = "manual", sourceFinalIndex = finalIndex)
+        }
+        if (isRecentDuplicateLocked(cleaned, nowMs)) {
+            return@synchronized TriggerDecision(false, question = cleaned, reason = TriggerRejectReason.DUPLICATE,
+                source = "manual", sourceFinalIndex = finalIndex)
+        }
+        rememberQuestionLocked(cleaned, nowMs)
+        lastManual = ManualRequest(
+            question = cleaned,
+            finalIndex = finalIndex,
+            previousConsumed = consumed,
+            topicKey = topicKey,
+            receivedAtMs = nowMs,
+            restorePending = finalIndex != null,
+        )
+        if (finalIndex != null) {
+            lastConsumedFinalIndex = maxOf(lastConsumedFinalIndex ?: Long.MIN_VALUE, finalIndex)
+            pending.removeAll { it.finalIndex != null && it.finalIndex <= finalIndex }
+        }
+        TriggerDecision(true, question = cleaned, reason = TriggerRejectReason.NONE,
+            usedPendingFragment = false, sourceFinalIndex = finalIndex, source = "manual")
     }
 
     private fun triggerLocked(
@@ -412,6 +558,7 @@ internal class SpokenTriggerCoordinator(
         }
         lastTriggerFingerprint = fingerprint
         lastTriggerAtMs = nowMs
+        lastSubmittedQuestion = question
         rememberQuestionLocked(question, nowMs)
         TriggerDecision(true, question = question, triggerText = rawText,
             matchedTrigger = parsed.matchedTrigger, reason = TriggerRejectReason.NONE,
@@ -426,13 +573,16 @@ internal class SpokenTriggerCoordinator(
         }
     }
 
+    private fun normalizeQuestionKey(question: String): String =
+        question.lowercase().replace(Regex("\\s+"), " ").trim()
+
     private fun isRecentDuplicateLocked(question: String, nowMs: Long): Boolean {
-        val normalized = question.lowercase().replace(Regex("\\s+"), " ").trim()
+        val normalized = normalizeQuestionKey(question)
         return recentQuestions.any { (old, at) -> nowMs - at <= duplicateWindowMs && old == normalized }
     }
 
     private fun rememberQuestionLocked(question: String, nowMs: Long) {
-        val normalized = question.lowercase().replace(Regex("\\s+"), " ").trim()
+        val normalized = normalizeQuestionKey(question)
         recentQuestions.addLast(normalized to nowMs)
         while (recentQuestions.size > 8) recentQuestions.removeFirst()
     }

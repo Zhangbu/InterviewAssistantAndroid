@@ -228,10 +228,20 @@ class SpokenTriggerTest {
             SpokenTriggerMode.HYBRID, inFlight = false, topicKey = topic, nowMs = 11_000L,
         )
         assertFalse(secondManual.submitted)
-        val autoManual = coordinator.onManualImmediateAnswer(
-            SpokenTriggerMode.AUTO, inFlight = false, topicKey = topic, nowMs = 11_100L,
+        assertEquals(TriggerRejectReason.NO_PENDING_FRAGMENT, secondManual.reason)
+        // Explicit manual immediate answer works in AUTO mode too (no trigger word required).
+        coordinator.observeInterviewerFragment(
+            "Abstract classes and interfaces.", 11L, SpeakerIdentity.OTHER, topic, 11_500L,
         )
-        assertFalse(autoManual.submitted)
+        val autoManual = coordinator.onManualImmediateAnswer(
+            SpokenTriggerMode.AUTO, inFlight = false, topicKey = topic, nowMs = 12_000L,
+        )
+        assertTrue(autoManual.submitted)
+        assertEquals("Abstract classes and interfaces.", autoManual.question)
+        assertEquals("manual", autoManual.source)
+        assertFalse(coordinator.onManualImmediateAnswer(
+            SpokenTriggerMode.AUTO, inFlight = true, topicKey = topic, nowMs = 12_100L,
+        ).submitted)
     }
 
     @Test
@@ -471,5 +481,158 @@ class SpokenTriggerTest {
         assertTrue(decision.submitted)
         assertTrue(decision.question.contains("Kafka"))
         assertFalse(decision.question.contains("Sure"))
+    }
+
+    @Test
+    fun productionDispatcher_manualPathPrioritizesTypedAnswersOnceAndRestoresAfterFailure() {
+        var now = 10_000L
+        val dispatcher = TranscriptQuestionDispatcher(
+            QuestionQueue(nowMs = { now }),
+            nowMs = { now },
+            oralSession = SpokenQuestionSession(),
+        )
+        fun transcript(vararg texts: String) = TranscriptState(
+            active = true,
+            finalized = texts.toList(),
+            finalizedSpeakers = List(texts.size) { SpeakerIdentity.OTHER },
+            finalizedCount = texts.size.toLong(),
+        )
+        val t1 = transcript("What is JVM?")
+
+        // Main-screen typed question wins over the transcript and bypasses mode/classification.
+        val typed = dispatcher.submitManual("  Explain HashMap  ", t1, SpokenTriggerMode.AUTO, false, "turn:0", now)
+        assertTrue(typed.submitted)
+        assertEquals("Explain HashMap", typed.question)
+        assertEquals("manual", typed.source)
+
+        // A second request while generating is rejected as concurrent and consumes nothing.
+        val busy = dispatcher.submitManual(null, t1, SpokenTriggerMode.AUTO, true, "turn:0", now + 100)
+        assertFalse(busy.submitted)
+        assertEquals(TriggerRejectReason.CONCURRENT, busy.reason)
+        dispatcher.onAnswerCompleted()
+
+        // Overlay immediate-answer button shares the same coordinator and consumes the pending
+        // transcript question once (typed question did not consume it).
+        val overlay = dispatcher.submitManual(null, t1, SpokenTriggerMode.AUTO, false, "turn:0", now + 200)
+        assertTrue(overlay.submitted)
+        assertEquals("What is JVM?", overlay.question)
+        assertEquals("manual", overlay.source)
+        dispatcher.onAnswerCompleted()
+
+        // Already-answered transcript entries are never re-sent by a later manual press.
+        val old = dispatcher.submitManual(null, t1, SpokenTriggerMode.AUTO, false, "turn:0", now + 300)
+        assertFalse(old.submitted)
+        assertEquals(TriggerRejectReason.NO_PENDING_FRAGMENT, old.reason)
+
+        // Duplicate typed text inside the duplicate window is ignored.
+        val t2 = transcript("What is JVM?", "Explain GC roots.")
+        val first = dispatcher.submitManual("Explain GC roots.", t2, SpokenTriggerMode.AUTO, false, "turn:0", now + 400)
+        assertTrue(first.submitted)
+        dispatcher.onAnswerCompleted()
+        val duplicate = dispatcher.submitManual("explain gc roots.", t2, SpokenTriggerMode.AUTO, false, "turn:0", now + 500)
+        assertFalse(duplicate.submitted)
+        assertEquals(TriggerRejectReason.DUPLICATE, duplicate.reason)
+
+        // After the duplicate window a manual transcript request is consumed; a failure/stop restores
+        // it so the user can explicitly retry the exact same fragment.
+        now += 9_000L
+        val consumed = dispatcher.submitManual(null, t2, SpokenTriggerMode.AUTO, false, "turn:0", now)
+        assertTrue(consumed.submitted)
+        assertEquals("Explain GC roots.", consumed.question)
+        dispatcher.onManualAnswerFailed()
+        val retried = dispatcher.submitManual(null, t2, SpokenTriggerMode.AUTO, false, "turn:0", now + 100)
+        assertTrue(retried.submitted)
+        assertEquals("Explain GC roots.", retried.question)
+        dispatcher.onAnswerCompleted()
+        val afterRetry = dispatcher.submitManual(null, t2, SpokenTriggerMode.AUTO, false, "turn:0", now + 200)
+        assertFalse(afterRetry.submitted)
+    }
+
+    @Test
+    fun productionDispatcher_pauseResumeAndTopicChangeNeverReanswerOldQuestions() {
+        var now = 20_000L
+        val queue = QuestionQueue(nowMs = { now })
+        val session = SpokenQuestionSession()
+        val dispatcher = TranscriptQuestionDispatcher(queue, nowMs = { now }, oralSession = session)
+        val finals = mutableListOf<String>()
+        val speakers = mutableListOf<SpeakerIdentity>()
+        fun state() = TranscriptState(
+            active = true,
+            finalized = finals.toList(),
+            finalizedSpeakers = speakers.toList(),
+            finalizedCount = finals.size.toLong(),
+        )
+        fun collect(
+            autoAssist: Boolean,
+            topic: String,
+            triggerMode: SpokenTriggerMode = SpokenTriggerMode.SPOKEN_TRIGGER,
+            submitAnswer: (String) -> Unit = {},
+        ) = dispatcher.collect(
+            transcript = state(),
+            autoAssist = autoAssist,
+            contextHints = "",
+            isGenerating = { false },
+            canSubmit = { true },
+            submitAnswer = submitAnswer,
+            topicContextKey = topic,
+            triggerMode = triggerMode,
+            triggerWords = SpokenTriggerWords.defaults,
+        )
+
+        // Q1 arrives in spoken-trigger mode: kept pending, never auto-answered.
+        finals += "What is JVM?"
+        speakers += SpeakerIdentity.OTHER
+        collect(true, "turn:0")
+        assertTrue(dispatcher.pendingTriggerText(now)!!.contains("JVM"))
+
+        // Pause clears pending fragments. Q2 arrives while paused; manual fallback answers only the
+        // newest unanswered question, never the older Q1.
+        finals += "How does GC work?"
+        speakers += SpeakerIdentity.OTHER
+        now += 100
+        collect(false, "turn:0")
+        assertTrue(dispatcher.pendingTriggerText(now) == null)
+        val pausedManual = dispatcher.submitManual(null, state(), SpokenTriggerMode.AUTO, false, "turn:0", now + 100)
+        assertTrue(pausedManual.submitted)
+        assertEquals("How does GC work?", pausedManual.question)
+        dispatcher.onAnswerCompleted()
+        val oldQ1 = dispatcher.submitManual(null, state(), SpokenTriggerMode.AUTO, false, "turn:0", now + 200)
+        assertFalse(oldQ1.submitted)
+
+        // Resuming does not re-answer the paused baseline; only a newly finalized question is eligible.
+        val autoSubmitted = mutableListOf<String>()
+        collect(true, "turn:0", SpokenTriggerMode.HYBRID, submitAnswer = { autoSubmitted += it })
+        assertTrue(autoSubmitted.isEmpty())
+
+        // Topic switch discards pending fragments from the old topic and cuts off old transcript
+        // entries, while the new topic's question is still answerable.
+        finals += "Explain abstract classes and interfaces."
+        speakers += SpeakerIdentity.OTHER
+        now += 100
+        collect(true, "turn:1")
+        val pending = dispatcher.pendingTriggerText(now)
+        assertTrue(pending != null && pending.contains("abstract classes"))
+        val newTopic = dispatcher.submitManual(
+            null, state(), SpokenTriggerMode.SPOKEN_TRIGGER, false, "turn:1", now + 100,
+        )
+        assertTrue(newTopic.submitted)
+        assertEquals("Explain abstract classes and interfaces.", newTopic.question)
+        dispatcher.onAnswerCompleted()
+        val repeated = dispatcher.submitManual(
+            null, state(), SpokenTriggerMode.SPOKEN_TRIGGER, false, "turn:1", now + 200,
+        )
+        assertFalse(repeated.submitted)
+
+        // Switching topic again before answering an old pending question drops it instead of
+        // sending the old topic to the model.
+        finals += "What is a deadlock?"
+        speakers += SpeakerIdentity.OTHER
+        now += 100
+        collect(true, "turn:1")
+        assertTrue(dispatcher.pendingTriggerText(now)!!.contains("deadlock"))
+        val changedTopic = dispatcher.submitManual(
+            null, state(), SpokenTriggerMode.SPOKEN_TRIGGER, false, "turn:2", now + 100,
+        )
+        assertFalse(changedTopic.submitted)
     }
 }

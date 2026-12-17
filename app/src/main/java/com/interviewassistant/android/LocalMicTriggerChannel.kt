@@ -27,7 +27,7 @@ internal object LocalMicTriggerPolicy {
         consent: Boolean,
         modelInstalled: Boolean,
         hasPermission: Boolean,
-        meetingCaptureRunning: Boolean,
+        meetingMicrophoneInUse: Boolean,
         microphoneMuted: Boolean,
         capabilityAvailable: Boolean,
     ): LocalMicTriggerGate = when {
@@ -36,7 +36,9 @@ internal object LocalMicTriggerPolicy {
         !capabilityAvailable -> LocalMicTriggerGate.CAPABILITY_MISSING
         !hasPermission -> LocalMicTriggerGate.PERMISSION_MISSING
         !modelInstalled -> LocalMicTriggerGate.MODEL_MISSING
-        meetingCaptureRunning -> LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT
+        // Only another app actually capturing the meeting microphone is a conflict. Internal
+        // playback capture (REMOTE_SUBMIX/media projection) does not occupy the microphone.
+        meetingMicrophoneInUse -> LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT
         microphoneMuted -> LocalMicTriggerGate.MICROPHONE_MUTED
         else -> LocalMicTriggerGate.READY
     }
@@ -44,6 +46,8 @@ internal object LocalMicTriggerPolicy {
 
 /** Injectable capture boundary so production concurrency/cancellation is testable on the JVM. */
 internal interface LocalMicCapture {
+    /** AudioRecord session id so active-recording checks can ignore this channel's own capture. */
+    val audioSessionId: Int get() = 0
     fun startRecording()
     fun read(samples: ShortArray, offset: Int, length: Int): Int
     fun interrupt()
@@ -77,7 +81,9 @@ private object LocalMicTriggerAdmission {
 /**
  * LIVE-19 optional local-mic trigger channel.
  *
- * - Requires explicit consent and starts only when the meeting playback capture is NOT running.
+ * - Requires explicit consent, a granted runtime permission, an unmuted microphone, an installed
+ *   on-device model, and no other app currently occupying the meeting microphone. Internal playback
+ *   capture does not occupy the microphone and is therefore not treated as a conflict.
  * - Captures 16 kHz mono PCM in memory only, segments with [SpeechSegmenter] and decodes with the
  *   installed on-device model. Audio is never written to disk, logged, or uploaded.
  * - Stop requests are non-blocking and never close a decoder while decode() is running. The decoder
@@ -90,7 +96,7 @@ internal class LocalMicTriggerChannel(
     private val openDecoder: (() -> OfflineSpeechDecoder)?,
     private val openCapture: () -> LocalMicCaptureResult,
     private val permissionGranted: () -> Boolean = { true },
-    private val meetingCaptureRunning: () -> Boolean = { false },
+    private val meetingMicrophoneInUse: (Int) -> Boolean = { false },
     private val microphoneMuted: () -> Boolean = { false },
     private val onStatus: (String) -> Unit,
     private val onUtterance: (String) -> Unit,
@@ -130,7 +136,7 @@ internal class LocalMicTriggerChannel(
             val failure = when {
                 openDecoder == null -> "本地麦克风触发不可用：未安装本地离线模型，请使用立即回答按钮"
                 !permissionGranted() -> "未授予麦克风权限，已使用立即回答按钮"
-                meetingCaptureRunning() -> "会议音频采集中，不能同时占用麦克风，已降级为立即回答按钮"
+                meetingMicrophoneInUse(0) -> "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
                 microphoneMuted() -> "麦克风已静音，已降级为立即回答按钮"
                 else -> null
             }
@@ -220,10 +226,10 @@ internal class LocalMicTriggerChannel(
                 }
             }
             while (isActive(generation)) {
-                if (meetingCaptureRunning()) {
+                if (meetingMicrophoneInUse(input.audioSessionId)) {
                     requestStopInternal(
                         generation = generation,
-                        status = "会议音频采集与本地麦克风触发冲突，已停止本地麦克风并降级为立即回答按钮",
+                        status = "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮",
                     )
                     return
                 }
@@ -436,12 +442,52 @@ internal class LocalMicTriggerChannel(
                     ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
                         PackageManager.PERMISSION_GRANTED
                 },
-                meetingCaptureRunning = { PlaybackCaptureService.state.value.running },
+                meetingMicrophoneInUse = { ownSessionId -> isMeetingMicrophoneInUse(appContext, ownSessionId) },
                 microphoneMuted = { audioManager?.isMicrophoneMute == true },
                 onStatus = onStatus,
                 onUtterance = onUtterance,
                 onExited = onExited,
             )
+        }
+
+        /**
+         * Returns true only when another app is actively recording from the microphone. Internal
+         * playback capture (AudioPlaybackCapture / REMOTE_SUBMIX) is not a microphone capture, and
+         * this channel's own AudioRecord is excluded by its audio session id. On Android < 10 the
+         * active recording list is unavailable, so only permission/mute checks apply.
+         */
+        fun isMeetingMicrophoneInUse(context: Context, ownAudioSessionId: Int = 0): Boolean {
+            val appContext = context.applicationContext ?: context
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return false
+            val audioManager = appContext.getSystemService(AudioManager::class.java) ?: return false
+            return runCatching {
+                audioManager.activeRecordingConfigurations.any { config ->
+                    isOtherAppMicrophoneRecording(
+                        source = config.clientAudioSource,
+                        recordingSessionId = config.clientAudioSessionId,
+                        ownAudioSessionId = ownAudioSessionId,
+                    )
+                }
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Pure rule behind [isMeetingMicrophoneInUse]: only another app's microphone-source capture
+         * conflicts. Playback capture (REMOTE_SUBMIX/media projection) and this channel's own
+         * AudioRecord session are never treated as a meeting-microphone conflict.
+         */
+        internal fun isOtherAppMicrophoneRecording(
+            source: Int,
+            recordingSessionId: Int,
+            ownAudioSessionId: Int,
+        ): Boolean {
+            val microphoneSource = source == MediaRecorder.AudioSource.MIC ||
+                source == MediaRecorder.AudioSource.VOICE_RECOGNITION ||
+                source == MediaRecorder.AudioSource.VOICE_COMMUNICATION ||
+                source == MediaRecorder.AudioSource.CAMCORDER ||
+                source == MediaRecorder.AudioSource.UNPROCESSED
+            val isOwnCapture = ownAudioSessionId != 0 && recordingSessionId == ownAudioSessionId
+            return microphoneSource && !isOwnCapture
         }
 
         private fun createAndroidCapture(context: Context): LocalMicCaptureResult {
@@ -480,7 +526,7 @@ internal class LocalMicTriggerChannel(
             mode: SpokenTriggerMode,
             consent: Boolean,
             modelInstalled: Boolean,
-            meetingCaptureRunning: Boolean,
+            meetingMicrophoneConflict: Boolean,
         ): String? {
             val audioManager = context.getSystemService(AudioManager::class.java)
             val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -490,7 +536,7 @@ internal class LocalMicTriggerChannel(
                 consent = consent,
                 modelInstalled = modelInstalled,
                 hasPermission = hasPermission,
-                meetingCaptureRunning = meetingCaptureRunning,
+                meetingMicrophoneInUse = meetingMicrophoneConflict,
                 microphoneMuted = audioManager?.isMicrophoneMute == true,
                 capabilityAvailable = true,
             )) {
@@ -499,7 +545,7 @@ internal class LocalMicTriggerChannel(
                 LocalMicTriggerGate.CONSENT_REQUIRED -> "请先确认本地麦克风触发授权"
                 LocalMicTriggerGate.MODEL_MISSING -> "未安装本地离线模型，请使用立即回答按钮"
                 LocalMicTriggerGate.PERMISSION_MISSING -> "未授予麦克风权限，请使用立即回答按钮"
-                LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT -> "会议音频采集中，不能同时占用麦克风，已降级为立即回答按钮"
+                LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT -> "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
                 LocalMicTriggerGate.MICROPHONE_MUTED -> "麦克风已静音，已降级为立即回答按钮"
                 LocalMicTriggerGate.CAPABILITY_MISSING -> "当前设备不支持本地麦克风触发，请使用立即回答按钮"
             }
@@ -508,6 +554,8 @@ internal class LocalMicTriggerChannel(
 }
 
 private class AudioRecordCapture(private val record: AudioRecord) : LocalMicCapture {
+    override val audioSessionId: Int get() = record.audioSessionId
+
     override fun startRecording() = record.startRecording()
 
     override fun read(samples: ShortArray, offset: Int, length: Int): Int =

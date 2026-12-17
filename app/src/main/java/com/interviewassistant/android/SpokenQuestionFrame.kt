@@ -261,10 +261,14 @@ internal object OralQuestionAnalyzer {
     }
 
     private fun isStandaloneComparisonPrompt(core: String): Boolean {
-        val match = standaloneComparison.matchEntire(core) ?: return false
+        // Casual statements with a leading determiner ("The system and the service.") are never
+        // guessed as technical comparison prompts.
+        if (leadingNonTopicWord.containsMatchIn(core)) return false
+        val match = standaloneComparison.matchEntire(core) ?: return isCoordinatedTechnicalTopicPrompt(core)
         val left = match.groupValues[1].trim()
         val right = match.groupValues[2].trim()
         if (left.length < 2 || right.length < 2) return false
+        if (leadingNonTopicWord.containsMatchIn(left) || leadingNonTopicWord.containsMatchIn(right)) return false
         if (personalOrStopWord.containsMatchIn(left) || personalOrStopWord.containsMatchIn(right)) return false
         if (finitePredicate.containsMatchIn(core)) return false
         val techLeft = topicLooksTechnical(left)
@@ -274,15 +278,49 @@ internal object OralQuestionAnalyzer {
         return techLeft && techRight
     }
 
+    /**
+     * Generic coordinated technical topic list ("Abstract classes and interfaces",
+     * "classes, interfaces and inheritance"): every item must look technical, with no personal,
+     * statement or predicate markers, so casual chat is never guessed as a question.
+     */
+    private fun isCoordinatedTechnicalTopicPrompt(core: String): Boolean {
+        val cleaned = core.trim().trimEnd('.', '。', '?', '？', '!', '！').trim()
+        if (cleaned.isEmpty()) return false
+        if (leadingNonTopicWord.containsMatchIn(cleaned)) return false
+        if (personalOrStopWord.containsMatchIn(cleaned) || finitePredicate.containsMatchIn(cleaned)) return false
+        if (topicPromptBlocker.containsMatchIn(cleaned)) return false
+        val withoutPrefix = Regex("^compare\\s+", RegexOption.IGNORE_CASE).replace(cleaned, "")
+        val parts = withoutPrefix.split(
+            Regex("\\s*(?:,|，|、|&|\\b(?:and|or|vs\\.?|versus|with)\\b)\\s*", RegexOption.IGNORE_CASE),
+        ).map { it.trim().trimEnd('.', '。', '?', '？', '!', '！').trim() }
+            .filter { it.isNotEmpty() }
+        if (parts.size !in 2..6) return false
+        if (parts.any { it.length < 2 || it.split(Regex("\\s+")).size > 4 }) return false
+        if (parts.any { leadingNonTopicWord.containsMatchIn(it) }) return false
+        if (parts.any { personalOrStopWord.containsMatchIn(it) || finitePredicate.containsMatchIn(it) }) return false
+        return parts.all(::topicLooksTechnical)
+    }
+
     private fun topicLooksTechnical(part: String): Boolean {
         if (technicalConcept.containsMatchIn(part)) return true
         if (technicalTopics.any { Regex("(?i)(?<![A-Za-z0-9_])${Regex.escape(it)}(?![A-Za-z0-9_])").containsMatchIn(part) }) return true
         if (genericTopics.any { part.contains(it) }) return true
         val tokens = part.split(Regex("\\s+")).filter(String::isNotBlank)
-        val hasCamelCase = tokens.any { token ->
-            token.length >= 3 && token.first().isLowerCase() && token.drop(1).any(Char::isUpperCase)
-        }
-        return hasCamelCase || part.any { it in "+#._" } || part.any(Char::isDigit)
+        return tokens.any(::tokenLooksTechnical)
+    }
+
+    /** Recognizes unfamiliar technical names by shape: camelCase, acronyms, versioned names or symbols. */
+    private fun tokenLooksTechnical(rawToken: String): Boolean {
+        val token = rawToken.trim('.', '?', '？', '!', '！', ',', '，', ';', '；', ':', '：')
+        if (token.length < 2) return false
+        if (token.any { it in "+#._" } || token.any(Char::isDigit)) return true
+        if (token.length in 2..6 && token.all { it.isUpperCase() || it.isDigit() }) return true
+        val hasCamelCase = token.length >= 3 && token.first().isLetter() &&
+            token.drop(1).any(Char::isUpperCase) && token.any(Char::isLowerCase)
+        if (hasCamelCase) return true
+        // All-caps acronym at the start (RTOS, HTTP, gRPC-like mixed tokens).
+        if (token.length >= 3 && token.take(2).all { it.isUpperCase() } && token.any { it.isLetter() }) return true
+        return false
     }
 
     private fun isConversationNoiseText(text: String, stripped: String): Boolean =
@@ -308,6 +346,7 @@ internal object OralQuestionAnalyzer {
         // Comparison-shaped utterances must pass the strict technical comparison rule above;
         // otherwise "X and Y" statements/near-sound fragments are never guessed as topics.
         if (Regex("\\b(?:and|or|vs\\.?|versus|with)\\b|和|与|跟|同", RegexOption.IGNORE_CASE).containsMatchIn(core)) return false
+        if (leadingNonTopicWord.containsMatchIn(core)) return false
         if (personalOrStopWord.containsMatchIn(core)) return false
         if (topicPromptBlocker.containsMatchIn(core) || finitePredicate.containsMatchIn(core)) return false
         val words = core.split(Regex("\\s+")).filter(String::isNotBlank)
@@ -330,7 +369,8 @@ internal object OralQuestionAnalyzer {
         val leadingCapitalized = words.size >= 2 &&
             words.first().trim('.', '?', '？', '!', '！').let { it.length >= 2 && it.first().isUpperCase() } &&
             words.first().lowercase() !in commonNonTechnicalWords
-        if (!knownTopic && !concept && !internalCapitalized && !leadingCapitalized) return false
+        val technicalShape = words.any(::tokenLooksTechnical)
+        if (!knownTopic && !concept && !internalCapitalized && !leadingCapitalized && !technicalShape) return false
         return true
     }
 
@@ -404,6 +444,10 @@ internal object OralQuestionAnalyzer {
         """^\s*(?:compare\s+)?(?:the\s+)?($topicPhrase)\s+(?:and|vs\.?|versus|with)\s+($topicPhrase)\s*[.。?？!！]?\s*$""",
         RegexOption.IGNORE_CASE,
     )
+    private val leadingNonTopicWord = Regex(
+        "^(?:the|a|an|this|that|these|those|some|many|all|most|each|every|any|no|none|here|there|today|tomorrow|yesterday|now|then|just|very|really|so|too|also|and|but|or|well|yeah|yes|sure|alright|okay|ok)\\b",
+        RegexOption.IGNORE_CASE,
+    )
     private val personalOrStopWord = Regex(
         "\\b(?:i|me|my|mine|we|us|our|you|your|yours|he|him|his|she|her|hers|it|its|they|them|their|theirs|this|that|these|those|who|whom|whose|what|which|where|when|why|how|thanks|thank|please|hello|hi|hey|good\\s+morning|good\\s+afternoon|good\\s+evening|nice\\s+to\\s+meet\\s+you|okay|ok|next|continue)\\b",
         RegexOption.IGNORE_CASE,
@@ -413,7 +457,7 @@ internal object OralQuestionAnalyzer {
         RegexOption.IGNORE_CASE,
     )
     private val technicalConcept = Regex(
-        "\\b(?:object|creation|allocation|initialization|lifecycle|class(?:es)?|loading|loaders?|memory|heap|stack|threads?|garbage|collection|gc|jvm|bytecode|compil(?:e|er|ation)|runtime|interpreter|pointer|reference|immutable|mutation|generics?|lambda|closure|coroutine|stream|buffer|channel|pool|scheduler|scheduling|concurrency|concurrent|parallel|lock|locks|deadlock|synchronization|atomic|transactions?|acid|isolation|mvcc|index(?:es)?|b-?tree|lsm|cache|caching|lru|ttl|eviction|sharding|shard|partition|replication|replica|consistency|consensus|quorum|raft|paxos|availability|scalability|throughput|latency|performance|protocol|network|tcp|udp|http|https|dns|load\\s+balanc(?:er|ing)|gateway|proxy|rate\\s+limit(?:ing)?|circuit\\s+breaker|retry|timeout|idempotency|saga|outbox|webhook|rest|graphql|grpc|rpc|orm|sql|nosql|database|schema|migration|normalization|dependency|injection|inversion\\s+of\\s+control|bean|component|annotation|reflection|serialization|deserialization|model|pattern|architecture|design|structure|algorithm|complexity|system|service|microservices?|mesh|observability|monitoring|tracing|logging|metrics|deployment|orchestration|container|kubernetes|docker|pipeline|queue|pub/?sub|events?|sourcing|streaming|batch|reactive|async|asynchronous|await|promise|future|callback|virtual\\s+machine|ownership|borrow|checker|copy|zero\\s+copy|hashing|bloom\\s+filter|map|set|list|array|tree|graph|sort|search|token|oauth|jwt|tls|ssl|certificate|authentication|authorization|encryption|firewall|cdn|storage|disk|file\\s+system|kernel|process|operating\\s+system|linux|java|kotlin|python|golang|rust|javascript|typescript|c\\+\\+|spring|react|vue|android|ios|computing|quantum|llms?|ai|distributed|feature\\s+flags?|resilien(?:ce|t))\\b",
+        "\\b(?:object|creation|allocation|initialization|lifecycle|class(?:es)?|abstract|interfaces?|inheritance|encapsulation|polymorphism|abstraction|loading|loaders?|memory|heap|stack|threads?|garbage|collection|gc|jvm|bytecode|compil(?:e|er|ation)|runtime|interpreter|pointer|reference|immutable|mutable|mutation|generics?|lambda|closure|coroutine|stream|buffer|channel|pool|scheduler|scheduling|concurrency|concurrent|parallel|lock|locks|deadlock|synchronization|atomic|transactions?|acid|isolation|mvcc|index(?:es)?|b-?tree|lsm|cache|caching|lru|ttl|eviction|sharding|shard|partition|replication|replica|consistency|consensus|quorum|raft|paxos|availability|scalability|throughput|latency|performance|protocol|network|tcp|udp|http|https|dns|load\\s+balanc(?:er|ing)|gateway|proxy|rate\\s+limit(?:ing)?|circuit\\s+breaker|retry|timeout|idempotency|saga|outbox|webhook|rest|graphql|grpc|rpc|orm|sql|nosql|database|schema|migration|normalization|dependency|injection|inversion\\s+of\\s+control|bean|component|annotation|reflection|serialization|deserialization|model|pattern|architecture|design|structure|algorithm|complexity|system|service|microservices?|mesh|observability|monitoring|tracing|logging|metrics|deployment|orchestration|container|kubernetes|docker|pipeline|queue|pub/?sub|events?|sourcing|streaming|batch|reactive|async|asynchronous|await|promise|future|callback|virtual\\s+machine|ownership|borrow|checker|copy|zero\\s+copy|hashing|bloom\\s+filter|map|set|list|array|tree|graph|sort|search|token|oauth|jwt|tls|ssl|certificate|authentication|authorization|encryption|firewall|cdn|storage|disk|file\\s+system|kernel|process|operating\\s+system|linux|java|kotlin|python|golang|rust|javascript|typescript|c\\+\\+|spring|react|vue|android|ios|computing|quantum|llms?|ai|distributed|feature\\s+flags?|resilien(?:ce|t)|method(?:s)?|function(?:s)?|variable(?:s)?|constant(?:s)?|constructor(?:s)?|destructor(?:s)?|overload(?:ing|s)?|override(?:s|ing)?|recursion|iteration|types?|api(?:s)?|sdk|framework|library|module(?:s)?|package(?:s)?|namespace(?:s)?|client(?:s)?|server(?:s)?|router|handler|middleware|adapter|decorator|factory|singleton|observer|builder|strategy|visitor|oop|solid)\\b",
         RegexOption.IGNORE_CASE,
     )
     private val finitePredicate = Regex(
@@ -423,6 +467,8 @@ internal object OralQuestionAnalyzer {
     private val commonNonTechnicalWords = setOf(
         "good", "great", "nice", "okay", "ok", "thank", "thanks", "hello", "morning", "afternoon", "evening",
         "meet", "please", "sorry", "well", "yeah", "yes", "sure", "right", "fine", "cool", "awesome",
+        "the", "a", "an", "this", "that", "these", "those", "some", "many", "all", "most", "each", "every", "any",
+        "today", "tomorrow", "yesterday", "here", "there", "people", "thing", "things", "weather", "time",
     )
     private val comparisonConnector = Regex("(?:\\bbetween\\b|\\bversus\\b|\\bvs\\.?\\b|\\band\\b|和|与|跟|同|对比|比较)", RegexOption.IGNORE_CASE)
     private val cacheTopicCue = Regex("redis|memcached|缓存|cache|guava|ehcache|caffeine", RegexOption.IGNORE_CASE)
@@ -708,7 +754,7 @@ internal object OralQuestionAnalyzer {
         if (implicitQuestionEn.matches(text.trim().trimEnd('.', '!', '。', '！', '?', '？'))) return false
         if (isEnglishInterviewPrompt(text) || hasInterrogativeCue(text)) return false
         // Statements with a predicate and no strong question/request cue are background/topic statements.
-        if (Regex("(?:是|为|用了|使用|采用|基于|通过|包括|分为|属于|就是|有|没有|叫做|称为|表示|意味着|依赖|保证|提供|支持|包含|会|能|可以|需要|应该|必须|总是|通常|由.+组成|由.+实现)", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
+        if (Regex("(?:是|为|用了|用于|应用于|用在|使用|采用|基于|通过|包括|分为|属于|就是|有|没有|叫做|称为|表示|意味着|依赖|保证|提供|支持|包含|会|能|可以|需要|应该|必须|总是|通常|由.+组成|由.+实现)", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
         if (Regex("\\b(?:is|are|was|were|uses?|used|provides?|supports?|contains?|includes?|depends?|means?|works?|has|have|had|consists?|allows?|requires?|handles?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return true
         return false
     }

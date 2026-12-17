@@ -521,6 +521,23 @@ class SpokenQuestionSessionTest {
         assertTrue(unknownTech.isQuestion)
         assertTrue(unknownTech.requiresSemanticCheck)
 
+        // LIVE-19: generic plural/coordinated technical topics without interrogatives are recognized,
+        // while casual coordinated phrases with determiners are never guessed as questions.
+        val abstractInterfaces = analyze("Abstract classes and interfaces.")
+        assertTrue(abstractInterfaces.isQuestion)
+        assertEquals(OralIntent.DIFFERENCE, abstractInterfaces.intent)
+        assertFalse(abstractInterfaces.requiresSemanticCheck)
+        val unknownShape = analyze("Zephyr RTOS scheduling.")
+        assertTrue(unknownShape.isQuestion)
+        listOf(
+            "The system and the service.",
+            "The design and the structure.",
+            "A model and a view.",
+            "The meeting starts soon.",
+        ).forEach { text ->
+            assertFalse("expected casual non-question: $text", analyze(text).isQuestion)
+        }
+
         // Statements, personal mentions and near-sound fragments are never guessed as topics.
         listOf(
             "Object creation in my project.",

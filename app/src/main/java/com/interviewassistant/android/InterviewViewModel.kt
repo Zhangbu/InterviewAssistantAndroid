@@ -2299,7 +2299,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         fragmentFlushJob = null
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
-        if (enabled) transcriptQuestionDispatcher.resetOralSession()
+        if (enabled) transcriptQuestionDispatcher.resetOralSession(preserveConsumed = true)
         if (!enabled) stopLocalMicTrigger()
         mutable.value = mutable.value.copy(
             autoAssist = enabled,
@@ -2339,14 +2339,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     fun triggerImmediateAnswer() {
         if (!configured()) return
         val current = mutable.value
-        val decision = transcriptQuestionDispatcher.triggerImmediateAnswer(
+        val transcript = TranscriptStore.state.value
+        val decision = transcriptQuestionDispatcher.submitManual(
+            typedQuestion = null,
+            transcript = transcript,
             mode = current.spokenTriggerMode,
             inFlight = current.generating,
             topicKey = "turn:${current.history.size}",
+            correctedFinalized = correctedFinalized(transcript),
         )
         handleTriggerDecision(decision)
         if (decision.submitted) {
-            startAnswer(decision.question, preservePartial = false, dispatchedDedupKey = null)
+            startAnswer(decision.question, preservePartial = false, dispatchedDedupKey = null, manualRequest = true)
         } else {
             mutable.value = mutable.value.copy(pendingTriggerQuestion =
                 transcriptQuestionDispatcher.pendingTriggerText().orEmpty())
@@ -2408,7 +2412,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             mode = current.spokenTriggerMode,
             consent = current.localMicTriggerConsent,
             modelInstalled = store.state.value.installed,
-            meetingCaptureRunning = PlaybackCaptureService.state.value.running,
+            meetingMicrophoneConflict = LocalMicTriggerChannel.isMeetingMicrophoneInUse(app),
         )
         if (warning != null) {
             stopLocalMicTrigger()
@@ -2417,6 +2421,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         var created: LocalMicTriggerChannel? = null
+        val latestStatus = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val channel = LocalMicTriggerChannel.create(
             context = app,
             openDecoder = {
@@ -2424,6 +2429,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 SenseVoiceDecoder(resolved.modelFile, resolved.tokensFile, "auto")
             },
             onStatus = { status ->
+                latestStatus.set(status)
                 main.post {
                     if (!viewModelCleared && localMicTrigger === created) {
                         mutable.value = mutable.value.copy(
@@ -2463,7 +2469,10 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             localMicTriggerStatus = if (started) {
                 "本地麦克风触发已开启：音频仅在本机内存处理，不上传不保存"
             } else {
-                mutable.value.localMicTriggerStatus.ifBlank { "本地麦克风触发不可用，请使用立即回答按钮" }
+                // onStatus runs synchronously on failure; read the captured reason before the queued
+                // main-thread update lands so a previous stale "已开启" status is never shown.
+                latestStatus.get()?.takeIf { it.isNotBlank() }
+                    ?: "本地麦克风触发不可用，请使用立即回答按钮"
             },
         )
     }
@@ -2497,12 +2506,18 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun handleTriggerDecision(decision: TriggerDecision) {
+        val manual = decision.source == "manual"
         val status = when {
-            decision.submitted -> "语音触发已发送：${decision.question.take(48)}"
-            decision.reason == TriggerRejectReason.CONCURRENT -> "正在生成回答，已忽略重复触发"
-            decision.reason == TriggerRejectReason.DUPLICATE -> "重复触发已忽略"
+            decision.submitted -> if (manual) "已提交问题：${decision.question.take(48)}"
+                else "语音触发已发送：${decision.question.take(48)}"
+            decision.reason == TriggerRejectReason.CONCURRENT -> if (manual) "正在生成回答，请稍候再试"
+                else "正在生成回答，已忽略重复触发"
+            decision.reason == TriggerRejectReason.DUPLICATE -> if (manual) "重复提交已忽略"
+                else "重复触发已忽略"
             decision.reason == TriggerRejectReason.STALE -> "该问题已回答，未重复发送"
-            decision.reason == TriggerRejectReason.NO_PENDING_FRAGMENT -> "暂无可回答的完整面试官问题"
+            decision.reason == TriggerRejectReason.NO_PENDING_FRAGMENT -> if (manual)
+                "暂无可回答的最新面试官问题，请等待转写或输入问题"
+                else "暂无可回答的完整面试官问题"
             decision.reason == TriggerRejectReason.EMPTY_REQUEST -> "问题为空，未发送"
             decision.reason == TriggerRejectReason.FALSE_TRIGGER -> "识别到面试官确认语，未触发回答"
             decision.reason == TriggerRejectReason.NOT_USER -> "未确认为本人触发，已忽略（可使用立即回答按钮）"
@@ -2618,35 +2633,30 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun submit(transcript: TranscriptState, latestTranscript: Boolean = false) {
         if (!configured()) return
-        if (!mutable.value.generating && mutable.value.answerError.isNotBlank()) {
-            val replacement = if (latestTranscript) correctedFinalized(transcript).lastOrNull().orEmpty()
-                else mutable.value.question
-            if (replacement.isBlank()) return notice("请重试本题，或输入要回答的新问题")
-            startAnswer(replacement.trim(), preservePartial = replacement.trim() == mutable.value.activeQuestion)
-            return
-        }
-        if (latestTranscript) {
-            val latest = correctedFinalized(transcript).lastOrNull()?.trim().orEmpty()
-            if (latest.isBlank()) return notice("还没有可提交的定稿转写；请等待识别完成")
-            questions.baseline(transcript.finalizedCount)
-            questions.enqueue(latest)
-            mutable.value = mutable.value.copy(pipelineStage = AssistPipelineStage.ANSWER_PENDING)
-        } else {
-            questions.collectCorrected(
-                transcript.finalized,
-                transcript.finalizedCount,
-                normalizationHints(),
-                technicalVocabulary().state.value.entries,
-                recentConversationContext(),
+        val current = mutable.value
+        val typed = current.question.trim()
+        val typedQuestion = if (!latestTranscript && typed.isNotEmpty()) typed else null
+        val decision = transcriptQuestionDispatcher.submitManual(
+            typedQuestion = typedQuestion,
+            transcript = transcript,
+            mode = current.spokenTriggerMode,
+            inFlight = current.generating,
+            topicKey = "turn:${current.history.size}",
+            correctedFinalized = if (typedQuestion == null) correctedFinalized(transcript) else null,
+        )
+        handleTriggerDecision(decision)
+        if (decision.submitted) {
+            val preserve = current.answerError.isNotBlank() && decision.question == current.activeQuestion
+            startAnswer(
+                decision.question,
+                preservePartial = preserve,
+                dispatchedDedupKey = null,
+                manualRequest = true,
             )
+        } else {
+            mutable.value = mutable.value.copy(pendingTriggerQuestion =
+                transcriptQuestionDispatcher.pendingTriggerText().orEmpty())
         }
-        if (questions.size == 0 && !mutable.value.generating) {
-            val typed = mutable.value.question.trim()
-            if (typed.isBlank()) return notice("请输入问题，或等本题转写定稿")
-            questions.enqueue(typed)
-        }
-        mutable.value = mutable.value.copy(queuedQuestions = questions.size)
-        drain()
     }
 
     private fun drain() {
@@ -2687,6 +2697,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchedDedupKey: String? = transcriptQuestionDispatcher.currentDispatchedDedupKey(),
         oralQuestionIdParam: Long? = null,
         oralRevisionParam: Int = 1,
+        manualRequest: Boolean = false,
     ) {
         // P1: Synchronously reconcile against any permanently deleted or switched live session BEFORE
         // building prompt context so deleted Q&A turns can NEVER enter subsequent LLM requests.
@@ -2864,7 +2875,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 requestChineseTranslation,
                 spokenStyleSnapshot,
                 preserveTerms,
-                semanticNonQuestionGuard = oralRecord?.frame?.requiresSemanticCheck == true,
+                semanticNonQuestionGuard = if (manualRequest) false else oralRecord?.frame?.requiresSemanticCheck == true,
             )
             // BIL-05 & BIL-10: Incremental paragraph-by-paragraph Chinese follow-up coordinator for English turns.
             // Streams English first with zero blocking; translation failures NEVER block or overwrite English.
@@ -3163,7 +3174,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                     val revokedWhileStreaming = isRequestSessionDeletedOrSwitched(requestSessionId, historyWriteToken)
                     if (answerRequests.isCurrent(id) && !revokedWhileStreaming) {
                         output += token
-                        val parsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = false)
+                        val parsed = BilingualTranslation.parseStreamingResponse(
+                            output,
+                            requestChineseTranslation,
+                            isFinal = false,
+                            allowNonQuestionMarker = !manualRequest,
+                        )
                         // LIVE-14: while a semantic-fallback skip marker is streaming, suppress all display
                         // updates so partial marker text never flickers into the answer area.
                         if (parsed.awaitingMarker || parsed.isNonQuestion) return@post
@@ -3216,8 +3232,13 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         val completed = mutable.value
                         if (error == null) {
-                            val finalParsed = BilingualTranslation.parseStreamingResponse(output, requestChineseTranslation, isFinal = true)
-                            if (finalParsed.isNonQuestion) {
+                            val finalParsed = BilingualTranslation.parseStreamingResponse(
+                                output,
+                                requestChineseTranslation,
+                                isFinal = true,
+                                allowNonQuestionMarker = !manualRequest,
+                            )
+                            if (!manualRequest && finalParsed.isNonQuestion) {
                                 // LIVE-14: the single authorized answer request also judged the uncertain
                                 // candidate. Non-question markers are filtered here: no answer/history/UI
                                 // leakage, no translation call, bounded diagnostics, stale-safe.
@@ -3338,6 +3359,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                                 return@post
                             }
                             oralAnswers.clearActiveRequest()
+                            transcriptQuestionDispatcher.onAnswerCompleted()
                             val deliveredState = liveHistorySaveCoordinator.completeAnswerDelivery(
                                 completed = completed,
                                 rawOutput = output,
@@ -3411,6 +3433,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                             mutable.value = syncOralHistory(
                                 completed.withAnswerFailure(error).copy(
                                     oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.FAILED else completed.oralStatus,
+                                    spokenTriggerStatus = if (manualRequest) {
+                                        "回答失败：${error.orEmpty().take(80)}"
+                                    } else {
+                                        completed.spokenTriggerStatus
+                                    },
                                 ),
                             )
                         }
@@ -3458,6 +3485,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             }
             if (!dispatched) {
                 cancelTurnTranslationScope(translationScope)
+                if (manualRequest) transcriptQuestionDispatcher.onManualAnswerFailed()
                 runCatching { syncWithHistoryState(historyController().state.value, historyController()) }
                 return@launch
             }
@@ -3471,6 +3499,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 mutable.value = syncOralHistory(
                     mutable.value.withAnswerFailure("请求配置无效，请检查模型和凭证").copy(
                         oralStatus = if (effectiveOralQuestionId != null) OralQuestionStatus.FAILED else mutable.value.oralStatus,
+                        spokenTriggerStatus = if (manualRequest) "回答失败：请求配置无效，请检查模型和凭证" else mutable.value.spokenTriggerStatus,
                     ),
                 )
                 return@launch

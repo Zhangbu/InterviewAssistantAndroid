@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import android.media.MediaRecorder
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -160,7 +161,7 @@ class LocalMicTriggerChannelTest {
         val channel = LocalMicTriggerChannel(
             openDecoder = { decoder },
             openCapture = { LocalMicCaptureResult.Ready(capture) },
-            meetingCaptureRunning = { conflict.get() },
+            meetingMicrophoneInUse = { _ -> conflict.get() },
             onStatus = { if (it.contains("冲突")) conflictReported.countDown() },
             onUtterance = { utterances += it },
             onExited = { exitLatch.countDown() },
@@ -242,6 +243,184 @@ class LocalMicTriggerChannelTest {
         }
     }
 
+    @Test
+    fun policyRequiresExplicitConsentAndReportsEveryGateReasonInOrder() {
+        fun evaluate(
+            mode: SpokenTriggerMode = SpokenTriggerMode.HYBRID,
+            consent: Boolean = true,
+            modelInstalled: Boolean = true,
+            hasPermission: Boolean = true,
+            meetingMicrophoneInUse: Boolean = false,
+            microphoneMuted: Boolean = false,
+            capabilityAvailable: Boolean = true,
+        ) = LocalMicTriggerPolicy.evaluate(
+            mode = mode,
+            consent = consent,
+            modelInstalled = modelInstalled,
+            hasPermission = hasPermission,
+            meetingMicrophoneInUse = meetingMicrophoneInUse,
+            microphoneMuted = microphoneMuted,
+            capabilityAvailable = capabilityAvailable,
+        )
+
+        // Default OFF: without explicit consent the channel never opens capture or model.
+        assertEquals(LocalMicTriggerGate.CONSENT_REQUIRED, evaluate(consent = false))
+        assertEquals(LocalMicTriggerGate.MODE_AUTO_DISABLED, evaluate(mode = SpokenTriggerMode.AUTO))
+        assertEquals(LocalMicTriggerGate.CAPABILITY_MISSING, evaluate(capabilityAvailable = false))
+        assertEquals(LocalMicTriggerGate.PERMISSION_MISSING, evaluate(hasPermission = false))
+        assertEquals(LocalMicTriggerGate.MODEL_MISSING, evaluate(modelInstalled = false))
+        assertEquals(LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT, evaluate(meetingMicrophoneInUse = true))
+        assertEquals(LocalMicTriggerGate.MICROPHONE_MUTED, evaluate(microphoneMuted = true))
+        // Internal playback capture is not a microphone conflict: when only the meeting microphone
+        // flag is clear, an authorized/available configuration is READY.
+        assertEquals(LocalMicTriggerGate.READY, evaluate())
+        assertEquals(LocalMicTriggerGate.READY, evaluate(mode = SpokenTriggerMode.SPOKEN_TRIGGER))
+    }
+
+    @Test
+    fun activeRecordingRuleIgnoresPlaybackCaptureAndOwnSessionButDetectsOtherMic() {
+        val own = 77
+        // Another app recording from a microphone source is a real meeting-microphone conflict.
+        assertTrue(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.MIC, 12, own))
+        assertTrue(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.VOICE_RECOGNITION, 13, own))
+        assertTrue(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 14, own))
+        // Internal playback capture (REMOTE_SUBMIX / media projection) is not microphone capture.
+        assertFalse(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.REMOTE_SUBMIX, 15, own))
+        assertFalse(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.DEFAULT, 16, own))
+        // This channel's own AudioRecord session never conflicts with itself.
+        assertFalse(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.VOICE_RECOGNITION, own, own))
+        // Unknown own session (0) must not accidentally exclude a real other capture.
+        assertTrue(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.MIC, 0, 0))
+    }
+
+    @Test
+    fun startFailuresReportConcreteReasonAndOpenNoResources() {
+        fun assertFailure(
+            expected: String,
+            expectedCaptureOpens: Int = 0,
+            openDecoder: (() -> OfflineSpeechDecoder)? = { FakeDecoder() },
+            permissionGranted: () -> Boolean = { true },
+            meetingMicrophoneInUse: (Int) -> Boolean = { false },
+            microphoneMuted: () -> Boolean = { false },
+            openCapture: () -> LocalMicCaptureResult = { LocalMicCaptureResult.Ready(IdleCapture()) },
+        ) {
+            val statuses = Collections.synchronizedList(mutableListOf<String>())
+            var captureOpens = 0
+            val channel = LocalMicTriggerChannel(
+                openDecoder = openDecoder,
+                openCapture = {
+                    captureOpens++
+                    openCapture()
+                },
+                permissionGranted = permissionGranted,
+                meetingMicrophoneInUse = meetingMicrophoneInUse,
+                microphoneMuted = microphoneMuted,
+                onStatus = { statuses += it },
+                onUtterance = {},
+            )
+            assertFalse(channel.start())
+            assertFalse(channel.isRunning())
+            assertTrue(channel.hasExited())
+            assertTrue("expected status containing '$expected', got ${statuses.lastOrNull()}",
+                statuses.lastOrNull().orEmpty().contains(expected))
+            assertEquals("gate failures must not open capture", expectedCaptureOpens, captureOpens)
+        }
+
+        assertFailure("本地离线模型", openDecoder = null)
+        assertFailure("麦克风权限", permissionGranted = { false })
+        assertFailure("会议麦克风冲突", meetingMicrophoneInUse = { true })
+        assertFailure("麦克风已静音", microphoneMuted = { true })
+        assertFailure(
+            "无法占用麦克风",
+            expectedCaptureOpens = 1,
+            openCapture = { LocalMicCaptureResult.Unavailable("无法占用麦克风，已降级为立即回答按钮") },
+        )
+    }
+
+    @Test
+    fun ownAudioSessionIdIsPassedToConflictCheckAndOtherSpeakerOkNeverTriggers() {
+        val observedSessionIds = Collections.synchronizedList(mutableListOf<Int>())
+        val conflict = AtomicBoolean(false)
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val exitLatch = CountDownLatch(1)
+        val capture = ScriptedCapture(audioSessionId = 4242)
+        val channel = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(capture) },
+            meetingMicrophoneInUse = { id ->
+                observedSessionIds += id
+                conflict.get()
+            },
+            onStatus = { statuses += it },
+            onUtterance = {},
+            onExited = { exitLatch.countDown() },
+        )
+        try {
+            assertTrue(channel.start())
+            val deadline = System.currentTimeMillis() + 2_000
+            while (observedSessionIds.none { it == 4242 } && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue("reader loop must pass its own AudioRecord session id", observedSessionIds.contains(4242))
+            conflict.set(true)
+            assertTrue(exitLatch.await(2, TimeUnit.SECONDS))
+            assertTrue(channel.awaitExitedForTest(2_000))
+            assertTrue(statuses.any { it.contains("会议麦克风冲突") && it.contains("立即回答按钮") })
+        } finally {
+            runCatching { channel.stop(notify = false) }
+            channel.awaitExitedForTest(2_000)
+        }
+
+        // Interviewer playback saying OK/OK next never triggers; only the verified user
+        // (SELF voiceprint or local-mic transcript) can trigger the pending question.
+        val coordinator = SpokenTriggerCoordinator()
+        val words = SpokenTriggerWords.defaults
+        val topic = "turn:0"
+        assertTrue(coordinator.observeInterviewerFragment(
+            "How does HashMap resize?", 1L, SpeakerIdentity.OTHER, topic, 1_000L,
+        ))
+        listOf("OK", "OK next").forEachIndexed { i, text ->
+            val decision = coordinator.onFinalizedUtterance(
+                text = text,
+                finalIndex = 10L + i,
+                speaker = SpeakerIdentity.OTHER,
+                mode = SpokenTriggerMode.HYBRID,
+                triggerWords = words,
+                inFlight = false,
+                topicKey = topic,
+                nowMs = 2_000L + i * 100L,
+                verifiedUser = false,
+            )
+            assertFalse("interviewer '$text' must not trigger", decision.submitted)
+        }
+        // An interviewer utterance with a trigger prefix and a question is still not a user trigger.
+        val repeated = coordinator.onFinalizedUtterance(
+            text = "OK, how does HashMap resize?",
+            finalIndex = 12L,
+            speaker = SpeakerIdentity.OTHER,
+            mode = SpokenTriggerMode.HYBRID,
+            triggerWords = words,
+            inFlight = false,
+            topicKey = topic,
+            nowMs = 2_300L,
+            verifiedUser = false,
+        )
+        assertFalse("interviewer question with trigger prefix must not trigger", repeated.submitted)
+        assertEquals("OK, how does HashMap resize?", coordinator.latestPendingText(3_000L))
+        val selfDecision = coordinator.onFinalizedUtterance(
+            text = "OK",
+            finalIndex = 20L,
+            speaker = SpeakerIdentity.SELF,
+            mode = SpokenTriggerMode.HYBRID,
+            triggerWords = words,
+            inFlight = false,
+            topicKey = topic,
+            nowMs = 3_100L,
+        )
+        assertTrue(selfDecision.submitted)
+        assertEquals("OK, how does HashMap resize?", selfDecision.question)
+    }
+
     private class FakeDecoder(
         private val block: CountDownLatch? = null,
         private val started: CountDownLatch? = null,
@@ -264,7 +443,7 @@ class LocalMicTriggerChannelTest {
         }
     }
 
-    private class IdleCapture : LocalMicCapture {
+    private class IdleCapture(override val audioSessionId: Int = 0) : LocalMicCapture {
         val interrupts = AtomicInteger(0)
         val releases = AtomicInteger(0)
         private val monitor = java.lang.Object()
@@ -293,6 +472,7 @@ class LocalMicTriggerChannelTest {
 
     /** Feeds 6 loud chunks (600ms) then 7 silent chunks so the real SpeechSegmenter emits one segment. */
     private class ScriptedCapture(
+        override val audioSessionId: Int = 0,
         private val loudChunks: Int = 6,
         private val quietChunks: Int = 7,
     ) : LocalMicCapture {
