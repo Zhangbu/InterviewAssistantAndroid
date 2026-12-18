@@ -66,4 +66,12 @@
     <string name="local_kb_dialog_edit_title">编辑知识库</string>
     <string name="local_kb_dialog_delete_library_title">删除知识库“%1$s”？</string>
     <string name="local_kb_dialog_delete_library_body">其中的文档和片段会一并删除，后续检索不再召回。</string>
+    <string name="local_kb_recommended_title">内置推荐题库</string>
+    <string name="local_kb_recommended_subtitle">随包内置快照 · 无需粘贴或联网</string>
+    <string name="local_kb_recommended_description">开源面试题库：%1$s（MIT 许可）。仅内置正式 data 题目文件；删除后不会自动恢复，可在此手动重新导入。</string>
+    <string name="local_kb_recommended_meta">来源提交：%1$s · 许可：MIT · 内置快照</string>
+    <string name="local_kb_recommended_source">在 GitHub 查看仓库来源（MIT）：%1$s</string>
+    <string name="local_kb_recommended_source_short">查看仓库来源（MIT）</string>
+    <string name="local_kb_recommended_action_import">导入内置推荐题库</string>
+    <string name="local_kb_recommended_action_reimport">重新导入内置推荐题库</string>
 </resources>

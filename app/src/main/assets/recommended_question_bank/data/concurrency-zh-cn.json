@@ -1,0 +1,1515 @@
+{
+  "schemaVersion": 1,
+  "bankId": "concurrency-zh-cn",
+  "title": "Java 并发编程",
+  "language": "zh-CN",
+  "version": 4,
+  "questions": [
+    {
+      "id": "concurrency-zh-cn-0001",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Java并发",
+        "ReentrantLock",
+        "AQS"
+      ],
+      "question": "ReentrantLock 的底层实现原理是什么？",
+      "aliases": [
+        "ReentrantLock 原理",
+        "ReentrantLock 如何基于 AQS 实现",
+        "公平锁与非公平锁的实现区别"
+      ],
+      "answer": "ReentrantLock 基于 AbstractQueuedSynchronizer（AQS）实现，内部有公平与非公平两种同步器。AQS 用一个 `volatile int state` 表示锁状态：0 表示未被持有，大于 0 表示重入次数；同时记录独占线程 `exclusiveOwnerThread`。加锁时先用 CAS 把 state 从 0 改为 1，成功即获得锁；若当前线程已持有，则 state 加一实现可重入。失败的线程会被包装成 Node 节点，通过 CAS 尾插到 CLH 变体双向队列中排队，并用 `LockSupport.park` 阻塞，等待前驱节点唤醒后再次尝试抢锁。解锁时 state 减一，减到 0 才释放并唤醒后继。非公平锁在加锁入口可直接 CAS 抢占，不看队列，吞吐更高但可能饥饿；公平锁必须先检查队列中是否有更早等待者。`Condition` 则维护独立的条件等待队列，`await` 会释放锁并挂起，`signal` 将节点移回同步队列竞争。",
+      "keyPoints": [
+        "基于 AQS，state 表示锁状态与重入次数",
+        "CAS 抢锁，失败入 CLH 变体队列并 park 阻塞",
+        "非公平可插队抢占，公平需排队",
+        "Condition 使用独立条件队列",
+        "解锁 state 归零才唤醒后继"
+      ],
+      "followUps": [
+        "AQS 的独占与共享模式有什么区别？",
+        "为什么唤醒时只唤醒后继节点？",
+        "ReentrantLock 的 tryLock 有什么用途？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "ThreadLocal",
+        "内存泄漏"
+      ],
+      "question": "ThreadLocal 为什么可能造成内存泄漏？如何避免？",
+      "aliases": [
+        "ThreadLocal 内存泄漏原因",
+        "ThreadLocal 弱引用为什么还会泄漏",
+        "ThreadLocal 使用注意事项"
+      ],
+      "answer": "每个 Thread 内部持有一个 ThreadLocalMap，键是 ThreadLocal 对象本身，值是业务数据。Map 的 Entry 对键使用弱引用，但对值是强引用。当外部不再持有 ThreadLocal 时，键可被垃圾回收变为 null，而值仍被线程的 Map 强引用；如果线程来自线程池、长期存活且不退出，这部分值就无法回收，形成泄漏，严重时还会把上一个任务的数据带到下一个任务。ThreadLocalMap 在 get、set、remove 时会顺带清理键为 null 的条目，但这只是机会式清理，不能依赖。避免方法很明确：使用完必须在 `finally` 中调用 `remove()`；把 ThreadLocal 定义为 `private static final` 并控制生命周期；在线程池场景每次任务结束都清理。还要避免往 ThreadLocal 里放大对象或缓存集合而不释放。",
+      "keyPoints": [
+        "Thread 持有 ThreadLocalMap，键弱引用、值强引用",
+        "键被回收后值仍被长寿线程引用",
+        "线程池线程长期存活放大泄漏与串数据风险",
+        "用完在 finally 中 remove()",
+        "机会式清理不能替代主动清理"
+      ],
+      "followUps": [
+        "ThreadLocalMap 为什么用开放寻址而不是 HashMap？",
+        "InheritableThreadLocal 有什么额外风险？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Java并发",
+        "Thread",
+        "线程启动"
+      ],
+      "question": "Thread 的 start() 与 run() 有什么区别？",
+      "aliases": [
+        "start 和 run 的区别",
+        "直接调用 run 会启动线程吗",
+        "为什么 start 不能重复调用"
+      ],
+      "answer": "`run()` 只是普通方法，定义线程要执行的任务逻辑；直接调用 `run()` 不会创建新线程，代码就在当前调用线程中同步执行，执行完才返回。`start()` 才是启动线程的入口：它会让 JVM 创建并登记一个新的操作系统线程（在虚拟线程场景下则是虚拟线程的调度），新线程就绪后由 JVM 回调目标的 `run()`，调用 `start()` 的线程则立即继续往下走，两条执行流并行推进。`start()` 内部会检查线程状态，同一 Thread 对象只能启动一次，重复调用会抛出 `IllegalThreadStateException`；线程结束后也不能重启，需要新建 Thread 对象。实际开发中更推荐把任务写成 Runnable 或 Callable 交给线程池，而不是继承 Thread 并手动管理生命周期。",
+      "keyPoints": [
+        "run 是普通方法，直接调用在当前线程同步执行",
+        "start 创建新线程并由 JVM 回调 run",
+        "start 后调用线程与新线程并行",
+        "同一 Thread 只能 start 一次",
+        "优先用线程池管理任务"
+      ],
+      "followUps": [
+        "线程的生命周期有哪些状态？",
+        "为什么不推荐继承 Thread 实现任务？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "synchronized",
+        "ReentrantLock"
+      ],
+      "question": "synchronized 与 ReentrantLock 有什么区别？如何选型？",
+      "aliases": [
+        "synchronized 和 Lock 对比",
+        "什么时候用 ReentrantLock",
+        "两种锁的功能差异"
+      ],
+      "answer": "两者都是可重入的独占锁，但定位不同。`synchronized` 是 JVM 内置的监视器锁，语法简单，作用于方法或代码块，进入退出由字节码指令管理，异常时自动释放，不易出错，现代 JVM 对它做了大量优化，常规互斥场景足够。`ReentrantLock` 是 JDK 类库基于 AQS 实现的显式锁，必须手动 `lock()` 并在 `finally` 中 `unlock()`，漏放会死锁；但它功能更强：支持公平与非公平、可中断地等待锁 `lockInterruptibly()`、限时尝试 `tryLock(timeout)`、以及多个 Condition 条件队列，适合需要超时放弃、响应中断、复杂等待通知或公平排队的场景。选型原则是默认用 synchronized 保持简单，只有确需上述高级特性时才用 ReentrantLock，并严格配对加解锁。",
+      "keyPoints": [
+        "synchronized 是 JVM 内置锁，自动释放",
+        "ReentrantLock 基于 AQS，需手动解锁",
+        "ReentrantLock 支持公平、可中断、限时尝试",
+        "ReentrantLock 可有多个 Condition",
+        "默认选 synchronized，需要高级特性再选 Lock"
+      ],
+      "followUps": [
+        "tryLock 如何用来避免死锁？",
+        "synchronized 能被中断吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Java并发",
+        "synchronized",
+        "Monitor"
+      ],
+      "question": "synchronized 的底层实现与 Monitor 机制是怎样的？",
+      "aliases": [
+        "synchronized 原理",
+        "对象头 Mark Word 与锁状态",
+        "偏向锁轻量级锁重量级锁"
+      ],
+      "answer": "每个 Java 对象都关联一个监视器 Monitor，对象头中的 Mark Word 记录锁状态与持有线程等信息。同步代码块编译为 `monitorenter` 与 `monitorexit` 指令，同步方法则靠方法表上的 `ACC_SYNCHRONIZED` 标志由 JVM 在调用时加解锁；进入时若 Monitor 计数为 0 则当前线程成为持有者并计数加一，重入继续加一，退出时减一，归零释放。历史上 HotSpot 有锁升级路径：无竞争时偏向锁只记录线程 ID，轻微竞争时轻量级锁用 CAS 在栈帧与 Mark Word 间交换锁记录，激烈竞争才膨胀为重量级锁，阻塞等待者进入 Monitor 的等待队列并涉及操作系统互斥。需要注意，偏向锁已在 JDK 15 默认禁用、JDK 18 移除，现代 JDK 主要走轻量级与重量级路径，面试时不应再把偏向锁当现行机制。",
+      "keyPoints": [
+        "对象关联 Monitor，Mark Word 记录锁状态",
+        "代码块用 monitorenter/monitorexit，方法用 ACC_SYNCHRONIZED",
+        "重入靠 Monitor 计数增减",
+        "历史升级：偏向→轻量级→重量级",
+        "偏向锁 JDK 15 默认禁用、JDK 18 移除"
+      ],
+      "followUps": [
+        "轻量级锁的 CAS 失败后会发生什么？",
+        "自旋锁适合什么场景？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "volatile",
+        "JMM"
+      ],
+      "question": "volatile 适用于什么场景？它能保证线程安全吗？",
+      "aliases": [
+        "volatile 作用",
+        "volatile 能保证原子性吗",
+        "volatile 使用场景"
+      ],
+      "answer": "`volatile` 提供两项保证：可见性与有序性。写 volatile 变量会把值刷新到主内存，读则从主内存获取最新值，避免线程读到缓存中的旧值；同时它建立 happens-before 关系，禁止其前后的读写被重排到另一侧，从而保证发布顺序。它适合状态标志、开关、单例的双重检查、以及一写多读的配置引用等场景。但 volatile 不保证复合操作的原子性，例如 `count++` 包含读、加、写三步，多线程下仍会丢失更新，所以单靠 volatile 不能保证线程安全。需要原子计数应使用 AtomicInteger 等原子类或加锁；需要多变量一致性也要用锁。判断标准是：操作本身是否单步且不依赖旧值，依赖旧值做更新就不适合只用 volatile。",
+      "keyPoints": [
+        "volatile 保证可见性",
+        "volatile 保证有序性与 happens-before",
+        "适合标志位、一写多读、双重检查锁",
+        "不保证 count++ 等复合操作原子性",
+        "原子更新用 Atomic 类或锁"
+      ],
+      "followUps": [
+        "volatile 与 synchronized 在内存语义上有何异同？",
+        "为什么 volatile 不能替代锁保护多变量不变量？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Java并发",
+        "wait",
+        "sleep"
+      ],
+      "question": "wait() 与 sleep() 有什么区别？",
+      "aliases": [
+        "wait 和 sleep 对比",
+        "wait 会释放锁吗",
+        "sleep 属于哪个类"
+      ],
+      "answer": "`sleep()` 是 Thread 的静态方法，让当前线程暂停指定时间，暂停期间不释放已持有的锁，时间到自动恢复就绪，任何地方都可调用，常用于延时或轮询退避。`wait()` 是 Object 的方法，必须在持有该对象监视器锁的同步块中调用，否则抛 `IllegalMonitorStateException`；调用后线程释放锁并进入该对象的等待集，直到其他线程对同一对象调用 `notify()` 或 `notifyAll()`、或超时、或被中断，才重新竞争锁，拿到锁后从 wait 处继续。两者被中断都会抛 InterruptedException 且清除中断标志，需要妥善处理。实际开发中，线程协作优先用 Condition、CountDownLatch、BlockingQueue 等高级工具，裸用 wait/notify 易漏通知、难维护。",
+      "keyPoints": [
+        "sleep 是 Thread 静态方法，不释放锁",
+        "wait 是 Object 方法，必须持锁调用",
+        "wait 释放锁并等待 notify/超时/中断",
+        "两者中断都抛 InterruptedException",
+        "协作优先用高级并发工具"
+      ],
+      "followUps": [
+        "为什么 wait 必须放在循环中检查条件？",
+        "notify 与 notifyAll 如何选择？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "单例模式",
+        "双重检查锁"
+      ],
+      "question": "双重检查锁定单例为什么必须给实例变量加 volatile？",
+      "aliases": [
+        "DCL 为什么加 volatile",
+        "双重检查锁指令重排",
+        "半初始化对象问题"
+      ],
+      "answer": "双重检查锁先在锁外判空，空才进同步块再判空并创建实例，以兼顾性能与单例。问题出在 `instance = new Singleton()` 并非原子操作，大致分三步：分配内存、执行构造初始化、把引用指向内存。编译器与处理器允许指令重排，可能先发布引用、后完成初始化。此时另一线程在锁外第一次判空看到引用非空，便直接返回一个尚未构造完成的半初始化对象，访问其字段可能得到默认值甚至引发异常。给 instance 加 `volatile` 后，写操作具有释放语义，禁止初始化与引用发布重排，保证引用可见时对象已完全构造；读操作具有获取语义，保证读到完整状态。没有 volatile 时，在弱内存模型硬件上该问题真实可复现，不能靠测试没出错来侥幸。",
+      "keyPoints": [
+        "new 分配、初始化、发布引用三步可重排",
+        "无 volatile 可能发布半初始化对象",
+        "锁外判空线程会直接拿到未构造完成实例",
+        "volatile 写禁止重排，保证安全发布",
+        "volatile 读保证看到完整初始化状态"
+      ],
+      "followUps": [
+        "静态内部类单例为什么不需要 volatile？",
+        "枚举单例有什么优势？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "乐观锁",
+        "CAS"
+      ],
+      "question": "乐观锁与悲观锁有什么区别？乐观锁通常如何实现？",
+      "aliases": [
+        "乐观锁悲观锁对比",
+        "CAS 实现乐观锁",
+        "版本号乐观锁"
+      ],
+      "answer": "悲观锁假设冲突经常发生，先独占资源再操作，如 synchronized、数据库行锁的 `select ... for update`，优点是逻辑简单、强一致，缺点是阻塞与上下文切换开销，竞争激烈时吞吐下降。乐观锁假设冲突较少，不预先加锁，提交时再校验数据是否被改过，校验通过才更新，失败则重试或报错，适合读多写少、冲突低的场景。实现主要有两种：一是版本号，表中加 version 字段，更新时 `where id=? and version=?` 并把 version 加一，影响行数为 0 说明已被修改；二是 CAS，比较内存值与期望值，相等才原子写入新值，Java 的 Atomic 类与数据库条件更新都属此类。乐观锁要注意重试上限与 ABA 问题，即值被改走又改回看似未变。",
+      "keyPoints": [
+        "悲观锁先独占，适合高冲突",
+        "乐观锁提交时校验，适合读多写少",
+        "版本号用条件更新校验",
+        "CAS 比较期望值后原子写入",
+        "乐观锁需处理重试与 ABA"
+      ],
+      "followUps": [
+        "CAS 自旋在高竞争下有什么问题？",
+        "乐观锁重试应该如何退避？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0010",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "死锁",
+        "锁顺序"
+      ],
+      "question": "死锁产生的四个必要条件是什么？如何预防和解决？",
+      "aliases": [
+        "死锁四条件",
+        "如何避免死锁",
+        "线上死锁排查"
+      ],
+      "answer": "死锁需同时满足四个条件：互斥，资源一次只能被一个线程占用；占有且等待，线程已持有资源又等待其他资源；不可剥夺，已分配资源不能被强制收回，只能主动释放；循环等待，线程间形成环形等待链。破坏任一条件即可预防：最常用的是统一全局加锁顺序，所有线程按相同次序获取多把锁，破坏循环等待；用 `tryLock` 带超时尝试，拿不到就释放已持锁并退避重试，破坏占有且等待；缩小锁粒度、减少嵌套加锁、避免持锁调用外部未知代码，也能降低风险。已发生死锁时可用 `jstack` 或线程转储查看 BLOCKED 线程与锁持有关系定位环路，修复后重启进程；数据库死锁则靠事务回滚与重试，并通过统一访问顺序、缩短事务来减少。预防重于事后排查，设计阶段就应明确锁的获取次序。",
+      "keyPoints": [
+        "互斥、占有且等待、不可剥夺、循环等待",
+        "统一加锁顺序破坏循环等待",
+        "tryLock 超时释放重试",
+        "缩小锁粒度、避免嵌套与持锁外调",
+        "jstack 定位锁环路"
+      ],
+      "followUps": [
+        "如何用 ThreadMXBean 检测死锁？",
+        "活锁与死锁有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "CAS",
+        "ABA"
+      ],
+      "question": "什么是 CAS 的 ABA 问题？如何解决？",
+      "aliases": [
+        "ABA 问题原理",
+        "AtomicStampedReference 作用",
+        "CAS 缺陷"
+      ],
+      "answer": "CAS 只比较当前值是否等于期望值，不关心中间是否被改过。若变量先从 A 被改成 B，又被改回 A，执行 CAS 的线程看到仍是 A，便误以为无人修改而成功更新，这就是 ABA 问题。它在普通计数场景通常无害，但在链表栈、对象复用、内存回收等场景危害明显：节点被弹出、释放、又以相同地址或值重新入栈，CAS 成功却破坏结构一致性。解决办法是给值附加单调递增的版本号或时间戳，每次修改同时更新版本，CAS 时一并校验。Java 提供了 `AtomicStampedReference`，把引用与 int 标记戳一起原子比较更新；`AtomicMarkableReference` 则用布尔标记，适合只需区分是否被改过的场景。数据库乐观锁的 version 字段也是同一思想。",
+      "keyPoints": [
+        "CAS 只看当前值，不知中间变化",
+        "A→B→A 会被误判为未修改",
+        "链表栈与对象复用场景危害大",
+        "附加版本号或时间戳一并校验",
+        "AtomicStampedReference 是标准解法"
+      ],
+      "followUps": [
+        "AtomicMarkableReference 适合什么场景？",
+        "无锁栈为什么容易遇到 ABA？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0012",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "ThreadLocal",
+        "内存泄漏"
+      ],
+      "question": "ThreadLocal 是什么？它的底层实现原理是怎样的？",
+      "aliases": [
+        "ThreadLocal 原理",
+        "ThreadLocalMap 是什么",
+        "ThreadLocal 为什么会内存泄漏"
+      ],
+      "answer": "**定义**：`ThreadLocal<T>` 为每个线程提供独立的变量副本，线程间互不干扰，常用于保存用户上下文、日期格式化器等线程私有状态，避免传参和加锁。\n\n**底层实现**：每个 `Thread` 对象内部持有一个 `ThreadLocalMap`（`threadLocals` 字段）。`set/get` 时以当前 `ThreadLocal` 实例为 key，在当前线程的 Map 中存取 value；所以隔离性来自“数据挂在线程自己身上”，而不是加锁。`ThreadLocalMap` 是定制哈希表，采用开放寻址法（线性探测）解决冲突，初始容量 16，扩容阈值为容量的 2/3。\n\n**弱引用与泄漏**：Map 的 Entry 继承 `WeakReference<ThreadLocal>`，key 是弱引用，`ThreadLocal` 对象被回收后 key 变为 `null`；但 value 是强引用，若线程长期存活（如线程池线程）且未清理，value 无法回收，造成内存泄漏。JDK 在 `get/set/remove` 时会顺带清理 key 为 `null` 的过期条目，但不能完全依赖。\n\n**最佳实践**：用完必须在 `finally` 中调用 `remove()`，尤其在线程池、Web 容器等线程复用场景；不要用它传递大对象或替代方法参数。",
+      "keyPoints": [
+        "每线程独立副本，数据存于 Thread 内部的 ThreadLocalMap",
+        "以 ThreadLocal 实例为 key，开放寻址法解决哈希冲突",
+        "key 为弱引用、value 为强引用，线程复用时未 remove 会泄漏",
+        "get/set/remove 时会清理 key 为 null 的过期条目",
+        "用完在 finally 中 remove()"
+      ],
+      "followUps": [
+        "InheritableThreadLocal 与 ThreadLocal 有什么区别？",
+        "为什么 Entry 的 key 用弱引用而不是强引用或软引用？",
+        "在虚拟线程场景下使用 ThreadLocal 有什么注意事项？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0013",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Java并发",
+        "线程池",
+        "Executor"
+      ],
+      "question": "什么是线程池？为什么要用线程池，而不是每次都新建线程？",
+      "aliases": [
+        "为什么使用线程池",
+        "线程池的作用",
+        "线程池解决了什么问题"
+      ],
+      "answer": "**定义**：线程池是预先创建并复用一组工作线程来执行任务的机制，Java 中以 `ExecutorService`/`ThreadPoolExecutor` 为代表，任务提交到队列，由池中线程竞争取走执行。\n\n**为什么不用新建线程**：\n\n- **创建销毁开销大**：线程创建涉及栈内存分配（默认约 1MB）和操作系统调度资源，频繁创建销毁浪费 CPU 与内存。\n- **数量不可控**：无限制新建线程会导致上下文切换剧烈、内存耗尽甚至 OOM，系统吞吐反而下降。\n- **缺乏统一管理**：新建线程难以做限流、排队、超时、监控、优雅关闭和异常处理。\n\n**线程池的价值**：复用线程降低开销；通过有界队列和最大线程数对并发度做背压保护；提供 `Future`、拒绝策略、生命周期管理（`shutdown`/`awaitTermination`）等统一抽象。\n\n**注意**：线程池不是越大越好，CPU 密集型任务线程数接近核数即可，IO 密集型可适当放大；生产环境应显式配置参数，避免使用无界队列的默认工厂方法导致任务堆积 OOM。",
+      "keyPoints": [
+        "预创建并复用工作线程，任务经队列分发执行",
+        "新建线程开销大且数量不可控，易 OOM 和频繁上下文切换",
+        "线程池提供限流、排队、拒绝策略和生命周期管理",
+        "CPU 密集型与 IO 密集型线程数配置思路不同",
+        "避免无界队列导致任务堆积"
+      ],
+      "followUps": [
+        "CPU 密集型和 IO 密集型任务的线程数分别怎么估算？",
+        "为什么不推荐用 Executors 工厂方法创建线程池？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0014",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "虚拟线程",
+        "Java 21"
+      ],
+      "question": "什么是虚拟线程？它适用于哪些场景，不适用于哪些场景？",
+      "aliases": [
+        "虚拟线程原理",
+        "Virtual Thread 适用场景",
+        "虚拟线程和平台线程区别"
+      ],
+      "answer": "**定义**：虚拟线程是 Java 21 正式发布的轻量级线程（JEP 444），由 JVM 调度而非操作系统。它运行在少量平台线程（载体线程，carrier thread）之上，阻塞时（如网络/磁盘 IO、`sleep`）会从载体上卸载（unmount），释放载体去执行其他虚拟线程；恢复时再挂载（mount）到某个载体继续。创建成本极低，可以为每个请求开一个虚拟线程，用同步阻塞的编程模型获得高并发吞吐。\n\n**适用场景**：IO 密集型、高并发且大量时间在等待的服务，如 Web 接口、RPC 调用、数据库访问；把“线程池 + 异步回调”简化为“一请求一线程”的直观代码。\n\n**不适用场景**：\n\n- CPU 密集型计算：载体数量受核数限制，虚拟线程不会增加算力。\n- 需要池化限流的资源：虚拟线程不应池化，限流应改用信号量等手段。\n- **Pinning（钉住）**：虚拟线程在 `synchronized` 块内阻塞或执行 native 方法时无法卸载，会钉住载体线程，降低吞吐；JDK 24（JEP 491）已消除 `synchronized` 导致的 pinning，但老版本需改用 `ReentrantLock` 规避。\n\n另外虚拟线程默认是守护线程，`ThreadLocal` 滥用也会放大内存占用。",
+      "keyPoints": [
+        "Java 21 正式特性，由 JVM 调度，运行在载体线程之上",
+        "阻塞时卸载、恢复时挂载，IO 等待不占用载体",
+        "适合 IO 密集型高并发，可用同步模型写高吞吐服务",
+        "不适合 CPU 密集型，不应池化虚拟线程",
+        "synchronized 内阻塞曾导致 pinning，JDK 24 已修复"
+      ],
+      "followUps": [
+        "虚拟线程的调度器默认并行度是多少？如何调整？",
+        "为什么说虚拟线程不应该被池化？那如何做限流？",
+        "如何检测应用中是否存在 pinning 问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0015",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Java并发",
+        "线程中断",
+        "interrupt"
+      ],
+      "question": "如何正确地停止一个正在运行的线程？为什么不能用 stop()？",
+      "aliases": [
+        "如何停止线程",
+        "interrupt 停止线程",
+        "Thread.stop 为什么废弃"
+      ],
+      "answer": "**原则**：Java 没有强制杀死线程的安全方式，停止线程必须靠**协作式中断**：请求方发出信号，线程自己在合适时机退出。\n\n**推荐做法**：\n\n- 调用 `thread.interrupt()` 设置中断标志；目标线程在循环中检查 `Thread.currentThread().isInterrupted()`，为真则清理资源并退出。\n- 若线程阻塞在 `sleep/wait/join` 或可中断的 IO（如 `Future.get`、`BlockingQueue.take`），这些方法会抛出 `InterruptedException`，同时清除中断标志；捕获后应退出或恢复标志（再次 `interrupt()`），不要吞掉异常继续跑。\n- 也可用 `volatile boolean running` 标志位配合，但它无法唤醒阻塞中的线程，`interrupt` 更通用。\n\n**为什么不用 `stop()`**：`Thread.stop()` 已废弃，它会强制释放线程持有的所有锁，可能使共享对象停留在不一致的中间状态，破坏数据完整性，且无法做清理；`suspend/resume` 同理易死锁，均不应使用。\n\n线程池场景则用 `shutdown()`（等任务完成）或 `shutdownNow()`（发中断信号）来停止。",
+      "keyPoints": [
+        "停止线程靠协作式中断，没有安全的强制杀死方式",
+        "interrupt() 设置标志，线程轮询 isInterrupted() 退出",
+        "阻塞方法抛 InterruptedException 并清除标志，不要吞异常",
+        "stop() 会强制释放锁，破坏数据一致性，已废弃",
+        "线程池用 shutdown/shutdownNow 停止"
+      ],
+      "followUps": [
+        "interrupt、isInterrupted、interrupted 三者有什么区别？",
+        "捕获 InterruptedException 后为什么要恢复中断标志？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0016",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "线程池",
+        "Future",
+        "CountDownLatch"
+      ],
+      "question": "提交了一批任务到线程池，如何判断它们是否全部执行完成？",
+      "aliases": [
+        "判断线程池任务完成",
+        "等待所有任务执行完",
+        "invokeAll 和 CountDownLatch 区别"
+      ],
+      "answer": "常见做法有四种，按场景选择：\n\n**1. Future 集合**：`submit` 每个任务拿到 `Future`，逐个调用 `get()` 阻塞等待并取结果/异常。适合需要每个任务返回值、且要感知单个失败的场景。\n\n**2. invokeAll**：`executor.invokeAll(tasks)` 一次提交一批 `Callable`，方法阻塞到全部完成（或超时）后返回 `Future` 列表，代码最简洁；注意它会等待最慢的任务，超时版本可取消未完成任务。\n\n**3. CountDownLatch**：计数器初始化为任务数，每个任务在 `finally` 中 `countDown()`，主线程 `await()` 等待归零。适合任务由不同渠道提交、或不关心返回值只关心“做完了”的场景；缺点是一次性、不能复用，也拿不到异常。\n\n**4. awaitTermination**：先 `shutdown()` 停止接收新任务，再 `awaitTermination(timeout, unit)` 等待池中任务全部结束，返回是否在超时内完成。适合程序退出前的优雅关闭。\n\n**注意**：不要靠轮询 `getActiveCount()` 或队列是否为空判断完成，存在竞态（任务可能刚被取走未执行完）；需要复用屏障时可考虑 `CyclicBarrier`/`Phaser`，Java 21 起也可用结构化并发（预览）统一管理子任务生命周期。",
+      "keyPoints": [
+        "Future.get() 逐个等待，可取返回值和异常",
+        "invokeAll 一次提交批量 Callable 并阻塞至全部完成",
+        "CountDownLatch 计数归零，适合只关心完成不关心结果",
+        "shutdown + awaitTermination 用于优雅关闭",
+        "不要轮询活跃线程数或队列判空，存在竞态"
+      ],
+      "followUps": [
+        "invokeAll 和 invokeAny 有什么区别？",
+        "CountDownLatch 与 CyclicBarrier 的适用场景有何不同？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0017",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "线程池",
+        "拒绝策略"
+      ],
+      "question": "线程池的拒绝策略有哪些？如何实现一个自定义拒绝策略？",
+      "aliases": [
+        "自定义 RejectedExecutionHandler",
+        "线程池拒绝策略",
+        "任务被拒绝怎么办"
+      ],
+      "answer": "**触发时机**：当线程池已关闭，或工作线程数达到最大且队列已满时，新提交的任务会被拒绝，交给 `RejectedExecutionHandler` 处理。\n\n**JDK 内置四种**：`AbortPolicy`（默认，抛 `RejectedExecutionException`）、`CallerRunsPolicy`（由提交任务的线程自己执行，起背压作用）、`DiscardPolicy`（静默丢弃）、`DiscardOldestPolicy`（丢弃队列中最老的任务再重试提交）。\n\n**自定义实现**：实现 `RejectedExecutionHandler` 接口的 `rejectedExecution(Runnable r, ThreadPoolExecutor executor)` 方法，在构造 `ThreadPoolExecutor` 时传入，或用 `setRejectedExecutionHandler` 设置。典型自定义逻辑包括：\n\n- 记录日志/打点告警，保留任务关键信息便于排查；\n- 将任务持久化到数据库或消息队列，稍后重试，避免丢失（如订单类任务）；\n- 降级处理，如返回默认值、走缓存；\n- 阻塞等待队列有空位再放入（需谨慎，避免死锁和拖垮调用方）。\n\n**注意**：拒绝策略里不要执行耗时或可能阻塞的操作，也不要无条件重试提交造成死循环；策略选择要结合业务对任务丢失的容忍度，核心任务通常“落盘 + 告警”，非核心任务可丢弃或降级。",
+      "keyPoints": [
+        "池关闭或线程达上限且队列满时触发拒绝",
+        "内置四种：Abort、CallerRuns、Discard、DiscardOldest",
+        "实现 RejectedExecutionHandler 接口并传入线程池",
+        "自定义常做日志告警、落盘重试、降级处理",
+        "策略内避免耗时阻塞和无条件重试死循环"
+      ],
+      "followUps": [
+        "CallerRunsPolicy 为什么能起到背压作用？有什么风险？",
+        "核心交易任务被拒绝时，你会怎么设计兜底？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0018",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "死锁",
+        "故障排查"
+      ],
+      "question": "线上怀疑发生了死锁，你会如何排查定位？",
+      "aliases": [
+        "死锁排查方法",
+        "jstack 查死锁",
+        "如何定位死锁"
+      ],
+      "answer": "**先确认现象**：接口超时、CPU 不高但线程数/请求堆积、部分功能无响应，是死锁的典型信号。排查核心是拿到线程快照，看谁在等谁的锁。\n\n**常用手段**：\n\n- `jstack <pid>`：导出所有线程栈，JDK 会自动检测并在末尾打印 `Found one Java-level deadlock`，列出参与死锁的线程、持有的锁和等待的锁，是最直接的方法。\n- `jcmd <pid> Thread.print`：效果类似，JDK 工具统一入口；容器/无 JDK 环境可用 `kill -3 <pid>` 让 JVM 把线程转储打到标准输出。\n- 代码内检测：`ThreadMXBean.findDeadlockedThreads()` 可编程发现死锁（包括 `Lock` 引起的），适合做健康检查和自动告警。\n- 结合日志与监控：看死锁线程的业务栈帧定位到代码位置，检查加锁顺序；多次间隔采样（隔几秒 dump 一次）可区分真死锁与只是慢的锁竞争。\n\n**处理与预防**：确认后一般需重启恢复，同时修复代码：统一加锁顺序、缩小锁范围、用 `tryLock(timeout)` 避免无限等待、避免锁内调用外部方法。注意 dump 前先确认进程还活着且有权限，避免对已假死的进程反复操作。",
+      "keyPoints": [
+        "现象：超时、CPU 不高、请求堆积",
+        "jstack 自动报告 Java-level deadlock 及锁关系",
+        "jcmd Thread.print 或 kill -3 也可导出线程转储",
+        "ThreadMXBean.findDeadlockedThreads 可编程检测告警",
+        "多次采样区分死锁与慢锁竞争，修复靠统一加锁顺序等"
+      ],
+      "followUps": [
+        "jstack 能检测 ReentrantLock 引起的死锁吗？",
+        "如何从代码层面预防死锁？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0019",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Java并发",
+        "线程安全",
+        "可见性"
+      ],
+      "question": "线程安全问题是怎么产生的？有哪些解决思路？",
+      "aliases": [
+        "线程不安全的原因",
+        "原子性可见性有序性",
+        "如何保证线程安全"
+      ],
+      "answer": "**成因**：多个线程并发访问**共享的可变状态**，且至少一个在写，就可能出问题。根源可归纳为三点：\n\n- **原子性**：`i++` 这类复合操作被拆成读-改-写，交错执行会丢更新。\n- **可见性**：线程在工作内存/缓存中改了变量，其他线程迟迟看不到（如标志位不加 `volatile` 时循环不退出）。\n- **有序性**：编译器和 CPU 的指令重排序可能改变执行顺序，破坏依赖关系的代码（如双重检查锁定不加 `volatile` 拿到半初始化对象）。\n\n**解决思路**：\n\n1. **消除共享**：用不可变对象（`final` 字段、不可变集合）、`ThreadLocal`、或把状态限制在单线程内，从源头避免竞争。\n2. **同步互斥**：`synchronized`/`ReentrantLock` 保证原子性与可见性；`volatile` 保证可见性和有序性但不保证复合操作原子性。\n3. **原子类与并发容器**：`AtomicInteger` 等用 CAS 实现无锁原子更新；`ConcurrentHashMap`、`CopyOnWriteArrayList`、阻塞队列等提供线程安全的集合操作。\n4. **无状态设计**：服务类尽量无成员变量，状态放方法局部变量（栈上天然隔离）。\n\n选型原则：能不共享就不共享，必须共享时优先用成熟并发工具，最后才手写锁。",
+      "keyPoints": [
+        "共享可变状态 + 并发读写是线程安全问题根源",
+        "三大成因：原子性、可见性、有序性",
+        "不可变对象与 ThreadLocal 从源头消除共享",
+        "synchronized/Lock 互斥，volatile 保可见与有序",
+        "原子类 CAS 与并发容器提供现成安全实现"
+      ],
+      "followUps": [
+        "volatile 能保证 i++ 的线程安全吗？为什么？",
+        "CAS 有什么缺点？ABA 问题怎么解决？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0020",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "操作系统",
+        "线程",
+        "进程"
+      ],
+      "question": "线程和进程有什么区别？",
+      "aliases": [
+        "进程与线程的区别",
+        "线程进程对比"
+      ],
+      "answer": "**进程**是操作系统资源分配的基本单位，有独立的虚拟地址空间、文件描述符表等资源；**线程**是 CPU 调度的基本单位，是进程内的执行流，同一进程的多个线程共享进程的堆、方法区和打开的文件等资源，但各自有独立的程序计数器、虚拟机栈和本地方法栈。\n\n**主要区别**：\n\n- **资源隔离**：进程间内存隔离，通信需 IPC（管道、共享内存、Socket 等），一个进程崩溃通常不影响其他进程；线程间共享内存，通信方便（直接读写共享变量），但一个线程的致命错误（如 JVM 崩溃）可能拖垮整个进程。\n- **开销**：创建/销毁进程、进程切换开销大（要切换地址空间、刷新 TLB）；线程创建和切换轻量得多。\n- **并发与同步**：线程共享数据带来竞态，需要锁等同步机制；进程间则天然隔离、较少同步问题。\n\n**Java 视角**：一个 Java 程序启动一个 JVM 进程，`main` 线程、GC 线程等都在该进程内；现代 JDK 的虚拟线程则进一步把调度搬到 JVM 内部，一个平台线程可承载大量虚拟线程。",
+      "keyPoints": [
+        "进程是资源分配单位，线程是 CPU 调度单位",
+        "同进程线程共享堆等资源，各有独立栈和程序计数器",
+        "进程隔离性好但开销大，通信需 IPC",
+        "线程轻量、共享内存方便，但需同步且故障影响整进程",
+        "JVM 是一个进程，内含多个线程"
+      ],
+      "followUps": [
+        "线程切换和进程切换的开销差在哪里？",
+        "为什么说多进程比多线程更健壮？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0021",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Java并发",
+        "线程池",
+        "ThreadFactory"
+      ],
+      "question": "ThreadFactory 有什么用？为什么建议自定义线程工厂？",
+      "aliases": [
+        "线程工厂的作用",
+        "自定义 ThreadFactory",
+        "给线程池线程命名"
+      ],
+      "answer": "**定义**：`ThreadFactory` 是创建线程的工厂接口，只有一个方法 `newThread(Runnable r)`。线程池创建工作线程时不直接 `new Thread`，而是委托给工厂，因此可以在创建环节统一注入定制逻辑。\n\n**主要用途**：\n\n- **命名**：给线程起有业务含义的名字（如 `order-pool-1`），日志、jstack 线程转储和监控中一眼能定位是哪个池的线程；默认工厂的名字形如 `pool-1-thread-1`，多池共存时很难区分。\n- **设置属性**：统一设置守护线程（daemon）、优先级、线程组等，避免遗漏。\n- **异常处理**：设置 `UncaughtExceptionHandler`，捕获线程未处理异常并记录/告警，避免任务悄悄失败。\n- **上下文传递**：创建时包装 `Runnable`，传递 MDC 日志上下文、用户上下文等（注意清理，防止串话）。\n\n**实践**：生产代码应为每个线程池自定义 `ThreadFactory`（可用 Guava 的 `ThreadFactoryBuilder` 或自己用 `AtomicInteger` 计数命名），这是排查线上问题时成本最低、收益最高的习惯之一。Java 21 起也可通过 `Thread.ofVirtual().name(...).factory()` 为虚拟线程定制工厂。",
+      "keyPoints": [
+        "线程池委托 ThreadFactory 创建工作线程",
+        "自定义命名便于日志、jstack 和监控定位",
+        "统一设置 daemon、优先级和未捕获异常处理",
+        "可在创建时包装 Runnable 传递日志上下文",
+        "每个线程池都应有自己的命名工厂"
+      ],
+      "followUps": [
+        "线程池中任务抛异常会怎样？submit 和 execute 有何不同？",
+        "守护线程和用户线程有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0022",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "线程通信",
+        "wait/notify",
+        "BlockingQueue",
+        "Condition"
+      ],
+      "question": "Java 线程之间如何通信？不同方式分别适合什么场景？",
+      "aliases": [
+        "线程间协作有哪些实现方式？",
+        "wait/notify、Condition 和阻塞队列怎么选？"
+      ],
+      "answer": "Java 线程通信本质上是共享状态加同步协调，常见方式有四类。\n\n1. **共享变量**：用 `volatile`、原子类或锁保护共享数据，适合传递状态标志、计数等简单信息，但要注意可见性与原子性。\n2. **等待/通知**：`synchronized` 配合 `wait()/notifyAll()`，或 `ReentrantLock` 配合 `Condition.await()/signalAll()`，适合“条件不满足就等待”的场景；必须在循环中检查条件，防止虚假唤醒。\n3. **阻塞队列**：`BlockingQueue` 把生产者—消费者协调封装好，适合任务传递、流水线和限流，通常比手写 wait/notify 更不易出错。\n4. **结果与编排**：`Future`、`CompletableFuture`、`CountDownLatch` 适合等待任务完成或汇合多个结果；`LockSupport.park/unpark` 更偏底层工具。\n\n选型原则是优先用高层并发工具表达意图，只有需要精细条件控制时才下沉到 Condition 或 wait/notify。",
+      "keyPoints": [
+        "通信=共享状态+同步协调",
+        "wait/notify 与 Condition 需循环检查条件",
+        "BlockingQueue 适合生产者消费者",
+        "Future/CompletableFuture 适合结果汇合",
+        "优先高层工具"
+      ],
+      "followUps": [
+        "为什么 wait 必须放在循环里而不是 if 里？",
+        "Condition 相比 wait/notify 多了什么能力？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0023",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "线程池",
+        "ThreadPoolExecutor",
+        "执行流程"
+      ],
+      "question": "任务提交到 ThreadPoolExecutor 后，线程池的执行流程是怎样的？",
+      "aliases": [
+        "execute() 提交任务后内部怎么走？",
+        "核心线程、队列、最大线程的判断顺序是什么？"
+      ],
+      "answer": "`ThreadPoolExecutor.execute()` 的主流程可以概括为三段判断。\n\n第一，若当前工作线程数小于 `corePoolSize`，直接创建新线程执行该任务，即使已有空闲线程也可能新建。第二，若核心线程已满，则尝试把任务放入工作队列等待；入队成功后还会复查线程池状态，必要时补一个工作线程来消费。第三，若队列也满且线程数小于 `maximumPoolSize`，再创建非核心线程执行；仍无法接纳时触发拒绝策略。\n\n工作线程本身是一个循环：通过 `getTask()` 从队列取任务，执行 `run()`，并在前后调用 `beforeExecute/afterExecute` 钩子。超过核心数的线程空闲超过 `keepAliveTime` 后可退出；若设置 `allowCoreThreadTimeOut`，核心线程也可超时回收。理解这个顺序，就能解释为什么无界队列会让 `maximumPoolSize` 基本失效。",
+      "keyPoints": [
+        "先核心线程，再队列，再最大线程",
+        "队列满才扩到最大线程",
+        "无界队列使最大线程数失效",
+        "工作线程循环取任务执行",
+        "空闲超时回收非核心线程"
+      ],
+      "followUps": [
+        "为什么很多人说 Executors.newFixedThreadPool 有 OOM 风险？",
+        "prestartCoreThread 有什么作用？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0024",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "线程池",
+        "Executors",
+        "创建方式"
+      ],
+      "question": "Java 线程池有哪些创建方式？生产环境为什么推荐手动创建？",
+      "aliases": [
+        "Executors 工厂方法有什么坑？",
+        "线程池应该怎么创建才安全？"
+      ],
+      "answer": "常见创建方式有三类。\n\n1. **直接构造 `ThreadPoolExecutor`**：显式指定核心/最大线程数、队列、拒绝策略、线程工厂，最可控，生产环境首选。\n2. **`Executors` 工厂方法**：如 `newFixedThreadPool`、`newCachedThreadPool`、`newSingleThreadExecutor`、`newScheduledThreadPool`，写起来方便，但部分默认使用无界队列或允许创建大量线程，任务堆积时可能 OOM 或把机器压垮。\n3. **专用执行器**：`ForkJoinPool` 适合可拆分的计算任务；JDK 21 起 `Executors.newVirtualThreadPerTaskExecutor()` 为每个任务创建虚拟线程，适合大量阻塞 I/O。\n\n生产环境推荐手动创建，是因为队列容量、拒绝策略、线程命名和监控指标都应与业务容量匹配，而不是用默认值碰运气。",
+      "keyPoints": [
+        "手动构造 ThreadPoolExecutor 最可控",
+        "Executors 默认值有无界队列/线程风险",
+        "ForkJoinPool 适合分治计算",
+        "虚拟线程执行器适合阻塞 I/O",
+        "参数应匹配业务容量"
+      ],
+      "followUps": [
+        "newCachedThreadPool 为什么可能创建过多线程？",
+        "定时任务用 ScheduledThreadPoolExecutor 要注意什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0025",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "线程池",
+        "拒绝策略",
+        "RejectedExecutionHandler"
+      ],
+      "question": "ThreadPoolExecutor 的四种拒绝策略分别是什么？如何选择？",
+      "aliases": [
+        "线程池满了任务会怎么处理？",
+        "AbortPolicy 和 CallerRunsPolicy 有什么区别？"
+      ],
+      "answer": "当线程池无法再接纳任务时，会调用 `RejectedExecutionHandler`，JDK 内置四种策略：\n\n- `AbortPolicy`（默认）：抛出 `RejectedExecutionException`，让调用方明确感知过载，适合不能静默丢任务的场景。\n- `CallerRunsPolicy`：由提交任务的线程自己执行，相当于反压，能拖慢生产者，但若提交者是关键线程（如 IO 线程）可能造成连锁阻塞。\n- `DiscardPolicy`：直接丢弃新任务，不报错，只适合可丢失的日志、采样类任务。\n- `DiscardOldestPolicy`：丢弃队列中最旧的任务再重试提交，适合只关心最新数据的场景，但可能丢掉重要任务。\n\n实际项目常自定义策略：记录指标、降级、落盘或发 MQ。核心原则是拒绝必须可观测，不能无声吞掉。",
+      "keyPoints": [
+        "AbortPolicy 抛异常",
+        "CallerRunsPolicy 反压但可能阻塞提交者",
+        "DiscardPolicy 静默丢弃",
+        "DiscardOldestPolicy 丢最旧任务",
+        "拒绝应可观测"
+      ],
+      "followUps": [
+        "自定义拒绝策略时为什么要避免在策略里做重活？",
+        "CallerRunsPolicy 用在 Web 容器线程上有什么风险？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0026",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Thread",
+        "线程方法",
+        "interrupt"
+      ],
+      "question": "Java 线程的常用方法有哪些？interrupt 相关方法要注意什么？",
+      "aliases": [
+        "Thread 类常用 API 有哪些？",
+        "isInterrupted 和 interrupted 有什么区别？"
+      ],
+      "answer": "常用方法可按用途分组：启动用 `start()`（新开线程执行 `run()`，直接调 `run()` 只是普通方法调用）；等待用 `join()`；休眠与让步用 `Thread.sleep()`、`Thread.yield()`；属性设置用 `setName()`、`setDaemon()`、`setPriority()`，其中守护属性必须在 `start()` 前设置；状态查看用 `getState()`、`isAlive()`。\n\n中断是协作式机制：`interrupt()` 只是设置中断标志并唤醒阻塞中的线程，不会强杀。`isInterrupted()` 只查询标志；静态的 `interrupted()` 查询后会清除标志。线程在 `sleep/wait/join` 中被中断会抛 `InterruptedException` 且标志被清除，捕获后应恢复标志或向上抛出，不要吞掉。已废弃的 `stop()` 因会破坏数据一致性不能使用。",
+      "keyPoints": [
+        "start 与 run 区别",
+        "join 等待结束",
+        "interrupt 是协作式中断",
+        "interrupted() 会清除标志",
+        "不要吞 InterruptedException",
+        "禁用 stop()"
+      ],
+      "followUps": [
+        "为什么 Java 不提供强制杀死线程的方法？",
+        "sleep 和 wait 在释放锁上有什么不同？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0027",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "虚拟线程",
+        "平台线程",
+        "JDK 21"
+      ],
+      "question": "虚拟线程和普通平台线程有什么区别？有哪些创建方式？",
+      "aliases": [
+        "虚拟线程为什么便宜？",
+        "虚拟线程适合 CPU 密集型任务吗？"
+      ],
+      "answer": "平台线程与操作系统线程一一对应，创建和栈内存成本高，数量通常受限于几百到几千。虚拟线程（JDK 21 正式）由 JVM 调度，运行时挂载到少量平台载体线程上执行；阻塞在 I/O、`sleep`、锁等待等操作时可以卸载，释放载体去跑其他虚拟线程，因此能以很低成本创建百万级并发，适合大量阻塞式 I/O 任务。但它不增加 CPU 算力，CPU 密集型任务仍应使用有界平台线程池；虚拟线程默认是守护线程，优先级固定。\n\n创建方式包括：`Thread.ofVirtual().start(runnable)`、`Thread.startVirtualThread(runnable)`，以及 `Executors.newVirtualThreadPerTaskExecutor()`。注意 JDK 21–23 中在 `synchronized` 内阻塞会 pin 住载体线程，JDK 24 通过 JEP 491 已修复该问题；调用本地代码时仍可能 pin。",
+      "keyPoints": [
+        "平台线程对应 OS 线程，成本高",
+        "虚拟线程由 JVM 调度、可卸载",
+        "适合阻塞 I/O，不适合 CPU 密集",
+        "三种创建方式",
+        "synchronized pinning 在 JDK 24 修复"
+      ],
+      "followUps": [
+        "虚拟线程里为什么不建议用 ThreadLocal 存大对象？",
+        "什么情况下虚拟线程反而会让系统更慢？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0028",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "CAS",
+        "原子类",
+        "VarHandle",
+        "ABA"
+      ],
+      "question": "CAS 在 Java 中有哪些应用？它有什么缺点？",
+      "aliases": [
+        "Compare-And-Swap 用在哪些并发类里？",
+        "CAS 为什么会带来 ABA 和自旋问题？"
+      ],
+      "answer": "CAS（Compare-And-Swap）是一条原子指令：当内存值等于预期值时才更新为新值，否则失败重试。Java 中通过 `Unsafe`（内部）或 `VarHandle` 暴露，应用非常广：`AtomicInteger` 等原子类的自增与更新、`ConcurrentHashMap` 的桶头插入与扩容协助、AQS 中状态与队列尾指针的更新、`LongAdder` 的分段计数，以及各种无锁队列和乐观锁实现。\n\n它的优点是无锁、避免线程挂起切换；缺点也很明确：一是自旋重试在高竞争下浪费 CPU；二是只能原子更新单个变量，复合操作仍需循环或锁；三是 ABA 问题，即值从 A 变 B 又变回 A 时 CAS 误以为没变过，可用带版本号的 `AtomicStampedReference` 解决。选型上低竞争用 CAS，高竞争或长临界区用锁往往更稳。",
+      "keyPoints": [
+        "CAS 是原子比较交换指令",
+        "原子类/CHM/AQS 大量使用",
+        "高竞争自旋浪费 CPU",
+        "只能保证单变量原子性",
+        "ABA 用版本号解决"
+      ],
+      "followUps": [
+        "LongAdder 为什么比 AtomicLong 更适合高并发计数？",
+        "VarHandle 和 Unsafe 有什么关系？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0029",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "synchronized",
+        "锁升级",
+        "轻量级锁",
+        "重量级锁"
+      ],
+      "question": "synchronized 的锁升级流程是怎样的？现代 JDK 有什么变化？",
+      "aliases": [
+        "偏向锁、轻量级锁、重量级锁还成立吗？",
+        "synchronized 什么时候膨胀成重量级锁？"
+      ],
+      "answer": "经典 HotSpot 实现中，`synchronized` 锁状态记录在对象头 Mark Word 里，会随竞争加剧而升级：无锁状态下先尝试轻量级锁，用 CAS 把 Mark Word 指向当前线程栈中的锁记录，成功即低成本获得锁；若出现竞争且自旋后仍拿不到，锁会膨胀为重量级锁，Mark Word 指向 Monitor，未抢到的线程进入等待队列被挂起，释放时再唤醒。升级是单向的，膨胀后不会降级。\n\n需要注意版本变化：偏向锁在 JDK 15 被默认禁用并废弃相关参数，JDK 18 已移除实现，所以现代 JDK 不要再讲“无锁→偏向→轻量→重量”的完整链路，应说无锁→轻量级→重量级。此外 JIT 还可能做锁消除和锁粗化。面试时能指出偏向锁已移除，通常比背旧流程更能体现对现代 JDK 的了解。",
+      "keyPoints": [
+        "锁状态在 Mark Word",
+        "轻量级锁用 CAS 抢锁",
+        "竞争加剧膨胀为 Monitor 重量级锁",
+        "偏向锁 JDK 15 禁用、JDK 18 移除",
+        "JIT 有锁消除与粗化"
+      ],
+      "followUps": [
+        "自适应自旋是解决什么问题的？",
+        "锁消除发生在什么条件下？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0030",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "volatile",
+        "JMM",
+        "可见性",
+        "内存屏障"
+      ],
+      "question": "volatile 的实现原理是什么？它能保证什么、不能保证什么？",
+      "aliases": [
+        "volatile 如何保证可见性和有序性？",
+        "volatile 为什么不能保证 i++ 的线程安全？"
+      ],
+      "answer": "`volatile` 是 Java 内存模型（JMM）层面的语义，底层靠内存屏障实现。写 volatile 变量时，JVM 会插入释放屏障，确保之前的普通写先于它完成并对其他线程可见；读 volatile 变量时插入获取屏障，确保之后的读不会重排到它之前。由此建立 happens-before 关系：一个线程对 volatile 的写，对随后读到该值的线程可见，且写之前的操作也一并可见。\n\n它能保证**可见性**和一定的**有序性**（禁止相关重排），适合状态标志、双重检查锁中的引用发布等场景。但它不保证复合操作的原子性，如 `i++` 仍是读—改—写三步，多线程下会丢更新，需要原子类或锁。另外 volatile 引用只保证引用本身的可见性，不保证对象内部字段的线程安全。",
+      "keyPoints": [
+        "底层是内存屏障",
+        "写释放、读获取，建立 happens-before",
+        "保证可见性与有序性",
+        "不保证复合操作原子性",
+        "适合状态标志与安全发布"
+      ],
+      "followUps": [
+        "双重检查锁为什么必须给实例字段加 volatile？",
+        "volatile 和 synchronized 在内存语义上有什么异同？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0031",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "线程生命周期",
+        "Thread.State"
+      ],
+      "question": "Java 线程的生命周期有哪些状态？状态之间如何转换？",
+      "aliases": [
+        "Thread.State 六种状态分别是什么？",
+        "BLOCKED 和 WAITING 有什么区别？"
+      ],
+      "answer": "`Thread.State` 定义了六种状态。`NEW`：线程已创建未启动；调用 `start()` 后进入 `RUNNABLE`，包含正在运行和等待 CPU 调度两种情况，Java 不再细分。运行中若抢 `synchronized` 锁失败，进入 `BLOCKED`；若调用 `wait()`、`join()`、`LockSupport.park()` 等无超时等待，进入 `WAITING`；若是 `sleep(时间)`、`wait(时间)`、`join(时间)` 等带超时等待，进入 `TIMED_WAITING`。等待条件满足、被通知或超时后回到 `RUNNABLE` 重新竞争。`run()` 正常结束或抛异常退出后进入 `TERMINATED`，不可再启动。\n\n排查问题时看线程状态很有用：大量 `BLOCKED` 指向锁竞争，大量 `WAITING/TIMED_WAITING` 则多为等待任务、I/O 或下游响应。",
+      "keyPoints": [
+        "六种状态 NEW/RUNNABLE/BLOCKED/WAITING/TIMED_WAITING/TERMINATED",
+        "RUNNABLE 含就绪与运行",
+        "BLOCKED 是等 synchronized 锁",
+        "WAITING 与 TIMED_WAITING 区别在超时",
+        "TERMINATED 后不可重启"
+      ],
+      "followUps": [
+        "为什么 Java 没有单独的 READY 状态？",
+        "线程 dump 里大量 TIMED_WAITING 可能说明什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0032",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "CountDownLatch",
+        "CyclicBarrier",
+        "JUC"
+      ],
+      "question": "CountDownLatch 和 CyclicBarrier 有什么区别？",
+      "aliases": [
+        "倒计时门闩和循环栅栏怎么选？",
+        "为什么 CyclicBarrier 可以重用而 CountDownLatch 不行？"
+      ],
+      "answer": "两者都用于线程间汇合等待，但语义不同。`CountDownLatch` 是“一个或多个线程等待其他线程完成一件事”：计数器初始化后，工作线程每完成一部分就 `countDown()`，等待方 `await()` 直到计数归零；计数只能减不能重置，用完即弃，典型场景是主线程等多个子任务全部完成。\n\n`CyclicBarrier` 是“一组线程互相等待，凑齐后一起继续”：每个参与线程调用 `await()` 到达栅栏，全部到齐后同时放行，还可执行一个屏障动作；它可以循环重用，适合分阶段并行计算，如每轮迭代后同步。代价是任一线程异常或超时会让栅栏破损（`BrokenBarrierException`），其他等待线程也会被唤醒报错。简单记：Latch 是等别人，Barrier 是等同伴。",
+      "keyPoints": [
+        "Latch 等待事件完成，计数只减",
+        "Barrier 线程互相等待凑齐放行",
+        "Barrier 可循环重用",
+        "Barrier 有破损传播问题",
+        "Latch 适合主等子，Barrier 适合分阶段同步"
+      ],
+      "followUps": [
+        "CountDownLatch 的计数器为什么不能重置？",
+        "Phaser 相比这两者多了什么能力？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0033",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Semaphore",
+        "AQS",
+        "限流"
+      ],
+      "question": "Semaphore 有什么用？它底层是如何实现的？",
+      "aliases": [
+        "信号量如何控制并发数？",
+        "Semaphore 的公平和非公平有什么区别？"
+      ],
+      "answer": "`Semaphore` 用许可（permit）数量控制同时访问某资源的线程数：`acquire()` 获取一个许可，没有许可时阻塞；`release()` 归还许可并唤醒等待者。典型用途是限流，如限制同时调用下游接口的并发数、数据库连接池的借用控制。许可数为 1 时可当互斥锁用，但它没有持有者概念，任何线程都能 release，甚至可以 release 出比初始更多的许可，这一点和锁不同。\n\n底层基于 AQS 的共享模式：AQS 的 `state` 表示可用许可数，`tryAcquireShared` 用 CAS 扣减许可，失败则入队等待；`tryReleaseShared` 增加许可并唤醒队列中的等待者。它支持公平与非公平两种模式，公平模式按队列顺序获取、吞吐略低，非公平允许插队、吞吐更高但可能饥饿。",
+      "keyPoints": [
+        "用许可数控制并发",
+        "acquire 阻塞、release 唤醒",
+        "无持有者概念，可超额 release",
+        "基于 AQS 共享模式",
+        "公平与非公平模式"
+      ],
+      "followUps": [
+        "用 Semaphore 做限流时为什么还要配合超时 acquire？",
+        "Semaphore 和 ReentrantLock 在互斥场景下有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0034",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "StampedLock",
+        "乐观读",
+        "读写锁",
+        "CPU"
+      ],
+      "question": "什么锁在读多写少时比 ReentrantReadWriteLock 性能更高？它为什么可能导致 CPU 100%？",
+      "aliases": [
+        "StampedLock 的乐观读是怎么回事？",
+        "StampedLock 使用不当为什么会把 CPU 打满？"
+      ],
+      "answer": "答案是 `StampedLock`。它在读写锁之外提供了乐观读模式：读线程先用 `tryOptimisticRead()` 拿到一个戳记（stamp），不真正加锁就读取数据，读完用 `validate(stamp)` 检查期间是否有写发生；若校验通过，全程无锁、无 CAS 竞争，读多写少时吞吐明显高于 `ReentrantReadWriteLock`；校验失败则升级为悲观读锁重读。\n\nCPU 100% 通常出在重试写法上：若代码写成“乐观读失败就立刻循环重试”且写操作频繁或读临界区较长，校验会反复失败，线程空转自旋把 CPU 打满。正确做法是失败后降级为 `readLock()` 阻塞等待，而不是无限重试。还要注意 StampedLock 不可重入、不支持 Condition、悲观读/写锁获取时对中断不友好，临界区里不能调用可能阻塞或重入的代码。",
+      "keyPoints": [
+        "StampedLock 乐观读无锁校验",
+        "validate 失败需降级悲观读",
+        "无限重试自旋导致 CPU 100%",
+        "不可重入、不支持 Condition",
+        "适合读多写少且读临界区短"
+      ],
+      "followUps": [
+        "乐观读时为什么要先把字段拷贝到局部变量再校验？",
+        "StampedLock 为什么不能在临界区里调用未知代码？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0035",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "AQS",
+        "AbstractQueuedSynchronizer",
+        "CLH队列"
+      ],
+      "question": "什么是 AQS？它的获取与释放流程是怎样的？",
+      "aliases": [
+        "AQS 的 state 和等待队列如何配合？",
+        "ReentrantLock、Semaphore 为什么都基于 AQS？"
+      ],
+      "answer": "AQS（`AbstractQueuedSynchronizer`）是 JUC 中构建锁和同步器的基础框架，`ReentrantLock`、`Semaphore`、`CountDownLatch`、`ReentrantReadWriteLock` 都基于它。核心是两部分：一个用 CAS 原子更新的 `state` 表示同步状态（锁的持有次数、许可数、计数等，由子类定义语义），以及一个 FIFO 的 CLH 变体等待队列，排队节点通过 `LockSupport.park/unpark` 挂起和唤醒。\n\n以独占模式为例：`acquire` 先调用子类 `tryAcquire` 尝试 CAS 修改 state，成功直接返回；失败则把当前线程包装成节点入队，在队列中自旋检查前驱是否为头节点，是则再次尝试获取，仍失败就 park 挂起。`release` 调用 `tryRelease` 修改 state，成功后唤醒头节点的后继线程。共享模式类似，只是获取成功后还会传播唤醒后续共享节点。子类只需实现 tryAcquire/tryRelease 等模板方法。",
+      "keyPoints": [
+        "AQS 是 JUC 同步器框架",
+        "state 用 CAS 更新，语义由子类定义",
+        "CLH 队列排队，park/unpark 挂起唤醒",
+        "独占与共享两种模式",
+        "模板方法模式扩展"
+      ],
+      "followUps": [
+        "AQS 队列为什么用前驱节点的状态来决定是否 park？",
+        "公平锁和非公平锁在 AQS 层面差在哪一步？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0036",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "守护线程",
+        "用户线程",
+        "daemon"
+      ],
+      "question": "什么是用户线程和守护线程？它们有什么区别？",
+      "aliases": [
+        "daemon 线程什么时候会退出？",
+        "为什么守护线程里不能做重要落盘？"
+      ],
+      "answer": "Java 线程分为用户线程和守护线程（daemon）。区别主要在 JVM 退出条件：只要还有用户线程在运行，JVM 就不会退出；当所有用户线程结束、只剩守护线程时，JVM 直接退出，守护线程会被强制终止，不保证执行完，也不保证 finally 块被执行。\n\n通过 `setDaemon(true)` 可把线程设为守护线程，必须在 `start()` 之前调用，启动后再设置会抛 `IllegalThreadStateException`。典型守护线程有垃圾回收线程、监控心跳、定时清理等后台服务。虚拟线程天生是守护线程。实践上，守护线程只适合做可丢弃的后台工作，重要数据落盘、事务提交等不能放在守护线程里，因为进程退出时它可能被直接切断。",
+      "keyPoints": [
+        "只剩守护线程时 JVM 退出",
+        "守护线程退出不保证 finally",
+        "setDaemon 必须在 start 前",
+        "适合后台可丢弃任务",
+        "虚拟线程默认是守护线程"
+      ],
+      "followUps": [
+        "主线程结束后子线程还会继续运行吗？",
+        "线程池里的线程默认是守护线程吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0037",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "线程池",
+        "优先级队列",
+        "PriorityBlockingQueue"
+      ],
+      "question": "如何实现一个按任务优先级执行的线程池？要注意哪些坑？",
+      "aliases": [
+        "高优先级任务先执行的线程池怎么设计？",
+        "PriorityBlockingQueue 用在线程池里有什么问题？"
+      ],
+      "answer": "实现思路是把线程池的工作队列换成 `PriorityBlockingQueue`，并让任务实现 `Comparable` 或给队列传 `Comparator`，队列每次取出优先级最高的任务。任务类通常包装 `Runnable` 加优先级字段，再加一个自增序号做同优先级时的 FIFO  tie-breaker，避免顺序不可预期。\n\n要注意几个坑：第一，`PriorityBlockingQueue` 是无界队列，任务会一直入队，`maximumPoolSize` 和拒绝策略基本失效，过载时可能内存堆积，需要自己加容量控制或信号量限流。第二，优先级只影响排队顺序，不影响已在运行的任务，核心线程数太多时优先级区分度会变差。第三，低优先级任务可能长期饥饿，生产上常配合等待时间提升优先级（老化机制）或分级限流。第四，比较器必须稳定，任务入队后不要修改参与比较的字段。",
+      "keyPoints": [
+        "PriorityBlockingQueue 按优先级取任务",
+        "同优先级用序号保 FIFO",
+        "无界队列使最大线程与拒绝失效",
+        "只影响排队不影响运行中任务",
+        "防低优先级饥饿"
+      ],
+      "followUps": [
+        "为什么优先级队列不适合超大任务量？",
+        "如何给优先级线程池加上容量上限？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0038",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "CompletableFuture",
+        "任务编排",
+        "异步"
+      ],
+      "question": "如何实现线程任务编排？CompletableFuture 常用组合方式有哪些？",
+      "aliases": [
+        "多个异步任务有依赖关系怎么编排？",
+        "allOf、thenCombine、thenCompose 分别用在什么场景？"
+      ],
+      "answer": "任务编排要解决依赖、并行和汇合。现代 Java 首选 `CompletableFuture`：`supplyAsync/runAsync` 启动异步任务（务必传自定义线程池，避免共用 `ForkJoinPool.commonPool` 被阻塞任务占满）；`thenApply/thenAccept` 做串行转换；`thenCompose` 串联返回 Future 的异步步骤，避免嵌套；`thenCombine` 合并两个独立任务的结果；`allOf` 等待一批任务全部完成，`anyOf` 取最快结果；`exceptionally/handle` 处理异常，`orTimeout/completeOnTimeout`（JDK 9+）做超时控制。\n\n简单的一次性汇合也可用 `CountDownLatch` 或 `Future.get` 逐个等待，但表达力差。编排时要注意：阻塞调用不要放在 commonPool、异常不要被吞、超时后底层任务不一定取消，需要配合中断或丢弃结果。",
+      "keyPoints": [
+        "CompletableFuture 表达依赖与汇合",
+        "thenCompose 串联异步步骤",
+        "thenCombine/allOf/anyOf 汇合",
+        "传自定义线程池避免 commonPool 阻塞",
+        "异常与超时要显式处理"
+      ],
+      "followUps": [
+        "thenApply 和 thenCompose 用错会出现什么问题？",
+        "CompletableFuture 的超时为什么取消不了底层任务？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0039",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "线程池",
+        "corePoolSize",
+        "执行流程"
+      ],
+      "question": "核心线程数为 0 时，线程池如何执行任务？",
+      "aliases": [
+        "corePoolSize=0 会不会导致任务没人执行？",
+        "newCachedThreadPool 为什么核心线程是 0？"
+      ],
+      "answer": "核心线程数为 0 时任务仍能执行，靠的是提交流程中的复查逻辑。`execute()` 先判断工作线程数是否小于核心数（0），不满足；于是尝试入队。若入队成功，会再次检查：若当前工作线程数为 0，就调用 `addWorker(null, false)` 补建一个工作线程来消费队列，所以任务不会躺在队列里没人管。若入队失败（队列满）且线程数小于最大线程数，则直接新建线程执行该任务；再不行才拒绝。\n\n`newCachedThreadPool` 正是核心 0、最大 `Integer.MAX_VALUE`、配合 `SynchronousQueue`（不存任务、直接交接）：有空闲线程就复用，没有就新建，空闲 60 秒回收。风险也随之而来：任务提交速度超过处理速度时会不断建线程，可能把资源耗尽。手动配置 core=0 时要确认队列类型与最大线程数搭配合理。",
+      "keyPoints": [
+        "入队成功后复查补建工作线程",
+        "队列满且未达最大则新建线程",
+        "CachedThreadPool 是 core=0 的典型",
+        "SynchronousQueue 直接交接不存任务",
+        "core=0 配置要注意线程膨胀"
+      ],
+      "followUps": [
+        "core=0 配有界队列时，线程数会如何变化？",
+        "为什么 SynchronousQueue 的 offer 经常失败？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0040",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "线程创建",
+        "Runnable",
+        "Callable",
+        "Executor"
+      ],
+      "question": "Java 线程有几种创建方式？各自适合什么场景？",
+      "aliases": [
+        "继承 Thread 和实现 Runnable 哪个好？",
+        "Callable 和 Runnable 有什么区别？"
+      ],
+      "answer": "常见方式可归为四类。第一，继承 `Thread` 重写 `run()`，简单但任务与线程耦合、不能再继承其他类，不推荐。第二，实现 `Runnable` 传给 `Thread` 或线程池，任务与执行分离，可复用，是最常用的方式，Lambda 也属于此类。第三，实现 `Callable` 配合 `FutureTask` 或线程池 `submit`，能返回结果并抛受检异常，适合需要异步结果的场景。第四，使用执行器框架：`ExecutorService` 线程池管理平台线程，JDK 21 起还可用虚拟线程执行器或 `Thread.ofVirtual()` 创建虚拟线程。\n\n本质上真正创建 OS 线程的只有 `Thread.start()`，Runnable/Callable 只是任务定义，线程池只是复用与调度。生产代码应优先用线程池提交 Runnable/Callable，而不是随手 new Thread。",
+      "keyPoints": [
+        "继承 Thread 耦合高不推荐",
+        "Runnable 任务与执行分离",
+        "Callable 可返回结果抛异常",
+        "线程池/虚拟线程是执行器层",
+        "真正建线程的是 Thread.start"
+      ],
+      "followUps": [
+        "FutureTask 是如何同时扮演 Runnable 和 Future 的？",
+        "为什么说随手 new Thread 是坏习惯？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0041",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "JUC",
+        "java.util.concurrent",
+        "并发工具"
+      ],
+      "question": "说一下 JUC 包含哪些主要组件？",
+      "aliases": [
+        "java.util.concurrent 包里有什么？",
+        "JUC 的核心类可以分成哪几类？"
+      ],
+      "answer": "JUC 指 `java.util.concurrent` 及其子包，是 Java 并发编程的标准工具箱，可分五类。\n\n1. **执行器**：`ExecutorService`、`ThreadPoolExecutor`、`ScheduledThreadPoolExecutor`、`ForkJoinPool`、`CompletableFuture`，负责任务调度与编排。\n2. **锁与同步器**：`ReentrantLock`、读写锁、`StampedLock`、`Semaphore`、`CountDownLatch`、`CyclicBarrier`、`Phaser`，底层多基于 AQS。\n3. **并发集合**：`ConcurrentHashMap`、`CopyOnWriteArrayList`、各种 `BlockingQueue`、`ConcurrentLinkedQueue`。\n4. **原子类**：`AtomicInteger`、`LongAdder`、`AtomicReference` 等，基于 CAS/VarHandle。\n5. **其他**：`ThreadLocalRandom`、`TimeUnit`、`Exchanger` 等。\n\n掌握 JUC 的关键是理解 AQS、CAS 和 happens-before 这三块地基，上层工具大多是它们的组合。",
+      "keyPoints": [
+        "执行器与 CompletableFuture",
+        "锁与同步器基于 AQS",
+        "并发集合与阻塞队列",
+        "原子类基于 CAS",
+        "地基是 AQS/CAS/happens-before"
+      ],
+      "followUps": [
+        "JUC 中哪些类是基于 AQS 的，哪些不是？",
+        "ForkJoinPool 的工作窃取解决什么问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0042",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "锁机制",
+        "synchronized",
+        "ReentrantLock",
+        "乐观锁"
+      ],
+      "question": "说说 Java 中的锁机制有哪些？如何选型？",
+      "aliases": [
+        "Java 有哪些锁，各适合什么场景？",
+        "悲观锁、乐观锁、读写锁怎么区分？"
+      ],
+      "answer": "Java 锁机制可按实现和思想分类。按实现：`synchronized` 是 JVM 内置监视器锁，语法简单、自动释放、不可中断；`ReentrantLock` 等 JUC 锁基于 AQS，支持公平、可中断、超时获取和多 Condition。按读写：`ReentrantReadWriteLock` 允许多读单写，`StampedLock` 进一步提供乐观读，适合读多写少。按思想：悲观锁先加锁再操作，适合写多或临界区长；乐观锁基于 CAS/版本号先操作后校验，适合读多写少、冲突低的场景，如原子类和数据库乐观锁。\n\n另外 `Semaphore` 控制并发许可数、`volatile` 只保证可见性不算锁。选型原则：简单互斥优先 `synchronized`；需要超时、中断、公平或多条件等待用 `ReentrantLock`；读多写少考虑读写锁或 StampedLock；单变量计数用原子类。锁的粒度要尽量小，避免在锁内做 I/O 和远程调用。",
+      "keyPoints": [
+        "synchronized 内置监视器锁",
+        "JUC 锁基于 AQS 功能更全",
+        "读写锁与 StampedLock 适合读多写少",
+        "乐观锁基于 CAS/版本号",
+        "按需求选型，缩小锁粒度"
+      ],
+      "followUps": [
+        "什么时候 synchronized 反而比 ReentrantLock 更合适？",
+        "公平锁为什么通常吞吐更低？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0043",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "虚拟线程",
+        "平台线程",
+        "IO 密集",
+        "并发模型"
+      ],
+      "question": "虚拟线程是什么？它与平台线程有什么区别，为什么特别适合 IO 密集型场景？",
+      "aliases": [
+        "虚拟线程和普通线程有什么不同，为什么能开很多个？",
+        "为什么虚拟线程适合高并发 IO 而不是计算任务？"
+      ],
+      "answer": "虚拟线程（Java 21 正式引入，JEP 444）是由 JVM 调度的轻量级线程，平台线程则是一对一映射到操作系统线程的传统线程。\n\n核心区别：\n\n- **成本**：平台线程创建与栈内存成本高（栈通常预留约 1MB 量级），一个进程开几千个就吃力；虚拟线程的栈在堆上按需增长，创建成本低得多，可以同时存在几十万甚至上百万个。\n- **阻塞代价**：平台线程阻塞在 IO 上时，操作系统线程被实实在在占住；虚拟线程在 JDK 内部的阻塞操作（如套接字读写、`Thread.sleep`）上会从载体线程上卸载，载体转去执行其他虚拟线程，阻塞几乎不浪费计算资源。\n- **编程模型**：虚拟线程仍是 `Thread`，同步阻塞式代码不用改写成回调或响应式，就能获得高并发吞吐，栈追踪也完整可读。\n\n因此它特别适合 IO 密集场景：Web 服务处理大量请求、批量调用下游 HTTP/数据库等，绝大部分时间在等 IO。少量载体线程（数量约等于 CPU 核数）即可支撑海量并发连接。反之，纯 CPU 计算任务最终都要落到载体线程上执行，虚拟线程并不能增加算力，这一点在选型时要分清。",
+      "keyPoints": [
+        "说明虚拟线程由 JVM 调度、平台线程映射 OS 线程",
+        "对比创建与栈内存成本及可达数量级",
+        "说明阻塞时卸载、不占用载体线程",
+        "指出保持同步阻塞编程模型与完整栈追踪",
+        "说明适合 IO 密集而非增加 CPU 算力"
+      ],
+      "followUps": [
+        "虚拟线程的栈存在哪里，递归很深时会怎样？",
+        "已经用响应式框架的项目还有必要迁移到虚拟线程吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0044",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "虚拟线程",
+        "载体线程",
+        "调度",
+        "挂载卸载"
+      ],
+      "question": "虚拟线程的挂载/卸载与载体线程是怎么回事？它的调度原理是怎样的？",
+      "aliases": [
+        "虚拟线程阻塞时发生了什么，载体线程如何复用？",
+        "虚拟线程的调度器是什么，载体线程有多少个？"
+      ],
+      "answer": "虚拟线程不能直接在 CPU 上运行，它必须“挂载”（mount）到一条平台线程上执行，这条平台线程称为载体线程（carrier thread）。可以把虚拟线程理解为任务加栈状态，载体线程是真正干活的工人。\n\n运行过程大致如下：\n\n- **调度**：虚拟线程由 JVM 内部的调度器管理，底层是一个 `ForkJoinPool`，并行度默认等于可用 CPU 核数。虚拟线程就绪后进入队列，被空闲载体线程取走挂载执行。\n- **卸载（unmount）**：当虚拟线程执行 JDK 已改造的阻塞操作（如套接字 IO、`Thread.sleep`、`LockSupport.park`）时，JVM 把它的栈帧状态保存到堆上，将其从载体上卸载；载体线程随即去挂载其他就绪的虚拟线程，不会陪着一起阻塞。\n- **重新挂载**：阻塞条件满足（如数据到达、睡眠到期）后，虚拟线程被重新放入就绪队列，之后可能被任意一条载体线程挂载继续执行——所以不要假设虚拟线程前后在同一条 OS 线程上，依赖线程身份的代码（如按线程 ID 做亲和）会出问题。\n- **栈存储**：栈以分块形式存放在堆上，按需扩缩，因此单条虚拟线程的内存占用远小于平台线程。\n\n这套机制的本质是把“阻塞等待”从操作系统线程层面上移到 JVM 层，用少量载体线程复用支撑大量并发任务。",
+      "keyPoints": [
+        "说明挂载与载体线程的概念",
+        "说明调度器为 ForkJoinPool 且并行度约等于核数",
+        "说明阻塞时栈保存到堆并卸载、载体转做其他任务",
+        "说明恢复时可能挂载到不同载体线程",
+        "说明栈在堆上分块按需增长"
+      ],
+      "followUps": [
+        "哪些阻塞操作不会触发卸载，仍然占用载体线程？",
+        "虚拟线程调度器的并行度可以调整吗，什么情况下需要调？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0045",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "虚拟线程",
+        "pinning",
+        "synchronized",
+        "JEP 491"
+      ],
+      "question": "虚拟线程的 pinning（钉住）是什么？成因有哪些？JDK 24 的 JEP 491 带来了什么改善？",
+      "aliases": [
+        "为什么 synchronized 会钉住虚拟线程，怎么排查和避免？",
+        "JEP 491 之后 pinning 问题还存在吗？"
+      ],
+      "answer": "pinning（钉住）指虚拟线程阻塞时无法从载体线程上卸载，被“钉”在载体上一起阻塞。载体线程数量约等于 CPU 核数，一旦多条载体被钉住，其他虚拟线程即使就绪也无处运行，吞吐会骤降，严重时形同线程池耗尽。\n\n主要成因有两类：\n\n- **在 synchronized 块/方法内阻塞**：JDK 24 之前，虚拟线程持有监视器锁时其栈帧无法被搬移，若在临界区内做 IO 或等待，载体就被钉住。老代码、老类库里这种写法很常见。\n- **执行本地（native）方法或 FFM 的上行调用**：栈帧涉及本地代码，同样无法卸载；若本地调用长时间阻塞，载体被占用。\n\n改善情况：JDK 24 的 JEP 491 重做了 `synchronized` 的实现，使虚拟线程在监视器上阻塞、等待时也能正常卸载，绝大多数 synchronized 钉住问题就此消除，无需再为此把锁改写成 `ReentrantLock`。但本地方法导致的钉住依然存在。\n\n实践建议：升级到 JDK 24+ 可直接受益；仍在旧版本时，避免在 synchronized 内做阻塞 IO，必要时改用 `ReentrantLock`，并缩短临界区。排查可用 `-Djdk.tracePinnedThreads=full` 打印钉住时的栈，定位是哪段代码造成的。",
+      "keyPoints": [
+        "定义 pinning 及其对载体线程池的影响",
+        "指出 synchronized 内阻塞是旧版本主要成因",
+        "指出本地方法/FFM 上行调用也会钉住",
+        "说明 JEP 491 在 JDK 24 消除 synchronized 钉住",
+        "给出排查参数与旧版本规避手段"
+      ],
+      "followUps": [
+        "ReentrantLock 为什么在旧版本不会钉住虚拟线程？",
+        "如何监控线上服务是否存在载体线程被钉住的问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0046",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "虚拟线程",
+        "Thread.ofVirtual",
+        "ExecutorService",
+        "结构化并发"
+      ],
+      "question": "虚拟线程有哪些使用方式？Thread.ofVirtual、Executors.newVirtualThreadPerTaskExecutor 与结构化并发分别适合什么场景？",
+      "aliases": [
+        "怎么创建虚拟线程，虚拟线程需要放进线程池吗？",
+        "newVirtualThreadPerTaskExecutor 和固定大小线程池有何不同？"
+      ],
+      "answer": "虚拟线程的创建 API 与普通线程基本一致，常见有三种层级：\n\n- **直接创建**：`Thread.ofVirtual().start(runnable)` 或便捷方法 `Thread.startVirtualThread(runnable)`，也可通过 `Thread.ofVirtual().name(...)`、`factory()` 定制名称与线程工厂。适合少量、明确的并发任务。\n- **每任务一线程的执行器**：`Executors.newVirtualThreadPerTaskExecutor()` 为每个提交的任务新建一条虚拟线程，返回的仍是 `ExecutorService`，可与现有基于执行器的代码、框架（如把 Web 容器的请求处理执行器换成它）平滑衔接。适合“一个请求/一个任务一条线程”的服务模型。\n- **结构化并发**：用作用域统一 fork/join 多个子任务，失败与取消自动传播（Java 25 仍为预览）。适合一次请求内并行调多个下游、需要统一超时与错误处理的场景。\n\n重要原则：**不要池化虚拟线程**。平台线程池的意义是复用昂贵线程并限制并发；虚拟线程创建便宜，池化反而把并发上限重新卡死。需要限制并发时，应限制的是下游资源访问（如用信号量控制同时打数据库的请求数），而不是限制线程本身。另外虚拟线程默认是守护线程，进程退出不会等它们，重要任务要显式 join 或用执行器关闭流程等待完成。",
+      "keyPoints": [
+        "列举 Thread.ofVirtual 与 startVirtualThread 的用法",
+        "说明 newVirtualThreadPerTaskExecutor 每任务新建虚拟线程",
+        "说明结构化并发适合多子任务统一管理",
+        "强调不要池化虚拟线程及原因",
+        "提醒虚拟线程默认守护线程、需显式等待"
+      ],
+      "followUps": [
+        "把 Tomcat/Undertow 的请求线程换成虚拟线程要注意什么？",
+        "虚拟线程能设置优先级或改成非守护线程吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0047",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "虚拟线程",
+        "适用场景",
+        "CPU 密集",
+        "选型"
+      ],
+      "question": "虚拟线程适用于哪些场景、不适用于哪些场景？为什么 CPU 密集型任务用虚拟线程没有收益？",
+      "aliases": [
+        "什么业务适合上虚拟线程，什么业务上了也没用？",
+        "虚拟线程能提升计算密集型任务的性能吗？"
+      ],
+      "answer": "虚拟线程的价值是让“阻塞等待”变得便宜，而不是让计算变快。判断是否适用，先看任务时间花在哪里。\n\n**适合的场景**：\n\n- IO 密集、高并发：Web 接口、网关转发、批量调用下游 HTTP/RPC/数据库，线程大部分时间在等响应。\n- 同步阻塞式代码想提升并发：不想改写成响应式或回调，又想突破平台线程数量上限。\n- 连接数多但单连接不活跃的长连接类服务。\n\n**不适合或收益有限的场景**：\n\n- **CPU 密集**：加密、压缩、图像处理、大数据计算等。所有虚拟线程最终都要挂载到数量约等于核数的载体线程上执行，算力总量不变；开再多虚拟线程也只是排队，还可能增加调度与上下文切换开销。这类任务应按核数用固定大小平台线程池（或并行流、ForkJoinPool）控制并行度。\n- **需要严格限制并发的环节**：虚拟线程本身不提供限流，下游扛不住时要另加信号量/限流器。\n- **大量本地方法调用或旧版本 synchronized 内阻塞**：会钉住载体线程（JDK 24 已解决后者）。\n- **依赖 ThreadLocal 大对象**：线程数放大后内存随之放大。\n\n一句话总结：等 IO 的任务用虚拟线程放大并发，吃 CPU 的任务用有限线程池匹配核数；混合型服务可把两类任务拆到不同执行器。",
+      "keyPoints": [
+        "指出虚拟线程让阻塞变便宜而非让计算变快",
+        "列举 IO 密集高并发等适合场景",
+        "解释 CPU 密集受载体线程数量（核数）限制而无收益",
+        "指出限流、本地调用、ThreadLocal 等不适用情形",
+        "给出混合型服务的拆分建议"
+      ],
+      "followUps": [
+        "一个接口既查数据库又做大量计算，应该怎么拆执行器？",
+        "虚拟线程数量开到百万级时，内存主要花在哪里？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0048",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "虚拟线程",
+        "ThreadLocal",
+        "ScopedValue",
+        "限流"
+      ],
+      "question": "虚拟线程下使用 ThreadLocal 有什么问题，有哪些替代方案？引入虚拟线程后，连接池等下游资源应如何限流？",
+      "aliases": [
+        "为什么虚拟线程多了 ThreadLocal 会爆内存，用什么替代？",
+        "上了虚拟线程后数据库连接池要不要调大，如何防打爆下游？"
+      ],
+      "answer": "平台线程时代，`ThreadLocal` 的副本数量等于线程数，通常几百上千，问题不显眼。虚拟线程可达几十万上百万条，每条线程都可能持有一份 `ThreadLocal` 映射及其中对象，内存随线程数线性膨胀；若存的是大对象或缓存，膨胀更明显。可变、需手动清理的语义也更容易在海量短命线程里造成数据串扰与泄漏，`InheritableThreadLocal` 的拷贝成本同样被放大。\n\n替代与治理：\n\n- **只读上下文传递**（租户、追踪 ID、登录用户等）改用 Java 25 转正的 `ScopedValue`：作用域内绑定、只读、自动失效，并能被结构化并发子任务继承。\n- **可变状态**尽量改为显式参数传递或普通对象字段，不要藏在线程里；确实需要线程内缓存时，评估单份大小与线程数量级，必要时只在平台线程上用。\n- 排查第三方框架是否默认往 `ThreadLocal` 里塞大对象，升级或调整配置。\n\n下游限流方面：虚拟线程移除了“线程数”这个天然限流器，请求可以瞬间全部涌向数据库、连接池和下游服务。连接池大小应按数据库承载能力设定，而不是按线程数放大；池子小了请求会在取连接处排队阻塞——这对虚拟线程很便宜，恰好形成背压。再配合信号量（`Semaphore`）限制同时访问某下游的并发数、超时与熔断，避免把下游打爆。原则是：线程可以无限，资源访问必须有界。",
+      "keyPoints": [
+        "说明 ThreadLocal 副本数随虚拟线程数量膨胀的问题",
+        "提出 ScopedValue 替代只读上下文传递",
+        "提出可变状态显式传递等治理手段",
+        "说明虚拟线程移除了线程数这一天然限流",
+        "说明连接池按下游承载设定、用信号量与背压限流"
+      ],
+      "followUps": [
+        "连接池排队等待时虚拟线程会占用载体线程吗？",
+        "信号量限流与固定大小线程池限流在效果上有何区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "concurrency-zh-cn-0049",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "JDK 27",
+        "结构化并发",
+        "虚拟线程"
+      ],
+      "question": "JDK 27 中结构化并发仍是第七次预览，生产代码应如何评估是否引入？",
+      "aliases": [
+        "StructuredTaskScope 还是预览 API 时，线上使用有哪些风险？",
+        "结构化并发解决的取消与异常传播问题是什么？"
+      ],
+      "answer": "结构化并发把一组相关子任务视为一个工作单元：作用域退出前子任务必须完成或被取消，失败可统一传播，避免虚拟线程泄漏和父任务已返回、子任务还在跑的失控状态。它适合并行调用多个下游再聚合的场景。JDK 27 中它仍是第七次预览，API 在预览轮次间可能变化，编译和运行都要开启预览特性，因此核心库不宜把预览类型暴露到公共接口。工程上可先在隔离模块试点，锁定 JDK 小版本并做升级回归；若团队要求长期二进制兼容，或依赖框架不支持预览字节码，应继续用虚拟线程执行器加显式超时、取消和异常聚合。",
+      "keyPoints": [
+        "子任务生命周期受作用域约束",
+        "统一取消与异常传播",
+        "JDK 27 仍为预览 API",
+        "隔离试点并避免污染公共接口"
+      ],
+      "followUps": [
+        "一个子任务失败时，其他子任务如何取消？",
+        "它与 CompletableFuture.allOf 的取舍是什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

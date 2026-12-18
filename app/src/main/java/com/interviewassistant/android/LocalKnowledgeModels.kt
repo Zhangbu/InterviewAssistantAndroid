@@ -62,6 +62,12 @@ internal data class KnowledgeLibrary(
 internal data class KnowledgePersistedState(
     val libraries: List<KnowledgeLibrary> = emptyList(),
     val semanticSearchEnabled: Boolean = false,
+    /**
+     * Persistent per-repository decisions for built-in recommended question banks, keyed by the
+     * stable repository identifier (for example `github:owner/repo`). A recorded decision is never
+     * silently reversed by restarts, upgrades, snapshot changes or an empty library list.
+     */
+    val recommendedBanks: Map<String, RecommendedBankRecord> = emptyMap(),
 )
 
 internal data class KnowledgeSection(

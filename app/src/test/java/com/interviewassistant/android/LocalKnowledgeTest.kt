@@ -195,6 +195,7 @@ class LocalKnowledgeTest {
         pdfExtractor: KnowledgePdfExtractor? = null,
         encoder: KnowledgeSemanticEncoder = HashedKnowledgeSemanticEncoder(),
         now: () -> Long = { 1_700_000_000_000L },
+        recommendedBankProvider: RecommendedKnowledgeSeedProvider? = null,
     ): LocalKnowledgeController = LocalKnowledgeController(
         storage = storage,
         remoteImporter = KnowledgeRemoteImporter(http, now = now),
@@ -202,7 +203,86 @@ class LocalKnowledgeTest {
         semanticEncoder = encoder,
         now = now,
         ioDispatcher = Dispatchers.Unconfined,
+        recommendedBankProvider = recommendedBankProvider,
     )
+
+    private fun recommendedDraft(
+        bankId: String,
+        title: String,
+        question: String,
+        commitSha: String = RecommendedKnowledgeBank.SNAPSHOT_COMMIT,
+        snapshotVersion: String = RecommendedKnowledgeBank.SNAPSHOT_VERSION,
+    ): KnowledgeDocumentDraft {
+        val path = "data/$bankId.json"
+        val sections = listOf(
+            KnowledgeSection(
+                heading = question,
+                text = "问题：$question\n答案：推荐题库答案",
+                locator = "题目 #1",
+                attribution = "GitHub ${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}@${commitSha.take(12)} · $path · 许可：MIT",
+            ),
+        )
+        return KnowledgeDocumentDraft(
+            title = title,
+            sourceType = KnowledgeSourceType.GITHUB,
+            sourceUri = "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/$commitSha/$path",
+            sourcePath = path,
+            sections = sections,
+            metadata = mapOf(
+                "format" to "question-bank-json",
+                "bankId" to bankId,
+                "version" to "1",
+                "questionCount" to "1",
+                "repo" to RecommendedKnowledgeBank.REPOSITORY_FULL_NAME,
+                "branch" to "main",
+                "commitSha" to commitSha,
+                "path" to path,
+                "license" to "MIT",
+                "recommendedRepositoryId" to RecommendedKnowledgeBank.REPOSITORY_ID,
+                "snapshotVersion" to snapshotVersion,
+                "bundled" to "true",
+            ),
+            license = "MIT",
+            originalChars = sections.sumOf { it.text.length },
+        )
+    }
+
+    private fun recommendedSnapshot(
+        commitSha: String = RecommendedKnowledgeBank.SNAPSHOT_COMMIT,
+        snapshotVersion: String = RecommendedKnowledgeBank.SNAPSHOT_VERSION,
+        drafts: List<KnowledgeDocumentDraft> = listOf(
+            recommendedDraft("redis-zh-cn", "Redis 面试题库", "什么是缓存穿透？", commitSha, snapshotVersion),
+            recommendedDraft("java-zh-cn", "Java 面试题库", "HashMap 如何扩容？", commitSha, snapshotVersion),
+        ),
+    ): RecommendedKnowledgeSnapshot = RecommendedKnowledgeSnapshot(
+        repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID,
+        commitSha = commitSha,
+        snapshotVersion = snapshotVersion,
+        licenseName = RecommendedKnowledgeBank.LICENSE_NAME,
+        questionCount = drafts.size,
+        documents = drafts,
+    )
+
+    private fun recommendedProvider(
+        snapshot: RecommendedKnowledgeSnapshot = recommendedSnapshot(),
+        loadCalls: AtomicInteger = AtomicInteger(0),
+    ): RecommendedKnowledgeSeedProvider = RecommendedKnowledgeSeedProvider {
+        loadCalls.incrementAndGet()
+        Result.success(snapshot)
+    }
+
+    private fun bundledRecommendedAssetsDir(): File = listOf(
+        File("src/main/assets/recommended_question_bank"),
+        File("app/src/main/assets/recommended_question_bank"),
+    ).firstOrNull { it.isDirectory } ?: error("recommended_question_bank assets not found")
+
+    private fun bundledRecommendedProvider(): RecommendedKnowledgeSeedProvider {
+        val root = bundledRecommendedAssetsDir()
+        return AssetRecommendedKnowledgeSeedProvider { path ->
+            val relative = path.removePrefix("${RecommendedKnowledgeBank.ASSET_ROOT}/")
+            File(root, relative).readText(Charsets.UTF_8)
+        }
+    }
 
     private fun docxBytes(paragraphs: List<Pair<String, String?>>): ByteArray {
         val xml = buildString {
@@ -4398,5 +4478,654 @@ class LocalKnowledgeTest {
         assertTrue(viewModelSource.contains("knowledgeProvenance = deliveredProvenance"))
         assertTrue(viewModelSource.contains("LocalKnowledgeHistoryGuard.isProvenanceAuthorized("))
         assertTrue(viewModelSource.contains("recheck = { isTranslationRetryRequestValid(requestId, snapshot) }"))
+    }
+
+    // ---- release-009-bank-seed: built-in recommended question bank ----
+
+    @Test
+    fun bankSeed_bundledSnapshotContainsOnlyFormalDataWithMitLicenseAndCommit() {
+        val root = bundledRecommendedAssetsDir()
+        val manifest = JSONObject(File(root, "SOURCE.json").readText(Charsets.UTF_8).removePrefix("\uFEFF"))
+        assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, manifest.getString("repositoryId"))
+        assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, manifest.getString("commitSha"))
+        assertEquals("MIT", manifest.getString("license"))
+        val snapshot = RecommendedKnowledgeSnapshotParser.parse { path ->
+            val relative = path.removePrefix("${RecommendedKnowledgeBank.ASSET_ROOT}/")
+            File(root, relative).readText(Charsets.UTF_8)
+        }
+        assertEquals(21, snapshot.documents.size)
+        assertEquals(544, snapshot.questionCount)
+        assertEquals("MIT", snapshot.licenseName)
+        assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, snapshot.repositoryId)
+        assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, snapshot.commitSha)
+        assertTrue(File(root, "LICENSE").readText().contains("MIT License"))
+        assertTrue(snapshot.documents.none { draft ->
+            draft.sourcePath.contains("example") ||
+                draft.sourcePath.startsWith("inbox") ||
+                draft.sourcePath.contains("..") ||
+                !draft.sourcePath.startsWith("data/")
+        })
+        snapshot.documents.forEach { draft ->
+            assertEquals(KnowledgeSourceType.GITHUB, draft.sourceType)
+            assertTrue(
+                draft.sourceUri.startsWith(
+                    "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/${RecommendedKnowledgeBank.SNAPSHOT_COMMIT}/data/",
+                ),
+            )
+            assertEquals("MIT", draft.license)
+            assertEquals("MIT", draft.metadata["license"])
+            assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, draft.metadata["recommendedRepositoryId"])
+            assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, draft.metadata["commitSha"])
+            assertEquals("true", draft.metadata["bundled"])
+            assertEquals("question-bank-json", draft.metadata["format"])
+            assertTrue(draft.sections.isNotEmpty())
+            assertTrue(
+                draft.sections.all { section ->
+                    section.attribution.contains("MIT") &&
+                        section.attribution.contains(RecommendedKnowledgeBank.REPOSITORY_FULL_NAME) &&
+                        section.attribution.contains(RecommendedKnowledgeBank.SNAPSHOT_COMMIT.take(12))
+                },
+            )
+        }
+        assertTrue(snapshot.documents.any { it.sourcePath == "data/ai-application-zh-cn.json" })
+        assertTrue(RecommendedKnowledgeSnapshotParser.isFormalDataPath("data/redis-zh-cn.json"))
+        assertFalse(RecommendedKnowledgeSnapshotParser.isFormalDataPath("docs/example.json"))
+        assertFalse(RecommendedKnowledgeSnapshotParser.isFormalDataPath("data/example.json"))
+        assertFalse(RecommendedKnowledgeSnapshotParser.isFormalDataPath("data/example-zh-cn.json"))
+        assertFalse(RecommendedKnowledgeSnapshotParser.isFormalDataPath("inbox/weekly.json"))
+        assertFalse(RecommendedKnowledgeSnapshotParser.isFormalDataPath("data/../inbox/a.json"))
+    }
+
+    @Test
+    fun bankSeed_snapshotParserFailsClosedOnTamperingAndExampleFiles() {
+        val root = RecommendedKnowledgeBank.ASSET_ROOT
+        val bankJson = questionBankJson()
+        fun sha256(text: String): String = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        fun manifest(
+            path: String = "data/redis-zh-cn.json",
+            bankId: String = "redis-zh-cn",
+            questionCount: Int = 1,
+            fileSha: String = sha256(bankJson),
+        ): String = JSONObject().apply {
+            put("schemaVersion", 1)
+            put("repositoryId", RecommendedKnowledgeBank.REPOSITORY_ID)
+            put("repository", RecommendedKnowledgeBank.REPOSITORY_FULL_NAME)
+            put("repositoryUrl", RecommendedKnowledgeBank.REPOSITORY_URL)
+            put("commitSha", RecommendedKnowledgeBank.SNAPSHOT_COMMIT)
+            put("license", "MIT")
+            put("licenseFile", "LICENSE")
+            put("snapshotVersion", RecommendedKnowledgeBank.SNAPSHOT_VERSION)
+            put("questionCount", questionCount)
+            put("dataFiles", JSONArray().put(JSONObject().apply {
+                put("path", path)
+                put("bankId", bankId)
+                put("version", 1)
+                put("questionCount", questionCount)
+                put("sha256", fileSha)
+            }))
+        }.toString()
+        val license = "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nTHE SOFTWARE IS PROVIDED \"AS IS\""
+        fun assets(
+            manifestJson: String = manifest(),
+            licenseText: String = license,
+            bankText: String = bankJson,
+        ): (String) -> String {
+            val files = mapOf(
+                "$root/SOURCE.json" to manifestJson,
+                "$root/LICENSE" to licenseText,
+                "$root/data/redis-zh-cn.json" to bankText,
+            )
+            return { path -> files[path] ?: error("missing asset: $path") }
+        }
+        val parsed = RecommendedKnowledgeSnapshotParser.parse(assets())
+        assertEquals(1, parsed.documents.size)
+        assertEquals(1, parsed.questionCount)
+        assertEquals("MIT", parsed.documents.single().license)
+        assertThrows(IllegalArgumentException::class.java) {
+            RecommendedKnowledgeSnapshotParser.parse(assets(manifest(fileSha = "0".repeat(64))))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RecommendedKnowledgeSnapshotParser.parse(assets(licenseText = "All rights reserved"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RecommendedKnowledgeSnapshotParser.parse(assets(manifestJson = manifest(path = "data/example.json", bankId = "example")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RecommendedKnowledgeSnapshotParser.parse(assets(manifestJson = manifest(questionCount = 2)))
+        }
+        val wrongCommit = JSONObject(manifest()).apply { put("commitSha", "a".repeat(40)) }.toString()
+        assertThrows(IllegalArgumentException::class.java) {
+            RecommendedKnowledgeSnapshotParser.parse(assets(manifestJson = wrongCommit))
+        }
+    }
+
+    @Test
+    fun bankSeed_bundledAssetsSeedFullSnapshotOnceAndPersistAcrossRestart() {
+        val directory = File(System.getProperty("java.io.tmpdir"), "local-kb-bank-seed-${System.nanoTime()}")
+        val file = File(directory, "knowledge.json")
+        try {
+            val storage = JsonKnowledgeStorage(file)
+            val loadCalls = AtomicInteger(0)
+            val bundled = bundledRecommendedProvider()
+            val provider = RecommendedKnowledgeSeedProvider {
+                loadCalls.incrementAndGet()
+                bundled.load()
+            }
+            val controller = testController(storage = storage, recommendedBankProvider = provider)
+            assertFalse(controller.state.value.recoveryBlocked)
+            assertEquals(1, loadCalls.get())
+            val library = controller.state.value.libraries.single()
+            assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, library.id)
+            assertEquals(RecommendedKnowledgeBank.LIBRARY_NAME, library.name)
+            assertTrue(library.enabled)
+            assertEquals(21, library.documents.size)
+            assertEquals(544, library.documents.sumOf { it.metadata["questionCount"]?.toIntOrNull() ?: 0 })
+            assertTrue(library.chunkCount <= KnowledgeTextLimits.MAX_TOTAL_CHUNKS)
+            assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+            assertTrue(controller.state.value.selectedActiveLibraryCount == 0)
+            assertTrue(library.documents.all { it.license == "MIT" })
+            assertTrue(library.documents.all { it.metadata["bundled"] == "true" })
+            val persisted = storage.load().getOrThrow()
+            assertEquals(
+                RecommendedBankDecision.SEEDED,
+                persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
+            )
+            assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.snapshotCommit)
+
+            val restarted = testController(
+                storage = JsonKnowledgeStorage(file),
+                recommendedBankProvider = provider,
+            )
+            assertEquals(1, loadCalls.get())
+            assertEquals(1, restarted.state.value.libraries.size)
+            assertEquals(21, restarted.state.value.libraries.single().documents.size)
+            assertTrue(restarted.state.value.selectedLibraryIds.isEmpty())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bankSeed_firstInstallSeedsOnceWithoutNetworkOrAutoSessionJoin() {
+        val storage = InMemoryKnowledgeStorage()
+        val http = FakeHttpClient { url, _, _ -> error("unexpected network call: $url") }
+        val loadCalls = AtomicInteger(0)
+        val provider = recommendedProvider(loadCalls = loadCalls)
+        val controller = testController(
+            storage = storage,
+            http = http,
+            recommendedBankProvider = provider,
+        )
+        assertEquals(1, loadCalls.get())
+        val state = controller.state.value
+        val library = state.libraries.single()
+        assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, library.id)
+        assertTrue(library.enabled)
+        assertEquals(2, library.documents.size)
+        assertTrue(library.documents.all { it.sourceType == KnowledgeSourceType.GITHUB })
+        assertTrue(library.documents.all { it.license == "MIT" })
+        assertTrue(library.documents.all { it.metadata["repo"] == RecommendedKnowledgeBank.REPOSITORY_FULL_NAME })
+        assertTrue(state.selectedLibraryIds.isEmpty())
+        assertEquals(0, state.selectedActiveLibraryCount)
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
+        )
+        assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, storage.persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.libraryId)
+        assertTrue(http.calls.isEmpty())
+        assertTrue(controller.search("缓存穿透").hits.isEmpty())
+
+        val restarted = testController(
+            storage = storage,
+            http = http,
+            recommendedBankProvider = provider,
+        )
+        assertEquals(1, loadCalls.get())
+        assertEquals(1, restarted.state.value.libraries.size)
+        assertEquals(2, restarted.state.value.libraries.single().documents.size)
+        assertTrue(restarted.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(http.calls.isEmpty())
+        assertTrue(restarted.setLibrarySelectedForSession(library.id, true).isSuccess)
+        assertTrue(restarted.search("缓存穿透").hits.isNotEmpty())
+        assertEquals(1, loadCalls.get())
+    }
+
+    @Test
+    fun bankSeed_oldUserUpgradeSeedsAlongsideExistingLibrariesWithoutTouchingThem() {
+        val storage = InMemoryKnowledgeStorage()
+        val oldController = testController(storage = storage)
+        val oldLibrary = oldController.createLibrary("我的旧笔记", "升级前已有").getOrThrow()
+        val imported = runBlocking {
+            oldController.importLocalFile(oldLibrary.id, "old-note.txt", "旧笔记内容 TCP 三次握手。".toByteArray())
+        }
+        assertTrue(imported is KnowledgeImportOutcome.Success)
+        val before = storage.persisted.libraries.single()
+        assertTrue(storage.persisted.recommendedBanks.isEmpty())
+
+        val loadCalls = AtomicInteger(0)
+        val upgraded = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(loadCalls = loadCalls),
+        )
+        assertEquals(1, loadCalls.get())
+        assertEquals(2, upgraded.state.value.libraries.size)
+        val preserved = upgraded.state.value.libraries.first { it.id == oldLibrary.id }
+        assertEquals(before, preserved)
+        val recommended = upgraded.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertTrue(recommended.enabled)
+        assertTrue(upgraded.state.value.selectedLibraryIds.isEmpty())
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
+        )
+        val restarted = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(loadCalls = loadCalls),
+        )
+        assertEquals(1, loadCalls.get())
+        assertEquals(2, restarted.state.value.libraries.size)
+        assertEquals(before, restarted.state.value.libraries.first { it.id == oldLibrary.id })
+    }
+
+    @Test
+    fun bankSeed_existingSameSourceLibraryIsNotDuplicatedOrOverwritten() {
+        val userDoc = KnowledgeDocument(
+            id = "doc-user-repo",
+            title = "用户已导入的 Redis 题库",
+            sourceType = KnowledgeSourceType.GITHUB,
+            sourceUri = "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/abcdef123456/data/redis-zh-cn.json",
+            sourcePath = "data/redis-zh-cn.json",
+            importedAtEpochMs = 11L,
+            contentHash = "user-hash",
+            chunks = listOf(
+                KnowledgeChunk(
+                    id = "doc-user-repo#0",
+                    chunkIndex = 0,
+                    heading = "用户编辑标题",
+                    locator = "题目 #1",
+                    text = "用户自己的题库内容",
+                    charStart = 0,
+                    charEnd = 8,
+                    attribution = "用户来源",
+                ),
+            ),
+            metadata = mapOf(
+                "repo" to RecommendedKnowledgeBank.REPOSITORY_FULL_NAME,
+                "branch" to "main",
+                "path" to "data/redis-zh-cn.json",
+                "format" to "question-bank-json",
+            ),
+            license = "MIT",
+            originalChars = 8,
+        )
+        val userLibrary = KnowledgeLibrary(
+            id = "kb-user-source",
+            name = "我的 GitHub 题库",
+            description = "用户自己导入的",
+            enabled = false,
+            createdAtEpochMs = 1L,
+            updatedAtEpochMs = 2L,
+            documents = listOf(userDoc),
+        )
+        val storage = InMemoryKnowledgeStorage(KnowledgePersistedState(libraries = listOf(userLibrary)))
+        val loadCalls = AtomicInteger(0)
+        val controller = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(loadCalls = loadCalls),
+        )
+        assertEquals(0, loadCalls.get())
+        assertEquals(1, controller.state.value.libraries.size)
+        assertEquals(userLibrary, controller.state.value.libraries.single())
+        val record = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
+        assertEquals(RecommendedBankDecision.ALREADY_PRESENT, record.decision)
+        assertEquals(userLibrary.id, record.libraryId)
+        assertTrue(controller.state.value.lastNotice.contains("已有相同来源"))
+
+        // Snapshot version changes and restarts never seed a duplicate.
+        val upgradedSnapshot = recommendedSnapshot(
+            commitSha = "b".repeat(40),
+            snapshotVersion = "2027-01-01-600",
+        )
+        val restarted = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(snapshot = upgradedSnapshot, loadCalls = loadCalls),
+        )
+        assertEquals(0, loadCalls.get())
+        assertEquals(listOf(userLibrary), restarted.state.value.libraries)
+        val reimport = restarted.reimportRecommendedBank()
+        assertTrue(reimport.isSuccess)
+        assertEquals(userLibrary, reimport.getOrThrow())
+        assertEquals(1, loadCalls.get())
+        assertEquals(1, restarted.state.value.libraries.size)
+        assertEquals(userLibrary, restarted.state.value.libraries.single())
+    }
+
+    @Test
+    fun bankSeed_sameNameUnrelatedLibraryIsPreservedAndDeletionDoesNotMislabelIt() {
+        val unrelated = KnowledgeLibrary(
+            id = "kb-same-name",
+            name = RecommendedKnowledgeBank.LIBRARY_NAME,
+            description = "用户自己的同名库",
+            enabled = true,
+            createdAtEpochMs = 1L,
+            updatedAtEpochMs = 2L,
+            documents = listOf(
+                KnowledgeDocument(
+                    id = "doc-same-name",
+                    title = "用户笔记",
+                    sourceType = KnowledgeSourceType.TEXT,
+                    sourceUri = "",
+                    sourcePath = "note.txt",
+                    importedAtEpochMs = 3L,
+                    contentHash = "same-name-hash",
+                    chunks = listOf(
+                        KnowledgeChunk(
+                            id = "doc-same-name#0",
+                            chunkIndex = 0,
+                            heading = "",
+                            locator = "正文 · 片段 1",
+                            text = "用户同名知识库正文",
+                            charStart = 0,
+                            charEnd = 9,
+                            attribution = "",
+                        ),
+                    ),
+                    metadata = mapOf("format" to "text"),
+                    license = "",
+                    originalChars = 9,
+                ),
+            ),
+        )
+        val storage = InMemoryKnowledgeStorage(KnowledgePersistedState(libraries = listOf(unrelated)))
+        val controller = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        assertEquals(2, controller.state.value.libraries.size)
+        val recommended = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertEquals("${RecommendedKnowledgeBank.LIBRARY_NAME} 2", recommended.name)
+        assertEquals(unrelated, controller.state.value.libraries.first { it.id == unrelated.id })
+
+        // Deleting the user's same-name unrelated library must not mark the recommendation deleted.
+        assertTrue(controller.deleteLibrary(unrelated.id).isSuccess)
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+        )
+        assertTrue(controller.state.value.libraries.any { it.id == RecommendedKnowledgeBank.LIBRARY_ID })
+
+        // Deleting the actual recommended library records DELETED and never restores automatically.
+        assertTrue(controller.deleteLibrary(RecommendedKnowledgeBank.LIBRARY_ID).isSuccess)
+        assertTrue(controller.state.value.libraries.isEmpty())
+        assertEquals(
+            RecommendedBankDecision.DELETED,
+            storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+        )
+        val restarted = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        assertTrue(restarted.state.value.libraries.isEmpty())
+    }
+
+    @Test
+    fun bankSeed_deletedRecommendationStaysDismissedAcrossRestartsVersionsAndEmptyLibraries() {
+        val storage = InMemoryKnowledgeStorage()
+        val loadCalls = AtomicInteger(0)
+        val v1 = recommendedSnapshot()
+        val first = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(snapshot = v1, loadCalls = loadCalls),
+        )
+        assertEquals(1, first.state.value.libraries.size)
+        assertTrue(first.deleteLibrary(RecommendedKnowledgeBank.LIBRARY_ID).isSuccess)
+        assertTrue(first.state.value.libraries.isEmpty())
+        val deletedRecord = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
+        assertEquals(RecommendedBankDecision.DELETED, deletedRecord.decision)
+        assertEquals("", deletedRecord.libraryId)
+
+        // New snapshot version + restart must not restore or consult the provider.
+        val v2 = recommendedSnapshot(
+            commitSha = "c".repeat(40),
+            snapshotVersion = "2027-02-02-600",
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "什么是缓存穿透？", "c".repeat(40), "2027-02-02-600"),
+                recommendedDraft("mysql-zh-cn", "MySQL 面试题库", "什么是最左前缀？", "c".repeat(40), "2027-02-02-600"),
+                recommendedDraft("jvm-zh-cn", "JVM 面试题库", "什么是 G1？", "c".repeat(40), "2027-02-02-600"),
+            ),
+        )
+        repeat(2) {
+            val restarted = testController(
+                storage = storage,
+                recommendedBankProvider = recommendedProvider(snapshot = v2, loadCalls = loadCalls),
+            )
+            assertTrue(restarted.state.value.libraries.isEmpty())
+            assertTrue(restarted.state.value.lastNotice.isBlank())
+            assertTrue(restarted.state.value.lastError.isBlank())
+            assertEquals(
+                RecommendedBankDecision.DELETED,
+                storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+            )
+        }
+        assertEquals(1, loadCalls.get())
+
+        // Explicit user re-import is allowed and does not auto-select the library for this session.
+        val reimported = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(snapshot = v2, loadCalls = loadCalls),
+        )
+        val restored = reimported.reimportRecommendedBank().getOrThrow()
+        assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, restored.id)
+        assertEquals(3, restored.documents.size)
+        assertTrue(reimported.state.value.selectedLibraryIds.isEmpty())
+        val record = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
+        assertEquals(RecommendedBankDecision.SEEDED, record.decision)
+        assertEquals(v2.commitSha, record.snapshotCommit)
+        assertEquals(v2.snapshotVersion, record.snapshotVersion)
+        val afterReimport = testController(
+            storage = storage,
+            recommendedBankProvider = recommendedProvider(snapshot = v2, loadCalls = loadCalls),
+        )
+        assertEquals(1, afterReimport.state.value.libraries.size)
+        assertEquals(3, afterReimport.state.value.libraries.single().documents.size)
+    }
+
+    @Test
+    fun bankSeed_explicitReimportPreservesUserEditsAndDoesNotDuplicateDocuments() {
+        val storage = InMemoryKnowledgeStorage()
+        val provider = recommendedProvider()
+        val controller = testController(storage = storage, recommendedBankProvider = provider)
+        val seeded = controller.state.value.libraries.single()
+        assertTrue(controller.updateLibrary(seeded.id, "我的推荐题库", "用户改名").isSuccess)
+        val imported = runBlocking {
+            controller.importLocalFile(seeded.id, "my-note.txt", "用户自己补充的笔记".toByteArray())
+        }
+        assertTrue(imported is KnowledgeImportOutcome.Success)
+        // Simulate a user edit persisted on an existing document (e.g. from an older version).
+        val editedState = storage.persisted.copy(
+            libraries = storage.persisted.libraries.map { library ->
+                library.copy(
+                    documents = library.documents.map { document ->
+                        if (document.id == "doc-recommended-redis-zh-cn") {
+                            document.copy(title = "用户编辑后的标题")
+                        } else {
+                            document
+                        }
+                    },
+                )
+            },
+        )
+        storage.persisted = editedState
+        val edited = testController(storage = storage, recommendedBankProvider = provider)
+        assertEquals("我的推荐题库", edited.state.value.libraries.single().name)
+        assertEquals(3, edited.state.value.libraries.single().documents.size)
+        assertTrue(edited.state.value.libraries.single().documents.any { it.title == "用户编辑后的标题" })
+
+        // Remove one recommended document, then explicitly re-import: only the missing one returns.
+        assertTrue(edited.removeDocument(RecommendedKnowledgeBank.LIBRARY_ID, "doc-recommended-java-zh-cn").isSuccess)
+        assertEquals(2, edited.state.value.libraries.single().documents.size)
+        val reimported = edited.reimportRecommendedBank().getOrThrow()
+        assertEquals("我的推荐题库", reimported.name)
+        assertEquals(3, reimported.documents.size)
+        assertTrue(reimported.documents.any { it.title == "用户编辑后的标题" })
+        assertTrue(reimported.documents.any { it.title == "Java 面试题库" })
+        assertTrue(reimported.documents.any { it.sourceType == KnowledgeSourceType.TEXT })
+        assertEquals(reimported.documents.size, reimported.documents.map { it.id }.distinct().size)
+        assertTrue(edited.state.value.selectedLibraryIds.isEmpty())
+
+        // Re-import again is idempotent and does not duplicate anything.
+        val again = edited.reimportRecommendedBank().getOrThrow()
+        assertEquals(3, again.documents.size)
+        assertEquals(reimported.documents.map { it.id }, again.documents.map { it.id })
+        assertTrue(edited.state.value.lastNotice.contains("未重复导入"))
+    }
+
+    @Test
+    fun bankSeed_corruptStorageStaysReadOnlyAndIsNeverSeededOver() {
+        val directory = File(System.getProperty("java.io.tmpdir"), "local-kb-bank-corrupt-${System.nanoTime()}")
+        val file = File(directory, "knowledge.json")
+        try {
+            directory.mkdirs()
+            val original = "{broken-json-bank-seed"
+            file.writeText(original)
+            val loadCalls = AtomicInteger(0)
+            val controller = testController(
+                storage = JsonKnowledgeStorage(file),
+                recommendedBankProvider = recommendedProvider(loadCalls = loadCalls),
+            )
+            assertTrue(controller.state.value.recoveryBlocked)
+            assertTrue(controller.state.value.loadWarning.isNotBlank())
+            assertTrue(controller.state.value.libraries.isEmpty())
+            assertEquals(0, loadCalls.get())
+            assertTrue(controller.reimportRecommendedBank().isFailure)
+            assertTrue(controller.deleteLibrary(RecommendedKnowledgeBank.LIBRARY_ID).isFailure)
+            assertEquals(original, file.readText())
+            assertEquals(0, loadCalls.get())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bankSeed_nonRecommendedLibrariesAreUnaffectedBySeedingAndDeletion() {
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        val custom = controller.createLibrary("自定义库").getOrThrow()
+        val recommendedBefore = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        val customBefore = controller.state.value.libraries.first { it.id == custom.id }
+        assertTrue(controller.setLibraryEnabled(custom.id, false).isSuccess)
+        assertEquals(recommendedBefore, controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID })
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+        )
+        assertTrue(controller.deleteLibrary(custom.id).isSuccess)
+        assertEquals(listOf(recommendedBefore), controller.state.value.libraries)
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+        )
+        // Removing a single document is not library deletion; the recommendation stays seeded.
+        assertTrue(controller.removeDocument(RecommendedKnowledgeBank.LIBRARY_ID, "doc-recommended-redis-zh-cn").isSuccess)
+        assertEquals(
+            RecommendedBankDecision.SEEDED,
+            storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
+        )
+        assertEquals(customBefore.name, custom.name)
+    }
+
+    @Test
+    fun bankSeed_storageCodecRoundTripsRecommendationStateAndRejectsWrongTypes() {
+        val state = KnowledgePersistedState(
+            libraries = emptyList(),
+            semanticSearchEnabled = true,
+            recommendedBanks = mapOf(
+                RecommendedKnowledgeBank.REPOSITORY_ID to RecommendedBankRecord(
+                    repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID,
+                    decision = RecommendedBankDecision.DELETED,
+                    libraryId = "",
+                    snapshotCommit = RecommendedKnowledgeBank.SNAPSHOT_COMMIT,
+                    snapshotVersion = RecommendedKnowledgeBank.SNAPSHOT_VERSION,
+                    decidedAtEpochMs = 123L,
+                ),
+            ),
+        )
+        val encoded = KnowledgeJsonCodec.encode(state)
+        assertEquals(state, KnowledgeJsonCodec.decode(encoded))
+
+        // Old v1 files without recommendedBanks remain readable with an empty map.
+        val legacy = JSONObject(encoded).apply { remove("recommendedBanks") }.toString()
+        val legacyDecoded = KnowledgeJsonCodec.decode(legacy)
+        assertTrue(legacyDecoded.recommendedBanks.isEmpty())
+        assertEquals(state.semanticSearchEnabled, legacyDecoded.semanticSearchEnabled)
+
+        val mutations: List<Pair<String, (JSONObject) -> Unit>> = listOf(
+            "recommendedBanks-array" to { root -> root.put("recommendedBanks", JSONArray()) },
+            "recommendedBanks-string" to { root -> root.put("recommendedBanks", "deleted") },
+            "record-array" to { root ->
+                root.put("recommendedBanks", JSONObject().put(RecommendedKnowledgeBank.REPOSITORY_ID, JSONArray()))
+            },
+            "decision-unknown" to { root ->
+                root.getJSONObject("recommendedBanks").getJSONObject(RecommendedKnowledgeBank.REPOSITORY_ID)
+                    .put("decision", "auto_restore")
+            },
+            "repository-id-mismatch" to { root ->
+                root.getJSONObject("recommendedBanks").getJSONObject(RecommendedKnowledgeBank.REPOSITORY_ID)
+                    .put("repositoryId", "github:other/repo")
+            },
+            "decided-at-string" to { root ->
+                root.getJSONObject("recommendedBanks").getJSONObject(RecommendedKnowledgeBank.REPOSITORY_ID)
+                    .put("decidedAtEpochMs", "123")
+            },
+        )
+        mutations.forEach { (name, mutate) ->
+            val broken = JSONObject(encoded)
+            mutate(broken)
+            assertThrows(name, IllegalArgumentException::class.java) {
+                KnowledgeJsonCodec.decode(broken.toString())
+            }
+        }
+    }
+
+    @Test
+    fun bankSeed_recommendedLibrarySourceMetadataAndUiLinkConstantsAreValid() {
+        assertEquals("https://github.com/tokayye/interview-assistant-question-bank", RecommendedKnowledgeBank.REPOSITORY_URL)
+        assertEquals("github:tokayye/interview-assistant-question-bank", RecommendedKnowledgeBank.REPOSITORY_ID)
+        assertEquals("MIT", RecommendedKnowledgeBank.LICENSE_NAME)
+        val doc = KnowledgeDocument(
+            id = "doc",
+            title = "t",
+            sourceType = KnowledgeSourceType.GITHUB,
+            sourceUri = "${RecommendedKnowledgeBank.REPOSITORY_URL}/blob/abc/data/redis-zh-cn.json",
+            sourcePath = "data/redis-zh-cn.json",
+            importedAtEpochMs = 1L,
+            contentHash = "h",
+            chunks = emptyList(),
+            metadata = emptyMap(),
+            license = "MIT",
+            originalChars = 0,
+        )
+        assertTrue(RecommendedKnowledgeBank.isRecommendedRepositoryDocument(doc))
+        val library = KnowledgeLibrary(
+            id = "kb-custom",
+            name = "自定义",
+            description = "",
+            enabled = true,
+            createdAtEpochMs = 1L,
+            updatedAtEpochMs = 1L,
+            documents = listOf(doc),
+        )
+        assertTrue(RecommendedKnowledgeBank.isRecommendedLibrary(library))
+        assertTrue(RecommendedKnowledgeBank.containsRecommendedRepository(library))
+        val unrelated = library.copy(
+            id = "kb-other",
+            documents = listOf(doc.copy(sourceUri = "https://github.com/other/repo/blob/abc/a.json", metadata = mapOf("repo" to "other/repo"))),
+        )
+        assertFalse(RecommendedKnowledgeBank.isRecommendedLibrary(unrelated))
+        val screenFile = listOf(
+            File("src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+            File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+        ).firstOrNull { it.isFile } ?: error("LocalKnowledgeScreen.kt not found")
+        val screenSource = screenFile.readText()
+        assertTrue(screenSource.contains("Intent(Intent.ACTION_VIEW, RecommendedKnowledgeBank.REPOSITORY_URL.toUri())"))
+        assertTrue(screenSource.contains("R.string.local_kb_recommended_source"))
+        assertTrue(screenSource.contains("R.string.local_kb_recommended_action_reimport"))
+        assertTrue(screenSource.contains("controller.reimportRecommendedBank()"))
     }
 }

@@ -1,0 +1,344 @@
+{
+  "schemaVersion": 1,
+  "bankId": "design-patterns-zh-cn",
+  "title": "常见设计模式",
+  "language": "zh-CN",
+  "version": 1,
+  "questions": [
+    {
+      "id": "design-patterns-zh-cn-0001",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "JDK",
+        "Java"
+      ],
+      "question": "JDK 中用到了哪些设计模式？请举例说明。",
+      "aliases": [
+        "Java 标准库里有哪些设计模式的例子？",
+        "JDK 源码中常见的设计模式有哪些？"
+      ],
+      "answer": "JDK 中设计模式随处可见：`Iterator` 是迭代器模式，统一遍历不同集合；`java.io` 的 `BufferedInputStream` 包装 `FileInputStream` 是装饰器模式，动态叠加缓冲能力；`Calendar.getInstance()`、`NumberFormat.getInstance()` 是工厂方法，隐藏具体实现类；`Runtime.getRuntime()` 是单例；`Arrays.asList()` 是适配器，把数组适配成 `List` 接口；`Comparator` 是策略模式，把排序算法抽出来可替换；`AbstractList` 等抽象类用模板方法固定骨架、留钩子给子类；`java.lang.reflect.Proxy` 是代理模式；`Locale.Builder` 是建造者模式。\n\n```java\nIterator<String> it = list.iterator();\nwhile (it.hasNext()) { System.out.println(it.next()); }\n```\n\n识别时看意图：创建对象交给工厂、行为可替换是策略、包装增强是装饰或代理、接口转换是适配。",
+      "keyPoints": [
+        "迭代器：Iterator 统一遍历",
+        "装饰器：java.io 流的层层包装",
+        "工厂方法：Calendar/NumberFormat.getInstance",
+        "单例：Runtime；适配器：Arrays.asList",
+        "策略：Comparator；模板方法：AbstractList",
+        "代理：Proxy；建造者：Locale.Builder"
+      ],
+      "followUps": [
+        "装饰器和代理在 JDK 里如何区分？",
+        "为什么说 StringBuilder 不是严格的建造者模式？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "代理模式",
+        "AOP"
+      ],
+      "question": "什么是代理模式？它有哪些使用场景？",
+      "aliases": [
+        "代理模式解决什么问题？",
+        "静态代理和动态代理分别用在什么地方？"
+      ],
+      "answer": "代理模式为目标对象提供一个替身，客户端通过代理访问目标，代理在转发前后插入额外逻辑，如权限校验、日志、事务、缓存、远程调用封装。代理与目标实现同一接口，客户端无感知。静态代理在编译期写好代理类，简单但类数量膨胀；JDK 动态代理基于接口在运行期生成代理类；CGLIB 通过继承生成子类代理，可代理无接口的类。典型场景：Spring AOP 的事务与日志切面、RPC 框架把远程调用伪装成本地接口、MyBatis 的 Mapper 接口代理、延迟加载的虚拟代理、控制访问的保护代理。\n\n```java\nOrderService proxy = (OrderService) Proxy.newProxyInstance(\n    loader, new Class[]{OrderService.class},\n    (p, m, a) -> { log(m); return m.invoke(target, a); });\n```\n\n代价是多一层间接调用，调试栈变深，且要注意自调用绕过代理的问题。",
+      "keyPoints": [
+        "代理与目标同接口，客户端无感知",
+        "在转发前后插入日志、事务、权限等横切逻辑",
+        "静态代理编译期确定，动态代理运行期生成",
+        "JDK 代理基于接口，CGLIB 基于继承",
+        "场景：Spring AOP、RPC、MyBatis Mapper",
+        "注意同类自调用会绕过代理"
+      ],
+      "followUps": [
+        "Spring 事务为什么同类自调用会失效？",
+        "JDK 动态代理为什么只能代理接口？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "设计模式",
+        "工厂模式",
+        "创建型模式"
+      ],
+      "question": "什么是工厂模式？它有哪些使用场景？",
+      "aliases": [
+        "为什么不直接 new 对象而要用工厂？",
+        "简单工厂和工厂方法有什么区别？"
+      ],
+      "answer": "工厂模式把对象的创建逻辑集中封装，调用方只声明要什么，不关心具体类和构造细节。简单工厂用一个静态方法按参数返回不同产品，实现简单但新增产品要改工厂，违反开闭原则；工厂方法把创建推迟到子类，每个产品对应一个工厂子类，扩展时新增子类即可；实际项目常结合注册表或枚举做可插拔工厂。适用场景：创建逻辑复杂或需读取配置、根据类型多态创建、希望隔离具体实现便于替换与测试。例如按支付渠道创建支付处理器、按文件类型创建解析器、日志框架按配置创建 Appender。\n\n```java\nParser parser = ParserFactory.create(\"json\"); // 内部决定 JsonParser\nparser.parse(text);\n```\n\n不要为简单对象过度设计：构造参数少、无多态需求时直接 `new` 更清晰。",
+      "keyPoints": [
+        "封装创建逻辑，调用方不依赖具体类",
+        "简单工厂按参数分发，扩展需改工厂",
+        "工厂方法由子类决定创建哪种产品",
+        "适合按类型多态创建、配置驱动创建",
+        "场景：支付渠道、解析器、日志 Appender",
+        "简单对象不必强行上工厂"
+      ],
+      "followUps": [
+        "工厂模式和依赖注入是什么关系？",
+        "如何用注册表实现可插拔的工厂？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "设计模式",
+        "建造者模式",
+        "创建型模式"
+      ],
+      "question": "什么是建造者模式？它有哪些使用场景？",
+      "aliases": [
+        "Builder 模式解决什么问题？",
+        "参数很多时为什么推荐用建造者？"
+      ],
+      "answer": "建造者模式把复杂对象的构造过程拆成一步步设置可选参数，最后统一 `build()` 生成对象，解决构造器参数过多、顺序易错、可选参数组合爆炸的问题。链式调用可读性好，`build()` 时可集中做参数校验，生成的对象通常不可变、线程安全。适用场景：配置对象、请求参数对象、不可变值对象、测试数据构造，如 OkHttp 的 `Request.Builder`、MyBatis 的 `SqlSessionFactoryBuilder`、Lombok `@Builder`。\n\n```java\nUser user = new User.Builder()\n    .name(\"tom\").age(20).email(\"t@x.com\")\n    .build();\n```\n\n与工厂的区别：工厂关注创建哪种产品，建造者关注如何一步步组装一个复杂产品。参数少于三四个时普通构造器足够。",
+      "keyPoints": [
+        "分步设置参数，最后 build 生成",
+        "解决多参数构造器可读性与顺序问题",
+        "build 时集中校验，产物常为不可变对象",
+        "场景：配置、请求对象、Lombok @Builder",
+        "工厂选产品类型，建造者组装复杂产品"
+      ],
+      "followUps": [
+        "建造者模式如何保证生成的对象不可变？",
+        "Builder 本身线程安全吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "模板方法",
+        "行为型模式"
+      ],
+      "question": "什么是模板方法模式？它有哪些使用场景？",
+      "aliases": [
+        "模板方法模式如何复用算法骨架？",
+        "钩子方法在模板方法中起什么作用？"
+      ],
+      "answer": "模板方法模式在抽象类中定义算法骨架，把不变的步骤顺序固定下来，把可变步骤留给子类实现。父类的模板方法通常声明为 `final` 防止子类改顺序，抽象方法强制子类实现，钩子方法提供默认实现供子类按需覆盖。它复用的是流程而非单个功能，体现好莱坞原则：子类只填空，不控制主流程。典型场景：`AbstractList`、`HttpServlet.service()` 分发到 `doGet/doPost`、Spring 的 `JdbcTemplate` 固定获取连接与释放资源、各类导入导出与批处理任务的固定流水线。\n\n```java\nabstract class Importer {\n    public final void run() { read(); validate(); save(); }\n    protected abstract void read();\n    protected void validate() { /* 钩子，可覆盖 */ }\n    protected abstract void save();\n}\n```\n\n缺点是基于继承，子类与父类强耦合；步骤组合多变时可考虑策略模式拼装。",
+      "keyPoints": [
+        "父类固定算法骨架与步骤顺序",
+        "抽象方法强制子类实现，钩子方法可选覆盖",
+        "模板方法常声明 final 防改顺序",
+        "场景：HttpServlet、JdbcTemplate、批处理流水线",
+        "基于继承，耦合较强"
+      ],
+      "followUps": [
+        "模板方法和策略模式如何选择？",
+        "Spring 中哪些类用了模板方法？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "装饰器模式",
+        "结构型模式"
+      ],
+      "question": "什么是装饰器模式？它有哪些使用场景？",
+      "aliases": [
+        "装饰器模式和继承增强有什么区别？",
+        "Java IO 为什么用装饰器模式？"
+      ],
+      "answer": "装饰器模式在不改变原类、不使用继承的前提下，通过包装同接口对象动态叠加功能。装饰器持有被装饰对象，调用时先做增强再转发，多个装饰器可任意组合，顺序不同效果不同。相比继承，组合更灵活，避免子类爆炸。最典型的是 Java IO：`BufferedInputStream` 加缓冲、`GZIPInputStream` 加解压、`DataInputStream` 加类型读取，可自由叠加。其他场景：给数据源加缓存或监控、给请求处理链加日志与限流、Servlet 的 `HttpServletRequestWrapper`。\n\n```java\nInputStream in = new BufferedInputStream(\n        new GZIPInputStream(new FileInputStream(\"a.gz\")));\n```\n\n与代理的区别：装饰器强调叠加功能且由客户端主动组合，代理强调控制访问、通常由框架生成并对客户端透明。",
+      "keyPoints": [
+        "包装同接口对象，动态叠加功能",
+        "组合优于继承，避免子类爆炸",
+        "多个装饰器可组合，顺序影响效果",
+        "典型：Java IO 流的层层包装",
+        "与代理区别：增强功能 vs 控制访问"
+      ],
+      "followUps": [
+        "装饰器嵌套太深有什么问题？",
+        "如何用装饰器给接口加缓存？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "设计模式",
+        "软件设计",
+        "可维护性"
+      ],
+      "question": "什么是设计模式？为什么要使用设计模式？",
+      "aliases": [
+        "设计模式的本质是什么？",
+        "用设计模式能带来哪些好处和代价？"
+      ],
+      "answer": "设计模式是针对反复出现的软件设计问题总结出的可复用解决方案，它描述的不是现成代码，而是类与对象之间的职责划分与协作方式，如创建、结构、行为三类经典模式。用它的价值：一是复用成熟经验，少踩坑；二是提供共同语言，说一句观察者模式团队就懂结构；三是隔离变化点，让扩展不改老代码，提高可维护性与可测试性。但模式不是银弹：过度套用会增加类数量与间接层，简单问题复杂化，阅读成本上升。正确姿势是先识别变化点和耦合问题，再选最简单的模式，甚至不用模式。\n\n```java\n// 变化点是排序规则 -> 策略模式隔离变化\nlist.sort(comparator); // 换规则只换 comparator\n```\n\n判断标准：引入模式后，新增需求时改动范围是否变小，而不是类图是否好看。",
+      "keyPoints": [
+        "模式是可复用的设计经验，不是代码片段",
+        "价值：复用经验、共同语言、隔离变化",
+        "提高可维护性与可测试性",
+        "代价：类变多、间接层增加、阅读成本上升",
+        "先识别变化点，再选最简单的方案"
+      ],
+      "followUps": [
+        "如何避免过度设计？",
+        "你项目里实际用过哪些模式？解决了什么问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "设计模式",
+        "适配器模式",
+        "结构型模式"
+      ],
+      "question": "什么是适配器模式？它有哪些使用场景？",
+      "aliases": [
+        "适配器模式解决什么兼容问题？",
+        "类适配器和对象适配器有什么区别？"
+      ],
+      "answer": "适配器模式把一个类的接口转换成客户端期望的另一个接口，让原本不兼容的类能协同工作。对象适配器通过组合持有被适配者并转发调用，灵活且常用；类适配器通过多重继承实现，Java 单继承下很少用。适用场景：对接老系统或第三方 SDK 时接口对不上、统一多个供应商的接口、把旧 API 包装成新规范。例如 `Arrays.asList` 把数组适配为 `List`、`InputStreamReader` 把字节流适配为字符流、SLF4J 对不同日志实现的绑定、支付渠道统一接口的封装。\n\n```java\nclass SmsAdapter implements Notifier {\n    private final OldSmsClient client;\n    public void send(String msg) { client.push(msg); } // 接口转换\n}\n```\n\n适配器只做转换不加业务逻辑；若要在调用前后增强功能，那是装饰器或代理。",
+      "keyPoints": [
+        "把不兼容接口转换成期望接口",
+        "对象适配器用组合，类适配器用继承",
+        "场景：老系统对接、第三方 SDK、统一供应商接口",
+        "例子：Arrays.asList、InputStreamReader、SLF4J",
+        "只做转换，不加业务增强"
+      ],
+      "followUps": [
+        "适配器和外观模式有什么区别？",
+        "对接多个支付渠道时如何设计适配层？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "单例模式",
+        "线程安全"
+      ],
+      "question": "单例模式的实现方式有几种？它有哪些使用场景？",
+      "aliases": [
+        "如何写一个线程安全的单例？",
+        "双重检查锁定为什么要加 volatile？"
+      ],
+      "answer": "单例保证一个类只有一个实例并提供全局访问点。常见实现：饿汉式类加载即创建，简单线程安全；懒汉式延迟创建但需加锁；双重检查锁定（DCL）用 `volatile` 防止指令重排序导致拿到半初始化对象，兼顾性能与延迟；静态内部类利用类加载机制延迟且线程安全，是推荐写法；枚举单例天然防反射与反序列化破坏，最简洁。适用场景：配置中心、连接池、线程池、缓存、日志器等全局共享且创建昂贵的对象。\n\n```java\npublic class Config {\n    private Config() {}\n    private static class Holder { static final Config I = new Config(); }\n    public static Config get() { return Holder.I; }\n}\n```\n\n注意单例会隐藏依赖、增加测试难度，现代项目多用 Spring 容器管理单例 Bean，而非手写。",
+      "keyPoints": [
+        "保证唯一实例与全局访问点",
+        "饿汉、懒汉、DCL、静态内部类、枚举",
+        "DCL 必须 volatile 防重排序",
+        "静态内部类与枚举是推荐写法",
+        "场景：配置、连接池、线程池、缓存",
+        "现代项目多用容器管理单例"
+      ],
+      "followUps": [
+        "反射和反序列化如何破坏单例？如何防御？",
+        "Spring 的单例 Bean 和单例模式有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0010",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "抽象工厂",
+        "工厂方法"
+      ],
+      "question": "抽象工厂和工厂方法模式有什么区别？",
+      "aliases": [
+        "工厂方法和抽象工厂分别解决什么问题？",
+        "什么情况下需要抽象工厂？"
+      ],
+      "answer": "工厂方法针对一种产品：定义创建接口，由子类决定实例化哪个具体产品，新增产品就新增工厂子类。抽象工厂针对一族相互关联的产品：一个工厂同时创建多个配套产品，保证同一族产品风格一致，如跨平台 UI 中 Windows 工厂同时产出 Windows 按钮与文本框，Mac 工厂产出 Mac 风格的一套。区别在维度：工厂方法是一维扩展产品种类，抽象工厂是二维——产品族与产品等级；抽象工厂内部常由多个工厂方法组成。代价也不同：抽象工厂新增一个产品等级要改所有工厂接口，扩展性受限。\n\n```java\ninterface UiFactory { Button button(); TextBox textBox(); }\nclass WinFactory implements UiFactory { /* 一套 Windows 风格 */ }\n```\n\n只创建一种产品用工厂方法；要保证一组产品配套一致才用抽象工厂。",
+      "keyPoints": [
+        "工厂方法创建一种产品，子类决定具体类",
+        "抽象工厂创建一族配套产品",
+        "抽象工厂保证产品族风格一致",
+        "新增产品等级需改所有抽象工厂",
+        "场景：跨平台 UI、不同数据库的 DAO 族"
+      ],
+      "followUps": [
+        "抽象工厂为什么难扩展产品等级？",
+        "JDBC 的 DriverManager 算哪种工厂？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "design-patterns-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "设计模式",
+        "设计原则",
+        "SOLID"
+      ],
+      "question": "设计模式中要遵循哪些基本原则？",
+      "aliases": [
+        "SOLID 原则分别是什么？",
+        "开闭原则在实际开发中如何落地？"
+      ],
+      "answer": "核心是 SOLID 五原则：单一职责，一个类只因一个原因变化；开闭原则，对扩展开放、对修改关闭，新需求靠加代码而非改老代码；里氏替换，子类能无条件替换父类而不破坏行为；接口隔离，不强迫实现用不到的方法，接口宜小而专；依赖倒置，依赖抽象而非具体实现。此外还有迪米特法则（少与陌生对象打交道）、组合优于继承。多数模式都是这些原则的落地：策略与工厂体现开闭与依赖倒置，适配器隔离接口差异，装饰器用组合代替继承。\n\n```java\n// 依赖抽象：换实现不改调用方\nclass OrderService {\n    private final PayChannel channel; // 接口而非具体类\n    OrderService(PayChannel channel) { this.channel = channel; }\n}\n```\n\n原则之间会权衡，如拆分过细会增加类数量，应以变化频率和耦合程度为准。",
+      "keyPoints": [
+        "单一职责：一个类一个变化原因",
+        "开闭原则：扩展开放、修改关闭",
+        "里氏替换：子类可替换父类",
+        "接口隔离：小而专的接口",
+        "依赖倒置：依赖抽象不依赖具体",
+        "迪米特法则与组合优于继承"
+      ],
+      "followUps": [
+        "举一个违反里氏替换的例子。",
+        "单一职责拆到什么程度算合适？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

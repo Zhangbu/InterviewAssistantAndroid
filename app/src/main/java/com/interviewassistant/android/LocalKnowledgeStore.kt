@@ -24,6 +24,11 @@ internal object KnowledgeJsonCodec {
         root.put("libraries", JSONArray().apply {
             state.libraries.forEach { put(encodeLibrary(it)) }
         })
+        root.put("recommendedBanks", JSONObject().apply {
+            state.recommendedBanks.forEach { (repositoryId, record) ->
+                put(repositoryId, encodeRecommendedBank(record))
+            }
+        })
         return root.toString()
     }
 
@@ -44,10 +49,61 @@ internal object KnowledgeJsonCodec {
         val libraries = requiredArray(root, "libraries").let { array ->
             (0 until array.length()).map { index -> decodeLibrary(arrayObject(array, index, "libraries")) }
         }
+        val recommendedBanks = optionalObject(root, "recommendedBanks")?.let(::decodeRecommendedBanks) ?: emptyMap()
         return KnowledgePersistedState(
             libraries = libraries,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
+            recommendedBanks = recommendedBanks,
         )
+    }
+
+    private fun encodeRecommendedBank(record: RecommendedBankRecord): JSONObject = JSONObject().apply {
+        put("repositoryId", record.repositoryId)
+        put("decision", record.decision.wire)
+        put("libraryId", record.libraryId)
+        put("snapshotCommit", record.snapshotCommit)
+        put("snapshotVersion", record.snapshotVersion)
+        put("decidedAtEpochMs", record.decidedAtEpochMs)
+    }
+
+    private fun decodeRecommendedBanks(json: JSONObject): Map<String, RecommendedBankRecord> {
+        val result = LinkedHashMap<String, RecommendedBankRecord>()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            require(key.isNotBlank() && key.length <= 200) { "Invalid local knowledge recommendedBanks key" }
+            val value = json.opt(key)
+            require(value is JSONObject) { "Invalid local knowledge recommendedBanks[$key]: expected JSON object" }
+            val rawDecision = value.opt("decision")
+            require(rawDecision is String) { "Invalid local knowledge recommendedBanks[$key].decision" }
+            val decision = RecommendedBankDecision.fromWire(rawDecision)
+                ?: throw IllegalArgumentException("Invalid local knowledge recommendedBanks[$key].decision: $rawDecision")
+            val repositoryId = optionalString(value, "repositoryId")
+            require(repositoryId == key) { "Invalid local knowledge recommendedBanks[$key].repositoryId" }
+            val decidedAt = if (value.has("decidedAtEpochMs") && !value.isNull("decidedAtEpochMs")) {
+                val raw = value.opt("decidedAtEpochMs")
+                require(raw is Number) { "Invalid local knowledge recommendedBanks[$key].decidedAtEpochMs" }
+                raw.toLong()
+            } else {
+                0L
+            }
+            result[key] = RecommendedBankRecord(
+                repositoryId = repositoryId,
+                decision = decision,
+                libraryId = optionalString(value, "libraryId").take(120),
+                snapshotCommit = optionalString(value, "snapshotCommit").take(64),
+                snapshotVersion = optionalString(value, "snapshotVersion").take(80),
+                decidedAtEpochMs = decidedAt,
+            )
+        }
+        return result
+    }
+
+    private fun optionalString(json: JSONObject, key: String): String {
+        if (!json.has(key) || json.isNull(key)) return ""
+        val value = json.opt(key)
+        require(value is String) { "Invalid local knowledge $key field: expected string" }
+        return value
     }
 
     private fun requiredArray(json: JSONObject, key: String): JSONArray {

@@ -1,0 +1,796 @@
+{
+  "schemaVersion": 1,
+  "bankId": "message-queue-zh-cn",
+  "title": "消息队列中间件",
+  "language": "zh-CN",
+  "version": 2,
+  "questions": [
+    {
+      "id": "message-queue-zh-cn-0001",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "消息队列",
+        "异步解耦",
+        "削峰"
+      ],
+      "question": "什么是消息队列？它在系统架构中有什么作用，又会带来什么代价？",
+      "aliases": [
+        "为什么要用 MQ？",
+        "消息队列解决了什么问题？"
+      ],
+      "answer": "消息队列是生产者与消费者之间的异步通信中间件：生产者把消息写入队列即可返回，消费者按自身节奏拉取或接收处理。核心价值有三点：一是**异步**，下单后发短信、加积分等非核心流程不必阻塞主链路；二是**解耦**，上下游只依赖消息格式，不必互相感知部署与接口细节；三是**削峰填谷**，突发流量先积压在队列里，下游以稳定速率消费，保护数据库等瓶颈资源。代价同样明确：系统复杂度上升，要处理消息丢失、重复消费、顺序性、积压与延迟；数据一致性从强一致变为最终一致，排查问题也要跨生产、存储、消费三段链路。流量平稳、要求同步返回结果的场景，直接调用往往更简单可靠。引入前应先评估流量规模与一致性要求，并为积压监控、死信处理和消息追踪预留运维手段，避免上线后才发现问题无从排查。",
+      "keyPoints": [
+        "异步、解耦、削峰三大作用",
+        "生产者与消费者只依赖消息格式",
+        "引入丢失、重复、顺序、积压等新问题",
+        "一致性变为最终一致",
+        "同步强一致场景不必强行引入"
+      ],
+      "followUps": [
+        "消息队列如何保证最终一致性？",
+        "什么场景下不适合用消息队列？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "消息队列",
+        "点对点",
+        "发布订阅",
+        "推拉模型"
+      ],
+      "question": "消息队列有几种实现方式？点对点与发布订阅、推与拉分别有什么区别？",
+      "aliases": [
+        "队列模型和发布订阅模型有什么区别？",
+        "MQ 的推模式和拉模式怎么选？"
+      ],
+      "answer": "可从两个维度划分。按**分发模型**：点对点（队列模型）中一条消息只被一个消费者处理，适合任务分发，如订单处理；发布订阅中一条消息可被多个订阅者各自消费一份，适合事件广播，如订单创建后库存、积分、通知各处理一份。现代 MQ 多用消费组统一两者：组内点对点分摊，组间各自订阅。按**投递方式**：推模式由 Broker 主动把消息推给消费者，实时性好，但消费者处理能力参差时容易被压垮，需要限流与预取控制；拉模式由消费者主动批量拉取，可按自身能力控制速率、便于批量处理，Kafka 采用此方式，代价是空拉与延迟需靠长轮询缓解。选型时看实时性、消费能力差异与批量需求。实际产品中两种维度常组合出现，例如 Kafka 是发布订阅加拉模式，RabbitMQ 是路由分发加推模式（也可主动拉取），理解组合方式有助于选型。",
+      "keyPoints": [
+        "点对点一条消息只被消费一次",
+        "发布订阅多订阅者各消费一份",
+        "消费组统一两种模型",
+        "推模式实时但需防压垮消费者",
+        "拉模式可控速率、便于批量"
+      ],
+      "followUps": [
+        "消费组如何同时实现分摊与广播？",
+        "拉模式如何避免频繁空拉？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "消息队列",
+        "Java",
+        "BlockingQueue"
+      ],
+      "question": "如何用 Java 程序实现一个简单的消息队列？需要考虑哪些问题？",
+      "aliases": [
+        "手写一个简单的 MQ 要怎么做？",
+        "用 BlockingQueue 实现消息队列的思路是什么？"
+      ],
+      "answer": "进程内简易版可用 `BlockingQueue` 做缓冲，生产者 `put`、消费者 `take`，天然实现阻塞与背压：\n\n```java\nBlockingQueue<String> queue = new ArrayBlockingQueue<>(1000);\n// 生产者\nqueue.put(message);\n// 消费者线程池\nwhile (true) {\n    String msg = queue.take();\n    handle(msg);\n}\n```\n\n在此基础上要补齐：队列满时的策略（阻塞、拒绝、落盘）；消费失败的重试与死信存放；优雅停机时处理完在途消息。若要跨进程，则需网络通信、消息持久化、确认应答（ack）、重复投递与幂等、顺序与分区等机制，这正是成熟 MQ 解决的问题。面试时应说明简易版只适合进程内异步，生产环境应使用 Kafka、RocketMQ 等成熟产品。",
+      "keyPoints": [
+        "BlockingQueue 实现阻塞与背压",
+        "队列满策略需明确",
+        "消费失败重试与死信",
+        "优雅停机处理在途消息",
+        "跨进程需持久化、ack、幂等"
+      ],
+      "followUps": [
+        "队列满了应该阻塞还是拒绝？",
+        "如何给简易队列加上持久化？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Kafka",
+        "Broker",
+        "Partition",
+        "消费组"
+      ],
+      "question": "Kafka 由哪些部分组成？各核心组件起什么作用？",
+      "aliases": [
+        "说一下 Kafka 的整体架构",
+        "Topic、Partition、Replica 分别是什么？"
+      ],
+      "answer": "Kafka 集群由多个 **Broker**（服务器节点）组成，生产者（Producer）把消息写入 **Topic**（逻辑分类），消费者（Consumer）以**消费组**为单位订阅消费。Topic 被切成多个 **Partition**（分区），每个分区是一个有序的追加日志，分布在不同 Broker 上实现并行读写；每个分区有多个 **Replica**（副本），其中一个 Leader 负责读写，其余 Follower 同步数据待命。元数据与控制器选举在新版本由 **KRaft**（内置 Raft）管理，旧版本依赖 ZooKeeper。生产者按 key 哈希或轮询选分区；消费组内每个分区同一时刻只分配给一个消费者，组间互不影响。理解这套结构，就能解释 Kafka 的高吞吐、顺序性边界与容错方式。",
+      "keyPoints": [
+        "Broker、Producer、Consumer 基本角色",
+        "Topic 分 Partition 并行读写",
+        "Replica 中 Leader 读写、Follower 同步",
+        "消费组内分区独占、组间独立",
+        "KRaft 管理元数据与选举"
+      ],
+      "followUps": [
+        "分区数应该如何规划？",
+        "KRaft 相比 ZooKeeper 有什么变化？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "高吞吐",
+        "顺序写",
+        "零拷贝"
+      ],
+      "question": "Kafka 为什么运行这么快？高吞吐的原理是什么？",
+      "aliases": [
+        "Kafka 高性能的原因有哪些？",
+        "Kafka 凭什么吞吐量这么高？"
+      ],
+      "answer": "Kafka 的快来自多层设计叠加。**顺序写磁盘**：消息只追加到分区日志末尾，顺序写远快于随机写，且充分利用操作系统页缓存，热数据直接在内存中命中。**零拷贝**：消费时用 `sendfile` 把文件数据从页缓存直接发往网卡，省去用户态拷贝与上下文切换。**批量与压缩**：生产者攒批发送、Broker 批量落盘、消费者批量拉取，摊薄网络与系统调用开销，并支持 LZ4、Zstd 等压缩。**分区并行**：一个 Topic 多分区分布在多台 Broker，读写可水平扩展。**拉模式**让消费者按自身能力批量获取，避免 Broker 维护大量推送状态。代价是它更适合大流量流式场景，单条消息的低延迟与复杂路由不是其强项。",
+      "keyPoints": [
+        "顺序追加写加页缓存",
+        "sendfile 零拷贝",
+        "批量发送与压缩",
+        "多分区并行扩展",
+        "拉模式批量消费"
+      ],
+      "followUps": [
+        "零拷贝具体省了哪些拷贝？",
+        "页缓存对 Kafka 为什么重要？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "acks",
+        "可靠性"
+      ],
+      "question": "Kafka 生产者有几种消息确认模式（acks）？它们有什么区别？",
+      "aliases": [
+        "acks=0、1、all 分别是什么意思？",
+        "Kafka 的 acks 参数怎么选？"
+      ],
+      "answer": "`acks` 控制生产者等待 Broker 确认的程度。`acks=0`：发出即认为成功，不等任何确认，吞吐最高但 Broker 宕机或网络丢包都会丢消息，适合日志采集等可容忍丢失的场景。`acks=1`（默认值）：分区 Leader 写入成功即确认，若 Leader 刚写入就宕机且 Follower 尚未同步，消息仍会丢，是性能与可靠性的折中。`acks=all`（等价 `-1`）：Leader 等 ISR 中全部副本同步完成才确认，可靠性最高、延迟也最大，通常配合 `min.insync.replicas>=2` 才有意义，否则 ISR 只剩 Leader 时退化为单副本确认。选型原则：核心业务数据用 `all`，普通业务用 `1`，可丢失的埋点日志可用 `0`。",
+      "keyPoints": [
+        "acks=0 不等确认、可能丢",
+        "acks=1 Leader 写入即确认",
+        "acks=all 等 ISR 全部同步",
+        "all 需配合 min.insync.replicas",
+        "按数据重要性选型"
+      ],
+      "followUps": [
+        "acks=all 时 ISR 只剩一个副本会怎样？",
+        "生产者重试会带来什么问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Kafka",
+        "消息不丢失",
+        "可靠性"
+      ],
+      "question": "Kafka 如何保证消息不丢失？acks=all 就一定不会丢吗？",
+      "aliases": [
+        "Kafka 全链路防丢要做哪些配置？",
+        "设置 acks=all 后消息还可能丢吗？"
+      ],
+      "answer": "不丢失要覆盖生产、存储、消费三段。**生产端**：`acks=all`、开启重试并设足够重试次数、用幂等生产者防重试重复，发送失败要有回调告警与落库补偿。**Broker 端**：副本数至少 3、`min.insync.replicas>=2`、关闭不完全的 Leader 选举（`unclean.leader.election.enable=false`），避免落后副本当选丢数据。**消费端**：关闭自动提交位点，业务处理成功后再手动提交；处理失败要重试或进死信，不能先提交再处理。`acks=all` 本身不保证绝不丢：若 ISR 收缩到只剩 Leader，它等同单副本确认；生产者进程在发送前崩溃、消费者已提交位点但业务未落库，也都会丢。所以可靠性是全链路配置与业务幂等共同的结果。",
+      "keyPoints": [
+        "生产端 acks=all 加重试与幂等",
+        "副本数与 min.insync.replicas 配置",
+        "关闭 unclean leader election",
+        "消费端处理成功后手动提交",
+        "acks=all 在 ISR 收缩时退化"
+      ],
+      "followUps": [
+        "为什么不能先提交位点再处理消息？",
+        "unclean leader election 打开会有什么后果？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "分区分配",
+        "Rebalance"
+      ],
+      "question": "Kafka 消费组有哪些分区分配策略？它们有什么区别？",
+      "aliases": [
+        "Range、RoundRobin、Sticky 策略怎么选？",
+        "Kafka 分区分配策略有哪些？"
+      ],
+      "answer": "分区分配决定消费组内每个消费者负责哪些分区，成员增减或分区变化时会触发 Rebalance 重新分配。**Range**（默认之一）：按 Topic 把分区连续分段给消费者，简单但多 Topic 时容易分配不均。**RoundRobin**：把所有 Topic 的分区轮询分给消费者，整体更均衡。**Sticky**：在均衡基础上尽量保持原有分配不变，减少 Rebalance 时的分区迁移。**CooperativeSticky**：增量式再平衡，只迁移必要的分区，其余消费者可继续消费，避免全组停顿，是新版本推荐。选型上单 Topic 用 Range 即可，多 Topic 订阅选 RoundRobin 或 Sticky；对可用性敏感的场景用 CooperativeSticky，并配合静态成员（`group.instance.id`）减少无谓 Rebalance。",
+      "keyPoints": [
+        "Range 连续分段、可能不均",
+        "RoundRobin 轮询更均衡",
+        "Sticky 保持原分配",
+        "CooperativeSticky 增量再平衡",
+        "静态成员减少无谓 Rebalance"
+      ],
+      "followUps": [
+        "Rebalance 期间为什么会暂停消费？",
+        "如何减少 Rebalance 发生？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "顺序性",
+        "分区"
+      ],
+      "question": "Kafka 能保证消息的顺序性吗？如何实现局部有序与全局有序？",
+      "aliases": [
+        "Kafka 消息有序吗？",
+        "怎么保证同一订单的消息顺序消费？"
+      ],
+      "answer": "Kafka 只保证**单个分区内**消息有序，跨分区不保证。生产者按相同 key（如订单号）哈希到同一分区，即可实现同一业务实体的局部有序；消费组内该分区只由一个消费者处理，还要注意消费者内部若用多线程并发处理，顺序仍会被打乱，应单线程处理或按 key 再分发到单线程队列。生产者重试在旧版本可能导致批次乱序，需开启幂等生产者并限制 `max.in.flight.requests.per.connection`（幂等开启时可保持顺序）。全局有序只能把 Topic 设为单分区，吞吐与扩展性大幅受限，一般只用于数据量小的场景。多数业务真正需要的是同一实体有序，而非全局有序。另外，生产者发送失败后的人工补发、消费端跳过异常消息等运维动作也会破坏顺序，保序链路上的补偿操作同样要纳入顺序设计。",
+      "keyPoints": [
+        "只保证单分区内有序",
+        "相同 key 路由到同一分区",
+        "消费者内部多线程会打乱顺序",
+        "幂等生产者防重试乱序",
+        "全局有序需单分区、代价大"
+      ],
+      "followUps": [
+        "生产者重试为什么会导致乱序？",
+        "消费者多线程处理如何保持顺序？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0010",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "副本",
+        "Preferred Leader"
+      ],
+      "question": "Kafka 分区副本有哪些角色？优先副本（Preferred Leader）和首领副本（Leader）有什么区别？",
+      "aliases": [
+        "Kafka 的 Leader、Follower、Preferred Leader 是什么？",
+        "什么是优先副本？"
+      ],
+      "answer": "每个分区的副本中，一个是 **Leader**，负责该分区的全部读写；其余是 **Follower**，从 Leader 拉取数据保持同步，Leader 宕机时从同步副本中选出新 Leader。**Preferred Leader**（优先副本）是副本列表（AR）中的第一个副本，它是集群规划时希望承担 Leader 的节点。正常情况下 Leader 就是 Preferred Leader；发生故障转移后 Leader 可能落到其他节点，造成负载倾斜。Kafka 的自动 Leader 再平衡会周期性把 Leader 切回 Preferred Leader，恢复最初的负载分布。它与 Leader 的区别在于：Leader 是当前实际工作的角色，Preferred Leader 是期望的归属。运维时可通过选举工具手动触发 preferred leader election 做负载均衡。",
+      "keyPoints": [
+        "Leader 负责读写、Follower 同步",
+        "Preferred Leader 是副本列表首个",
+        "故障转移后 Leader 可能偏移",
+        "自动再平衡切回优先副本",
+        "实际角色与期望归属之别"
+      ],
+      "followUps": [
+        "Leader 偏移为什么会导致负载倾斜？",
+        "如何手动做 Leader 再平衡？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "ISR",
+        "副本同步"
+      ],
+      "question": "什么是 Kafka 的 ISR 机制？它如何影响可靠性与可用性？",
+      "aliases": [
+        "说一下 Kafka 的 ISR",
+        "ISR、AR、OSR 分别是什么？"
+      ],
+      "answer": "ISR（In-Sync Replicas）是与 Leader 保持同步的副本集合：Follower 持续拉取数据，若落后时间超过 `replica.lag.time.max.ms` 仍未追上，就被移出 ISR，进入 OSR（Out-of-Sync Replicas）；全部副本称 AR，AR=ISR+OSR。ISR 的作用有两处：一是 `acks=all` 时生产者要等 ISR 内副本全部写入才确认，ISR 越大越可靠但延迟越高；二是 Leader 宕机时只能从 ISR 中选新 Leader，保证新 Leader 数据不落后。配合 `min.insync.replicas` 可设定 ISR 最小数量，不足时拒绝写入，以可用性换可靠性。若允许从 OSR 选主（unclean election），可用性更高但可能丢数据。ISR 是 Kafka 在一致性与可用性之间做权衡的核心机制。",
+      "keyPoints": [
+        "ISR 是与 Leader 同步的副本集",
+        "落后超时移出到 OSR",
+        "acks=all 等 ISR 全部确认",
+        "新 Leader 只能从 ISR 选",
+        "min.insync.replicas 权衡可用性"
+      ],
+      "followUps": [
+        "ISR 收缩到 1 个时写入会怎样？",
+        "replica.lag.time.max.ms 如何影响 ISR？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0012",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Kafka",
+        "选举",
+        "Controller",
+        "KRaft"
+      ],
+      "question": "Kafka 的选举流程是怎样的？Controller 选举与分区 Leader 选举有何不同？",
+      "aliases": [
+        "说一下 Kafka 的选举流程",
+        "Kafka 分区 Leader 是怎么选出来的？"
+      ],
+      "answer": "Kafka 有两层选举。**Controller 选举**：集群中一个 Broker 担任 Controller，负责分区 Leader 选举、副本状态管理等元数据工作。旧版本靠在 ZooKeeper 创建临时节点抢占；新版本 KRaft 模式下，Controller 角色由 Raft 共识在元数据节点间选出，元数据以日志形式复制。**分区 Leader 选举**：某分区 Leader 宕机时，Controller 从该分区 ISR 中挑选第一个存活副本作为新 Leader，并把变更通知所有 Broker 与客户端；若 ISR 为空且允许 unclean election，则从 OSR 中选，代价是可能丢数据。两者的区别是：Controller 是集群级管理者，Leader 是分区级读写入口；Controller 选举解决“谁来管”，分区选举解决“谁来服务这个分区”。",
+      "keyPoints": [
+        "Controller 是集群级管理者",
+        "KRaft 用 Raft 选 Controller",
+        "分区 Leader 由 Controller 从 ISR 选",
+        "ISR 为空时 unclean election 可能丢数",
+        "两层选举职责不同"
+      ],
+      "followUps": [
+        "KRaft 模式下元数据如何复制？",
+        "Controller 宕机会影响正在进行的读写吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0013",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Kafka",
+        "Elasticsearch",
+        "选主"
+      ],
+      "question": "Kafka 和 Elasticsearch 的选主机制有什么区别？",
+      "aliases": [
+        "Kafka 与 ES 选举有什么不同？",
+        "对比 Kafka 和 ES 的 Leader 选举"
+      ],
+      "answer": "两者选的“主”层级不同。Elasticsearch 选的是**集群级 Master**，负责索引创建、分片分配等元数据管理；7.x 起用基于 Raft 思想的自研共识（Zen2），候选节点需获得多数派投票才当选，强调元数据强一致，避免脑裂。Kafka 则有两层：Controller 是集群管理者（KRaft 下由 Raft 选出），而每个分区还有自己的 Leader，由 Controller 从 ISR 中指定，不搞全集群投票。差异源于数据模型：ES 的分片副本通过主分片协调写入，元数据一致性要求高；Kafka 分区彼此独立，Leader 选举只需保证新 Leader 在 ISR 内数据最新，追求故障转移速度。简言之，ES 选主重共识防脑裂，Kafka 分区选主重快速切换与数据不落后。",
+      "keyPoints": [
+        "ES 选集群级 Master",
+        "ES 用多数派投票防脑裂",
+        "Kafka Controller 与分区 Leader 两层",
+        "分区 Leader 由 Controller 从 ISR 指定",
+        "一致性与切换速度的权衡不同"
+      ],
+      "followUps": [
+        "ES 为什么容易出现脑裂问题？",
+        "Kafka 如何避免两个 Leader 同时写？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0014",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "吞吐量",
+        "性能调优"
+      ],
+      "question": "如何提升 Kafka 的吞吐量？可以从哪些方面调优？",
+      "aliases": [
+        "Kafka 吞吐上不去怎么调？",
+        "Kafka 性能优化有哪些手段？"
+      ],
+      "answer": "从生产、Broker、消费三端入手。**生产端**：增大 `batch.size` 与 `linger.ms` 攒批发送，开启压缩（LZ4/Zstd），适当调大 `buffer.memory`，非核心数据可用 `acks=1`。**Broker 端**：增加分区数并打散到更多 Broker 以并行读写；使用 SSD 并保证页缓存充足；调大副本拉取与网络线程参数；避免单分区热点 key。**消费端**：消费者数量与分区数匹配（超过分区数的消费者会闲置），调大 `fetch.min.bytes`、`max.poll.records` 批量拉取，处理逻辑异步化或批量落库。要注意吞吐与延迟、可靠性互相制约：攒批和压缩提吞吐但增加延迟，`acks=all` 与多副本保可靠但降吞吐，应按业务等级分别配置而非一味调大。",
+      "keyPoints": [
+        "生产端攒批与压缩",
+        "增加分区并打散 Broker",
+        "消费者数与分区数匹配",
+        "批量拉取与批量落库",
+        "吞吐、延迟、可靠性需权衡"
+      ],
+      "followUps": [
+        "分区数是不是越多越好？",
+        "压缩为什么能提升吞吐？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0015",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "RabbitMQ",
+        "Exchange",
+        "Queue",
+        "Binding"
+      ],
+      "question": "RabbitMQ 由哪些部分组成？各核心组件起什么作用？",
+      "aliases": [
+        "说一下 RabbitMQ 的整体架构",
+        "Exchange、Queue、Binding 分别是什么？"
+      ],
+      "answer": "RabbitMQ 基于 AMQP 协议，核心组件有：**Producer** 生产者、**Consumer** 消费者、**Broker** 服务器、**Virtual Host**（虚拟主机，做逻辑隔离与权限划分）、**Exchange**（交换机，接收消息并按规则路由）、**Queue**（队列，存储消息等待消费）、**Binding**（绑定关系，把 Exchange 与 Queue 按 Routing Key 关联）。与 Kafka 不同，生产者不直接写队列，而是把消息发给 Exchange，由 Exchange 根据类型与 Routing Key 决定投递到哪些队列；消息被消费并 ack 后即从队列删除，不支持回溯重放。连接上还分 Connection 与 Channel：一条 TCP 连接可复用多个 Channel，降低连接开销。理解 Exchange 路由模型，就能解释 RabbitMQ 灵活的路由能力。",
+      "keyPoints": [
+        "Exchange 负责路由、Queue 存消息",
+        "Binding 与 Routing Key 决定投递",
+        "Virtual Host 做隔离与权限",
+        "消费 ack 后消息删除、不支持回放",
+        "Channel 复用 TCP 连接"
+      ],
+      "followUps": [
+        "为什么生产者不直接把消息发到队列？",
+        "Connection 和 Channel 有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0016",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "RabbitMQ",
+        "Exchange",
+        "路由"
+      ],
+      "question": "RabbitMQ 的 Exchange 有几种类型？各自的路由规则是什么？",
+      "aliases": [
+        "RabbitMQ 有几种消息类型？",
+        "Direct、Fanout、Topic、Headers 交换机有什么区别？"
+      ],
+      "answer": "常见四种 Exchange 类型。**Direct**：Routing Key 与 Binding Key 完全相等才投递，适合点对点精确路由，如按订单状态分发。**Fanout**：忽略 Routing Key，广播到所有绑定队列，适合事件通知多方。**Topic**：Routing Key 按点分词，Binding Key 可用 `*` 匹配一个词、`#` 匹配零或多个词，如 `order.*.created`，适合按层级订阅。**Headers**：不用 Routing Key，改按消息头键值对匹配，灵活但性能较差，实际很少用。此外还有延迟消息插件提供的 `x-delayed-message` 类型。选型时先看路由维度：精确匹配用 Direct，广播用 Fanout，多维订阅用 Topic，避免为简单场景引入复杂匹配。",
+      "keyPoints": [
+        "Direct 精确匹配 Routing Key",
+        "Fanout 广播所有绑定队列",
+        "Topic 用 * 与 # 通配匹配",
+        "Headers 按消息头匹配、较少用",
+        "延迟插件提供特殊类型"
+      ],
+      "followUps": [
+        "Topic 交换机中 * 和 # 有什么区别？",
+        "一个队列能绑定多个 Exchange 吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0017",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "RabbitMQ",
+        "可靠性",
+        "持久化",
+        "确认机制"
+      ],
+      "question": "RabbitMQ 如何保证消息的可靠性、不丢失？",
+      "aliases": [
+        "RabbitMQ 怎么防止消息丢失？",
+        "RabbitMQ 可靠性要做哪些配置？"
+      ],
+      "answer": "同样覆盖三段。**生产端**：开启 Publisher Confirm（发布确认），Broker 收到并路由后回 ack，失败可重发；设置 mandatory 标志，消息无法路由到队列时通过 Return 退回生产者处理，避免静默丢弃。**Broker 端**：Exchange、Queue 设为持久化，消息设 `deliveryMode=2` 持久化到磁盘；重要队列用 Quorum Queue（Raft 复制）替代单机队列，节点宕机不丢。**消费端**：关闭自动 ack，业务处理成功后手动 ack；处理失败 nack 并决定是否重回队列，配合重试次数与死信队列防止毒消息无限循环。还要注意持久化只保证 Broker 重启后恢复，刷盘有短暂窗口，极端断电仍可能丢少量，核心数据应以数据库为准、消息只做通知。",
+      "keyPoints": [
+        "Publisher Confirm 确认到达",
+        "mandatory 加 Return 处理不可路由",
+        "队列与消息双持久化",
+        "Quorum Queue 复制防节点宕机",
+        "消费手动 ack 与死信兜底"
+      ],
+      "followUps": [
+        "Publisher Confirm 和事务有什么区别？",
+        "消息持久化后为什么还可能丢？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0018",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "RabbitMQ",
+        "高可用",
+        "Quorum Queue",
+        "集群"
+      ],
+      "question": "RabbitMQ 怎么保证高可用？镜像队列和 Quorum Queue 有什么区别？",
+      "aliases": [
+        "RabbitMQ 集群如何做高可用？",
+        "RabbitMQ 队列高可用方案有哪些？"
+      ],
+      "answer": "RabbitMQ 高可用分两层。**集群层**：多节点组集群，Exchange、Binding 等元数据在节点间同步，但普通队列的数据只存在创建它的节点上，该节点宕机队列即不可用。**队列层**：早期用镜像队列（Mirrored Queue）把队列复制到多个节点，主节点故障时镜像接管，但同步复制性能差、脑裂时数据可能不一致，新版本已弃用。现推荐 **Quorum Queue**：基于 Raft 共识在多节点间复制队列日志，多数派确认才算写入成功，节点宕机自动选主，数据一致性有保证，代价是吞吐低于单机队列且不适合超大积压。客户端侧再配合连接多节点地址、自动重连与生产者确认，才能形成完整的高可用链路。",
+      "keyPoints": [
+        "集群同步元数据、不复制普通队列数据",
+        "镜像队列已弃用、有一致性问题",
+        "Quorum Queue 基于 Raft 复制",
+        "多数派确认保证数据一致",
+        "客户端多地址与自动重连"
+      ],
+      "followUps": [
+        "为什么镜像队列被弃用？",
+        "Quorum Queue 适合什么场景？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0019",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "RabbitMQ",
+        "顺序性",
+        "单队列"
+      ],
+      "question": "RabbitMQ 能保证消息的顺序性吗？如何实现有序消费？",
+      "aliases": [
+        "RabbitMQ 消息有序吗？",
+        "RabbitMQ 怎么保证顺序消费？"
+      ],
+      "answer": "单个队列内的消息按入队顺序投递，但**多消费者并发消费同一队列时顺序无法保证**，因为处理耗时不同；消息被 nack 重回队列、或经多个队列汇聚，也会打乱顺序。要实现有序：把需要保序的消息路由到同一个队列（相同 Routing Key），该队列只用一个消费者、且消费者内单线程处理；或者按业务 key 拆成多个队列，每个队列单消费者，兼顾并行与局部有序。还要注意生产端多线程并发发送本身顺序就不确定，需单线程发送或加序号由消费端重排。与 Kafka 的分区有序相比，RabbitMQ 没有原生分区概念，保序主要靠队列划分与单消费者，吞吐上限更明显，设计时应只对真正需要保序的业务做此限制。若业务既要保序又要高吞吐，应优先考虑按 key 分区并行的模型，而不是在单队列上堆消费者。",
+      "keyPoints": [
+        "单队列入队顺序投递",
+        "多消费者并发破坏顺序",
+        "同 key 路由同队列加单消费者",
+        "按 key 拆队列兼顾并行",
+        "生产端并发发送顺序不确定"
+      ],
+      "followUps": [
+        "消息重回队列为什么会打乱顺序？",
+        "如何兼顾顺序与消费吞吐？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0020",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "RabbitMQ",
+        "死信队列",
+        "DLX"
+      ],
+      "question": "什么是 RabbitMQ 的死信队列？如何实现，适用于哪些场景？",
+      "aliases": [
+        "说一下 RabbitMQ 中的死信队列",
+        "死信交换机 DLX 怎么配置？"
+      ],
+      "answer": "死信是无法被正常消费的消息，来源有三：消费者 `basicNack/basicReject` 且 `requeue=false`；消息在队列中超过 TTL 过期；队列长度超限被挤出。实现方式是给业务队列设置 `x-dead-letter-exchange`（死信交换机 DLX）与可选的 `x-dead-letter-routing-key`，死信会被转发到 DLX，再路由到死信队列统一存放。用途包括：消费多次失败的消息隔离排查，避免毒消息阻塞正常消费；结合 TTL 实现延迟队列；做消息过期后的兜底处理，如订单超时未支付的后续动作。运维上要给死信队列配监控告警与人工/自动补偿流程，只堆积不处理等于把问题藏起来。死信消息头中会带 `x-death` 记录来源与次数，便于追溯。",
+      "keyPoints": [
+        "死信三来源：拒绝、过期、超长",
+        "x-dead-letter-exchange 配置 DLX",
+        "隔离毒消息、实现延迟与兜底",
+        "死信需监控与补偿流程",
+        "x-death 头记录死信原因"
+      ],
+      "followUps": [
+        "如何防止毒消息无限重试？",
+        "死信队列积压了应该怎么处理？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0021",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "延迟队列",
+        "定时任务",
+        "超时处理"
+      ],
+      "question": "什么是延迟队列？它的使用场景有哪些，与定时任务轮询相比有什么优势？",
+      "aliases": [
+        "延迟队列解决什么问题？",
+        "哪些业务需要延迟消息？"
+      ],
+      "answer": "延迟队列是消息投递后不立即被消费，而是等指定延迟时间到后才可被消费的队列。典型场景：订单下单后 30 分钟未支付自动取消；预约、会议开始前提醒；失败任务退避重试；优惠券到期前通知；分布式事务的超时回查。相比定时任务轮询数据库，延迟队列是事件驱动：每条消息自带到期时间，到期即触发，不必全表扫描、不用维护扫描状态，延迟精度与扩展性更好。代价是需要中间件支持，超长延迟（如数天）会长期占用存储，且消息取消、改期不方便，这类场景更适合用时间轮、定时调度系统加数据库状态校验。实际落地常组合使用：延迟消息触发后回查数据库真实状态，再决定是否执行，避免状态已变更还误操作。还要注意延迟精度：多数 MQ 只保证不早于到期时间投递，积压时实际触发会更晚，对精度敏感的场景需预留提前量。",
+      "keyPoints": [
+        "消息到期后才可消费",
+        "订单超时取消、提醒、退避重试",
+        "事件驱动免全表轮询",
+        "超长延迟与改期不适合",
+        "触发后回查真实状态防误操作"
+      ],
+      "followUps": [
+        "延迟消息如何实现取消或改期？",
+        "延迟队列和时间轮有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0022",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "RabbitMQ",
+        "延迟队列",
+        "TTL",
+        "死信"
+      ],
+      "question": "RabbitMQ 如何实现延迟队列？TTL 加死信与延迟插件两种方式有什么区别？",
+      "aliases": [
+        "说说 RabbitMQ 延迟队列实现原理",
+        "RabbitMQ 延迟消息怎么做？"
+      ],
+      "answer": "两种主流实现。**TTL + 死信**：消息先进入一个无消费者的延迟队列并设置过期时间（队列级 `x-message-ttl` 或消息级 `expiration`），到期后成为死信，经 DLX 转发到真正的业务队列被消费。注意消息级 TTL 时，队列只检查队首消息是否过期，若队首延迟很长，后面短延迟消息会被堵住，因此不同延迟档位应拆不同队列。**延迟插件**（rabbitmq-delayed-message-exchange）：声明 `x-delayed-message` 类型交换机，发送时在消息头设 `x-delay` 毫秒数，Broker 内部用定时机制到期后再路由，任意延迟都准确，无队首阻塞问题；代价是插件非官方核心组件，大量延迟消息会占用 Broker 内存与磁盘，集群下需评估。固定档位延迟用 TTL 方案足够，任意延迟选插件。",
+      "keyPoints": [
+        "TTL 到期成死信再转发消费",
+        "消息级 TTL 有队首阻塞问题",
+        "不同延迟档位拆不同队列",
+        "延迟插件 x-delay 任意延迟准确",
+        "插件需评估存储与集群影响"
+      ],
+      "followUps": [
+        "为什么消息级 TTL 会队首阻塞？",
+        "延迟插件消息存在哪里？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0023",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "消息队列",
+        "幂等性",
+        "重复消费"
+      ],
+      "question": "消息队列如何保证幂等性？以 RabbitMQ 为例，重复消费该怎么处理？",
+      "aliases": [
+        "RabbitMQ 如何保证幂等性？",
+        "消息重复消费了怎么办？"
+      ],
+      "answer": "MQ 一般只保证至少一次投递，重复不可避免：生产者重试、Broker 重投、消费者处理成功但 ack 前宕机，都会导致同一消息再来一次，因此幂等必须由消费端业务保证。常用做法：给每条消息一个全局唯一 ID（如订单号加事件类型），消费时先查去重表或 Redis，处理与写去重记录放在同一本地事务中，已处理则直接 ack 跳过；或利用数据库唯一键、状态机条件更新，如订单状态只能从待支付变为已支付，重复执行更新行数为 0 即视为已处理。注意去重记录要有过期清理策略，且先查后写的非原子操作在并发下仍会重复，必须靠唯一约束或分布式锁兜底。原则是把消费逻辑设计成执行多次与一次效果相同。另外，幂等设计要与消息的唯一标识规范一起落地，生产端生成 ID 时应避免把时间戳等易变字段拼进去导致同一事件 ID 不一致。",
+      "keyPoints": [
+        "至少一次投递必然有重复",
+        "唯一消息 ID 加去重表",
+        "去重与业务同事务",
+        "唯一键与状态机条件更新",
+        "非原子先查后写不可靠"
+      ],
+      "followUps": [
+        "去重表应该保留多久？",
+        "状态机如何天然保证幂等？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0024",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Kafka",
+        "RabbitMQ",
+        "RocketMQ",
+        "选型"
+      ],
+      "question": "RabbitMQ、Kafka 和 RocketMQ 有什么区别？分别适合什么场景？",
+      "aliases": [
+        "三大 MQ 怎么选型？",
+        "Kafka、RocketMQ、RabbitMQ 对比"
+      ],
+      "answer": "三者定位不同。**Kafka** 是分布式日志系统：分区并行、顺序写与零拷贝带来极高吞吐，消息可长期保留并按位点回放，适合日志采集、埋点、流式计算与大数据管道；但路由简单、单条延迟与事务消息不是强项。**RabbitMQ** 基于 AMQP，Exchange 路由灵活、确认与死信机制完善，单条消息延迟低，适合业务解耦、任务分发、复杂路由的中小流量场景；吞吐与积压能力相对弱，消息消费后即删不可回放。**RocketMQ** 面向业务消息：支持事务消息、延迟消息、顺序消息与海量积压，吞吐高，适合电商交易、订单、支付等核心业务链路；生态与社区规模小于前两者。选型先看流量规模、是否需要回放、路由复杂度与事务/延迟等业务特性，再看团队运维经验。",
+      "keyPoints": [
+        "Kafka 高吞吐可回放、适合流数据",
+        "RabbitMQ 路由灵活低延迟",
+        "RocketMQ 事务与延迟消息强",
+        "积压与回放能力差异",
+        "按流量与业务特性选型"
+      ],
+      "followUps": [
+        "什么场景必须用事务消息？",
+        "Kafka 为什么不适合复杂路由？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0025",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "消息队列",
+        "消息积压",
+        "故障处理"
+      ],
+      "question": "线上出现 MQ 消息积压，你会如何排查和解决？",
+      "aliases": [
+        "如何解决 MQ 消息积压问题？",
+        "消费跟不上生产导致积压怎么办？"
+      ],
+      "answer": "先定位再处置。**排查**：看积压增长速率与消费速率，判断是生产突增还是消费变慢；检查消费者是否宕机、频繁 Rebalance、单条处理耗时飙升（慢 SQL、下游接口超时、锁竞争），以及是否有毒消息反复重试阻塞。**止血**：临时扩容消费者实例（Kafka 需分区数足够，否则加实例无效，可先扩分区或把消息转发到新 Topic 用更多消费者并行处理）；修复慢处理逻辑、给下游限流降级；毒消息转移到死信队列隔离。**恢复**：积压消息按业务时效决定直接消费、跳过过期消息或离线补数，并监控消费延迟回落。**预防**：积压量与消费延迟告警、消费能力压测预留、生产端限流、消息设 TTL 与死信兜底。切忌只加机器不查根因，积压往往是下游故障的信号。",
+      "keyPoints": [
+        "先分清生产突增还是消费变慢",
+        "查消费者状态与处理耗时",
+        "扩容受分区数限制",
+        "毒消息隔离到死信",
+        "告警与容量预留预防"
+      ],
+      "followUps": [
+        "Kafka 分区数不够时如何紧急扩容消费？",
+        "积压的过期消息应该怎么处理？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "message-queue-zh-cn-0026",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot 4.2",
+        "AMQP 1.0",
+        "RabbitMQ"
+      ],
+      "question": "升级 Spring Boot 4.2 时 spring-boot-starter-amqp 的含义变了，存量 RabbitMQ 服务如何避坑？",
+      "aliases": [
+        "Boot 4.2 三个 AMQP/RabbitMQ starter 分别对应什么协议？"
+      ],
+      "answer": "Boot 4.2 新增 AMQP 1.0 支持并重排 starter：spring-boot-starter-amqp 改为基于 Qpid ProtonJ2 的通用 AMQP 1.0，RabbitMQ 的 AMQP 1.0 用 spring-boot-starter-amqp-rabbitmq，经典 AMQP 0-9-1 用 spring-boot-starter-rabbitmq，相关类包也随之迁移。存量服务若只升版本不改坐标，可能悄悄换协议、连不上或认证方式变化，AMQP 1.0 侧用户名密码也不再默认 guest，健康检查键亦有变化。升级前应盘点依赖树与配置命名空间，明确选协议，显式写凭据，并在预发用真实 broker 验证收发、重连与 actuator 健康键，再灰度发布。",
+      "keyPoints": [
+        "starter-amqp 改指通用 AMQP 1.0",
+        "0-9-1 与 RabbitMQ 1.0 各有新坐标",
+        "凭据默认值与健康键变化",
+        "预发用真实 broker 验证"
+      ],
+      "followUps": [
+        "什么场景值得从 AMQP 0-9-1 迁到 AMQP 1.0？",
+        "如何用依赖树检查有没有误引 starter？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

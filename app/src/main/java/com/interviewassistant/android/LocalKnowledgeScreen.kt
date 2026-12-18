@@ -1,8 +1,10 @@
 package com.interviewassistant.android
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -78,6 +80,15 @@ internal fun LocalKnowledgeScreen(
     var showGithubInput by rememberSaveable { mutableStateOf(false) }
     var showWebInput by rememberSaveable { mutableStateOf(false) }
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
+    var reimportingRecommended by remember { mutableStateOf(false) }
+    val recommendedLibrary = state.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+    val openRepositorySource: () -> Unit = {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, RecommendedKnowledgeBank.REPOSITORY_URL.toUri()),
+            )
+        }
+    }
 
     // Any authorization/revision change (session selection, enable/disable, delete, import) must
     // immediately invalidate previously displayed hits so stale local material is never shown.
@@ -237,6 +248,60 @@ internal fun LocalKnowledgeScreen(
             }
 
             SchemeBCard(
+                title = stringResource(R.string.local_kb_recommended_title),
+                subtitle = stringResource(R.string.local_kb_recommended_subtitle),
+            ) {
+                Text(
+                    text = stringResource(
+                        R.string.local_kb_recommended_description,
+                        RecommendedKnowledgeBank.REPOSITORY_URL,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.local_kb_recommended_meta,
+                        RecommendedKnowledgeBank.SNAPSHOT_COMMIT.take(12),
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                )
+                TextButton(
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = { openRepositorySource() },
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.local_kb_recommended_source,
+                            RecommendedKnowledgeBank.REPOSITORY_URL.removePrefix("https://"),
+                        ),
+                        color = palette.accentIris,
+                    )
+                }
+                SchemeBSecondaryButton(
+                    text = stringResource(
+                        if (recommendedLibrary == null) R.string.local_kb_recommended_action_import
+                        else R.string.local_kb_recommended_action_reimport,
+                    ),
+                    enabled = !state.recoveryBlocked && !state.importing && !reimportingRecommended,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        reimportingRecommended = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    controller.reimportRecommendedBank()
+                                }
+                            } finally {
+                                reimportingRecommended = false
+                            }
+                        }
+                    },
+                )
+            }
+
+            SchemeBCard(
                 title = stringResource(R.string.local_kb_libraries_title),
                 subtitle = stringResource(
                     R.string.local_kb_libraries_summary,
@@ -308,6 +373,17 @@ internal fun LocalKnowledgeScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.inkMuted,
                                     )
+                                    if (RecommendedKnowledgeBank.isRecommendedLibrary(library)) {
+                                        TextButton(
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                            onClick = { openRepositorySource() },
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.local_kb_recommended_source_short),
+                                                color = palette.accentIris,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Row(

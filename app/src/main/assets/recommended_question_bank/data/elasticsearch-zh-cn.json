@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 1,
+  "bankId": "elasticsearch-zh-cn",
+  "title": "Elasticsearch",
+  "language": "zh-CN",
+  "version": 1,
+  "questions": [
+    {
+      "id": "elasticsearch-zh-cn-0001",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Elasticsearch",
+        "高可用",
+        "副本",
+        "translog"
+      ],
+      "question": "Elasticsearch 如何保证数据不丢失和高可用？",
+      "aliases": [
+        "ES 数据可靠性如何保障",
+        "ES 副本与 translog 如何防丢数据"
+      ],
+      "answer": "Elasticsearch 的可靠性来自多层机制配合，而不是单点保证。\n\n**1. 副本分片**：每个主分片可配置多个副本分片，分布在不同节点上。写入先落主分片，再同步到副本；主分片所在节点故障时，协调层会从同步副本中提升一个为新主分片。副本数至少为 1 才能容忍单节点故障，生产环境通常设为 1 或更多。\n\n**2. translog 事务日志**：文档写入 Lucene 前先追加到 translog 并按策略刷盘，默认请求级 `fsync`，保证已确认写入在进程崩溃、节点重启后可重放恢复；若改成异步刷盘，吞吐更高但可能丢最近数秒数据。\n\n**3. quorum 与写入确认**：ES 7/8 的选主基于投票配置的多数派（quorum），避免脑裂时双写。写入可用 `wait_for_active_shards` 要求足够多分片副本可用才确认，降低故障窗口内丢数据风险。\n\n**4. 快照与跨可用区**：定期把索引快照备份到对象存储等仓库，可恢复误删、误改和整集群灾难；把节点分布在不同可用区并用分片分配感知，可避免单机房故障同时带走主副分片。注意副本不是备份，误删会同步到副本，必须靠快照兜底。",
+      "keyPoints": [
+        "副本分片分布在不同节点，故障时提升同步副本为主分片",
+        "translog 先写日志再落 Lucene，默认请求级 fsync 保障已确认写入可恢复",
+        "选主基于 quorum 多数派防脑裂，wait_for_active_shards 控制写入确认条件",
+        "快照备份防误删与整集群灾难，副本不能替代备份",
+        "跨可用区部署加分片分配感知避免主副分片同故障域"
+      ],
+      "followUps": [
+        "translog 异步刷盘会带来什么数据丢失风险？",
+        "为什么说副本不能替代快照备份？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Elasticsearch",
+        "查询性能",
+        "倒排索引",
+        "segment"
+      ],
+      "question": "Elasticsearch 查询为什么快？",
+      "aliases": [
+        "ES 搜索性能好的原因",
+        "ES 为什么比数据库全文检索快"
+      ],
+      "answer": "Elasticsearch 快的核心是为搜索而建的数据结构与并行执行。\n\n**1. 倒排索引**：写入时就把文本分词，构建词项到文档列表的映射。查询时按词项直接定位包含它的文档，不必逐行扫描；多个词项的文档集合可用跳表式结构快速求交、并、差。\n\n**2. segment 与不可变性**：每个分片由多个不可变的 segment 组成，查询可并行读多个 segment，结果再合并。不可变使文件系统缓存友好，也避免锁竞争；后台 merge 把小 segment 合并成大 segment，控制查询开销。\n\n**3. filter 与缓存**：不打分的 filter 条件可利用 bitset 缓存，重复的范围、词项过滤不必反复计算；查询先用 filter 缩小候选集，再对少量文档打分排序。\n\n**4. doc values 列式存储**：排序、聚合、脚本访问字段时走列式 doc values，只读需要的列，避免把整篇文档从 `_source` 反序列化出来。\n\n**5. 分片并行**：索引拆成多个分片分布在不同节点，查询在各分片并行执行，协调节点只合并各分片的 Top N。数据量增长时可横向加节点扩容。",
+      "keyPoints": [
+        "倒排索引按词项直接定位文档，避免全表扫描",
+        "segment 不可变利于缓存与无锁并行读，后台 merge 控制数量",
+        "filter 不打分且可缓存 bitset，先缩小候选集再打分",
+        "doc values 列式存储支撑排序聚合，只读所需列",
+        "多分片跨节点并行查询，协调节点合并 Top N"
+      ],
+      "followUps": [
+        "segment 太多为什么会拖慢查询，merge 如何缓解？",
+        "filter context 和 query context 有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Elasticsearch",
+        "节点角色",
+        "集群架构"
+      ],
+      "question": "Elasticsearch 集群包含哪些组件或节点角色？",
+      "aliases": [
+        "ES 节点角色有哪些",
+        "master data ingest coordinating 节点区别"
+      ],
+      "answer": "Elasticsearch 集群由多个节点组成，每个节点可承担一种或多种角色，小集群常一机多角色，大集群建议按角色拆分。\n\n**1. master-eligible 节点**：参与选主，当选的 master 负责集群状态管理，如索引创建删除、分片分配、节点加入离开，不直接处理文档读写。生产环境通常部署 3 个专用 master 节点保证 quorum。\n\n**2. data 节点**：保存分片数据，执行索引、搜索、聚合等数据面工作，是存储与计算的主力，可细分为 hot、warm、cold、frozen 等数据层级。\n\n**3. ingest 节点**：在文档写入前执行 ingest pipeline，如字段改名、解析日志、补时间戳，预处理后再转发给 data 节点。\n\n**4. coordinating 节点**：接收客户端请求，把搜索分发到相关分片、合并结果；每个节点默认都可协调，专用协调节点可隔离合并开销。\n\n**5. 其他角色**：ML 节点运行机器学习任务，transform 节点执行数据转换，remote cluster client 负责跨集群搜索。角色拆分的目的，是让集群状态、数据读写与请求合并互不抢占资源。",
+      "keyPoints": [
+        "master-eligible 参与选主，当选者管集群状态与分片分配",
+        "data 节点存分片并执行索引、搜索、聚合，可分 hot/warm/cold 层级",
+        "ingest 节点在写入前跑 pipeline 做预处理",
+        "coordinating 节点分发请求并合并分片结果，默认每节点可承担",
+        "ML、transform、跨集群等为专用角色，大集群按角色拆分隔离资源"
+      ],
+      "followUps": [
+        "为什么生产环境建议 3 个专用 master 节点？",
+        "专用 coordinating 节点适合什么场景？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Elasticsearch",
+        "选主",
+        "quorum",
+        "脑裂"
+      ],
+      "question": "Elasticsearch 集群如何选主？如何避免脑裂？",
+      "aliases": [
+        "ES master 选举原理",
+        "ES 如何防止脑裂"
+      ],
+      "answer": "ES 7/8 的选主是基于 quorum 的协调机制，借鉴了多数派共识的思想。\n\n**1. 候选范围**：只有配置为 master-eligible 的节点才能参选和投票，纯 data 节点不参与。生产环境一般固定 3 个专用 master-eligible 节点。\n\n**2. 投票配置**：集群维护一份 voting configuration，即当前有投票权的 master-eligible 节点集合。节点加入、离开时由现任 master 更新该配置并同步到集群状态。\n\n**3. 多数派当选**：候选节点发起选举时，必须获得投票配置中过半数节点的认可才能成为 master；集群状态的每次变更也要经多数派确认后才提交。这保证任意两个多数派必然重叠，不可能同时选出两个 master。\n\n**4. 防脑裂**：网络分区时，少数派一侧凑不齐 quorum，无法选主、也无法提交集群状态变更，只能拒绝或挂起写操作；多数派一侧正常选主继续服务。分区恢复后少数派重新加入并同步最新状态。\n\n因此关键是 master-eligible 节点数取奇数且至少 3 个，并避免随意增删导致投票配置与实际节点不一致。",
+      "keyPoints": [
+        "只有 master-eligible 节点可参选投票，生产建议 3 个专用节点",
+        "投票配置记录有投票权的节点集合，由 master 维护同步",
+        "候选须获投票配置过半数认可才能当选，状态变更亦需多数派确认",
+        "任意两个多数派必重叠，从根本上避免双 master 脑裂",
+        "网络分区时少数派无法选主，多数派继续服务"
+      ],
+      "followUps": [
+        "为什么 master-eligible 节点数建议取奇数？",
+        "2 个 master 节点为什么容错能力差？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Elasticsearch",
+        "集群健康",
+        "green yellow red"
+      ],
+      "question": "Elasticsearch 集群健康状态有哪几种？分别代表什么？",
+      "aliases": [
+        "ES green yellow red 含义",
+        "ES 集群变黄变红怎么排查"
+      ],
+      "answer": "集群健康状态由所有索引分片的分配情况汇总得出，共三种，可通过 `_cluster/health` 查看。\n\n**1. green（绿）**：所有主分片和副本分片都已正常分配。数据完整且具备冗余，是期望状态。\n\n**2. yellow（黄）**：所有主分片可用，但至少一个副本分片未分配。查询和写入仍可正常进行，但冗余不足，此时再有节点故障可能丢数据。常见原因：单节点集群却配了副本、副本数超过可用节点数、节点刚重启副本还在恢复或同步中。\n\n**3. red（红）**：至少一个主分片未分配。相关索引的部分数据不可查、不可写，是严重故障。常见原因：持有主分片的节点宕机且无可用副本、磁盘满或水位线触发、分片损坏、分配规则把分片挡在现有节点外。\n\n**排查顺序**：先看 `_cat/indices` 与 `_cat/shards` 定位未分配分片，再用 `_cluster/allocation/explain` 查看具体拒绝原因，结合节点存活、磁盘水位和副本数配置处理。注意健康状态看的是分片分配，不直接等于查询延迟或节点负载。",
+      "keyPoints": [
+        "green 表示主副分片全部正常分配，数据完整且有冗余",
+        "yellow 表示主分片可用但有副本未分配，可用但冗余不足",
+        "red 表示有主分片未分配，部分数据不可查不可写",
+        "yellow 常见于单节点配副本、副本数超节点数或恢复中",
+        "用 _cat/shards 与 allocation/explain 定位未分配原因"
+      ],
+      "followUps": [
+        "单节点集群为什么经常是 yellow？",
+        "磁盘水位线如何导致分片无法分配？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Elasticsearch",
+        "全文检索",
+        "MySQL 对比"
+      ],
+      "question": "什么是 Elasticsearch，为什么使用它？",
+      "aliases": [
+        "ES 是什么有什么用",
+        "为什么不用 MySQL 做全文检索"
+      ],
+      "answer": "Elasticsearch 是基于 Lucene 的分布式搜索与分析引擎，提供全文检索、结构化查询、聚合统计和近实时索引，常用于站内搜索、日志分析、商品检索等场景。\n\n**与 MySQL 全文检索对比**：MySQL 的 `LIKE '%词%'` 无法用普通索引，只能全表扫描；其全文索引对中文分词、相关性排序、多字段组合检索支持有限，且单机扩展能力弱。ES 写入时即分词建倒排索引，查询按词项定位文档并按相关性打分，还支持模糊匹配、同义词、高亮、聚合分面，并可通过分片与副本横向扩展到海量数据。\n\n**适用场景**：文本搜索与相关性排序、日志与指标的检索聚合、海量数据的多维筛选统计、需要近实时可见的搜索类业务。\n\n**不适用场景**：强事务与复杂多表 join、频繁更新且要求强一致的账务数据、数据量很小只需简单查询的系统。ES 是近实时而非强一致，写入后需 refresh 才可搜，且运维成本高于单机数据库。常见架构是 MySQL 做主存储保证事务，数据同步到 ES 专供搜索。",
+      "keyPoints": [
+        "ES 是基于 Lucene 的分布式搜索与分析引擎，支持全文检索与聚合",
+        "MySQL LIKE 模糊查走全表扫描，全文索引对中文与相关性支持有限",
+        "ES 倒排索引加相关性打分，支持模糊、同义词、高亮与分面聚合",
+        "分片副本带来横向扩展与高可用，适合海量近实时搜索",
+        "强事务、复杂 join、强一致场景不适合，常用 MySQL 主存加 ES 搜索"
+      ],
+      "followUps": [
+        "MySQL 数据同步到 ES 有哪些常见方案？",
+        "ES 为什么是近实时而不是实时可搜？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Elasticsearch",
+        "倒排索引",
+        "FST",
+        "Lucene"
+      ],
+      "question": "什么是倒排索引？它由哪些部分组成？",
+      "aliases": [
+        "倒排索引原理",
+        "term dictionary 和 posting list 是什么"
+      ],
+      "answer": "倒排索引是把文档内容反过来组织的索引结构：正排索引是文档到词的映射，记录每篇文档包含哪些词；倒排索引是词到文档的映射，记录每个词出现在哪些文档中。搜索时给定关键词，可直接查到包含它的文档集合，无需逐篇扫描。\n\n它主要由两部分组成：\n\n**1. term dictionary（词项字典）**：所有词项的有序集合，负责快速判断某个词是否存在并定位其数据。Lucene 用 FST（有限状态转换器）压缩存储词项字典，前缀共享使体积小，且可常驻内存加速查找。\n\n**2. posting list（倒排列表）**：每个词项对应的文档列表，记录文档编号，以及词频、词的位置、偏移量等信息。词频用于相关性打分，位置用于短语查询和高亮。列表用增量编码与压缩存储，并带跳跃结构加速多词求交。\n\n举例：文档1含“苹果 手机”，文档2含“苹果 电脑”，则“苹果”指向文档1、2，“手机”只指向文档1。查询“苹果 手机”时对两列表求交，得到文档1。代价是写入时要分词建索引，更新文档需重建其词项映射。",
+      "keyPoints": [
+        "倒排索引是词到文档的映射，与文档到词的正排索引相反",
+        "term dictionary 用 FST 压缩存储词项，前缀共享且可驻留内存",
+        "posting list 记录文档编号、词频、位置与偏移量",
+        "词频用于相关性打分，位置用于短语查询与高亮",
+        "多词查询对倒排列表求交并差，代价是写入需分词建索引"
+      ],
+      "followUps": [
+        "FST 为什么能压缩 term dictionary？",
+        "posting list 如何加速多词求交？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "elasticsearch-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Elasticsearch",
+        "中文分词",
+        "IK分词器"
+      ],
+      "question": "如何在 Elasticsearch 中实现中文分词？IK 分词器有哪几种模式？",
+      "aliases": [
+        "ES 中文分词怎么做",
+        "ik_max_word 和 ik_smart 区别"
+      ],
+      "answer": "ES 默认 standard 分词器对中文基本按单字切分，检索效果差，生产环境通常安装 IK 分词器插件，再在索引 mapping 中为文本字段指定 analyzer。\n\n**IK 两种模式**：\n\n**1. `ik_max_word`**：最细粒度切分，尽可能多地拆出词项。例如“中华人民共和国国歌”会拆出“中华人民共和国、中华人民、中华、华人、人民共和国、人民、共和国、共和、国歌”等。召回率高，但索引体积大、可能带来误匹配。\n\n**2. `ik_smart`**：智能粗粒度切分，只拆出最合理的词项，如“中华人民共和国、国歌”。词项少、索引小、精准度高，但可能漏召回。\n\n**索引与查询的选择**：常见做法是索引时用 `ik_max_word` 保证召回，查询时用 `ik_smart` 保证精准，即 mapping 中 analyzer 与 search_analyzer 分别设置。\n\n**词典维护**：可在 IK 配置中添加自定义词典与停用词词典，把业务专有名词加入词典避免被拆碎；支持远程词典热更新，更新后需注意已索引文档不会自动重新分词，必要时重建索引。",
+      "keyPoints": [
+        "默认 standard 分词器中文按单字切，生产需装 IK 插件并在 mapping 指定",
+        "ik_max_word 最细粒度切分，召回高但索引大易误匹配",
+        "ik_smart 粗粒度智能切分，精准度高但可能漏召回",
+        "常见搭配是索引 ik_max_word、查询 ik_smart",
+        "自定义与停用词词典维护专有名词，词典更新后旧文档需重建索引才生效"
+      ],
+      "followUps": [
+        "为什么索引和查询要用不同的分词模式？",
+        "新增业务词后为什么要考虑重建索引？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

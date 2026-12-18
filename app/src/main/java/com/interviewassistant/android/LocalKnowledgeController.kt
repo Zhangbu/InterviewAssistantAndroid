@@ -54,12 +54,25 @@ internal class LocalKnowledgeController(
     private val semanticEncoder: KnowledgeSemanticEncoder = HashedKnowledgeSemanticEncoder(),
     private val now: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val recommendedBankProvider: RecommendedKnowledgeSeedProvider? = null,
 ) {
     private data class ImportBatch(
         val libraryId: String,
         val drafts: List<KnowledgeDocumentDraft>,
         val skippedPaths: List<String>,
         val incremental: Boolean,
+    )
+
+    private data class InitialSeedResult(
+        val state: KnowledgePersistedState,
+        val notice: String = "",
+        val error: String = "",
+    )
+
+    private data class MergedRecommendedLibrary(
+        val library: KnowledgeLibrary,
+        val addedCount: Int,
+        val addedChunks: Int,
     )
 
     private val lock = Any()
@@ -88,8 +101,17 @@ internal class LocalKnowledgeController(
         val loaded = storage.load()
         recoveryBlocked = loaded.isFailure
         recoveryMessage = if (loaded.isFailure) recoveryWarning else ""
-        val persisted = loaded.getOrElse { KnowledgePersistedState() }
-        current = persisted
+        val loadedState = loaded.getOrElse { KnowledgePersistedState() }
+        // First install and first upgrade of an existing user both seed the bundled recommended
+        // bank exactly once. Corrupt/unreadable storage stays in read-only recovery and is never
+        // overwritten or seeded over. Seeding uses only bundled assets (zero network access) and
+        // never adds the library to the session authorization scope.
+        val seeded = if (!recoveryBlocked && recommendedBankProvider != null) {
+            initializeRecommendedBank(loadedState)
+        } else {
+            InitialSeedResult(loadedState)
+        }
+        current = seeded.state
         sessionSelectedLibraryIds = emptySet()
         _state = MutableStateFlow(
             LocalKnowledgeUiState(
@@ -98,10 +120,163 @@ internal class LocalKnowledgeController(
                 semanticSearchEnabled = current.semanticSearchEnabled,
                 semanticAvailable = semanticEncoder.available,
                 semanticUnavailableReason = semanticEncoder.unavailableReason,
+                lastNotice = seeded.notice,
+                lastError = seeded.error,
                 loadWarning = if (loaded.isFailure) recoveryWarning else "",
                 recoveryBlocked = recoveryBlocked,
             ),
         )
+    }
+
+    private fun initializeRecommendedBank(state: KnowledgePersistedState): InitialSeedResult {
+        val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+        if (state.recommendedBanks.containsKey(repositoryId)) {
+            // A recorded decision (seeded, already present or deleted) is permanent until an
+            // explicit user re-import. Never auto-restore or re-promote on later launches.
+            return InitialSeedResult(state)
+        }
+        val existingLibrary = state.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+            ?: state.libraries.firstOrNull { RecommendedKnowledgeBank.containsRecommendedRepository(it) }
+        if (existingLibrary != null) {
+            val decision = if (existingLibrary.id == RecommendedKnowledgeBank.LIBRARY_ID) {
+                RecommendedBankDecision.SEEDED
+            } else {
+                RecommendedBankDecision.ALREADY_PRESENT
+            }
+            val record = RecommendedBankRecord(
+                repositoryId = repositoryId,
+                decision = decision,
+                libraryId = existingLibrary.id,
+                snapshotCommit = RecommendedKnowledgeBank.SNAPSHOT_COMMIT,
+                snapshotVersion = RecommendedKnowledgeBank.SNAPSHOT_VERSION,
+                decidedAtEpochMs = now(),
+            )
+            val updated = state.copy(recommendedBanks = state.recommendedBanks + (repositoryId to record))
+            if (storage.save(updated).isFailure) {
+                return InitialSeedResult(state, error = "内置推荐题库状态保存失败，下次启动将重试。")
+            }
+            val notice = if (decision == RecommendedBankDecision.ALREADY_PRESENT) {
+                "检测到已有相同来源的题库「${existingLibrary.name}」，未重复内置推荐题库。"
+            } else {
+                ""
+            }
+            return InitialSeedResult(updated, notice = notice)
+        }
+        val snapshot = loadRecommendedSnapshot()
+            ?: return InitialSeedResult(state, error = "内置推荐题库快照读取失败，本次未导入。")
+        if (state.libraries.size >= KnowledgeTextLimits.MAX_LIBRARIES) {
+            return InitialSeedResult(
+                state,
+                error = "知识库数量已达上限（${KnowledgeTextLimits.MAX_LIBRARIES}），内置推荐题库未自动添加；删除一个知识库后可手动导入。",
+            )
+        }
+        val library = try {
+            buildRecommendedLibrary(snapshot, state.libraries)
+        } catch (_: Exception) {
+            return InitialSeedResult(state, error = "内置推荐题库解析失败，本次未导入。")
+        }
+        if (state.libraries.sumOf { it.chunkCount } + library.chunkCount > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
+            return InitialSeedResult(
+                state,
+                error = "本地知识库片段数量已达上限（${KnowledgeTextLimits.MAX_TOTAL_CHUNKS}），内置推荐题库未自动添加。",
+            )
+        }
+        val record = RecommendedBankRecord(
+            repositoryId = repositoryId,
+            decision = RecommendedBankDecision.SEEDED,
+            libraryId = library.id,
+            snapshotCommit = snapshot.commitSha,
+            snapshotVersion = snapshot.snapshotVersion,
+            decidedAtEpochMs = now(),
+        )
+        val updated = state.copy(
+            libraries = state.libraries + library,
+            recommendedBanks = state.recommendedBanks + (repositoryId to record),
+        )
+        if (storage.save(updated).isFailure) {
+            return InitialSeedResult(state, error = "内置推荐题库保存失败，本次未导入。")
+        }
+        return InitialSeedResult(
+            state = updated,
+            notice = "已内置推荐题库「${library.name}」（${library.documentCount} 个分类 · ${snapshot.questionCount} 道题，MIT 许可），默认不加入本场检索；请按需勾选“加入本场检索范围”。",
+        )
+    }
+
+    private fun loadRecommendedSnapshot(): RecommendedKnowledgeSnapshot? {
+        val provider = recommendedBankProvider ?: return null
+        val snapshot = try {
+            provider.load().getOrNull()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (snapshot.documents.isEmpty()) return null
+        return snapshot
+    }
+
+    private fun buildRecommendedLibrary(
+        snapshot: RecommendedKnowledgeSnapshot,
+        existingLibraries: List<KnowledgeLibrary>,
+    ): KnowledgeLibrary {
+        val timestamp = now()
+        val usedIds = HashSet<String>()
+        val documents = snapshot.documents.mapIndexed { index, draft ->
+            val documentId = uniqueRecommendedDocumentId(recommendedDocumentId(draft, index), usedIds)
+            val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
+            val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
+            KnowledgeDocument(
+                id = documentId,
+                title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                sourceType = draft.sourceType,
+                sourceUri = draft.sourceUri.take(1_000),
+                sourcePath = draft.sourcePath.take(500),
+                importedAtEpochMs = timestamp,
+                contentHash = hash,
+                chunks = chunks,
+                metadata = draft.metadata,
+                license = draft.license.take(200),
+                originalChars = draft.originalChars.coerceAtLeast(0),
+            )
+        }
+        return KnowledgeLibrary(
+            id = RecommendedKnowledgeBank.LIBRARY_ID,
+            name = uniqueRecommendedLibraryName(existingLibraries),
+            description = RecommendedKnowledgeBank.LIBRARY_DESCRIPTION
+                .take(KnowledgeTextLimits.MAX_LIBRARY_DESCRIPTION_CHARS),
+            enabled = true,
+            createdAtEpochMs = timestamp,
+            updatedAtEpochMs = timestamp,
+            documents = documents,
+        )
+    }
+
+    private fun recommendedDocumentId(draft: KnowledgeDocumentDraft, index: Int): String {
+        val bankId = draft.metadata["bankId"].orEmpty().trim()
+            .ifBlank { draft.sourcePath.substringAfterLast('/').substringBeforeLast('.') }
+            .ifBlank { "bank-${index + 1}" }
+        return "doc-recommended-${bankId.take(80)}".take(120)
+    }
+
+    private fun uniqueRecommendedDocumentId(base: String, usedIds: MutableSet<String>): String {
+        if (usedIds.add(base)) return base
+        var suffix = 2
+        while (true) {
+            val candidate = "${base.take(110)}-$suffix"
+            if (usedIds.add(candidate)) return candidate
+            suffix += 1
+        }
+    }
+
+    private fun uniqueRecommendedLibraryName(existingLibraries: List<KnowledgeLibrary>): String {
+        val base = RecommendedKnowledgeBank.LIBRARY_NAME
+            .take(KnowledgeTextLimits.MAX_LIBRARY_NAME_CHARS)
+        if (existingLibraries.none { it.name.equals(base, ignoreCase = true) }) return base
+        var suffix = 2
+        while (true) {
+            val suffixText = " $suffix"
+            val candidate = base.take(KnowledgeTextLimits.MAX_LIBRARY_NAME_CHARS - suffixText.length) + suffixText
+            if (existingLibraries.none { it.name.equals(candidate, ignoreCase = true) }) return candidate
+            suffix += 1
+        }
     }
 
     fun search(query: String, topK: Int = LocalKnowledgeRetriever.DEFAULT_TOP_K): KnowledgeRetrievalOutcome {
@@ -251,8 +426,28 @@ internal class LocalKnowledgeController(
         if (recoveryBlocked) return failResult(recoveryMessage)
         val existing = current.libraries.firstOrNull { it.id == libraryId }
             ?: return failResult("目标知识库不存在。")
+        val updatedLibraries = current.libraries.filterNot { it.id == libraryId }
+        val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+        val existingRecord = current.recommendedBanks[repositoryId]
+        val deletingRecommended = existing.id == RecommendedKnowledgeBank.LIBRARY_ID ||
+            existingRecord?.libraryId == existing.id
+        val updatedRecords = if (deletingRecommended) {
+            current.recommendedBanks + (
+                repositoryId to RecommendedBankRecord(
+                    repositoryId = repositoryId,
+                    decision = RecommendedBankDecision.DELETED,
+                    libraryId = "",
+                    snapshotCommit = existingRecord?.snapshotCommit ?: RecommendedKnowledgeBank.SNAPSHOT_COMMIT,
+                    snapshotVersion = existingRecord?.snapshotVersion ?: RecommendedKnowledgeBank.SNAPSHOT_VERSION,
+                    decidedAtEpochMs = now(),
+                )
+                )
+        } else {
+            current.recommendedBanks
+        }
         val updated = current.copy(
-            libraries = current.libraries.filterNot { it.id == libraryId },
+            libraries = updatedLibraries,
+            recommendedBanks = updatedRecords,
         )
         val nextSelection = sessionSelectedLibraryIds - libraryId
         val result = commit(updated, "已删除知识库「${existing.name}」。", nextSelection)
@@ -408,6 +603,202 @@ internal class LocalKnowledgeController(
             }
             ImportBatch(libraryId, listOf(draft), emptyList(), incremental = false)
         }
+    }
+
+    /**
+     * Explicit user-initiated re-import of the bundled recommended question bank. Automatic
+     * migration never restores a deleted recommended library; only this explicit action may
+     * recreate or complete it. Existing user edits, custom documents and same-source libraries
+     * are preserved, and duplicate content/source documents are skipped.
+     */
+    fun reimportRecommendedBank(): Result<KnowledgeLibrary> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
+        if (recommendedBankProvider == null) return failResult("当前版本未内置推荐题库。")
+        val snapshot = loadRecommendedSnapshot() ?: return failResult("内置推荐题库快照读取失败，未导入。")
+        val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+        val existingRecommended = current.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        if (existingRecommended != null) {
+            val merged = try {
+                mergeRecommendedDocuments(existingRecommended, snapshot)
+            } catch (_: Exception) {
+                return failResult("内置推荐题库解析失败，未导入。")
+            }
+            val existingRecord = current.recommendedBanks[repositoryId]
+            val needsSave = merged.addedCount > 0 ||
+                existingRecord == null ||
+                existingRecord.decision != RecommendedBankDecision.SEEDED ||
+                existingRecord.libraryId != existingRecommended.id ||
+                existingRecord.snapshotCommit != snapshot.commitSha ||
+                existingRecord.snapshotVersion != snapshot.snapshotVersion
+            if (!needsSave) {
+                _state.value = _state.value.copy(
+                    lastNotice = "推荐题库已在知识库中，未重复导入。",
+                    lastError = "",
+                    lastImportOutcome = null,
+                )
+                return Result.success(existingRecommended)
+            }
+            if (merged.library.documents.size > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
+                return failResult("知识库文档数量已达上限（${KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY}），未导入。")
+            }
+            val currentChunks = current.libraries.sumOf { it.chunkCount }
+            if (currentChunks + merged.addedChunks > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
+                return failResult("本地知识库片段数量已达上限（${KnowledgeTextLimits.MAX_TOTAL_CHUNKS}），未导入。")
+            }
+            val record = RecommendedBankRecord(
+                repositoryId = repositoryId,
+                decision = RecommendedBankDecision.SEEDED,
+                libraryId = existingRecommended.id,
+                snapshotCommit = snapshot.commitSha,
+                snapshotVersion = snapshot.snapshotVersion,
+                decidedAtEpochMs = now(),
+            )
+            val updated = current.copy(
+                libraries = current.libraries.map {
+                    if (it.id == existingRecommended.id) merged.library else it
+                },
+                recommendedBanks = current.recommendedBanks + (repositoryId to record),
+            )
+            if (storage.save(updated).isFailure) {
+                return failResult("本地知识库保存失败，推荐题库未写入。")
+            }
+            current = updated
+            accessRevision += 1
+            _state.value = _state.value.copy(
+                libraries = updated.libraries,
+                selectedLibraryIds = sessionSelectedLibraryIds,
+                semanticSearchEnabled = updated.semanticSearchEnabled,
+                accessRevision = accessRevision,
+                lastNotice = if (merged.addedCount > 0) {
+                    "已重新导入推荐题库，补充 ${merged.addedCount} 个分类；已有内容与编辑保持不变。"
+                } else {
+                    "推荐题库已在知识库中，未重复导入。"
+                },
+                lastError = "",
+                lastImportOutcome = null,
+            )
+            return Result.success(merged.library)
+        }
+        val sameSource = current.libraries.firstOrNull { RecommendedKnowledgeBank.containsRecommendedRepository(it) }
+        if (sameSource != null) {
+            val existingRecord = current.recommendedBanks[repositoryId]
+            val record = RecommendedBankRecord(
+                repositoryId = repositoryId,
+                decision = RecommendedBankDecision.ALREADY_PRESENT,
+                libraryId = sameSource.id,
+                snapshotCommit = snapshot.commitSha,
+                snapshotVersion = snapshot.snapshotVersion,
+                decidedAtEpochMs = now(),
+            )
+            val needsSave = existingRecord == null ||
+                existingRecord.decision != RecommendedBankDecision.ALREADY_PRESENT ||
+                existingRecord.libraryId != sameSource.id ||
+                existingRecord.snapshotCommit != snapshot.commitSha ||
+                existingRecord.snapshotVersion != snapshot.snapshotVersion
+            if (needsSave) {
+                val updated = current.copy(recommendedBanks = current.recommendedBanks + (repositoryId to record))
+                if (storage.save(updated).isFailure) {
+                    return failResult("本地知识库保存失败，未重复导入。")
+                }
+                current = updated
+            }
+            _state.value = _state.value.copy(
+                lastNotice = "已存在相同来源的题库「${sameSource.name}」，未重复导入。",
+                lastError = "",
+                lastImportOutcome = null,
+            )
+            return Result.success(sameSource)
+        }
+        val library = try {
+            buildRecommendedLibrary(snapshot, current.libraries)
+        } catch (_: Exception) {
+            return failResult("内置推荐题库解析失败，未导入。")
+        }
+        if (current.libraries.size >= KnowledgeTextLimits.MAX_LIBRARIES) {
+            return failResult("知识库数量已达上限（${KnowledgeTextLimits.MAX_LIBRARIES}），未导入。")
+        }
+        if (library.documents.size > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
+            return failResult("知识库文档数量已达上限（${KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY}），未导入。")
+        }
+        if (current.libraries.sumOf { it.chunkCount } + library.chunkCount > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
+            return failResult("本地知识库片段数量已达上限（${KnowledgeTextLimits.MAX_TOTAL_CHUNKS}），未导入。")
+        }
+        val record = RecommendedBankRecord(
+            repositoryId = repositoryId,
+            decision = RecommendedBankDecision.SEEDED,
+            libraryId = library.id,
+            snapshotCommit = snapshot.commitSha,
+            snapshotVersion = snapshot.snapshotVersion,
+            decidedAtEpochMs = now(),
+        )
+        val updated = current.copy(
+            libraries = current.libraries + library,
+            recommendedBanks = current.recommendedBanks + (repositoryId to record),
+        )
+        if (storage.save(updated).isFailure) {
+            return failResult("本地知识库保存失败，推荐题库未写入。")
+        }
+        current = updated
+        accessRevision += 1
+        _state.value = _state.value.copy(
+            libraries = updated.libraries,
+            selectedLibraryIds = sessionSelectedLibraryIds,
+            semanticSearchEnabled = updated.semanticSearchEnabled,
+            accessRevision = accessRevision,
+            lastNotice = "已重新导入内置推荐题库「${library.name}」（${library.documentCount} 个分类 · ${snapshot.questionCount} 道题），默认不加入本场检索。",
+            lastError = "",
+            lastImportOutcome = null,
+        )
+        Result.success(library)
+    }
+
+    private fun mergeRecommendedDocuments(
+        existing: KnowledgeLibrary,
+        snapshot: RecommendedKnowledgeSnapshot,
+    ): MergedRecommendedLibrary {
+        val existingBySourceKey = existing.documents.associateBy { documentSourceIdentityKey(it) }
+        val existingHashes = HashSet<String>()
+        existing.documents.forEach { document ->
+            document.contentHash.takeIf(String::isNotBlank)?.let(existingHashes::add)
+        }
+        val usedIds = existing.documents.mapTo(HashSet()) { it.id }
+        val added = ArrayList<KnowledgeDocument>()
+        var addedChunks = 0
+        val timestamp = now()
+        snapshot.documents.forEachIndexed { index, draft ->
+            val sourceKey = draftSourceIdentityKey(draft)
+            val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
+            if (existingBySourceKey.containsKey(sourceKey) || hash in existingHashes) return@forEachIndexed
+            val documentId = uniqueRecommendedDocumentId(recommendedDocumentId(draft, index), usedIds)
+            val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
+            if (chunks.isEmpty()) return@forEachIndexed
+            added.add(
+                KnowledgeDocument(
+                    id = documentId,
+                    title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                    sourceType = draft.sourceType,
+                    sourceUri = draft.sourceUri.take(1_000),
+                    sourcePath = draft.sourcePath.take(500),
+                    importedAtEpochMs = timestamp,
+                    contentHash = hash,
+                    chunks = chunks,
+                    metadata = draft.metadata,
+                    license = draft.license.take(200),
+                    originalChars = draft.originalChars.coerceAtLeast(0),
+                ),
+            )
+            addedChunks += chunks.size
+            existingHashes.add(hash)
+        }
+        val library = if (added.isEmpty()) {
+            existing
+        } else {
+            existing.copy(
+                documents = existing.documents + added,
+                updatedAtEpochMs = timestamp,
+            )
+        }
+        return MergedRecommendedLibrary(library, added.size, addedChunks)
     }
 
     private suspend fun runImport(
@@ -908,6 +1299,7 @@ internal class LocalKnowledgeController(
             remoteImporter = KnowledgeRemoteImporter(OkHttpKnowledgeHttpClient()),
             pdfExtractor = AndroidKnowledgePdfExtractor(context),
             semanticEncoder = HashedKnowledgeSemanticEncoder(),
+            recommendedBankProvider = AssetRecommendedKnowledgeSeedProvider.fromContext(context),
         )
 
         internal fun defaultStorageDirectory(context: Context): File = File(context.filesDir, "local_knowledge")
