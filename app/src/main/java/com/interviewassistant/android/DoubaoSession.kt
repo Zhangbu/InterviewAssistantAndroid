@@ -508,28 +508,65 @@ internal object TranscriptStore {
     }
 }
 
+/** AI-17: injectable startup timeout scheduler so DoubaoSession can be replayed offline in tests. */
+internal interface DoubaoStartupScheduler {
+    fun schedule(delayMs: Long, task: () -> Unit): () -> Unit
+}
+
+internal class HandlerDoubaoStartupScheduler : DoubaoStartupScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+    override fun schedule(delayMs: Long, task: () -> Unit): () -> Unit {
+        val runnable = Runnable { task() }
+        handler.postDelayed(runnable, delayMs)
+        return { handler.removeCallbacks(runnable) }
+    }
+}
+
 internal class DoubaoSession(
     private val credentials: Credentials,
     private val language: String,
     private var onStartup: ((String?) -> Unit)?,
+    private val transport: RealtimeWebSocketTransport = RealtimeWebSocketTransport { request, listener ->
+        InterviewNetwork.client.newWebSocket(request, listener)
+    },
+    private val startupScheduler: DoubaoStartupScheduler = HandlerDoubaoStartupScheduler(),
+    private val metricsTracker: AsrProviderMetricsTracker? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
     private val classifySpeaker: (ShortArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
 ) : WebSocketListener(), RealtimeAsrSession {
     private val generation = TranscriptStore.begin()
-    private val handler = Handler(Looper.getMainLooper())
-    private val startupTimeout = Runnable {
-        synchronized(this) {
-            if (onStartup != null) fail("豆包启动超时，请检查网络和服务设置后重试")
-        }
-    }
+    private var cancelStartupTimeout: (() -> Unit)? = null
     private var socket: WebSocket? = null
     private var ready = false
     private var stopped = false
     private var sequence = 0
     private var finalizedIndex = 0
     private var acceptedFinal = ""
+    private var utteranceStartedAtMs: Long? = null
+    private var firstCharRecorded = false
     private val rollingPcm = ShortArray(40_000) // transient 2.5s local ring buffer for ASR-07; wiped on stop
     private var rollingPos = 0
     private var rollingFilled = 0
+
+    private fun markUtteranceActivity() {
+        if (utteranceStartedAtMs == null) {
+            utteranceStartedAtMs = clockMs()
+            firstCharRecorded = false
+        }
+    }
+
+    private fun recordFirstChar(text: String) {
+        val tracker = metricsTracker ?: return
+        if (text.isEmpty() || firstCharRecorded) return
+        val started = utteranceStartedAtMs ?: clockMs().also { utteranceStartedAtMs = it }
+        firstCharRecorded = true
+        tracker.recordFirstCharLatency(DOUBAO_ASR_ID, (clockMs() - started).coerceAtLeast(0L))
+    }
+
+    private fun resetUtterance() {
+        utteranceStartedAtMs = null
+        firstCharRecorded = false
+    }
 
     @Synchronized fun connect() {
         if (stopped) return
@@ -545,8 +582,12 @@ internal class DoubaoSession(
             .build() }.getOrElse {
             return fail("豆包配置无效，请在服务设置中检查凭证")
         }
-        handler.postDelayed(startupTimeout, 30_000)
-        socket = InterviewNetwork.client.newWebSocket(request, this)
+        cancelStartupTimeout = startupScheduler.schedule(30_000) {
+            synchronized(this) {
+                if (onStartup != null) fail("豆包启动超时，请检查网络和服务设置后重试")
+            }
+        }
+        socket = transport.connect(request, this)
     }
 
     @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -577,6 +618,7 @@ internal class DoubaoSession(
             fail("转写连接积压，请重试")
             return
         }
+        markUtteranceActivity()
         for (i in 0 until count) {
             rollingPcm[rollingPos] = samples[i]
             rollingPos = (rollingPos + 1) % rollingPcm.size
@@ -684,6 +726,8 @@ internal class DoubaoSession(
             final -> AssistPipelineStage.ASR_NO_TEXT
             else -> TranscriptStore.state.value.stage
         }
+        if (partial.isNotBlank()) recordFirstChar(partial)
+        if (confirmed.isNotEmpty()) recordFirstChar(confirmed.first())
         TranscriptStore.appendFinalized(
             id = generation,
             confirmed = confirmed,
@@ -695,6 +739,7 @@ internal class DoubaoSession(
             timestampEpochMs = System.currentTimeMillis(),
             maxUiItems = 60,
         )
+        if (confirmed.isNotEmpty()) resetUtterance()
     }
 
     private fun fail(message: String) {
@@ -707,7 +752,8 @@ internal class DoubaoSession(
     private fun finishStartup(error: String?) {
         val callback = onStartup ?: return
         onStartup = null
-        handler.removeCallbacks(startupTimeout)
+        cancelStartupTimeout?.invoke()
+        cancelStartupTimeout = null
         callback(error)
     }
 
@@ -715,6 +761,7 @@ internal class DoubaoSession(
         finishStartup("转写启动已取消，请重试")
         stopped = true
         ready = false
+        resetUtterance()
         java.util.Arrays.fill(rollingPcm, 0.toShort())
         rollingPos = 0
         rollingFilled = 0

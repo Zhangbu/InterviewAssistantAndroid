@@ -90,6 +90,8 @@ class PlaybackCaptureService : Service() {
     private val reviewHandler = Handler(Looper.getMainLooper())
     private val liveDiagnostics: LiveDiagnosticsRecorder?
         get() = (applicationContext as? InterviewApplication)?.liveDiagnostics
+    private val asrMetrics: AsrProviderMetricsTracker?
+        get() = (applicationContext as? InterviewApplication)?.asrMetricsTracker
     private var userServiceBinder: IBinder? = null
     private var userServiceArgs: Shizuku.UserServiceArgs? = null
     private var userServiceBound = false
@@ -592,6 +594,7 @@ class PlaybackCaptureService : Service() {
             SpeechRouteRuntime.reset(routeMode)
         }
         activeSpeechProviderId = primaryProvider
+        asrMetrics?.switchProvider(activeSpeechProviderId)
         liveDiagnostics?.record(LiveDiagnosticEventKind.PROVIDER_CHANGED, source = activeSpeechProviderId, outcome = routeMode.wire)
         val voiceprint = (applicationContext as InterviewApplication).voiceprintController
         when (activeSpeechProviderId) {
@@ -599,8 +602,8 @@ class PlaybackCaptureService : Service() {
                 if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
                 }
-                val session = DoubaoSession(secrets, language, complete) { samples ->
-                    voiceprint.classifySamples(samples).identity
+                val session = DoubaoSession(secrets, language, complete, metricsTracker = asrMetrics) {
+                    samples -> voiceprint.classifySamples(samples).identity
                 }
                 transcription = session
                 activeTranscription = session
@@ -610,7 +613,7 @@ class PlaybackCaptureService : Service() {
                 if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
                 }
-                val session = QwenRealtimeAsrSession(secrets, language, complete)
+                val session = QwenRealtimeAsrSession(secrets, language, complete, metricsTracker = asrMetrics)
                 transcription = session
                 activeTranscription = session
                 session.connect()
@@ -619,7 +622,7 @@ class PlaybackCaptureService : Service() {
                 if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
                 }
-                val session = FunAsrRealtimeSession(secrets, language, complete)
+                val session = FunAsrRealtimeSession(secrets, language, complete, metricsTracker = asrMetrics)
                 transcription = session
                 activeTranscription = session
                 session.connect()
@@ -628,7 +631,7 @@ class PlaybackCaptureService : Service() {
                 if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
                 }
-                val session = TencentRealtimeAsrSession(secrets, language, complete)
+                val session = TencentRealtimeAsrSession(secrets, language, complete, metricsTracker = asrMetrics)
                 transcription = session
                 activeTranscription = session
                 session.connect()
@@ -756,6 +759,7 @@ class PlaybackCaptureService : Service() {
         offlineAsrTranscription = null
         if (realtime != null) realtime.stop()
         if (active != null && active !== realtime) active.stop()
+        asrMetrics?.stop()
     }
 
     private fun stopCapture(message: String, reason: String = "capture_failed") {

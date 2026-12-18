@@ -115,6 +115,8 @@ internal class QwenRealtimeAsrSession(
     private val scheduler: RealtimeTaskScheduler = DefaultRealtimeTaskScheduler,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
     private val reconnectBaseDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+    private val metricsTracker: AsrProviderMetricsTracker? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : WebSocketListener(), RealtimeAsrSession {
     constructor(
         credentials: Credentials,
@@ -124,6 +126,8 @@ internal class QwenRealtimeAsrSession(
         scheduler: RealtimeTaskScheduler = DefaultRealtimeTaskScheduler,
         maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
         reconnectBaseDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+        metricsTracker: AsrProviderMetricsTracker? = null,
+        clockMs: () -> Long = System::currentTimeMillis,
     ) : this(
         credentials = credentials,
         language = language,
@@ -132,6 +136,8 @@ internal class QwenRealtimeAsrSession(
         scheduler = scheduler,
         maxReconnectAttempts = maxReconnectAttempts,
         reconnectBaseDelayMs = reconnectBaseDelayMs,
+        metricsTracker = metricsTracker,
+        clockMs = clockMs,
     )
 
     private val generation = TranscriptStore.begin("正在连接千问")
@@ -146,6 +152,28 @@ internal class QwenRealtimeAsrSession(
     private var lastCompletedKey: String? = null
     private val finalizedItemIds = LinkedHashSet<String>()
     private val pendingAudio = ArrayDeque<ByteArray>()
+    private var utteranceStartedAtMs: Long? = null
+    private var firstCharRecorded = false
+
+    private fun markUtteranceActivityLocked() {
+        if (utteranceStartedAtMs == null) {
+            utteranceStartedAtMs = clockMs()
+            firstCharRecorded = false
+        }
+    }
+
+    private fun recordFirstCharLocked(text: String) {
+        val tracker = metricsTracker ?: return
+        if (text.isEmpty() || firstCharRecorded) return
+        val started = utteranceStartedAtMs ?: clockMs().also { utteranceStartedAtMs = it }
+        firstCharRecorded = true
+        tracker.recordFirstCharLatency(QWEN_ASR_ID, (clockMs() - started).coerceAtLeast(0L))
+    }
+
+    private fun resetUtteranceLocked() {
+        utteranceStartedAtMs = null
+        firstCharRecorded = false
+    }
 
     @Synchronized fun connect() {
         if (stopped || socket != null) return
@@ -201,6 +229,7 @@ internal class QwenRealtimeAsrSession(
         if (stopped || count <= 0) return
         val safeCount = count.coerceAtMost(samples.size)
         if (safeCount <= 0) return
+        markUtteranceActivityLocked()
         val bytes = pcm16Bytes(samples, safeCount)
         val current = socket
         if (ready && current != null) {
@@ -314,6 +343,8 @@ internal class QwenRealtimeAsrSession(
                 currentPartial = ""
                 currentItemId = event.optString("item_id").takeIf { it.isNotBlank() }
                 lastCompletedKey = null
+                utteranceStartedAtMs = clockMs()
+                firstCharRecorded = false
                 TranscriptStore.update(generation) {
                     it.copy(
                         status = "千问正在识别语音",
@@ -370,6 +401,7 @@ internal class QwenRealtimeAsrSession(
         currentPartial = rawPartial
         val partial = rawPartial.trim()
         if (partial.isEmpty()) return
+        recordFirstCharLocked(partial)
         TranscriptStore.update(generation) {
             it.copy(
                 status = "千问实时转写中",
@@ -397,6 +429,7 @@ internal class QwenRealtimeAsrSession(
         val key = itemId ?: transcript
         if (key == lastCompletedKey) return
         lastCompletedKey = key
+        recordFirstCharLocked(transcript)
         TranscriptStore.appendFinalized(
             id = generation,
             confirmed = listOf(transcript),
@@ -408,6 +441,7 @@ internal class QwenRealtimeAsrSession(
             timestampEpochMs = System.currentTimeMillis(),
             maxUiItems = 60,
         )
+        resetUtteranceLocked()
     }
 
     private fun recordFinalizedItemLocked(itemId: String): Boolean {
@@ -532,6 +566,7 @@ internal class QwenRealtimeAsrSession(
         pendingAudio.clear()
         currentPartial = ""
         currentItemId = null
+        resetUtteranceLocked()
         val current = socket
         socket = null
         runCatching { current?.cancel() }

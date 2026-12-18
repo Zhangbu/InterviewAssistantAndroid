@@ -26,9 +26,15 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
         InterviewHistoryController.create(this)
     }
 
+    /** AI-17: local-only per-provider ASR benchmark metrics (never uploaded). */
+    internal val asrMetricsTracker by lazy { AsrProviderMetricsTracker() }
+
     /** LIVE-11 local-only, explicit diagnostics (default OFF, bounded retention). */
     internal val liveDiagnostics by lazy {
-        LiveDiagnosticsRecorder(java.io.File(filesDir, "live_diagnostics"))
+        LiveDiagnosticsRecorder(
+            java.io.File(filesDir, "live_diagnostics"),
+            metricsTracker = asrMetricsTracker,
+        )
     }
 }
 
