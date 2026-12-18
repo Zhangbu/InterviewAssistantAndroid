@@ -95,4 +95,34 @@ class MockInterviewFollowUpCapTest {
             mockInterviewApplyFollowUpOutcome(session, missingParent, rawFollowUp(), "q1", 0))
         assertEquals(2, session.questions.size)
     }
+
+    @Test
+    fun staleAnswerSnapshotCallbackIsIgnoredBeforeCapChecksAndCurrentSnapshotStillApplies() {
+        val session = MockInterviewSession(
+            id = "session-1",
+            settings = MockInterviewSettings(questionCount = 5),
+            stage = MockInterviewStage.ANSWERING,
+            questions = listOf(question("q1"), question("q2")) + (3..59).map { question("q$it") },
+            answers = mapOf("q1" to "answer A", "q2" to "answer B"),
+        )
+        val staleRequest = MockInterviewFollowUpRequest(
+            sessionId = "session-1",
+            rootId = "q1",
+            parentQuestionId = "q1",
+            autoAdvance = false,
+            answerSnapshot = "answer A",
+        )
+        val edited = session.copy(answers = session.answers + ("q1" to "answer B"))
+        // The answer changed, so the old request is ignored entirely even at the 60-question boundary.
+        assertEquals(MockInterviewFollowUpApplyOutcome.Ignored,
+            mockInterviewApplyFollowUpOutcome(edited, staleRequest, rawFollowUp(), "q1", 0))
+        assertTrue(edited.questions.none { it.parentQuestionId == "q1" })
+
+        val currentRequest = staleRequest.copy(answerSnapshot = "answer B")
+        val applied = mockInterviewApplyFollowUpOutcome(edited, currentRequest, rawFollowUp(), "q1", 0)
+        assertTrue(applied is MockInterviewFollowUpApplyOutcome.Applied)
+        val updated = (applied as MockInterviewFollowUpApplyOutcome.Applied).result.session
+        assertEquals(60, updated.questions.size)
+        assertEquals("q1_f1", updated.questions[1].id)
+    }
 }

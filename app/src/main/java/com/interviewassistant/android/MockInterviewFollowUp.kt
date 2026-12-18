@@ -39,6 +39,12 @@ internal data class MockInterviewFollowUpRequest(
     val rootId: String,
     val parentQuestionId: String,
     val autoAdvance: Boolean,
+    /**
+     * Exact answer text used to build this request. Null is kept only for legacy callers/tests;
+     * production requests always snapshot the answer so stale callbacks can be rejected even if
+     * a cancellation edge is missed.
+     */
+    val answerSnapshot: String? = null,
 )
 
 /**
@@ -71,8 +77,29 @@ internal class MockInterviewFollowUpCoordinator(
     val activeCount: Int
         get() = pending.size
 
+    fun pendingRequest(sessionId: String, rootId: String): MockInterviewFollowUpRequest? =
+        pending[key(sessionId, rootId)]?.request
+
     fun isPending(sessionId: String, rootId: String): Boolean =
         pending.containsKey(key(sessionId, rootId))
+
+    /**
+     * Cancels only the request for [sessionId]/[rootId] (optionally restricted to
+     * [parentQuestionId]). Late callbacks from the canceled entry are ignored by [deliver],
+     * while other roots stay active and a replacement request for the same key gets a fresh
+     * entry identity.
+     */
+    fun cancel(sessionId: String, rootId: String, parentQuestionId: String? = null): Boolean {
+        val key = key(sessionId, rootId)
+        val entry = pending[key] ?: return false
+        if (parentQuestionId != null && entry.request.parentQuestionId != parentQuestionId) return false
+        pending.remove(key)
+        entry.completed = true
+        val call = entry.call
+        entry.call = null
+        if (call != null) runCatching { call.cancel() }
+        return true
+    }
 
     /**
      * Starts a follow-up request unless one is already pending for the same session and root.

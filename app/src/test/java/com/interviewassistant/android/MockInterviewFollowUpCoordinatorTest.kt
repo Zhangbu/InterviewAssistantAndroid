@@ -192,6 +192,55 @@ class MockInterviewFollowUpCoordinatorTest {
     }
 
     @Test
+    fun cancelInvalidatesOnlyTargetRootAndReplacementRequestRejectsOldCallbacks() {
+        val h = Harness()
+        assertTrue(h.start("q1"))
+        assertTrue(h.start("q2"))
+        val oldQ1Callback = h.callbacks.getValue("q1")
+        val q1Call = h.calls.getValue("q1")
+        val q2Call = h.calls.getValue("q2")
+
+        // Parent mismatch does not cancel the pending request.
+        assertFalse(h.coordinator.cancel("session-1", "q1", "other-parent"))
+        assertFalse(q1Call.canceled)
+        assertEquals(2, h.coordinator.activeCount)
+
+        assertTrue(h.coordinator.cancel("session-1", "q1", "q1"))
+        assertTrue(q1Call.canceled)
+        assertFalse(q2Call.canceled)
+        assertFalse(h.coordinator.isPending("session-1", "q1"))
+        assertTrue(h.coordinator.isPending("session-1", "q2"))
+        assertEquals(1, h.coordinator.activeCount)
+
+        // Negative callback delivered synchronously from cancel() is ignored.
+        h.drain()
+        assertEquals(0, h.failures.size)
+
+        // A replacement request for the same root gets a fresh entry identity.
+        assertTrue(h.start("q1"))
+        val newQ1Callback = h.callbacks.getValue("q1")
+        assertFalse(oldQ1Callback === newQ1Callback)
+        assertEquals(2, h.coordinator.activeCount)
+
+        oldQ1Callback(Result.success(h.question("old", "Old follow-up")))
+        h.drain()
+        assertEquals(0, h.successes.size)
+        assertEquals(2, h.coordinator.activeCount)
+
+        newQ1Callback(Result.success(h.question("new", "New follow-up")))
+        h.drain()
+        assertEquals(1, h.successes.size)
+        assertEquals("New follow-up", h.successes.single().second.text)
+        assertEquals("q1", h.successes.single().first.rootId)
+        assertTrue(h.coordinator.isPending("session-1", "q2"))
+
+        h.complete("q2", "Q2 follow-up")
+        h.drain()
+        assertEquals(2, h.successes.size)
+        assertEquals(0, h.coordinator.activeCount)
+    }
+
+    @Test
     fun cancelAllCancelsEveryInFlightCallYieldsNoFailureCallbacksAndClearsRoots() {
         val h = Harness(cancelHook = { harness, root ->
             // Simulate OkHttp delivering onFailure synchronously from cancel().

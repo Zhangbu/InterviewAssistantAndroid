@@ -126,6 +126,35 @@ class MockInterviewTtsTest {
     }
 
     @Test
+    fun activeOnStopReportsFailureForBothInterruptedFlagsAndIgnoresLateCallbacks() {
+        listOf(true, false).forEach { interrupted ->
+            val h = Harness(synchronousInit = true)
+            val results = mutableListOf<Boolean>()
+            h.speaker.speak("Active", MOCK_INTERVIEW_LANG_EN) { results += it }
+            val utteranceId = h.engine.spoken.single().second
+            val listener = h.engine.ttsListener!!
+
+            listener.onStop(utteranceId, interrupted)
+            h.drain()
+            assertEquals(listOf(false), results)
+
+            // Late callbacks for the stopped utterance are ignored; they cannot turn it into success.
+            listener.onDone(utteranceId)
+            listener.onError(utteranceId, -5)
+            listener.onStop(utteranceId, interrupted)
+            h.drain()
+            assertEquals(listOf(false), results)
+
+            // A new utterance still works normally after the stopped one.
+            h.speaker.speak("Next", MOCK_INTERVIEW_LANG_EN) { results += it }
+            val nextId = h.engine.spoken.last().second
+            listener.onDone(nextId)
+            h.drain()
+            assertEquals(listOf(false, true), results)
+        }
+    }
+
+    @Test
     fun stopInvalidatesActiveUtteranceAndLateCallbacksAreIgnored() {
         val h = Harness(synchronousInit = true)
         val results = mutableListOf<Pair<String, Boolean>>()

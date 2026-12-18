@@ -170,7 +170,9 @@ internal class AndroidMockInterviewSpeaker(
             }
 
             override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                dispatch { complete(utteranceId, true) }
+                // A stopped utterance (interrupted by the client or by focus loss) is never a
+                // normal completion, so it must not trigger fallback-free auto recording.
+                dispatch { complete(utteranceId, false) }
             }
         })
     }

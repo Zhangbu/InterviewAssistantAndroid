@@ -53,6 +53,7 @@ class MockInterviewViewModelTest {
 
     private data class FollowUpInvocation(
         val parentQuestionId: String,
+        val candidateAnswer: String,
         val callback: (Result<MockInterviewQuestion>) -> Unit,
         val call: FakeCall,
         val context: MockInterviewContext,
@@ -71,7 +72,7 @@ class MockInterviewViewModelTest {
             onResult: (Result<MockInterviewQuestion>) -> Unit,
         ): Call {
             val call = FakeCall()
-            invocations += FollowUpInvocation(parentQuestion.id, onResult, call, context)
+            invocations += FollowUpInvocation(parentQuestion.id, candidateAnswer, onResult, call, context)
             return call
         }
     }
@@ -294,6 +295,180 @@ class MockInterviewViewModelTest {
     }
 
     @Test
+    fun editingAnswerInvalidatesPendingFollowUpAndAllowsReconfirmingNewAnswer() {
+        val harness = Harness(session(
+            listOf(question("q1"), question("q2")),
+            mapOf("q1" to "answer A", "q2" to "other"),
+        ))
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        val first = harness.client.invocations.single()
+        assertEquals("q1", first.parentQuestionId)
+        assertEquals("answer A", first.candidateAnswer)
+        assertFalse(first.call.canceled)
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        harness.viewModel.dispatch(MockInterviewAction.UpdateAnswerDraft("q1", "answer B"), null)
+        assertTrue(first.call.canceled)
+        var state = harness.viewModel.state.value
+        assertEquals("answer B", state.answerDrafts["q1"])
+        assertEquals(2, state.questions.size)
+        assertNull(state.notice)
+
+        // The old callback for answer A arrives late: it must not insert or focus a follow-up.
+        first.callback(Result.success(MockInterviewQuestion("lateA", "Late follow up A", "technical")))
+        harness.drain()
+        state = harness.viewModel.state.value
+        assertEquals(listOf("q1", "q2"), state.questions.map { it.id })
+        assertEquals("q1", state.currentQuestion?.id)
+        assertNull(state.notice)
+
+        // Confirming answer B is not blocked by the invalidated request.
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(2, harness.client.invocations.size)
+        val second = harness.client.invocations[1]
+        assertEquals("answer B", second.candidateAnswer)
+        assertFalse(second.call.canceled)
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        // A repeated confirmation of the same pending answer stays deduplicated, and the old
+        // callback cannot clear the replacement request or inject its stale result.
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(2, harness.client.invocations.size)
+        first.callback(Result.success(MockInterviewQuestion("lateA2", "Late follow up A 2", "technical")))
+        harness.drain()
+        assertEquals(2, harness.viewModel.state.value.questions.size)
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        second.callback(Result.success(MockInterviewQuestion("freshB", "Follow up B", "technical")))
+        harness.drain()
+        state = harness.viewModel.state.value
+        assertEquals(listOf("q1", "q1_f1", "q2"), state.questions.map { it.id })
+        assertEquals("Follow up B", state.questions[1].text)
+        assertEquals("q1_f1", state.currentQuestion?.id)
+        assertEquals("已根据你的回答生成追问。", state.notice)
+        assertFalse(second.call.canceled)
+    }
+
+    @Test
+    fun clearingAnswerInvalidatesPendingFollowUpAndAllowsFreshConfirmation() {
+        val harness = Harness(session(listOf(question("q1"), question("q2")), mapOf("q1" to "answer A")))
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        val first = harness.client.invocations.single()
+
+        harness.viewModel.dispatch(MockInterviewAction.UpdateAnswerDraft("q1", ""), null)
+        assertTrue(first.call.canceled)
+        var state = harness.viewModel.state.value
+        assertEquals("", state.answerDrafts["q1"])
+        assertFalse("q1" in state.confirmedQuestionIds)
+        assertNull(state.notice)
+
+        first.callback(Result.success(MockInterviewQuestion("late", "Late follow up", "technical")))
+        harness.drain()
+        assertEquals(2, harness.viewModel.state.value.questions.size)
+        assertNull(harness.viewModel.state.value.notice)
+
+        // A blank answer is not eligible for a follow-up request.
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(1, harness.client.invocations.size)
+
+        harness.viewModel.dispatch(MockInterviewAction.UpdateAnswerDraft("q1", "answer B"), null)
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(2, harness.client.invocations.size)
+        assertEquals("answer B", harness.client.invocations[1].candidateAnswer)
+        harness.client.invocations[1].callback(Result.success(MockInterviewQuestion("new", "Fresh follow up", "technical")))
+        harness.drain()
+        state = harness.viewModel.state.value
+        assertEquals(listOf("q1", "q1_f1", "q2"), state.questions.map { it.id })
+        assertEquals("q1_f1", state.currentQuestion?.id)
+    }
+
+    @Test
+    fun appendTranscriptInvalidatesPendingFollowUpAndConfirmsTheUpdatedAnswer() {
+        val harness = Harness(session(listOf(question("q1"), question("q2")), mapOf("q1" to "first part")))
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        val first = harness.client.invocations.single()
+        assertEquals("first part", first.candidateAnswer)
+
+        harness.viewModel.dispatch(MockInterviewAction.AppendTranscriptToDraft("q1", "second part"), null)
+        assertTrue(first.call.canceled)
+        assertEquals("first part\nsecond part", harness.viewModel.state.value.answerDrafts["q1"])
+        assertNull(harness.viewModel.state.value.notice)
+
+        first.callback(Result.success(MockInterviewQuestion("late", "Late follow up", "technical")))
+        harness.drain()
+        assertEquals(2, harness.viewModel.state.value.questions.size)
+
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        val second = harness.client.invocations[1]
+        assertEquals("first part\nsecond part", second.candidateAnswer)
+        second.callback(Result.success(MockInterviewQuestion("fresh", "Transcript follow up", "technical")))
+        harness.drain()
+        assertEquals(listOf("q1", "q1_f1", "q2"), harness.viewModel.state.value.questions.map { it.id })
+        assertEquals("Transcript follow up", harness.viewModel.state.value.questions[1].text)
+    }
+
+    @Test
+    fun unchangedAnswerEditAndDuplicateConfirmationKeepPendingRequest() {
+        val harness = Harness(session(listOf(question("q1"), question("q2")), mapOf("q1" to "answer A")))
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        val first = harness.client.invocations.single()
+
+        harness.viewModel.dispatch(MockInterviewAction.UpdateAnswerDraft("q1", "answer A"), null)
+        assertFalse(first.call.canceled)
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(1, harness.client.invocations.size)
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        first.callback(Result.success(MockInterviewQuestion("fresh", "Follow up", "technical")))
+        harness.drain()
+        assertEquals(listOf("q1", "q1_f1", "q2"), harness.viewModel.state.value.questions.map { it.id })
+        assertEquals("q1_f1", harness.viewModel.state.value.currentQuestion?.id)
+    }
+
+    @Test
+    fun editingOneRootCancelsOnlyThatRootAndPreservesOtherConcurrentRequests() {
+        val harness = Harness(session(
+            listOf(question("q1"), question("q2"), question("q3")),
+            mapOf("q1" to "a1", "q2" to "a2", "q3" to "a3"),
+        ))
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q2"), null)
+        val q1First = harness.client.invocations[0]
+        val q2Request = harness.client.invocations[1]
+
+        harness.viewModel.dispatch(MockInterviewAction.UpdateAnswerDraft("q1", "a1 edited"), null)
+        assertTrue(q1First.call.canceled)
+        assertFalse(q2Request.call.canceled)
+        // Another root is still in flight, so the shared progress notice remains meaningful.
+        assertEquals("正在根据你的回答生成追问…", harness.viewModel.state.value.notice)
+
+        q1First.callback(Result.success(MockInterviewQuestion("stale1", "Stale q1", "technical")))
+        harness.drain()
+        assertEquals(3, harness.viewModel.state.value.questions.size)
+
+        harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
+        assertEquals(3, harness.client.invocations.size)
+        val q1Replacement = harness.client.invocations[2]
+        assertEquals("a1 edited", q1Replacement.candidateAnswer)
+        assertFalse(q2Request.call.canceled)
+
+        q1Replacement.callback(Result.success(MockInterviewQuestion("new1", "New q1", "technical")))
+        harness.drain()
+        assertEquals(listOf("q1", "q1_f1", "q2", "q3"), harness.viewModel.state.value.questions.map { it.id })
+        assertEquals("q1_f1", harness.viewModel.state.value.currentQuestion?.id)
+
+        // The untouched root completes out of order and still applies to its own root.
+        q2Request.callback(Result.success(MockInterviewQuestion("new2", "New q2", "technical")))
+        harness.drain()
+        val state = harness.viewModel.state.value
+        assertEquals(listOf("q1", "q1_f1", "q2", "q2_f1", "q3"), state.questions.map { it.id })
+        assertEquals("q1_f1", state.currentQuestion?.id)
+        assertEquals("已根据你的回答生成追问。", state.notice)
+    }
+
+    @Test
     fun followUpFailureShowsFeedbackAndCleansUpForRetry() {
         val harness = Harness(session(listOf(question("q1"), question("q2")), mapOf("q1" to "a1")))
         harness.viewModel.dispatch(MockInterviewAction.ConfirmCurrentAnswer("q1"), null)
@@ -486,5 +661,208 @@ class MockInterviewViewModelTest {
         harness.drain()
         assertEquals(MockInterviewVoicePhase.IDLE, harness.viewModel.state.value.voicePhase)
         assertNull(harness.viewModel.state.value.notice)
+    }
+
+    @Test
+    fun productionSpeakerActiveOnStopFallsBackWithoutAutoRecordingForBothInterruptedFlags() {
+        listOf(true, false).forEach { interrupted ->
+            val harness = Harness(
+                session(
+                    listOf(question("q1"), question("q2")),
+                    mapOf("q1" to "a1"),
+                    settings = MockInterviewSettings(
+                        role = "Android Engineer",
+                        questionCount = 5,
+                        ttsEnabled = true,
+                        fullVoiceMode = true,
+                    ),
+                ),
+            )
+            var recordingStarts = 0
+            harness.viewModel.recordingStartOverride = { recordingStarts++ }
+            val engine = FakeTtsEngine()
+            val speaker = AndroidMockInterviewSpeaker(
+                Application(),
+                engineFactory = MockInterviewTtsEngineFactory { onInit ->
+                    onInit(true)
+                    engine
+                },
+                postToMain = { harness.queue.addLast(it) },
+            )
+            harness.viewModel.speakerFactory = { speaker }
+
+            harness.viewModel.dispatch(MockInterviewAction.SpeakCurrentQuestion, null)
+            val utteranceId = engine.spoken.single().second
+            assertEquals(MockInterviewVoicePhase.SPEAKING, harness.viewModel.state.value.voicePhase)
+
+            engine.ttsListener!!.onStop(utteranceId, interrupted)
+            harness.drain()
+            var state = harness.viewModel.state.value
+            assertEquals(MockInterviewVoicePhase.TEXT_FALLBACK, state.voicePhase)
+            assertTrue(state.isVoiceFallback)
+            assertEquals("语音朗读不可用，已回退文字模式；可查看文字题目继续作答。", state.notice)
+            assertEquals(0, recordingStarts)
+            assertFalse(state.recording.isActive)
+
+            // Late callbacks for the stopped utterance must not re-trigger recording or fallback.
+            engine.ttsListener!!.onDone(utteranceId)
+            engine.ttsListener!!.onError(utteranceId, -1)
+            engine.ttsListener!!.onStop(utteranceId, interrupted)
+            harness.drain()
+            state = harness.viewModel.state.value
+            assertEquals(MockInterviewVoicePhase.TEXT_FALLBACK, state.voicePhase)
+            assertEquals("语音朗读不可用，已回退文字模式；可查看文字题目继续作答。", state.notice)
+            assertEquals(0, recordingStarts)
+            assertEquals(1, engine.spoken.size)
+        }
+    }
+
+    @Test
+    fun productionSpeakerNormalDoneInFullVoiceAutoRecordsOnlyForCurrentUtterance() {
+        val harness = Harness(
+            session(
+                listOf(question("q1"), question("q2"), question("q3")),
+                mapOf("q1" to "a1", "q2" to "a2", "q3" to "a3"),
+                settings = MockInterviewSettings(
+                    role = "Android Engineer",
+                    questionCount = 5,
+                    ttsEnabled = true,
+                    fullVoiceMode = true,
+                ),
+            ),
+        )
+        var recordingStarts = 0
+        harness.viewModel.recordingStartOverride = { recordingStarts++ }
+        val engine = FakeTtsEngine()
+        val speaker = AndroidMockInterviewSpeaker(
+            Application(),
+            engineFactory = MockInterviewTtsEngineFactory { onInit ->
+                onInit(true)
+                engine
+            },
+            postToMain = { harness.queue.addLast(it) },
+        )
+        harness.viewModel.speakerFactory = { speaker }
+
+        harness.viewModel.dispatch(MockInterviewAction.SpeakCurrentQuestion, null)
+        val firstUtterance = engine.spoken.single().second
+        engine.ttsListener!!.onDone(firstUtterance)
+        harness.drain()
+        assertEquals(1, recordingStarts)
+
+        // Duplicate or late stop/error events for the completed utterance are ignored.
+        engine.ttsListener!!.onDone(firstUtterance)
+        engine.ttsListener!!.onStop(firstUtterance, true)
+        engine.ttsListener!!.onStop(firstUtterance, false)
+        engine.ttsListener!!.onError(firstUtterance, -1)
+        harness.drain()
+        assertEquals(1, recordingStarts)
+
+        // Changing the focused/current question supersedes the previous utterance.
+        harness.viewModel.dispatch(MockInterviewAction.SpeakCurrentQuestion, null)
+        val supersededUtterance = engine.spoken.last().second
+        harness.viewModel.dispatch(MockInterviewAction.NextQuestion, null)
+        val secondUtterance = engine.spoken.last().second
+        assertTrue(supersededUtterance != secondUtterance)
+        engine.ttsListener!!.onDone(supersededUtterance)
+        engine.ttsListener!!.onStop(supersededUtterance, false)
+        harness.drain()
+        assertEquals(1, recordingStarts)
+
+        engine.ttsListener!!.onDone(secondUtterance)
+        harness.drain()
+        assertEquals(2, recordingStarts)
+    }
+
+    @Test
+    fun hostBackgroundedDuringSpeechStopsSpeakingIgnoresLateCallbacksAndDoesNotAutoRecord() {
+        val harness = Harness(
+            session(
+                listOf(question("q1"), question("q2")),
+                mapOf("q1" to "a1"),
+                settings = MockInterviewSettings(
+                    role = "Android Engineer",
+                    questionCount = 5,
+                    ttsEnabled = true,
+                    fullVoiceMode = true,
+                ),
+            ),
+        )
+        var recordingStarts = 0
+        harness.viewModel.recordingStartOverride = { recordingStarts++ }
+        val engine = FakeTtsEngine()
+        val speaker = AndroidMockInterviewSpeaker(
+            Application(),
+            engineFactory = MockInterviewTtsEngineFactory { onInit ->
+                onInit(true)
+                engine
+            },
+            postToMain = { harness.queue.addLast(it) },
+        )
+        harness.viewModel.speakerFactory = { speaker }
+
+        harness.viewModel.dispatch(MockInterviewAction.SpeakCurrentQuestion, null)
+        val utteranceId = engine.spoken.single().second
+        assertEquals(MockInterviewVoicePhase.SPEAKING, harness.viewModel.state.value.voicePhase)
+
+        harness.viewModel.onHostBackgrounded()
+        assertEquals(1, engine.stopCalls)
+        assertEquals(MockInterviewVoicePhase.IDLE, harness.viewModel.state.value.voicePhase)
+
+        engine.ttsListener!!.onStop(utteranceId, false)
+        engine.ttsListener!!.onDone(utteranceId)
+        engine.ttsListener!!.onStop(utteranceId, true)
+        engine.ttsListener!!.onError(utteranceId, -5)
+        harness.drain()
+        val state = harness.viewModel.state.value
+        assertEquals(MockInterviewVoicePhase.IDLE, state.voicePhase)
+        assertFalse(state.isVoiceFallback)
+        assertNull(state.notice)
+        assertEquals(0, recordingStarts)
+        assertFalse(state.recording.isActive)
+    }
+
+    @Test
+    fun interruptSpeakingAndListenStartsRecordingAndIgnoresLateTtsCallbacks() {
+        val harness = Harness(
+            session(
+                listOf(question("q1"), question("q2")),
+                mapOf("q1" to "a1"),
+                settings = MockInterviewSettings(
+                    role = "Android Engineer",
+                    questionCount = 5,
+                    ttsEnabled = true,
+                    fullVoiceMode = true,
+                ),
+            ),
+        )
+        var recordingStarts = 0
+        harness.viewModel.recordingStartOverride = { recordingStarts++ }
+        val engine = FakeTtsEngine()
+        val speaker = AndroidMockInterviewSpeaker(
+            Application(),
+            engineFactory = MockInterviewTtsEngineFactory { onInit ->
+                onInit(true)
+                engine
+            },
+            postToMain = { harness.queue.addLast(it) },
+        )
+        harness.viewModel.speakerFactory = { speaker }
+
+        harness.viewModel.dispatch(MockInterviewAction.SpeakCurrentQuestion, null)
+        val utteranceId = engine.spoken.single().second
+        harness.viewModel.dispatch(MockInterviewAction.InterruptSpeakingAndListen, null)
+        assertEquals(1, engine.stopCalls)
+        assertEquals(1, recordingStarts)
+
+        engine.ttsListener!!.onStop(utteranceId, false)
+        engine.ttsListener!!.onDone(utteranceId)
+        engine.ttsListener!!.onStop(utteranceId, true)
+        harness.drain()
+        val state = harness.viewModel.state.value
+        assertEquals(1, recordingStarts)
+        assertEquals(MockInterviewVoicePhase.LISTENING, state.voicePhase)
+        assertFalse(state.isVoiceFallback)
+        assertNull(state.notice)
     }
 }

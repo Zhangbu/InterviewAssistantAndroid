@@ -286,6 +286,13 @@ internal fun mockInterviewApplyFollowUpOutcome(
     if (mockInterviewFollowUpRootId(parent) != request.rootId || mockInterviewFollowUpRootId(root) != request.rootId) {
         return MockInterviewFollowUpApplyOutcome.Ignored
     }
+    // The answer that produced this request must still be the current answer for its parent.
+    // Stale responses are ignored rather than applied, rejected with a cap notice, or allowed
+    // to affect another root.
+    if (request.answerSnapshot != null &&
+        session.answers[request.parentQuestionId].orEmpty() != request.answerSnapshot) {
+        return MockInterviewFollowUpApplyOutcome.Ignored
+    }
     if (session.questions.size >= 60) {
         return MockInterviewFollowUpApplyOutcome.Rejected(MockInterviewFollowUpRejection.SESSION_FULL)
     }

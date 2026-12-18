@@ -17,6 +17,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 
+private const val MOCK_INTERVIEW_FOLLOW_UP_PROGRESS_NOTICE = "正在根据你的回答生成追问…"
+
 internal class MockInterviewViewModel(
     application: Application,
     storeOverride: MockInterviewSessionRepository? = null,
@@ -64,6 +66,8 @@ internal class MockInterviewViewModel(
     private var latestInterview: InterviewViewModel? = null
     private var voicePhase: MockInterviewVoicePhase = MockInterviewVoicePhase.IDLE
     internal var speakerFactory: (() -> MockInterviewSpeaker)? = null
+    /** Replaces only the microphone start side effect for JVM tests of TTS/recording hand-off. */
+    internal var recordingStartOverride: ((() -> Boolean) -> Unit)? = null
 
     private sealed class SaveSessionOutcome {
         data object Saved : SaveSessionOutcome()
@@ -209,12 +213,22 @@ internal class MockInterviewViewModel(
                 publish(questionIndex = state.value.currentQuestionIndex + 1)
                 beginVoiceForCurrentQuestion()
             }
-            is MockInterviewAction.UpdateAnswerDraft -> { session = session.withAnswerDraft(action.questionId, action.draft); save(); publish() }
+            is MockInterviewAction.UpdateAnswerDraft -> {
+                val changed = session.answers[action.questionId].orEmpty() != action.draft
+                val clearNotice = changed && invalidatePendingFollowUpForAnswer(action.questionId)
+                session = session.withAnswerDraft(action.questionId, action.draft)
+                save()
+                publish(notice = if (clearNotice) null else state.value.notice)
+            }
             is MockInterviewAction.ConfirmCurrentAnswer -> confirmAnswer(action.questionId, autoAdvance = false, interview = interview)
             is MockInterviewAction.AppendTranscriptToDraft -> {
                 val current = session.answers[action.questionId].orEmpty()
-                session = session.withAnswerDraft(action.questionId, listOf(current.trim(), action.transcript.trim()).filter(String::isNotBlank).joinToString("\n"))
-                save(); publish(recording = MockInterviewRecordingState())
+                val draft = listOf(current.trim(), action.transcript.trim()).filter(String::isNotBlank).joinToString("\n")
+                val changed = session.answers[action.questionId].orEmpty() != draft
+                val clearNotice = changed && invalidatePendingFollowUpForAnswer(action.questionId)
+                session = session.withAnswerDraft(action.questionId, draft)
+                save()
+                publish(recording = MockInterviewRecordingState(), notice = if (clearNotice) null else state.value.notice)
             }
             MockInterviewAction.ClearTranscriptPreview -> publish(recording = MockInterviewRecordingState())
             MockInterviewAction.StartRecording -> onExternal(action)
@@ -295,11 +309,32 @@ internal class MockInterviewViewModel(
         followUpRequests.cancelAll()
     }
 
+    /**
+     * Editing, clearing, or transcribing an answer makes any in-flight follow-up request built
+     * from the previous answer stale. Cancel only that question's request so other roots stay
+     * in flight and the user can confirm the new answer immediately. Returns true when the
+     * progress notice should be cleared as part of the update.
+     */
+    private fun invalidatePendingFollowUpForAnswer(questionId: String): Boolean {
+        val question = session.questions.firstOrNull { it.id == questionId } ?: return false
+        val rootId = mockInterviewFollowUpRootId(question)
+        val canceled = followUpRequests.cancel(session.id, rootId, questionId)
+        if (!canceled) return false
+        return followUpRequests.activeCount == 0 && state.value.notice == MOCK_INTERVIEW_FOLLOW_UP_PROGRESS_NOTICE
+    }
+
     fun startRecording(meetingCaptureActive: () -> Boolean) {
         startRecordingInternal(meetingCaptureActive)
     }
 
     private fun startRecordingInternal(meetingCaptureActive: () -> Boolean) {
+        val override = recordingStartOverride
+        if (override != null) {
+            voicePhase = MockInterviewVoicePhase.LISTENING
+            override(meetingCaptureActive)
+            publish()
+            return
+        }
         val fullVoice = session.settings.fullVoiceMode
         if (meetingCaptureActive()) {
             voicePhase = if (fullVoice) MockInterviewVoicePhase.TEXT_FALLBACK else MockInterviewVoicePhase.IDLE
@@ -393,10 +428,12 @@ internal class MockInterviewViewModel(
                 return
             }
             val current = session.answers[question.id].orEmpty().trim()
-            session = session.withAnswerDraft(question.id,
-                listOf(current, committed).filter(String::isNotBlank).joinToString("\n"))
+            val draft = listOf(current, committed).filter(String::isNotBlank).joinToString("\n")
+            val changed = session.answers[question.id].orEmpty() != draft
+            val clearNotice = changed && invalidatePendingFollowUpForAnswer(question.id)
+            session = session.withAnswerDraft(question.id, draft)
             save()
-            publish(recording = MockInterviewRecordingState())
+            publish(recording = MockInterviewRecordingState(), notice = if (clearNotice) null else state.value.notice)
             confirmAnswer(question.id, autoAdvance = true, interview = latestInterview)
         }
     }
@@ -482,7 +519,8 @@ internal class MockInterviewViewModel(
             return
         }
         val current = session.questions.getOrNull(state.value.safeQuestionIndex)
-        if (session.stage == MockInterviewStage.ANSWERING && session.settings.fullVoiceMode &&
+        if (voicePhase == MockInterviewVoicePhase.SPEAKING &&
+            session.stage == MockInterviewStage.ANSWERING && session.settings.fullVoiceMode &&
             current?.id == questionId && !state.value.recording.isActive) {
             startRecordingInternal { meetingActive }
         } else {
@@ -501,9 +539,18 @@ internal class MockInterviewViewModel(
             if (autoAdvance) advanceFullVoice()
             return
         }
-        // A second confirmation for the same root must neither start a duplicate request nor
-        // advance away from the pending follow-up.
-        if (followUpRequests.isPending(session.id, rootId)) return
+        val answer = session.answers[questionId].orEmpty()
+        // A second confirmation for the same answer while its request is in flight must neither
+        // start a duplicate request nor advance away from the pending follow-up. If the answer
+        // changed without a cancel edge, the stale request is canceled and the new answer may
+        // start its own request; the old callback is then ignored by request identity/snapshot.
+        val pending = followUpRequests.pendingRequest(session.id, rootId)
+        if (pending != null) {
+            val staleSnapshot = pending.parentQuestionId == questionId &&
+                pending.answerSnapshot != null && pending.answerSnapshot != answer
+            if (!staleSnapshot) return
+            followUpRequests.cancel(session.id, rootId, questionId)
+        }
         val canFollowUp = selectedTextProvider(credentials) != null &&
             mockInterviewFollowUpEligible(session, questionId)
         if (!canFollowUp) {
@@ -516,13 +563,13 @@ internal class MockInterviewViewModel(
         val settings = parentSession.settings
         val context = mockInterviewContext(settings, resumes, projects, parentSession.ragReference,
             trainingFocus = parentSession.trainingFocus)
-        val answer = parentSession.answers[questionId].orEmpty()
-        publish(notice = "正在根据你的回答生成追问…")
+        publish(notice = MOCK_INTERVIEW_FOLLOW_UP_PROGRESS_NOTICE)
         val request = MockInterviewFollowUpRequest(
             sessionId = parentSession.id,
             rootId = root,
             parentQuestionId = parent.id,
             autoAdvance = autoAdvance,
+            answerSnapshot = answer,
         )
         followUpRequests.start(
             request = request,
@@ -573,6 +620,9 @@ internal class MockInterviewViewModel(
 
     private fun onFollowUpFailure(request: MockInterviewFollowUpRequest, failure: Throwable) {
         if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) return
+        // A failure for an answer that is no longer current is stale: do not show feedback or auto-advance.
+        if (request.answerSnapshot != null &&
+            session.answers[request.parentQuestionId].orEmpty() != request.answerSnapshot) return
         val notice = "追问生成失败：" + (failure.message ?: "请继续下一题。")
         if (request.autoAdvance && state.value.currentQuestion?.id == request.parentQuestionId) {
             advanceFullVoice(preservedNotice = notice)
