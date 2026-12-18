@@ -1156,6 +1156,7 @@ private fun TranscriptTimelineSection(
                     TranscriptEntrySource.DEEPSEEK_ASR -> stringResource(R.string.history_source_deepseek_asr)
                     TranscriptEntrySource.QWEN_ASR -> stringResource(R.string.history_source_qwen_asr)
                     TranscriptEntrySource.FUN_ASR -> stringResource(R.string.history_source_fun_asr)
+                    TranscriptEntrySource.TENCENT_ASR -> stringResource(R.string.history_source_tencent_asr)
                     TranscriptEntrySource.MANUAL_INPUT -> stringResource(R.string.history_source_manual)
                     TranscriptEntrySource.MOCK_MIC -> stringResource(R.string.history_source_mock_mic)
                 }

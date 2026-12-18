@@ -135,6 +135,7 @@ internal fun ProviderSettingsDialog(
                             DOUBAO_ASR_ID to stringResource(R.string.asr_option_doubao),
                             QWEN_ASR_ID to stringResource(R.string.asr_option_qwen),
                             FUN_ASR_ID to stringResource(R.string.asr_option_fun),
+                            TENCENT_ASR_ID to stringResource(R.string.asr_option_tencent),
                             LOCAL_ASR_ID to stringResource(R.string.asr_option_local),
                         ).forEach { entry ->
                             FilterChip(selected = credentials.speechProviderId == entry.first,
@@ -553,6 +554,7 @@ private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () ->
         DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
         QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
         FUN_ASR_ID -> R.string.editor_configure_fun_asr_title
+        TENCENT_ASR_ID -> R.string.editor_configure_tencent_asr_title
         else -> R.string.editor_configure_deepseek_asr_title
     }
     AlertDialog(onDismissRequest = onDismiss,
@@ -578,6 +580,20 @@ private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () ->
                     }
                     SettingsField(stringResource(R.string.settings_fun_asr_endpoint_label), draft.dashScopeFunAsrEndpoint) {
                         draft = draft.copy(dashScopeFunAsrEndpoint = it)
+                    }
+                }
+                TENCENT_ASR_ID -> {
+                    SettingsField(stringResource(R.string.settings_tencent_asr_app_id_label), draft.tencentAsrAppId) {
+                        draft = draft.copy(tencentAsrAppId = it)
+                    }
+                    SettingsField(stringResource(R.string.settings_tencent_asr_secret_id_label), draft.tencentAsrSecretId) {
+                        draft = draft.copy(tencentAsrSecretId = it)
+                    }
+                    SettingsField(stringResource(R.string.settings_tencent_asr_secret_key_label), draft.tencentAsrSecretKey, secret = true) {
+                        draft = draft.copy(tencentAsrSecretKey = it)
+                    }
+                    SettingsField(stringResource(R.string.settings_tencent_asr_engine_model_label), draft.tencentAsrEngineModel) {
+                        draft = draft.copy(tencentAsrEngineModel = it)
                     }
                 }
                 else -> {

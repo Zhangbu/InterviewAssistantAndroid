@@ -347,10 +347,15 @@
     <string name="asr_option_doubao">豆包语音</string>
     <string name="asr_option_qwen">千问语音</string>
     <string name="asr_option_fun">Fun-ASR</string>
+    <string name="asr_option_tencent">腾讯云语音</string>
     <string name="asr_option_local">本地离线</string>
     <string name="settings_qwen_asr_key_label">百炼语音 API Key</string>
     <string name="settings_qwen_asr_endpoint_label">实时转写地址（WSS/HTTPS）</string>
     <string name="settings_fun_asr_endpoint_label">Fun-ASR 实时推理地址（WSS/HTTPS）</string>
+    <string name="settings_tencent_asr_app_id_label">腾讯云 App ID（纯数字）</string>
+    <string name="settings_tencent_asr_secret_id_label">SecretId</string>
+    <string name="settings_tencent_asr_secret_key_label">SecretKey</string>
+    <string name="settings_tencent_asr_engine_model_label">引擎模型（可选：16k_zh / 16k_en / 16k_zh_en）</string>
     <string name="settings_local_asr_privacy">模型只在本机运行。使用本地模式时，音频仅在本机转写。</string>
     <string name="speech_route_title">语音识别协同方式</string>
     <string name="speech_route_local">仅本地</string>
@@ -454,6 +459,7 @@
     <string name="editor_configure_doubao_asr_title">配置豆包语音</string>
     <string name="editor_configure_qwen_asr_title">配置千问语音</string>
     <string name="editor_configure_fun_asr_title">配置 Fun-ASR</string>
+    <string name="editor_configure_tencent_asr_title">配置腾讯云语音</string>
     <string name="editor_configure_deepseek_asr_title">配置 DeepSeek 转写</string>
     <string name="action_save_asr_credentials">保存转写凭证</string>
 
@@ -579,6 +585,10 @@
     <string name="runtime_asr_fun_recognizing">Fun-ASR 正在识别语音</string>
     <string name="runtime_asr_fun_reconnecting">Fun-ASR 连接中断，正在重连（%1$s/%2$s）</string>
     <string name="runtime_asr_fun_reconnected">Fun-ASR 重连成功，继续转写</string>
+    <string name="runtime_asr_tencent_connecting">正在连接腾讯云语音识别</string>
+    <string name="runtime_asr_tencent_running">腾讯云实时转写中</string>
+    <string name="runtime_asr_tencent_reconnecting">腾讯云连接中断，正在重连（%1$s/%2$s）</string>
+    <string name="runtime_asr_tencent_reconnected">腾讯云重连成功，继续转写</string>
     <string name="runtime_asr_transcribing">正在转写</string>
     <string name="runtime_asr_no_text">本段没有识别出文字</string>
 
@@ -692,6 +702,8 @@
     <string name="ui_b_model_asr_qwen_desc">将 16kHz 音频实时上传至阿里云百炼（DashScope）语音识别服务（按服务计费），使用独立百炼语音凭证。</string>
     <string name="ui_b_model_asr_fun_title">Fun-ASR 实时语音（在线）</string>
     <string name="ui_b_model_asr_fun_desc">将 16kHz 音频实时上传至阿里云百炼（DashScope）Fun-ASR 实时推理服务（按服务计费），复用独立百炼语音凭证。</string>
+    <string name="ui_b_model_asr_tencent_title">腾讯云实时语音（在线）</string>
+    <string name="ui_b_model_asr_tencent_desc">将 16kHz 音频实时上传至腾讯云普通实时语音识别服务（按腾讯云计费，请确认免费额度或资源包）。使用独立腾讯云语音凭证。</string>
     <string name="ui_b_model_asr_cred_ready">语音凭证状态：已配置（仅存本机加密区）</string>
     <string name="ui_b_model_asr_cred_missing">语音凭证状态：尚未配置</string>
     <string name="ui_b_model_asr_switch_note">在线转写异常时可随时切回本地离线模式，切换设置不会删除已有简历、JD 或会话历史。</string>

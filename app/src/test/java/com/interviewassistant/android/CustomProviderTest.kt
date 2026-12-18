@@ -229,6 +229,47 @@ class CustomProviderTest {
         assertFalse(credentials.toString().contains("fake-qwen-text-key"))
     }
 
+    @Test fun tencentRealtimeAsrCredentialsRoundTripIndependentlyFromTextProviders() {
+        val profile = ProviderProfile(QWEN_PRESET_ID, "通义千问 · 百炼",
+            "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "fake-qwen-text-key",
+            listOf(QWEN_DEFAULT_MODEL), QWEN_DEFAULT_MODEL)
+        val credentials = Credentials(
+            deepSeekKey = "fake-deepseek",
+            model = "fake-text-model",
+            providers = listOf(profile),
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = QWEN_PRESET_ID,
+            speechProviderId = TENCENT_ASR_ID,
+            tencentAsrAppId = "1250000000",
+            tencentAsrSecretId = "AKIDfakeTencentSecretId",
+            tencentAsrSecretKey = "fake-tencent-secret-key-Qz7",
+            tencentAsrEngineModel = TENCENT_ASR_ENGINE_ZH_EN,
+        )
+        val loaded = credentialsFromJson(credentialsToJson(credentials))
+        assertEquals("1250000000", loaded.tencentAsrAppId)
+        assertEquals("AKIDfakeTencentSecretId", loaded.tencentAsrSecretId)
+        assertEquals("fake-tencent-secret-key-Qz7", loaded.tencentAsrSecretKey)
+        assertEquals(TENCENT_ASR_ENGINE_ZH_EN, loaded.tencentAsrEngineModel)
+        assertEquals(TENCENT_ASR_ID, loaded.speechProviderId)
+        assertEquals("fake-qwen-text-key", selectedTextProvider(loaded)?.apiKey)
+        assertEquals("fake-deepseek", loaded.deepSeekKey)
+        assertEquals("fake-text-model", loaded.model)
+        assertEquals(CUSTOM_PROVIDER_ID, loaded.activeProviderId)
+        assertEquals(QWEN_PRESET_ID, loaded.activeCustomProviderId)
+        assertEquals(credentials.providers, loaded.providers)
+        val rendered = credentials.toString()
+        assertFalse(rendered.contains("1250000000"))
+        assertFalse(rendered.contains("AKIDfakeTencentSecretId"))
+        assertFalse(rendered.contains("fake-tencent-secret-key-Qz7"))
+        assertFalse(rendered.contains("fake-qwen-text-key"))
+
+        val legacy = credentialsFromJson(JSONObject("""{"deepSeekKey":"fake-deepseek"}"""))
+        assertEquals("", legacy.tencentAsrAppId)
+        assertEquals("", legacy.tencentAsrSecretId)
+        assertEquals("", legacy.tencentAsrSecretKey)
+        assertEquals("", legacy.tencentAsrEngineModel)
+    }
+
     @Test fun providerCrudPreservesSelectionAndDeletingActiveProfileFallsBackToDeepseek() {
         val first = ProviderProfile("one", "One", "https://one.invalid/v1", "fake-one", listOf("a"), "a")
         val second = ProviderProfile("two", "Two", "https://two.invalid/v1", "fake-two", listOf("b"), "b")

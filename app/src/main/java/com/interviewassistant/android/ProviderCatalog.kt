@@ -33,6 +33,7 @@ internal const val DOUBAO_ASR_ID = "doubao"
 internal const val LOCAL_ASR_ID = "local"
 internal const val QWEN_ASR_ID = "qwen_realtime"
 internal const val FUN_ASR_ID = "fun_asr_realtime"
+internal const val TENCENT_ASR_ID = "tencent_realtime"
 internal const val QWEN_REALTIME_MODEL = "qwen3-asr-flash-realtime"
 internal const val FUN_ASR_REALTIME_MODEL = "fun-asr-realtime"
 internal const val DEFAULT_DASHSCOPE_REALTIME_URL =

@@ -37,6 +37,9 @@
     <string name="runtime_asr_qwen_endpoint_invalid">The Qwen ASR endpoint is invalid. Use a valid WSS or HTTPS address.</string>
     <string name="runtime_asr_fun_config">Configure the separate Bailian Fun-ASR API key.</string>
     <string name="runtime_asr_fun_endpoint_invalid">The Fun-ASR endpoint is invalid. Use a valid WSS or HTTPS address.</string>
+    <string name="runtime_asr_tencent_config">Configure the Tencent Cloud ASR App ID, SecretId, and SecretKey.</string>
+    <string name="runtime_asr_tencent_app_id_invalid">The Tencent Cloud ASR App ID must contain digits only.</string>
+    <string name="runtime_asr_tencent_engine_invalid">Invalid Tencent Cloud ASR engine model. Use 16k_zh, 16k_en, or 16k_zh_en.</string>
     <string name="runtime_asr_offline_backlog">Offline transcription reached its backlog limit. Queued segments were processed. Start assist again.</string>
     <string name="runtime_asr_offline_failed">Offline transcription failed. Check the model and start assist again.</string>
     <string name="runtime_asr_native_failed">Could not load the offline speech recognition library</string>
@@ -70,6 +73,13 @@
     <string name="runtime_asr_fun_backlog">The Fun-ASR connection is backed up. Retry.</string>
     <string name="runtime_asr_fun_invalid">Invalid Fun-ASR response. Retry.</string>
     <string name="runtime_asr_fun_rate_limited">Fun-ASR is rate limited (HTTP 429). Try again later.</string>
+    <string name="runtime_asr_tencent_credentials">Invalid Tencent Cloud ASR configuration. Check the credentials in Settings.</string>
+    <string name="runtime_asr_tencent_unreachable">Could not connect to Tencent Cloud ASR. Check your network and retry.</string>
+    <string name="runtime_asr_tencent_failed_generic">Tencent Cloud ASR failed. Retry.</string>
+    <string name="runtime_asr_tencent_backlog">The Tencent Cloud ASR connection is backed up. Retry.</string>
+    <string name="runtime_asr_tencent_invalid">Invalid Tencent Cloud ASR response. Retry.</string>
+    <string name="runtime_asr_tencent_rate_limited">Tencent Cloud ASR is rate limited (HTTP 429). Try again later.</string>
+    <string name="runtime_asr_tencent_quota_exhausted">The Tencent Cloud ASR quota or resource package is exhausted. Check quota and billing in the Tencent Cloud console. The app will not automatically switch to another paid speech service.</string>
     <string name="runtime_asr_start_cancelled">Transcription startup was cancelled. Retry.</string>
     <string name="runtime_pipeline_waiting">Waiting for the other person to speak</string>
     <string name="runtime_pipeline_segment">Speech segment ready</string>
@@ -301,6 +311,9 @@
     <string name="runtime_asr_fun_http_auth">Fun-ASR rejected the credentials (HTTP %1$s). Check them in Settings.</string>
     <string name="runtime_asr_fun_http">Fun-ASR connection failed (HTTP %1$s)</string>
     <string name="runtime_asr_fun_failed_code">Fun-ASR failed (%1$s)</string>
+    <string name="runtime_asr_tencent_http_auth">Tencent Cloud rejected the credentials (HTTP %1$s). Check them in Settings.</string>
+    <string name="runtime_asr_tencent_http">Tencent Cloud connection failed (HTTP %1$s)</string>
+    <string name="runtime_asr_tencent_failed_code">Tencent Cloud ASR failed (%1$s)</string>
     <string name="runtime_interview_resume_imported">Imported and selected %1$s for this session</string>
     <string name="runtime_interview_remote_sources">Question bank sources: %1$s</string>
     <string name="runtime_ocr_image_name">Image %1$s</string>

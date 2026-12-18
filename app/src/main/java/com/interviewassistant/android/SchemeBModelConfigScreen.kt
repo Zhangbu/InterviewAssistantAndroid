@@ -919,6 +919,58 @@ internal fun SchemeBModelConfigScreen(
                             }
                         }
 
+                        // Tencent Cloud standard realtime ASR card
+                        val isTencentAsr = credentials.speechProviderId == TENCENT_ASR_ID
+                        val tencentAsrReady = tencentAsrConfigurationError(credentials) == null
+                        SchemeBCard(
+                            containerColor = if (isTencentAsr) palette.surfaceCard else palette.surfaceSubtle,
+                            borderColor = if (isTencentAsr) palette.accentIrisBorder else palette.borderHairline,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .selectable(
+                                        selected = isTencentAsr,
+                                        role = Role.RadioButton,
+                                        onClick = {
+                                            credentials = selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                                .copy(speechProviderId = TENCENT_ASR_ID)
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                RadioButton(selected = isTencentAsr, onClick = null)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_tencent_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.inkPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_tencent_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = stringResource(if (tencentAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (tencentAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                            )
+                            if (isTencentAsr) {
+                                SchemeBSecondaryButton(
+                                    text = stringResource(if (tencentAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
+                                    onClick = { editSpeechProvider = true },
+                                    irisTint = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
                         // Bilingual English Question Translation card (ASR-08)
                         SchemeBCard(
                             title = stringResource(R.string.asr_bilingual_card_title),
@@ -1693,6 +1745,7 @@ private fun SchemeBSpeechEditorDialog(
         DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
         QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
         FUN_ASR_ID -> R.string.editor_configure_fun_asr_title
+        TENCENT_ASR_ID -> R.string.editor_configure_tencent_asr_title
         else -> R.string.editor_configure_deepseek_asr_title
     }
     AlertDialog(
@@ -1720,6 +1773,20 @@ private fun SchemeBSpeechEditorDialog(
                         }
                         SchemeBEditorField(stringResource(R.string.settings_fun_asr_endpoint_label), draft.dashScopeFunAsrEndpoint) {
                             draft = draft.copy(dashScopeFunAsrEndpoint = it)
+                        }
+                    }
+                    TENCENT_ASR_ID -> {
+                        SchemeBEditorField(stringResource(R.string.settings_tencent_asr_app_id_label), draft.tencentAsrAppId) {
+                            draft = draft.copy(tencentAsrAppId = it)
+                        }
+                        SchemeBEditorField(stringResource(R.string.settings_tencent_asr_secret_id_label), draft.tencentAsrSecretId) {
+                            draft = draft.copy(tencentAsrSecretId = it)
+                        }
+                        SchemeBEditorField(stringResource(R.string.settings_tencent_asr_secret_key_label), draft.tencentAsrSecretKey, secret = true) {
+                            draft = draft.copy(tencentAsrSecretKey = it)
+                        }
+                        SchemeBEditorField(stringResource(R.string.settings_tencent_asr_engine_model_label), draft.tencentAsrEngineModel) {
+                            draft = draft.copy(tencentAsrEngineModel = it)
                         }
                     }
                     else -> {
