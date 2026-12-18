@@ -86,6 +86,7 @@ internal enum class TranscriptEntrySource(val wireValue: String) {
     DEEPSEEK_ASR("deepseek_asr"),
     QWEN_ASR("qwen_asr"),
     FUN_ASR("fun_asr"),
+    TENCENT_ASR("tencent_asr"),
     MANUAL_INPUT("manual_input"),
     MOCK_MIC("mock_mic");
 
@@ -98,6 +99,7 @@ internal enum class TranscriptEntrySource(val wireValue: String) {
             DOUBAO_ASR_ID -> DOUBAO_ASR
             QWEN_ASR_ID -> QWEN_ASR
             FUN_ASR_ID -> FUN_ASR
+            TENCENT_ASR_ID -> TENCENT_ASR
             else -> DEEPSEEK_ASR
         }
     }

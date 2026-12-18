@@ -37,6 +37,9 @@
     <string name="runtime_asr_qwen_endpoint_invalid">百炼 Qwen 语音识别地址无效，请使用有效的 WSS 或 HTTPS 地址</string>
     <string name="runtime_asr_fun_config">请配置单独的百炼 Fun-ASR 语音识别 API Key</string>
     <string name="runtime_asr_fun_endpoint_invalid">百炼 Fun-ASR 语音识别地址无效，请使用有效的 WSS 或 HTTPS 地址</string>
+    <string name="runtime_asr_tencent_config">请配置腾讯云语音识别 App ID、SecretId 和 SecretKey</string>
+    <string name="runtime_asr_tencent_app_id_invalid">腾讯云语音识别 App ID 必须为纯数字</string>
+    <string name="runtime_asr_tencent_engine_invalid">腾讯云语音识别引擎模型无效，请填写 16k_zh、16k_en 或 16k_zh_en</string>
     <string name="runtime_asr_offline_backlog">离线转写积压达到上限，已处理排队片段；请重新开始辅助</string>
     <string name="runtime_asr_offline_failed">本地离线转写失败，请检查模型后重新开始辅助</string>
     <string name="runtime_asr_native_failed">无法加载本地离线识别库</string>
@@ -70,6 +73,13 @@
     <string name="runtime_asr_fun_backlog">Fun-ASR 转写连接积压，请重试</string>
     <string name="runtime_asr_fun_invalid">Fun-ASR 转写响应无效，请重试</string>
     <string name="runtime_asr_fun_rate_limited">Fun-ASR 语音识别请求受限（HTTP 429），请稍后重试</string>
+    <string name="runtime_asr_tencent_credentials">腾讯云语音识别配置无效，请在服务设置中检查凭证</string>
+    <string name="runtime_asr_tencent_unreachable">无法连接腾讯云语音识别，请检查网络后重试</string>
+    <string name="runtime_asr_tencent_failed_generic">腾讯云语音识别失败，请重试</string>
+    <string name="runtime_asr_tencent_backlog">腾讯云转写连接积压，请重试</string>
+    <string name="runtime_asr_tencent_invalid">腾讯云转写响应无效，请重试</string>
+    <string name="runtime_asr_tencent_rate_limited">腾讯云语音识别请求受限（HTTP 429），请稍后重试</string>
+    <string name="runtime_asr_tencent_quota_exhausted">腾讯云语音识别额度或资源包已用尽，请在腾讯云控制台检查额度与计费；不会自动切换到其他付费语音服务</string>
     <string name="runtime_asr_start_cancelled">转写启动已取消，请重试</string>
     <string name="runtime_pipeline_waiting">等待对方讲话</string>
     <string name="runtime_pipeline_segment">语音片段已就绪</string>
@@ -308,6 +318,9 @@
     <string name="runtime_asr_fun_http_auth">Fun-ASR 凭证未通过验证，请在服务设置中检查凭证（HTTP %1$s）</string>
     <string name="runtime_asr_fun_http">Fun-ASR 连接失败（HTTP %1$s）</string>
     <string name="runtime_asr_fun_failed_code">Fun-ASR 语音识别失败（%1$s）</string>
+    <string name="runtime_asr_tencent_http_auth">腾讯云凭证未通过验证，请在服务设置中检查凭证（HTTP %1$s）</string>
+    <string name="runtime_asr_tencent_http">腾讯云连接失败（HTTP %1$s）</string>
+    <string name="runtime_asr_tencent_failed_code">腾讯云语音识别失败（%1$s）</string>
     <string name="runtime_interview_resume_imported">已导入 %1$s，并选作本场简历</string>
     <string name="runtime_interview_remote_sources">题库引用 %1$s 个来源</string>
     <string name="runtime_ocr_image_name">图片 %1$s</string>

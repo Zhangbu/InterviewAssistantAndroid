@@ -175,8 +175,14 @@ internal data class Credentials(
     val speechRouteMode: String = "",
     /** AI-15: independent DashScope Fun-ASR Inference endpoint; reuses dashScopeAsrKey. */
     val dashScopeFunAsrEndpoint: String = DEFAULT_DASHSCOPE_FUN_ASR_URL,
+    /** AI-16: independent Tencent Cloud realtime ASR credentials; never shared with text providers. */
+    val tencentAsrAppId: String = "",
+    val tencentAsrSecretId: String = "",
+    val tencentAsrSecretKey: String = "",
+    /** Optional engine override; blank auto-selects from interview language. */
+    val tencentAsrEngineModel: String = "",
 ) {
-    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, dashScopeAsrKey=[REDACTED], dashScopeAsrEndpoint=[REDACTED], dashScopeFunAsrEndpoint=[REDACTED], providers=${providers.size}, activeProviderId=$activeProviderId)"
+    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, dashScopeAsrKey=[REDACTED], dashScopeAsrEndpoint=[REDACTED], dashScopeFunAsrEndpoint=[REDACTED], tencentAsrAppId=[REDACTED], tencentAsrSecretId=[REDACTED], tencentAsrSecretKey=[REDACTED], tencentAsrEngineModel=$tencentAsrEngineModel, providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
 
 internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
@@ -212,6 +218,10 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optBoolean("visionSupportsImages", false),
     SpeechRouteMode.parse(json.optString("speechRouteMode"))?.wire.orEmpty(),
     json.optString("dashScopeFunAsrEndpoint").trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL },
+    json.optString("tencentAsrAppId"),
+    json.optString("tencentAsrSecretId"),
+    json.optString("tencentAsrSecretKey"),
+    json.optString("tencentAsrEngineModel"),
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -239,6 +249,10 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
         (value.visionProviderId != DEEPSEEK_PROVIDER_ID || supportsDeepSeekVision(value.visionModel)))
     .put("speechRouteMode", SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty())
     .put("dashScopeFunAsrEndpoint", value.dashScopeFunAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL })
+    .put("tencentAsrAppId", value.tencentAsrAppId)
+    .put("tencentAsrSecretId", value.tencentAsrSecretId)
+    .put("tencentAsrSecretKey", value.tencentAsrSecretKey)
+    .put("tencentAsrEngineModel", value.tencentAsrEngineModel)
 
 internal sealed interface CredentialLoadResult {
     data class Loaded(val credentials: Credentials) : CredentialLoadResult

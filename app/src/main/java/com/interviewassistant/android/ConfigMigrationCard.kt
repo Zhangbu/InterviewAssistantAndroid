@@ -457,6 +457,7 @@ private fun speechPreviewLabel(providerId: String): String = when (providerId) {
     DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
     QWEN_ASR_ID -> stringResource(R.string.asr_option_qwen)
     FUN_ASR_ID -> stringResource(R.string.asr_option_fun)
+    TENCENT_ASR_ID -> stringResource(R.string.asr_option_tencent)
     else -> stringResource(R.string.config_migration_speech_deepseek)
 }
 

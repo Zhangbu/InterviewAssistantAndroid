@@ -1664,17 +1664,28 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (value.speechProviderId == FUN_ASR_ID || value.dashScopeFunAsrEndpoint.isNotBlank()) {
             normalizeDashScopeFunAsrEndpoint(funAsrEndpoint)
         }
+        val tencentAsrEngineModel = if (value.speechProviderId == TENCENT_ASR_ID ||
+            value.tencentAsrEngineModel.isNotBlank()
+        ) {
+            normalizeTencentAsrEngineModel(value.tencentAsrEngineModel)
+        } else {
+            ""
+        }
         settings.save(value.copy(deepSeekKey = value.deepSeekKey.trim(),
             deepSeekAsrKey = value.deepSeekAsrKey.trim(),
             dashScopeAsrKey = value.dashScopeAsrKey.trim(),
             dashScopeAsrEndpoint = dashScopeEndpoint,
             dashScopeFunAsrEndpoint = funAsrEndpoint,
+            tencentAsrAppId = value.tencentAsrAppId.trim(),
+            tencentAsrSecretId = value.tencentAsrSecretId.trim(),
+            tencentAsrSecretKey = value.tencentAsrSecretKey.trim(),
+            tencentAsrEngineModel = tencentAsrEngineModel,
             model = value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, doubaoAppId = value.doubaoAppId.trim(),
             doubaoToken = value.doubaoToken.trim(), doubaoResource = value.doubaoResource.trim(), providers = profiles,
             speechProviderId = when (SpeechRouteMode.parse(value.speechRouteMode)) {
                 SpeechRouteMode.LOCAL_ONLY -> LOCAL_ASR_ID
                 SpeechRouteMode.ONLINE_ONLY, SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE -> onlineSpeechProviderId(value)
-                null -> value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
+                null -> value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID, TENCENT_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
             },
             speechRouteMode = SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty(),
             offlineAsrLanguage = value.offlineAsrLanguage.takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto"))

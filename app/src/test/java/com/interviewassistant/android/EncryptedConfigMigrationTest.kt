@@ -833,4 +833,48 @@ class EncryptedConfigMigrationTest {
             suggestConfigMigrationFileName(1_700_000_000_000L, TimeZone.getTimeZone("UTC")),
         )
     }
+
+    @Test
+    fun exportWithoutSecretsStripsNewRealtimeAsrSecretsAndSupportsNewProviders() {
+        for (providerId in listOf(QWEN_ASR_ID, FUN_ASR_ID, TENCENT_ASR_ID)) {
+            val credentials = fixtureCredentials().copy(
+                speechProviderId = providerId,
+                dashScopeAsrKey = "fake-dashscope-secret-012",
+                dashScopeAsrEndpoint = "wss://dashscope.example.invalid/realtime",
+                dashScopeFunAsrEndpoint = "wss://dashscope.example.invalid/inference",
+                tencentAsrAppId = "1250000001",
+                tencentAsrSecretId = "fake-tencent-id-012",
+                tencentAsrSecretKey = "fake-tencent-key-012",
+                tencentAsrEngineModel = "16k_zh",
+            )
+            val envelope = EncryptedConfigMigration.createEnvelope(
+                credentials = credentials,
+                passphrase = passphrase,
+                includeSecrets = false,
+                appVersion = "0.0.13",
+                nowEpochMs = 1_700_000_000_000L,
+                iterations = iterations,
+            )
+            val imported = EncryptedConfigMigration.readEnvelope(envelope, passphrase)
+            assertEquals(providerId, imported.preview.speechProviderId)
+            val exported = imported.exportedCredentials
+            assertEquals("", exported.dashScopeAsrKey)
+            assertEquals("", exported.tencentAsrSecretId)
+            assertEquals("", exported.tencentAsrSecretKey)
+            assertEquals("wss://dashscope.example.invalid/realtime", exported.dashScopeAsrEndpoint)
+            assertEquals("wss://dashscope.example.invalid/inference", exported.dashScopeFunAsrEndpoint)
+            assertEquals("1250000001", exported.tencentAsrAppId)
+            assertEquals("16k_zh", exported.tencentAsrEngineModel)
+
+            val existing = Credentials(
+                dashScopeAsrKey = "existing-dashscope-key",
+                tencentAsrSecretId = "existing-tencent-id",
+                tencentAsrSecretKey = "existing-tencent-key",
+            )
+            val merged = imported.mergeInto(existing)
+            assertEquals("existing-dashscope-key", merged.dashScopeAsrKey)
+            assertEquals("existing-tencent-id", merged.tencentAsrSecretId)
+            assertEquals("existing-tencent-key", merged.tencentAsrSecretKey)
+        }
+    }
 }
