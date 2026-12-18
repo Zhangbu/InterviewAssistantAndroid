@@ -160,6 +160,9 @@ internal data class Credentials(
     val activeCustomProviderId: String = "",
     val speechProviderId: String = DEEPSEEK_ASR_ID,
     val deepSeekAsrKey: String = deepSeekKey,
+    /** AI-14: independent Bailian/DashScope realtime ASR credentials; never shared with text Qwen keys. */
+    val dashScopeAsrKey: String = "",
+    val dashScopeAsrEndpoint: String = DEFAULT_DASHSCOPE_REALTIME_URL,
     val offlineAsrLanguage: String = "auto",
     val deepSeekDiscoveredModels: List<String> = emptyList(),
     val deepSeekDiscoveryCacheKey: String = "",
@@ -171,7 +174,7 @@ internal data class Credentials(
     /** LIVE-13 explicit route mode; blank preserves the legacy single-provider selection. */
     val speechRouteMode: String = "",
 ) {
-    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, providers=${providers.size}, activeProviderId=$activeProviderId)"
+    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, dashScopeAsrKey=[REDACTED], dashScopeAsrEndpoint=[REDACTED], providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
 
 internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
@@ -195,6 +198,8 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
             json.optString("doubaoResource").isNotBlank()) DOUBAO_ASR_ID else DEEPSEEK_ASR_ID
     },
     json.optString("deepSeekAsrKey", json.optString("deepSeekKey")),
+    json.optString("dashScopeAsrKey"),
+    json.optString("dashScopeAsrEndpoint").trim().ifBlank { DEFAULT_DASHSCOPE_REALTIME_URL },
     json.optString("offlineAsrLanguage", "auto").takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto",
     json.optJSONArray("deepSeekDiscoveredModels")?.let { models -> List(models.length()) { models.getString(it) } }.orEmpty(),
     json.optString("deepSeekDiscoveryCacheKey"),
@@ -218,6 +223,8 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     } }).put("activeProviderId", value.activeProviderId).put("activeCustomProviderId", value.activeCustomProviderId)
     .put("speechProviderId", value.speechProviderId)
     .put("deepSeekAsrKey", value.deepSeekAsrKey)
+    .put("dashScopeAsrKey", value.dashScopeAsrKey)
+    .put("dashScopeAsrEndpoint", value.dashScopeAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_REALTIME_URL })
     .put("offlineAsrLanguage", value.offlineAsrLanguage)
     .put("deepSeekDiscoveredModels", org.json.JSONArray(value.deepSeekDiscoveredModels))
     .put("deepSeekDiscoveryCacheKey", value.deepSeekDiscoveryCacheKey)

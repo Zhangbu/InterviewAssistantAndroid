@@ -813,6 +813,59 @@ internal fun SchemeBModelConfigScreen(
                             }
                         }
 
+                        // Qwen3-ASR-Flash-Realtime (Bailian/DashScope) Online ASR card
+                        val isQwenAsr = credentials.speechProviderId == QWEN_ASR_ID
+                        val qwenAsrReady = credentials.dashScopeAsrKey.isNotBlank() &&
+                            runCatching { normalizeDashScopeRealtimeEndpoint(credentials.dashScopeAsrEndpoint) }.isSuccess
+                        SchemeBCard(
+                            containerColor = if (isQwenAsr) palette.surfaceCard else palette.surfaceSubtle,
+                            borderColor = if (isQwenAsr) palette.accentIrisBorder else palette.borderHairline,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .selectable(
+                                        selected = isQwenAsr,
+                                        role = Role.RadioButton,
+                                        onClick = {
+                                            credentials = selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                                .copy(speechProviderId = QWEN_ASR_ID)
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                RadioButton(selected = isQwenAsr, onClick = null)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_qwen_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.inkPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_qwen_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = stringResource(if (qwenAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (qwenAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                            )
+                            if (isQwenAsr) {
+                                SchemeBSecondaryButton(
+                                    text = stringResource(if (qwenAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
+                                    onClick = { editSpeechProvider = true },
+                                    irisTint = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
                         // Bilingual English Question Translation card (ASR-08)
                         SchemeBCard(
                             title = stringResource(R.string.asr_bilingual_card_title),
@@ -1582,19 +1635,35 @@ private fun SchemeBSpeechEditorDialog(
     onSave: (Credentials) -> Unit,
 ) {
     var draft by remember { mutableStateOf(credentials) }
-    val doubao = draft.speechProviderId == DOUBAO_ASR_ID
+    val providerId = draft.speechProviderId
+    val title = when (providerId) {
+        DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
+        QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
+        else -> R.string.editor_configure_deepseek_asr_title
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(if (doubao) R.string.editor_configure_doubao_asr_title else R.string.editor_configure_deepseek_asr_title)) },
+        title = { Text(stringResource(title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (doubao) {
-                    SchemeBEditorField("App ID", draft.doubaoAppId) { draft = draft.copy(doubaoAppId = it) }
-                    SchemeBEditorField("Access Token", draft.doubaoToken, secret = true) { draft = draft.copy(doubaoToken = it) }
-                    SchemeBEditorField("Resource ID", draft.doubaoResource) { draft = draft.copy(doubaoResource = it) }
-                } else {
-                    SchemeBEditorField("DeepSeek ASR Key", draft.deepSeekAsrKey, secret = true) {
-                        draft = draft.copy(deepSeekAsrKey = it)
+                when (providerId) {
+                    DOUBAO_ASR_ID -> {
+                        SchemeBEditorField("App ID", draft.doubaoAppId) { draft = draft.copy(doubaoAppId = it) }
+                        SchemeBEditorField("Access Token", draft.doubaoToken, secret = true) { draft = draft.copy(doubaoToken = it) }
+                        SchemeBEditorField("Resource ID", draft.doubaoResource) { draft = draft.copy(doubaoResource = it) }
+                    }
+                    QWEN_ASR_ID -> {
+                        SchemeBEditorField(stringResource(R.string.settings_qwen_asr_key_label), draft.dashScopeAsrKey, secret = true) {
+                            draft = draft.copy(dashScopeAsrKey = it)
+                        }
+                        SchemeBEditorField(stringResource(R.string.settings_qwen_asr_endpoint_label), draft.dashScopeAsrEndpoint) {
+                            draft = draft.copy(dashScopeAsrEndpoint = it)
+                        }
+                    }
+                    else -> {
+                        SchemeBEditorField("DeepSeek ASR Key", draft.deepSeekAsrKey, secret = true) {
+                            draft = draft.copy(deepSeekAsrKey = it)
+                        }
                     }
                 }
             }

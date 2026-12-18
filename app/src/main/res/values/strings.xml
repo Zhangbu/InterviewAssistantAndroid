@@ -345,7 +345,10 @@
     <string name="settings_group_asr">Speech transcription</string>
     <string name="settings_asr_separate_hint">Transcription and text answering are configured separately</string>
     <string name="asr_option_doubao">Doubao ASR</string>
+    <string name="asr_option_qwen">Qwen ASR</string>
     <string name="asr_option_local">Local offline</string>
+    <string name="settings_qwen_asr_key_label">Bailian ASR API Key</string>
+    <string name="settings_qwen_asr_endpoint_label">Realtime endpoint (WSS/HTTPS)</string>
     <string name="settings_local_asr_privacy">The model runs on-device only. Audio stays local in offline mode.</string>
     <string name="speech_route_title">Speech recognition route</string>
     <string name="speech_route_local">Local only</string>
@@ -447,6 +450,7 @@
     <string name="editor_deepseek_vision_unsupported">This DeepSeek model is not listed as supporting image input</string>
     <string name="error_deepseek_key_model_required">Please enter both API key and model ID.</string>
     <string name="editor_configure_doubao_asr_title">Configure Doubao ASR</string>
+    <string name="editor_configure_qwen_asr_title">Configure Qwen ASR</string>
     <string name="editor_configure_deepseek_asr_title">Configure DeepSeek ASR</string>
     <string name="action_save_asr_credentials">Save ASR credentials</string>
 
@@ -562,6 +566,11 @@
     <string name="runtime_asr_deepseek_transcribing">DeepSeek is transcribing while continuing to listen</string>
     <string name="runtime_asr_deepseek_ready">DeepSeek is listening continuously</string>
     <string name="runtime_asr_doubao_connecting">Connecting to Doubao</string>
+    <string name="runtime_asr_qwen_connecting">Connecting to Qwen</string>
+    <string name="runtime_asr_qwen_running">Qwen realtime transcribing</string>
+    <string name="runtime_asr_qwen_recognizing">Qwen recognizing speech</string>
+    <string name="runtime_asr_qwen_reconnecting">Qwen connection interrupted, reconnecting (%1$s/%2$s)</string>
+    <string name="runtime_asr_qwen_reconnected">Qwen reconnected, continuing transcription</string>
     <string name="runtime_asr_transcribing">Transcribing</string>
     <string name="runtime_asr_no_text">No text was recognized in this segment</string>
 
@@ -671,6 +680,8 @@
     <string name="ui_b_model_asr_doubao_desc">Streams audio to Doubao speech service (billed by provider). Uses dedicated AppID &amp; Access Token.</string>
     <string name="ui_b_model_asr_deepseek_title">DeepSeek ASR (Online)</string>
     <string name="ui_b_model_asr_deepseek_desc">Streams audio for online transcription using an independent DeepSeek ASR key.</string>
+    <string name="ui_b_model_asr_qwen_title">Qwen3 ASR Flash Realtime (Online)</string>
+    <string name="ui_b_model_asr_qwen_desc">Streams 16 kHz audio to Alibaba Cloud Bailian (DashScope) realtime ASR (billed by provider). Uses an independent Bailian ASR key.</string>
     <string name="ui_b_model_asr_cred_ready">Credentials configured (stored in encrypted local storage)</string>
     <string name="ui_b_model_asr_cred_missing">Credentials not configured</string>
     <string name="ui_b_model_asr_switch_note">You can switch back to Local Offline ASR anytime without deleting resumes, JDs, or history.</string>

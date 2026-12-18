@@ -1,6 +1,9 @@
 package com.interviewassistant.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,5 +77,28 @@ class ProviderCatalogTest {
         val unknown = Credentials(speechProviderId = "unknown", deepSeekAsrKey = "")
 
         assertEquals("不支持的语音转写服务", asrConfigurationError(unknown))
+    }
+
+    @Test fun qwenRealtimeAsrOptionIsIndependentAndValidatesConfig() {
+        val qwen = Credentials(
+            deepSeekKey = "fake-text",
+            dashScopeAsrKey = "fake-bailian",
+            speechProviderId = QWEN_ASR_ID,
+        )
+        assertEquals(QWEN_ASR_ID, selectedSpeechProvider(qwen))
+        assertNull(asrConfigurationError(qwen))
+        assertNotNull(asrConfigurationError(qwen.copy(dashScopeAsrKey = "")))
+        assertNotNull(asrConfigurationError(qwen.copy(dashScopeAsrEndpoint = "http://dashscope.aliyuncs.com/api-ws/v1/realtime")))
+
+        val restored = credentialsFromJson(credentialsToJson(qwen))
+        assertEquals("fake-bailian", restored.dashScopeAsrKey)
+        assertEquals(DEFAULT_DASHSCOPE_REALTIME_URL, restored.dashScopeAsrEndpoint)
+        assertEquals(QWEN_ASR_ID, restored.speechProviderId)
+        assertFalse(qwen.toString().contains("fake-bailian"))
+
+        // Existing Doubao, DeepSeek, local and route behaviors remain intact.
+        assertNull(asrConfigurationError(Credentials(speechProviderId = LOCAL_ASR_ID)))
+        assertNotNull(asrConfigurationError(Credentials(speechProviderId = DOUBAO_ASR_ID)))
+        assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(selectSpeechRoute(qwen, SpeechRouteMode.SMART_HYBRID)))
     }
 }
