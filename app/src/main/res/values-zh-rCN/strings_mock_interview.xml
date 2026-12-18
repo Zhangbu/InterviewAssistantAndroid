@@ -77,7 +77,7 @@
     <string name="mock_interview_setup_provider_section">在线出题与本地语音说明</string>
     <string name="mock_interview_provider_active">当前文字模型：%1$s</string>
     <string name="mock_interview_provider_missing">尚未配置文字模型供应商。请先前往服务设置完成配置后再生成题目。</string>
-    <string name="mock_interview_online_generate_disclosure">点击「生成题目」后将向当前所选文字模型发起线上请求，一次性生成完整题单（首版为先出题后逐题作答，非实时自适应追问）。</string>
+    <string name="mock_interview_online_generate_disclosure">点击「生成题目」后将向当前所选文字模型发起线上请求生成题单；作答确认后可按回答动态追问，并支持全语音轮转与文本回退。</string>
     <string name="mock_interview_local_asr_ready">本地麦克风转写：设备端已就绪（仅用于离线语音输入答案；出题与评分仍使用上方线上文字模型）。</string>
     <string name="mock_interview_local_asr_missing">尚未安装本地语音模型。你仍可直接打字作答，或前往设置引导安装离线语音模型。</string>
     <string name="mock_interview_action_generate">生成 %1$d 道面试题</string>
@@ -187,4 +187,56 @@
     <!-- 无障碍描述 -->
     <string name="mock_interview_cd_audio_level">麦克风输入音量百分之 %1$d</string>
     <string name="mock_interview_cd_progress">面试作答进度：已答 %1$d 题，共 %2$d 题</string>
+
+    <!-- 面试官角色 / 难度 / 压力模式 / 语音设置 -->
+    <string name="mock_interview_setup_style_section">面试官与难度</string>
+    <string name="mock_interview_setup_style_subtitle">选择面试官视角、题目难度、压力模式和朗读方式。</string>
+    <string name="mock_interview_label_interviewer_role">面试官角色</string>
+    <string name="mock_interview_role_technical">技术面试官</string>
+    <string name="mock_interview_role_hr">HR 面试官</string>
+    <string name="mock_interview_role_hiring_manager">招聘经理</string>
+    <string name="mock_interview_role_peer">同级工程师</string>
+    <string name="mock_interview_label_difficulty">题目难度</string>
+    <string name="mock_interview_difficulty_junior">初级</string>
+    <string name="mock_interview_difficulty_intermediate">中级</string>
+    <string name="mock_interview_difficulty_senior">高级</string>
+    <string name="mock_interview_label_pressure_mode">面试风格</string>
+    <string name="mock_interview_pressure_normal">常规面试</string>
+    <string name="mock_interview_pressure_pressure">压力面试</string>
+    <string name="mock_interview_pressure_hint">压力面试会连续追问、质疑假设并加快节奏，但始终保持专业。</string>
+    <string name="mock_interview_label_tts">面试官语音朗读</string>
+    <string name="mock_interview_label_full_voice">全语音模式</string>
+    <string name="mock_interview_voice_auto_hint">朗读题目后自动开始录音作答；不可用时自动回退文字模式。</string>
+    <string name="mock_interview_full_voice_hint">全语音模式会依次朗读题目、自动录音并轮转下一题；失败或无权限时回退文字模式。</string>
+    <string name="mock_interview_local_knowledge_ready">本地知识库：已选 %1$d 个库，可作为出题参考。</string>
+    <string name="mock_interview_local_knowledge_none">本地知识库：未选择知识库，本场仅使用简历、项目、JD 与题库参考。</string>
+
+    <!-- 语音控制 -->
+    <string name="mock_interview_action_speak_question">朗读题目</string>
+    <string name="mock_interview_action_stop_speaking">停止朗读</string>
+    <string name="mock_interview_action_interrupt_listen">打断并开始作答</string>
+    <string name="mock_interview_voice_speaking">正在朗读题目…</string>
+    <string name="mock_interview_voice_listening">正在聆听你的回答…</string>
+    <string name="mock_interview_voice_fallback">语音不可用，已回退文字模式。</string>
+    <string name="mock_interview_badge_follow_up">动态追问</string>
+    <string name="mock_interview_badge_source">%1$s</string>
+    <string name="mock_interview_source_ai">AI 出题</string>
+    <string name="mock_interview_source_resume">简历深挖</string>
+    <string name="mock_interview_source_project">项目深挖</string>
+    <string name="mock_interview_source_jd">JD 匹配</string>
+    <string name="mock_interview_source_knowledge">本地知识库</string>
+    <string name="mock_interview_source_question_bank">题库参考</string>
+    <string name="mock_interview_source_follow_up">动态追问</string>
+
+    <!-- 多维评分 / 表达反馈 / 弱项训练 -->
+    <string name="mock_interview_report_dimensions_title">多维评分</string>
+    <string name="mock_interview_dimension_technical">技术准确性</string>
+    <string name="mock_interview_dimension_logic">逻辑与结构</string>
+    <string name="mock_interview_dimension_communication">表达与沟通</string>
+    <string name="mock_interview_dimension_job_fit">岗位匹配度</string>
+    <string name="mock_interview_report_answer_dimensions">本题维度评分</string>
+    <string name="mock_interview_report_expression_title">表达反馈</string>
+    <string name="mock_interview_report_weaknesses_title">弱项与专项训练</string>
+    <string name="mock_interview_report_weakness_item">%1$s（%2$d 分）</string>
+    <string name="mock_interview_action_weakness_training">针对此弱项专项训练</string>
 </resources>

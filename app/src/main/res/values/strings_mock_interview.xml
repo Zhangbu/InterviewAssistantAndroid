@@ -77,7 +77,7 @@
     <string name="mock_interview_setup_provider_section">Online generation &amp; local speech</string>
     <string name="mock_interview_provider_active">Active text provider: %1$s</string>
     <string name="mock_interview_provider_missing">No text provider configured. Set up a provider in Settings before generating questions.</string>
-    <string name="mock_interview_online_generate_disclosure">Tapping Generate sends an online request to your configured text provider to create all questions upfront (structured set, not real-time adaptive follow-up).</string>
+    <string name="mock_interview_online_generate_disclosure">Tapping Generate sends an online request to your configured text provider to create the question set. Confirmed answers can trigger adaptive follow-ups, and full voice mode rotates through questions with text fallback.</string>
     <string name="mock_interview_local_asr_ready">Local microphone transcription: Ready on device (for dictating answers only; question generation and scoring use the online text model).</string>
     <string name="mock_interview_local_asr_missing">Local speech model not installed. You can type answers directly or install the offline model in Setup.</string>
     <string name="mock_interview_action_generate">Generate %1$d questions</string>
@@ -187,4 +187,56 @@
     <!-- Accessibility descriptions -->
     <string name="mock_interview_cd_audio_level">Microphone input level %1$d percent</string>
     <string name="mock_interview_cd_progress">Interview progress: %1$d of %2$d questions answered</string>
+
+    <!-- Interviewer role / difficulty / pressure / voice settings -->
+    <string name="mock_interview_setup_style_section">Interviewer &amp; Difficulty</string>
+    <string name="mock_interview_setup_style_subtitle">Choose the interviewer perspective, difficulty, pressure style and voice reading.</string>
+    <string name="mock_interview_label_interviewer_role">Interviewer role</string>
+    <string name="mock_interview_role_technical">Technical interviewer</string>
+    <string name="mock_interview_role_hr">HR interviewer</string>
+    <string name="mock_interview_role_hiring_manager">Hiring manager</string>
+    <string name="mock_interview_role_peer">Peer engineer</string>
+    <string name="mock_interview_label_difficulty">Difficulty</string>
+    <string name="mock_interview_difficulty_junior">Junior</string>
+    <string name="mock_interview_difficulty_intermediate">Intermediate</string>
+    <string name="mock_interview_difficulty_senior">Senior</string>
+    <string name="mock_interview_label_pressure_mode">Interview style</string>
+    <string name="mock_interview_pressure_normal">Standard</string>
+    <string name="mock_interview_pressure_pressure">Pressure</string>
+    <string name="mock_interview_pressure_hint">Pressure interviews challenge assumptions and ask sharper follow-ups while staying professional.</string>
+    <string name="mock_interview_label_tts">Read questions aloud</string>
+    <string name="mock_interview_label_full_voice">Full voice mode</string>
+    <string name="mock_interview_voice_auto_hint">Reads the question and starts recording automatically; falls back to text when unavailable.</string>
+    <string name="mock_interview_full_voice_hint">Full voice mode reads, records, and advances through questions hands-free; falls back to text on failure or missing permission.</string>
+    <string name="mock_interview_local_knowledge_ready">Local knowledge: %1$d selected libraries available as question reference.</string>
+    <string name="mock_interview_local_knowledge_none">Local knowledge: no libraries selected. This session uses resume, projects, JD and question bank only.</string>
+
+    <!-- Voice controls -->
+    <string name="mock_interview_action_speak_question">Read question aloud</string>
+    <string name="mock_interview_action_stop_speaking">Stop reading</string>
+    <string name="mock_interview_action_interrupt_listen">Interrupt &amp; start answering</string>
+    <string name="mock_interview_voice_speaking">Reading the question…</string>
+    <string name="mock_interview_voice_listening">Listening to your answer…</string>
+    <string name="mock_interview_voice_fallback">Voice unavailable, using text mode.</string>
+    <string name="mock_interview_badge_follow_up">Follow-up</string>
+    <string name="mock_interview_badge_source">%1$s</string>
+    <string name="mock_interview_source_ai">AI question</string>
+    <string name="mock_interview_source_resume">Resume deep dive</string>
+    <string name="mock_interview_source_project">Project deep dive</string>
+    <string name="mock_interview_source_jd">JD match</string>
+    <string name="mock_interview_source_knowledge">Local knowledge</string>
+    <string name="mock_interview_source_question_bank">Question bank</string>
+    <string name="mock_interview_source_follow_up">Follow-up</string>
+
+    <!-- Multi-dimensional scoring / expression feedback / weakness training -->
+    <string name="mock_interview_report_dimensions_title">Dimension scores</string>
+    <string name="mock_interview_dimension_technical">Technical accuracy</string>
+    <string name="mock_interview_dimension_logic">Logic &amp; structure</string>
+    <string name="mock_interview_dimension_communication">Communication</string>
+    <string name="mock_interview_dimension_job_fit">Job fit</string>
+    <string name="mock_interview_report_answer_dimensions">Scores for this answer</string>
+    <string name="mock_interview_report_expression_title">Expression feedback</string>
+    <string name="mock_interview_report_weaknesses_title">Weaknesses &amp; targeted training</string>
+    <string name="mock_interview_report_weakness_item">%1$s (%2$d)</string>
+    <string name="mock_interview_action_weakness_training">Practice this weakness</string>
 </resources>

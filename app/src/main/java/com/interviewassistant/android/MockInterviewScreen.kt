@@ -729,6 +729,126 @@ private fun MockInterviewSetupContent(
     }
 
     MockSectionCard(
+        title = stringResource(R.string.mock_interview_setup_style_section),
+        subtitle = stringResource(R.string.mock_interview_setup_style_subtitle),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.mock_interview_label_interviewer_role),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockSegmentedControl(
+                options = MockInterviewInterviewerRole.entries.map { role ->
+                    role.name to interviewerRoleLabel(role)
+                },
+                selected = settings.interviewerRole.name,
+                enabled = editable,
+                onSelect = { key ->
+                    runCatching { MockInterviewInterviewerRole.valueOf(key) }.getOrNull()?.let {
+                        onAction(MockInterviewAction.SelectInterviewerRole(it))
+                    }
+                },
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.mock_interview_label_difficulty),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockSegmentedControl(
+                options = MockInterviewDifficulty.entries.map { difficulty ->
+                    difficulty.name to difficultyLabel(difficulty)
+                },
+                selected = settings.difficulty.name,
+                enabled = editable,
+                onSelect = { key ->
+                    runCatching { MockInterviewDifficulty.valueOf(key) }.getOrNull()?.let {
+                        onAction(MockInterviewAction.SelectDifficulty(it))
+                    }
+                },
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = stringResource(R.string.mock_interview_label_pressure_mode),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MockSegmentedControl(
+                options = listOf(
+                    "false" to stringResource(R.string.mock_interview_pressure_normal),
+                    "true" to stringResource(R.string.mock_interview_pressure_pressure),
+                ),
+                selected = (settings.pressureMode == MockInterviewPressureMode.PRESSURE).toString(),
+                enabled = editable,
+                onSelect = { key -> onAction(MockInterviewAction.TogglePressureMode(key.toBoolean())) },
+            )
+            if (settings.pressureMode == MockInterviewPressureMode.PRESSURE) {
+                Text(
+                    text = stringResource(R.string.mock_interview_pressure_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.mock_interview_label_tts),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                androidx.compose.material3.Switch(
+                    checked = settings.ttsEnabled,
+                    onCheckedChange = { onAction(MockInterviewAction.ToggleTts(it)) },
+                    enabled = editable,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.mock_interview_label_full_voice),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                androidx.compose.material3.Switch(
+                    checked = settings.fullVoiceMode,
+                    onCheckedChange = { onAction(MockInterviewAction.ToggleFullVoiceMode(it)) },
+                    enabled = editable,
+                )
+            }
+            Text(
+                text = stringResource(
+                    if (settings.fullVoiceMode) R.string.mock_interview_full_voice_hint
+                    else R.string.mock_interview_voice_auto_hint,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = stringResource(
+                    if (settings.localKnowledgeLibraryCount > 0) R.string.mock_interview_local_knowledge_ready
+                    else R.string.mock_interview_local_knowledge_none,
+                    settings.localKnowledgeLibraryCount,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    MockSectionCard(
         title = stringResource(R.string.mock_interview_setup_provider_section),
         subtitle = "",
     ) {
@@ -928,11 +1048,91 @@ private fun MockInterviewAnsweringContent(
             title = categoryLabel(question.category),
             subtitle = "",
         ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MockStatusPill(
+                    label = questionSourceLabel(question.source),
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (question.isFollowUp) {
+                    MockStatusPill(
+                        label = stringResource(R.string.mock_interview_badge_follow_up),
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
             Text(
                 text = question.text,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
             )
+
+            when {
+                state.isSpeaking -> Text(
+                    text = stringResource(R.string.mock_interview_voice_speaking),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                state.isListening -> Text(
+                    text = stringResource(R.string.mock_interview_voice_listening),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                state.isVoiceFallback -> Text(
+                    text = stringResource(R.string.mock_interview_voice_fallback),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onAction(MockInterviewAction.SpeakCurrentQuestion) },
+                    enabled = state.canSpeakQuestion,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.mock_interview_action_speak_question))
+                }
+                if (state.isSpeaking) {
+                    OutlinedButton(
+                        onClick = { onAction(MockInterviewAction.StopSpeaking) },
+                        enabled = !state.isSubmitting,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.mock_interview_action_stop_speaking))
+                    }
+                }
+            }
+            if (state.canInterruptSpeaking) {
+                OutlinedButton(
+                    onClick = {
+                        focusManager.clearFocus()
+                        onAction(MockInterviewAction.InterruptSpeakingAndListen)
+                    },
+                    enabled = state.settings.localAsrModelReady &&
+                        !state.isMeetingCaptureActive &&
+                        !state.recording.isActive,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.mock_interview_action_interrupt_listen))
+                }
+            }
         }
 
         MockSectionCard(
@@ -1527,6 +1727,50 @@ private fun MockInterviewReportContent(
         }
     }
 
+    report.dimensions?.let { dimensions ->
+        MockSectionCard(
+            title = stringResource(R.string.mock_interview_report_dimensions_title),
+            subtitle = "",
+        ) {
+            DimensionScoreRow(stringResource(R.string.mock_interview_dimension_technical), dimensions.technical)
+            DimensionScoreRow(stringResource(R.string.mock_interview_dimension_logic), dimensions.logic)
+            DimensionScoreRow(stringResource(R.string.mock_interview_dimension_communication), dimensions.communication)
+            DimensionScoreRow(stringResource(R.string.mock_interview_dimension_job_fit), dimensions.jobFit)
+        }
+    }
+
+    if (report.weaknesses.isNotEmpty()) {
+        MockSectionCard(
+            title = stringResource(R.string.mock_interview_report_weaknesses_title),
+            subtitle = "",
+        ) {
+            report.weaknesses.forEach { weakness ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = weakness.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (weakness.evidence.isNotBlank()) {
+                        Text(
+                            text = weakness.evidence,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onAction(MockInterviewAction.StartWeaknessTraining(weakness.id)) },
+                        enabled = !state.isSubmitting && state.settings.textProviderReady,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.mock_interview_action_weakness_training))
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            }
+        }
+    }
+
     // Strengths & Improvements card
     if (report.strengths.isNotEmpty() || report.improvements.isNotEmpty()) {
         MockSectionCard(
@@ -1666,6 +1910,35 @@ private fun MockInterviewReportContent(
                             text = itemReport.feedback,
                             style = MaterialTheme.typography.bodyMedium,
                         )
+
+                        itemReport.dimensions?.let { dims ->
+                            Text(
+                                text = stringResource(R.string.mock_interview_report_answer_dimensions),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = listOf(
+                                    stringResource(R.string.mock_interview_dimension_technical) to dims.technical,
+                                    stringResource(R.string.mock_interview_dimension_logic) to dims.logic,
+                                    stringResource(R.string.mock_interview_dimension_communication) to dims.communication,
+                                    stringResource(R.string.mock_interview_dimension_job_fit) to dims.jobFit,
+                                ).joinToString(" · ") { (label, score) -> "$label $score" },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+
+                        if (itemReport.expressionFeedback.isNotBlank()) {
+                            Text(
+                                text = stringResource(R.string.mock_interview_report_expression_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = itemReport.expressionFeedback,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
 
                         Text(
                             text = stringResource(R.string.mock_interview_report_suggested_answer),
@@ -2120,6 +2393,49 @@ private fun categoryLabel(category: MockInterviewQuestionCategory): String = whe
 }
 
 @Composable
+private fun DimensionScoreRow(label: String, score: Int) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = label, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = score.coerceIn(0, 100).toString(),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+@Composable
+private fun interviewerRoleLabel(role: MockInterviewInterviewerRole): String = when (role) {
+    MockInterviewInterviewerRole.TECHNICAL -> stringResource(R.string.mock_interview_role_technical)
+    MockInterviewInterviewerRole.HR -> stringResource(R.string.mock_interview_role_hr)
+    MockInterviewInterviewerRole.HIRING_MANAGER -> stringResource(R.string.mock_interview_role_hiring_manager)
+    MockInterviewInterviewerRole.PEER -> stringResource(R.string.mock_interview_role_peer)
+}
+
+@Composable
+private fun difficultyLabel(difficulty: MockInterviewDifficulty): String = when (difficulty) {
+    MockInterviewDifficulty.JUNIOR -> stringResource(R.string.mock_interview_difficulty_junior)
+    MockInterviewDifficulty.INTERMEDIATE -> stringResource(R.string.mock_interview_difficulty_intermediate)
+    MockInterviewDifficulty.SENIOR -> stringResource(R.string.mock_interview_difficulty_senior)
+}
+
+@Composable
+private fun questionSourceLabel(source: String): String = when (source) {
+    MOCK_INTERVIEW_SOURCE_RESUME -> stringResource(R.string.mock_interview_source_resume)
+    MOCK_INTERVIEW_SOURCE_PROJECT -> stringResource(R.string.mock_interview_source_project)
+    MOCK_INTERVIEW_SOURCE_JD -> stringResource(R.string.mock_interview_source_jd)
+    MOCK_INTERVIEW_SOURCE_KNOWLEDGE -> stringResource(R.string.mock_interview_source_knowledge)
+    MOCK_INTERVIEW_SOURCE_QUESTION_BANK -> stringResource(R.string.mock_interview_source_question_bank)
+    MOCK_INTERVIEW_SOURCE_FOLLOW_UP -> stringResource(R.string.mock_interview_source_follow_up)
+    else -> stringResource(R.string.mock_interview_source_ai)
+}
+
+@Composable
 private fun languageDisplayLabel(language: String): String = when (language) {
     MOCK_INTERVIEW_LANG_EN -> stringResource(R.string.mock_interview_language_en)
     else -> stringResource(R.string.mock_interview_language_zh)
@@ -2315,26 +2631,31 @@ internal object MockInterviewPreviewFixtures {
             id = "q1",
             text = "Walk through an Android performance bottleneck you diagnosed in production and explain how you verified the improvement.",
             category = MockInterviewQuestionCategory.TECHNICAL,
+            source = MOCK_INTERVIEW_SOURCE_PROJECT,
         ),
         MockInterviewUiQuestion(
             id = "q2",
             text = "Tell me about a time you disagreed with a product or architecture proposal under a tight deadline. How did you resolve it?",
             category = MockInterviewQuestionCategory.BEHAVIORAL,
+            source = MOCK_INTERVIEW_SOURCE_AI,
         ),
         MockInterviewUiQuestion(
             id = "q3",
             text = "Suppose a foreground audio feature fails intermittently on one OEM ROM after an OS update. How would you triage and mitigate it?",
             category = MockInterviewQuestionCategory.SITUATIONAL,
+            source = MOCK_INTERVIEW_SOURCE_AI,
         ),
         MockInterviewUiQuestion(
             id = "q4",
             text = "How do you design local persistence so user drafts survive configuration changes and process death without blocking the main thread?",
             category = MockInterviewQuestionCategory.TECHNICAL,
+            source = MOCK_INTERVIEW_SOURCE_JD,
         ),
         MockInterviewUiQuestion(
             id = "q5",
             text = "Describe how you prioritize reliability work alongside feature delivery when onboarding onto a legacy codebase.",
             category = MockInterviewQuestionCategory.BEHAVIORAL,
+            source = MOCK_INTERVIEW_SOURCE_RESUME,
         ),
     )
 
@@ -2383,12 +2704,16 @@ internal object MockInterviewPreviewFixtures {
                 score = 88,
                 feedback = "Strong diagnostic sequence with concrete tooling and preventive regression checks.",
                 suggestedAnswer = "Frame the baseline p50/p95 metric, show the trace evidence isolating main-thread contention, explain why the chosen fix was lowest risk, and close with the post-release verification numbers.",
+                dimensions = MockInterviewScoreDimensions(90, 88, 84, 86),
+                expressionFeedback = "Clear and structured English. Prefer active voice in the opening sentence and quantify the improvement with a concrete percentage.",
             ),
             MockInterviewUiAnswerReport(
                 questionId = "q2",
                 score = 82,
                 feedback = "Good collaborative framing; add the final decision criteria agreed with stakeholders.",
                 suggestedAnswer = "State the shared goal, summarize both options objectively with timeline impact, explain how the contract boundary reduced integration risk, and highlight the delivered outcome.",
+                dimensions = MockInterviewScoreDimensions(78, 86, 84, 82),
+                expressionFeedback = "Well-organized response. Use a shorter lead sentence and signpost the resolution with 'As a result'.",
             ),
             MockInterviewUiAnswerReport(
                 questionId = "q3",
@@ -2407,6 +2732,21 @@ internal object MockInterviewPreviewFixtures {
                 score = 85,
                 feedback = "Synthetic sample entry for preview inspection.",
                 suggestedAnswer = "Triage reliability risks by user impact and blast radius, pair small safety nets with feature milestones, and track measurable reduction in crash or state-loss rates.",
+            ),
+        ),
+        dimensions = MockInterviewScoreDimensions(84, 86, 82, 85),
+        weaknesses = listOf(
+            MockInterviewWeakness(
+                id = "w1",
+                dimension = "logic",
+                label = "Quantify outcomes and decision criteria",
+                evidence = "Answers describe actions clearly but rarely close with measurable results or the criteria used to choose an option.",
+            ),
+            MockInterviewWeakness(
+                id = "w2",
+                dimension = "communication",
+                label = "Tighten interview answer structure",
+                evidence = "Several answers bury the key point after background context; lead with the outcome first.",
             ),
         ),
     )
@@ -2626,6 +2966,23 @@ internal fun MockInterviewInteractivePreview(
                         }
                         state = state.copy(settings = state.settings.copy(selectedProjectIds = next))
                     }
+                    is MockInterviewAction.SelectInterviewerRole -> state = state.copy(
+                        settings = state.settings.copy(interviewerRole = action.role),
+                    )
+                    is MockInterviewAction.SelectDifficulty -> state = state.copy(
+                        settings = state.settings.copy(difficulty = action.difficulty),
+                    )
+                    is MockInterviewAction.TogglePressureMode -> state = state.copy(
+                        settings = state.settings.copy(
+                            pressureMode = if (action.enabled) MockInterviewPressureMode.PRESSURE else MockInterviewPressureMode.NORMAL,
+                        ),
+                    )
+                    is MockInterviewAction.ToggleFullVoiceMode -> state = state.copy(
+                        settings = state.settings.copy(fullVoiceMode = action.enabled),
+                    )
+                    is MockInterviewAction.ToggleTts -> state = state.copy(
+                        settings = state.settings.copy(ttsEnabled = action.enabled),
+                    )
                     MockInterviewAction.RequestImportResume,
                     MockInterviewAction.RequestImportProject,
                     MockInterviewAction.RequestImportJdFromScreenshots,
@@ -2687,6 +3044,23 @@ internal fun MockInterviewInteractivePreview(
                             status = MockInterviewRecordingStatus.IDLE,
                             audioLevel = 0f,
                         ),
+                        voicePhase = MockInterviewVoicePhase.IDLE,
+                    )
+                    MockInterviewAction.SpeakCurrentQuestion -> state = state.copy(
+                        voicePhase = MockInterviewVoicePhase.SPEAKING,
+                    )
+                    MockInterviewAction.StopSpeaking -> state = state.copy(
+                        voicePhase = MockInterviewVoicePhase.IDLE,
+                    )
+                    MockInterviewAction.InterruptSpeakingAndListen -> state = state.copy(
+                        voicePhase = MockInterviewVoicePhase.LISTENING,
+                        recording = MockInterviewRecordingState(
+                            status = MockInterviewRecordingStatus.RECORDING,
+                            committedTranscript = "Synthetic dictation sample:",
+                            partialTranscript = "answering before the interviewer finishes…",
+                            audioLevel = 0.52f,
+                            durationSeconds = 3,
+                        ),
                     )
                     MockInterviewAction.RequestEvaluateAnswers,
                     MockInterviewAction.RequestReEvaluate,
@@ -2699,6 +3073,12 @@ internal fun MockInterviewInteractivePreview(
                     is MockInterviewAction.CopySuggestedAnswer -> state = state.copy(
                         notice = "Synthetic preview: copy callback dispatched for ${action.questionId}.",
                     )
+                    is MockInterviewAction.StartWeaknessTraining -> {
+                        applyPreset("answering")
+                        state = state.copy(
+                            notice = "Synthetic preview: weakness training session dispatched (${action.weaknessId}).",
+                        )
+                    }
                     is MockInterviewAction.ResumeHistorySession -> {
                         val item = state.history.firstOrNull { it.sessionId == action.sessionId }
                         if (item?.hasReport == true) {

@@ -39,12 +39,18 @@ internal fun MockInterviewScreen(
 ```
 
 All side effects are delegated through `MockInterviewAction`:
-- **Setup**: `UpdateRole`, `SelectQuestionCount`, `SelectInterviewLanguage`, `UpdateJobDescription`, `SelectResume`, `ToggleProject`, `RequestImportResume`, `RequestImportProject`, `RequestImportJdFromScreenshots`, `OpenProviderSettings`, `RequestGenerateQuestions`.
+- **Setup**: `UpdateRole`, `SelectQuestionCount`, `SelectInterviewLanguage`, `UpdateJobDescription`, `SelectResume`, `ToggleProject`, `RequestImportResume`, `RequestImportProject`, `RequestImportJdFromScreenshots`, `OpenProviderSettings`, `RequestGenerateQuestions`, plus `SelectInterviewerRole`, `SelectDifficulty`, `TogglePressureMode`, `ToggleFullVoiceMode`, `ToggleTts`.
 - **In-flight cancellation**: `CancelActiveRequest`.
-- **Answering & local microphone**: `SelectQuestion`, `PreviousQuestion`, `NextQuestion`, `UpdateAnswerDraft`, `ConfirmCurrentAnswer`, `AppendTranscriptToDraft`, `ClearTranscriptPreview`, `StartRecording`, `StopRecording`, `RequestEvaluateAnswers`, `ReturnToSetup`.
-- **Report**: `ReturnToAnswering`, `RequestReEvaluate`, `CopySuggestedAnswer`, `StartNewSession`.
+- **Answering & local microphone**: `SelectQuestion`, `PreviousQuestion`, `NextQuestion`, `UpdateAnswerDraft`, `ConfirmCurrentAnswer`, `AppendTranscriptToDraft`, `ClearTranscriptPreview`, `StartRecording`, `StopRecording`, `SpeakCurrentQuestion`, `StopSpeaking`, `InterruptSpeakingAndListen`, `RequestEvaluateAnswers`, `ReturnToSetup`.
+- **Report**: `ReturnToAnswering`, `RequestReEvaluate`, `CopySuggestedAnswer`, `StartWeaknessTraining(weaknessId)`, `StartNewSession`.
 - **History**: `SelectTab`, `ResumeHistorySession`, `DeleteHistorySession`.
 - **Errors & Notices**: `RetryError(retryAction)`, `DismissError`, `DismissNotice`.
+
+### Voice, follow-up & weakness training UI
+- `MockInterviewUiState.voicePhase` (`IDLE`/`SPEAKING`/`LISTENING`/`TEXT_FALLBACK`) drives voice status rows and enables `SpeakCurrentQuestion`, `StopSpeaking`, and `InterruptSpeakingAndListen` through derived capabilities.
+- Question cards show the source badge and a follow-up badge when `parentQuestionId` is set (`isFollowUp`).
+- Report renders multi-dimension scores (overall and per answer), per-answer expression feedback, and weakness cards with a targeted-training action.
+- Interactive preview `when(action)` covers every action and simulates voice controls and weakness training locally.
 
 ### Host Integration Notes
 - **Online request disclosure**: The UI explicitly discloses online requests before Generate and Evaluate (including an evaluation confirmation dialog showing answered/unanswered counts). The business layer should not trigger AI calls until `RequestGenerateQuestions`, `RequestEvaluateAnswers`, `RequestReEvaluate`, or explicit `RetryError` is received.
