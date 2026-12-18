@@ -37,8 +37,9 @@ internal data class InterviewTurn(
     /** Libraries whose material influenced this turn through follow-up inheritance. */
     val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
     /**
-     * False only for legacy persisted turns whose provenance lists may have been capped by an older
-     * codec; such turns are withheld fail-closed as long as they carry any provenance.
+     * False when persisted provenance cannot be proven complete (missing marker/collections,
+     * null/corrupt entries or unproven legacy provenance); such turns are withheld fail-closed
+     * regardless of whether any decoded source list is empty.
      */
     val knowledgeProvenanceComplete: Boolean = true,
 ) {

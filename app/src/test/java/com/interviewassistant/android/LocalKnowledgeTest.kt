@@ -2062,6 +2062,7 @@ class LocalKnowledgeTest {
             }
             val oldDecoded = InterviewHistoryCodec.decodeSession(oldJson)
             assertTrue(oldDecoded.turns.single().localKnowledgeSources.isEmpty())
+            assertTrue(oldDecoded.turns.single().knowledgeProvenanceComplete)
         } finally {
             dir.deleteRecursively()
         }
@@ -3898,6 +3899,297 @@ class LocalKnowledgeTest {
         val marked = decoded.turns.first { it.id == "turn-legacy-complete" }
         assertTrue(marked.knowledgeProvenanceComplete)
         assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(marked.toInterviewTurn(), controller))
+    }
+
+    // P1 KB-09/11: distinguish trusted no-provenance history from lost/unprovable provenance.
+    // Missing/null/corrupt collections, false/wrong/missing markers and unproven legacy provenance
+    // must fail closed through persistence rebuild and the real serialized outbound request body,
+    // while new empty provenance collections and old pre-provenance unrelated records stay usable.
+    @Test
+    fun p1_missingNullCorruptProvenanceFailsClosedAcrossRebuildAndOutboundRequestBody() = runBlocking {
+        val controller = testController()
+        val lib = controller.createLibrary("完整性区分").getOrThrow()
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        controller.importLocalFile(
+            lib.id,
+            "secret.txt",
+            "SECRET_KB_FIELD_009 布隆过滤器通过位图拦截不存在的键".toByteArray(),
+        ) as KnowledgeImportOutcome.Success
+        val doc = controller.state.value.libraries.single().documents.single()
+        val source = KnowledgeSourceRef(
+            libraryId = lib.id,
+            libraryName = lib.name,
+            documentId = doc.id,
+            documentTitle = doc.title,
+            sourceType = doc.sourceType,
+            sourceUri = doc.sourceUri,
+            sourcePath = doc.sourcePath,
+            locator = doc.chunks.firstOrNull()?.locator.orEmpty(),
+            license = doc.license,
+            attribution = doc.chunks.firstOrNull()?.attribution.orEmpty(),
+            metadata = doc.metadata,
+        )
+        val baseSession = InterviewHistorySession(
+            id = "sess-provenance-integrity",
+            startedAtEpochMs = 1_700_000_000_000L,
+            updatedAtEpochMs = 1_700_000_009_000L,
+            turns = listOf(
+                HistoryTurnRecord(
+                    id = "turn-modern-unrelated",
+                    timestampEpochMs = 1_700_000_001_000L,
+                    question = "现代无关问题",
+                    aiSuggestedAnswer = "TRUSTED_MODERN_UNRELATED_009",
+                ),
+                HistoryTurnRecord(
+                    id = "turn-legacy-unrelated",
+                    timestampEpochMs = 1_700_000_002_000L,
+                    question = "旧版无关问题",
+                    aiSuggestedAnswer = "TRUSTED_LEGACY_UNRELATED_009",
+                ),
+                HistoryTurnRecord(
+                    id = "turn-template",
+                    timestampEpochMs = 1_700_000_003_000L,
+                    question = "来源模板问题",
+                    aiSuggestedAnswer = "SOURCE_TEMPLATE_ANSWER_009",
+                    localKnowledgeSources = listOf(source),
+                    derivedKnowledgeSources = listOf(source),
+                    derivedKnowledgeLibraryIds = setOf(lib.id),
+                ),
+            ),
+        )
+        val dir = File(System.getProperty("java.io.tmpdir"), "local-kb-integrity-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val root = InterviewHistoryCodec.encodeSession(baseSession)
+            val turns = root.getJSONArray("turns")
+            val modern = turns.getJSONObject(0)
+            assertTrue(modern.has("knowledgeProvenanceComplete"))
+            assertTrue(modern.getBoolean("knowledgeProvenanceComplete"))
+            assertTrue(modern.has("localKnowledgeSources"))
+            assertTrue(modern.has("derivedKnowledgeSources"))
+            assertTrue(modern.has("derivedKnowledgeLibraryIds"))
+            assertEquals(0, modern.getJSONArray("localKnowledgeSources").length())
+            assertEquals(0, modern.getJSONArray("derivedKnowledgeSources").length())
+            assertEquals(0, modern.getJSONArray("derivedKnowledgeLibraryIds").length())
+            val legacy = turns.getJSONObject(1)
+            listOf(
+                "knowledgeProvenanceComplete",
+                "localKnowledgeSources",
+                "derivedKnowledgeSources",
+                "derivedKnowledgeLibraryIds",
+            ).forEach(legacy::remove)
+            val template = turns.getJSONObject(2)
+            assertTrue(InterviewHistoryCodec.decodeSession(root).turns.first { it.id == "turn-template" }.knowledgeProvenanceComplete)
+
+            val variantNames = ArrayList<String>()
+            var nextVariantTimestamp = 1_700_000_010_000L
+            fun addVariant(name: String, mutate: (JSONObject) -> Unit) {
+                variantNames.add(name)
+                val variant = JSONObject(template.toString()).apply {
+                    put("id", "turn-$name")
+                    put("timestampEpochMs", nextVariantTimestamp)
+                    nextVariantTimestamp += 1_000L
+                    put("question", "损坏来源问题 $name")
+                    put("aiSuggestedAnswer", "LEAK_${name}_009")
+                }
+                mutate(variant)
+                turns.put(variant)
+            }
+            addVariant("missing-local") { it.remove("localKnowledgeSources") }
+            addVariant("missing-derived") { it.remove("derivedKnowledgeSources") }
+            addVariant("missing-library-ids") { it.remove("derivedKnowledgeLibraryIds") }
+            addVariant("missing-all") {
+                it.remove("localKnowledgeSources")
+                it.remove("derivedKnowledgeSources")
+                it.remove("derivedKnowledgeLibraryIds")
+            }
+            addVariant("null-local") { it.put("localKnowledgeSources", JSONObject.NULL) }
+            addVariant("null-derived") { it.put("derivedKnowledgeSources", JSONObject.NULL) }
+            addVariant("null-library-ids") { it.put("derivedKnowledgeLibraryIds", JSONObject.NULL) }
+            addVariant("null-all") {
+                it.put("localKnowledgeSources", JSONObject.NULL)
+                it.put("derivedKnowledgeSources", JSONObject.NULL)
+                it.put("derivedKnowledgeLibraryIds", JSONObject.NULL)
+            }
+            addVariant("wrong-type-local") { it.put("localKnowledgeSources", "corrupted") }
+            addVariant("wrong-type-derived") { it.put("derivedKnowledgeSources", JSONObject()) }
+            addVariant("wrong-type-library-ids") { it.put("derivedKnowledgeLibraryIds", 42) }
+            addVariant("corrupt-source-entry") {
+                it.put("localKnowledgeSources", JSONArray().put("not-an-object"))
+            }
+            addVariant("corrupt-source-required-fields") {
+                it.put(
+                    "localKnowledgeSources",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("libraryId", lib.id)
+                            put("documentId", "")
+                            put("documentTitle", "")
+                        },
+                    ),
+                )
+            }
+            addVariant("corrupt-source-missing-required") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.remove("libraryId")
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-missing-optional") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.remove("libraryName")
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-missing-source-type") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.remove("sourceType")
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-optional-type") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("sourceUri", 123)
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-optional-null") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("sourceUri", JSONObject.NULL)
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-metadata") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("metadata", JSONObject().put("k", 7))
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-metadata-null") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("metadata", JSONObject.NULL)
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-page-null") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("page", JSONObject.NULL)
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-source-page-zero") {
+                val corrupted = JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())
+                corrupted.put("page", 0)
+                it.put("localKnowledgeSources", JSONArray().put(corrupted))
+            }
+            addVariant("corrupt-library-id-type") {
+                it.put("derivedKnowledgeLibraryIds", JSONArray().put(42))
+            }
+            addVariant("corrupt-library-id-null") {
+                it.put("derivedKnowledgeLibraryIds", JSONArray().put(JSONObject.NULL))
+            }
+            addVariant("flag-false") { it.put("knowledgeProvenanceComplete", false) }
+            addVariant("flag-false-empty") {
+                it.put("knowledgeProvenanceComplete", false)
+                it.put("localKnowledgeSources", JSONArray())
+                it.put("derivedKnowledgeSources", JSONArray())
+                it.put("derivedKnowledgeLibraryIds", JSONArray())
+            }
+            addVariant("flag-string") { it.put("knowledgeProvenanceComplete", "true") }
+            addVariant("flag-null") { it.put("knowledgeProvenanceComplete", JSONObject.NULL) }
+            addVariant("flag-missing") { it.remove("knowledgeProvenanceComplete") }
+            addVariant("legacy-below-cap-unproven") {
+                it.remove("knowledgeProvenanceComplete")
+                it.put("derivedKnowledgeSources", JSONArray())
+                it.put("derivedKnowledgeLibraryIds", JSONArray())
+                it.put("localKnowledgeSources", JSONArray().put(JSONObject(template.getJSONArray("localKnowledgeSources").getJSONObject(0).toString())))
+            }
+            addVariant("legacy-null-key-unproven") {
+                it.remove("knowledgeProvenanceComplete")
+                it.remove("derivedKnowledgeSources")
+                it.remove("derivedKnowledgeLibraryIds")
+                it.put("localKnowledgeSources", JSONObject.NULL)
+            }
+            addVariant("legacy-empty-arrays-unproven") {
+                it.remove("knowledgeProvenanceComplete")
+                it.put("localKnowledgeSources", JSONArray())
+                it.put("derivedKnowledgeSources", JSONArray())
+                it.put("derivedKnowledgeLibraryIds", JSONArray())
+            }
+
+            // Persist raw JSON to disk, then rebuild from a brand-new store instance.
+            val writerStore = InterviewHistoryStore(dir)
+            val targetFile = writerStore.sessionFileFor(baseSession.id)
+            targetFile.parentFile?.mkdirs()
+            targetFile.writeText(root.toString(2), Charsets.UTF_8)
+            val rebuilt = InterviewHistoryStore(dir).loadAllSessions().single()
+            val decodedById = rebuilt.turns.associateBy { it.id }
+            val modernRecord = decodedById.getValue("turn-modern-unrelated")
+            val legacyRecord = decodedById.getValue("turn-legacy-unrelated")
+            val templateRecord = decodedById.getValue("turn-template")
+            assertTrue(modernRecord.knowledgeProvenanceComplete)
+            assertTrue(legacyRecord.knowledgeProvenanceComplete)
+            assertTrue(templateRecord.knowledgeProvenanceComplete)
+            assertEquals(listOf(source), templateRecord.localKnowledgeSources)
+            assertEquals(listOf(source), templateRecord.derivedKnowledgeSources)
+            assertEquals(setOf(lib.id), templateRecord.derivedKnowledgeLibraryIds)
+
+            // Even while the library is authorized, an unprovable turn is rejected; a complete turn passes.
+            assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(modernRecord.toInterviewTurn(), controller))
+            assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(legacyRecord.toInterviewTurn(), controller))
+            assertTrue(LocalKnowledgeHistoryGuard.isTurnAuthorized(templateRecord.toInterviewTurn(), controller))
+            variantNames.forEach { name ->
+                val record = decodedById.getValue("turn-$name")
+                assertFalse("$name must decode with knowledgeProvenanceComplete=false", record.knowledgeProvenanceComplete)
+                assertFalse(
+                    "$name must fail closed even while its source library is selected",
+                    LocalKnowledgeHistoryGuard.isTurnAuthorized(record.toInterviewTurn(), controller),
+                )
+            }
+
+            // Revoke the library: only trusted unrelated modern/legacy history remains in prompt/request.
+            assertTrue(controller.setLibrarySelectedForSession(lib.id, false).isSuccess)
+            val rebuiltTurns = rebuilt.turns.map { it.toInterviewTurn() }
+            val authorized = LocalKnowledgeHistoryGuard.authorizedHistory(rebuiltTurns, controller)
+            assertEquals(listOf("turn-modern-unrelated", "turn-legacy-unrelated"), authorized.map { it.id })
+            val prompt = interviewPrompt(
+                "Synthetic résumé",
+                "Synthetic JD",
+                "zh-CN",
+                authorized,
+                localKnowledgeContext = "",
+            )
+            assertTrue(prompt.contains("TRUSTED_MODERN_UNRELATED_009"))
+            assertTrue(prompt.contains("TRUSTED_LEGACY_UNRELATED_009"))
+            assertFalse(prompt.contains("SOURCE_TEMPLATE_ANSWER_009"))
+            variantNames.forEach { name -> assertFalse("$name leak in prompt", prompt.contains("LEAK_${name}_009")) }
+
+            val bodies = Collections.synchronizedList(mutableListOf<String>())
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val buffer = Buffer()
+                chain.request().body?.writeTo(buffer)
+                bodies.add(buffer.readUtf8())
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(sseAnswerResponse("integrity-ok"))
+                    .build()
+            }.build()
+            val done = CountDownLatch(1)
+            val failure = AtomicReference<String?>(null)
+            InterviewNetwork.requestAnswer(
+                Credentials(deepSeekKey = "synthetic-key"),
+                prompt,
+                "为什么位图能降低内存",
+                onToken = {},
+                onDone = { error -> failure.set(error); done.countDown() },
+                requestClient = client,
+                maxRetries = 0,
+            )
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertNull(failure.get())
+            val wireBody = bodies.single()
+            assertTrue(wireBody.contains("TRUSTED_MODERN_UNRELATED_009"))
+            assertTrue(wireBody.contains("TRUSTED_LEGACY_UNRELATED_009"))
+            assertFalse(wireBody.contains("SOURCE_TEMPLATE_ANSWER_009"))
+            assertFalse(wireBody.contains("SECRET_KB_FIELD_009"))
+            variantNames.forEach { name -> assertFalse("$name leak in outbound body", wireBody.contains("LEAK_${name}_009")) }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     // P1 KB-09/11/13: primary already outbound, then revocation while streaming; no new

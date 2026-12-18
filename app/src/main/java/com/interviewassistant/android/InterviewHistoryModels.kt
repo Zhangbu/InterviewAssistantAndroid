@@ -169,8 +169,10 @@ internal data class HistoryTurnRecord(
     val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
     val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
     /**
-     * False when decoding a legacy record whose source/library lists may have been truncated by
-     * the old 12/32 caps (no completeness marker present at the cap). Such turns fail closed.
+     * False when a record cannot prove complete provenance: modern record missing its completeness
+     * marker or any provenance collection (missing/null/corrupt entries), an explicit false marker,
+     * or a legacy record that carries provenance fields without a completeness marker. Such turns
+     * fail closed even when their decoded source lists happen to be empty.
      */
     val knowledgeProvenanceComplete: Boolean = true,
     /**

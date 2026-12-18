@@ -30,8 +30,10 @@ internal data class RenderedAnswerPrompt(
  * Enforces the post-revocation history boundary: any turn whose answer/question was produced with
  * material from a local-knowledge library (directly or through a follow-up chain) may only be
  * re-sent while every provenance source/library is still authorized. Turns without local-knowledge
- * provenance remain unrelated history and stay eligible. Legacy history records whose provenance
- * may have been truncated are withheld fail-closed once they carry provenance.
+ * provenance remain unrelated history and stay eligible only when their completeness is proven:
+ * modern records carry the completeness marker and all three collections; legacy records with no
+ * provenance fields at all are trusted old unrelated history. Records flagged incomplete, with
+ * missing/null/corrupt provenance fields or with unproven legacy provenance fail closed.
  */
 internal object LocalKnowledgeHistoryGuard {
     data class DerivedProvenance(
@@ -40,11 +42,13 @@ internal object LocalKnowledgeHistoryGuard {
     )
 
     fun isTurnAuthorized(turn: InterviewTurn, controller: LocalKnowledgeController?): Boolean {
+        // Completeness is checked before the empty-provenance shortcut: a turn marked incomplete
+        // must never be re-sent even if its provenance lists are empty because fields were lost.
+        if (!turn.knowledgeProvenanceComplete) return false
         val hasProvenance = turn.localKnowledgeSources.isNotEmpty() ||
             turn.derivedKnowledgeSources.isNotEmpty() ||
             turn.derivedKnowledgeLibraryIds.isNotEmpty()
         if (!hasProvenance) return true
-        if (!turn.knowledgeProvenanceComplete) return false
         if (controller == null) return false
         if (turn.localKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
         if (turn.derivedKnowledgeSources.any { source -> !controller.isSourceStillAuthorized(source) }) return false
