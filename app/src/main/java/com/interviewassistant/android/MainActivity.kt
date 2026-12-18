@@ -624,6 +624,16 @@ class MainActivity : ComponentActivity() {
                          stopAnswer = {
                              interview.stopAnswerGeneration()
                          },
+                         stopAssist = {
+                             if (phoneCapturePending && pendingPhoneSource == "EMBEDDED_ADB") EmbeddedAdbControls.disconnect(applicationContext)
+                             assistStartup.cancel()
+                             phoneCaptureTimeout.removeCallbacksAndMessages(null)
+                             phoneCapturePending = false
+                             phoneCaptureToken = null
+                             assistStartReply = null
+                             assistStartError = ""
+                             interview.stopAssist()
+                         },
                         changeLanguage = {
                             if (assistStartReply == null) {
                                 interview.setLanguage(it)
@@ -657,18 +667,19 @@ class MainActivity : ComponentActivity() {
                                  .onFailure { overlayNotice(getString(R.string.notice_overlay_permission_open_failed)) }
                          },
                          vocabularyController = (application as InterviewApplication).technicalVocabularyController,
+                         localKnowledgeController = (application as InterviewApplication).localKnowledgeController,
                          historyController = historyController,
                          pendingRestorePreview = pendingRestorePreview,
                          historyBackupFeedback = historyBackupFeedback,
                          historyRestoreInProgress = historyRestoreInProgress,
                          onExportHistorySession = ::startHistoryExport,
                          onRequestHistoryBackupExport = {
-                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending && !historyController.state.value.historyLoadFailed) {
                                  exportBackupLauncher.launch(InterviewHistoryExporter.suggestBackupFileName())
                              }
                          },
                          onRequestHistoryBackupImport = {
-                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending && !historyController.state.value.historyLoadFailed) {
                                  importBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
                              }
                          },
@@ -1140,6 +1151,10 @@ class MainActivity : ComponentActivity() {
 
     private fun startAssist(source: String): List<String>? {
         if (assistStartup.isPending || interview.state.value.autoAssist) return emptyList()
+        if (interview.state.value.stopAssistArchivePending) {
+            interview.notice("正在停止上一场辅助，请稍候再开始。")
+            return null
+        }
         val capture = PlaybackCaptureService.state.value
         val credentials = interview.credentials()
         val missingModel = when (selectedSpeechRouteMode(credentials)) {
@@ -1212,6 +1227,7 @@ class MainActivity : ComponentActivity() {
                 val transcript = TranscriptStore.state.value
                 if (resultCode == 0) {
                     assistStartError = ""
+                    interview.notice(interview.startAssistKnowledgeNotice())
                 } else {
                     val notice = resultData?.getString(PlaybackCaptureService.EXTRA_ERROR)
                         ?: if (!capture.running && capture.source == source) capture.message

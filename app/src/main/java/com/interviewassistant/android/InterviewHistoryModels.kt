@@ -157,6 +157,25 @@ internal data class HistoryTurnRecord(
     val candidateAnswerSource: CandidateAnswerSource = CandidateAnswerSource.NONE,
     val candidateAnswerUpdatedAtEpochMs: Long? = null,
     /**
+     * Local-knowledge sources that were actually rendered into the prompt for this turn.
+     * Empty for turns answered without authorized local knowledge material.
+     */
+    val localKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    /**
+     * Local-knowledge provenance inherited from an earlier turn through a follow-up/derived
+     * question. Kept separate from direct citations so UI attribution stays accurate while
+     * revocation can still withhold the derived turn.
+     */
+    val derivedKnowledgeSources: List<KnowledgeSourceRef> = emptyList(),
+    val derivedKnowledgeLibraryIds: Set<String> = emptySet(),
+    /**
+     * False when a record cannot prove complete provenance: modern record missing its completeness
+     * marker or any provenance collection (missing/null/corrupt entries), an explicit false marker,
+     * or a legacy record that carries provenance fields without a completeness marker. Such turns
+     * fail closed even when their decoded source lists happen to be empty.
+     */
+    val knowledgeProvenanceComplete: Boolean = true,
+    /**
      * SHA-256 hex digest of the last synced `MockInterviewSession.answers[q.id]` value (normalized).
      * Allows [InterviewHistoryController.syncMockSession] to distinguish unchanged legacy mock drafts
      * from genuine new mock answers without retaining plaintext of cleared answers.
@@ -166,6 +185,21 @@ internal data class HistoryTurnRecord(
     val hasCandidateAnswerEvidence: Boolean
         get() = candidateActualAnswer.isNotBlank() && candidateAnswerSource != CandidateAnswerSource.NONE
 }
+
+internal fun HistoryTurnRecord.toInterviewTurn(): InterviewTurn = InterviewTurn(
+    question = question,
+    answer = aiSuggestedAnswer,
+    rawQuestion = rawQuestion,
+    questionTranslation = questionTranslation,
+    answerChinese = aiSuggestedAnswerChinese,
+    answerLanguage = answerLanguage,
+    englishSpokenStyle = englishSpokenStyle,
+    id = id,
+    localKnowledgeSources = localKnowledgeSources,
+    derivedKnowledgeSources = derivedKnowledgeSources,
+    derivedKnowledgeLibraryIds = derivedKnowledgeLibraryIds,
+    knowledgeProvenanceComplete = knowledgeProvenanceComplete,
+)
 
 /**
  * One finalized transcript utterance stored ONLY when the user explicitly authorized
@@ -208,6 +242,8 @@ internal data class InterviewHistorySession(
     val language: String = "zh-CN",
     val startedAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = startedAtEpochMs,
+    /** Set when the live session was explicitly stopped and archived. Optional for legacy records. */
+    val endedAtEpochMs: Long? = null,
     val transcriptAuthorized: Boolean = false,
     val resumeName: String = "",
     val jdExcerpt: String = "",
@@ -218,6 +254,15 @@ internal data class InterviewHistorySession(
 ) {
     val recordedCandidateAnswerCount: Int
         get() = turns.count { it.hasCandidateAnswerEvidence }
+
+    val isEnded: Boolean
+        get() = endedAtEpochMs != null
+
+    val durationMs: Long?
+        get() = endedAtEpochMs?.let { (it - startedAtEpochMs).coerceAtLeast(0L) }
+
+    val hasArchiveableContent: Boolean
+        get() = turns.isNotEmpty() || transcriptTimeline.isNotEmpty()
 
     fun displayTitle(defaultLiveTitle: String, defaultMockTitle: String): String {
         val parts = listOf(company, position, round).map(String::trim).filter(String::isNotBlank)
@@ -239,6 +284,13 @@ internal data class HistorySettingsLoadResult(
     val settings: HistorySettings,
     val corrupted: Boolean = false,
     val errorMessage: String? = null,
+)
+
+internal data class HistorySessionsLoadResult(
+    val sessions: List<InterviewHistorySession> = emptyList(),
+    val failed: Boolean = false,
+    val errorMessage: String? = null,
+    val failedFileNames: List<String> = emptyList(),
 )
 
 internal data class HistoryRetentionUpdateResult(
@@ -369,6 +421,26 @@ internal data class LiveTurnRecordResult(
     val sessionId: String? = null,
 ) {
     val isSaved: Boolean get() = status == LiveTurnRecordStatus.SAVED
+}
+
+internal enum class LiveSessionArchiveStatus {
+    ARCHIVED,
+    ALREADY_ARCHIVED,
+    NO_CONTENT,
+    STORAGE_FAILED,
+    RESTORE_BLOCKED,
+    POINTER_CLEANUP_FAILED,
+}
+
+internal data class LiveSessionArchiveResult(
+    val status: LiveSessionArchiveStatus,
+    val sessionId: String? = null,
+    val errorMessage: String? = null,
+    val session: InterviewHistorySession? = null,
+) {
+    val isArchived: Boolean
+        get() = (status == LiveSessionArchiveStatus.ARCHIVED || status == LiveSessionArchiveStatus.ALREADY_ARCHIVED) &&
+            errorMessage == null
 }
 
 internal enum class LiveHistorySaveStatus {

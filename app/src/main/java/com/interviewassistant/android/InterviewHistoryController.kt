@@ -19,6 +19,8 @@ internal data class InterviewHistoryUiState(
     val liveSessionEpoch: Long = 0L,
     val stateVersion: Long = 1L,
     val restoreRecoveryPending: Boolean = false,
+    val historyLoadFailed: Boolean = false,
+    val historyLoadError: String? = null,
     val pendingCleanupCount: Int = 0,
     val hasPendingPrivacySettingsSync: Boolean = false,
     val hasPendingActiveSessionSync: Boolean = false,
@@ -64,6 +66,8 @@ internal class InterviewHistoryController(
     private var settings: HistorySettings
     private var pendingCleanup: PendingHistoryCleanupState
     private var restoreRecoveryPending: Boolean = false
+    private var historyLoadFailed: Boolean = false
+    private var historyLoadErrorMessage: String? = null
     private var settingsCorruptedOnLoad: Boolean = false
     private var recordingOffPersistPending: Boolean = false
     private var timelineOffPersistPending: Boolean = false
@@ -98,21 +102,38 @@ internal class InterviewHistoryController(
         settingsCorruptedOnLoad = loadResult.corrupted
         val loadedSettings = loadResult.settings
 
+        val sessionsLoad = if (restoreRecoveryPending) {
+            HistorySessionsLoadResult()
+        } else {
+            store.loadAllSessionsResult()
+        }
+        historyLoadFailed = !restoreRecoveryPending && sessionsLoad.failed
+        historyLoadErrorMessage = if (historyLoadFailed) {
+            sessionsLoad.errorMessage ?: "历史会话读取失败；已保留原始文件且未当作空场，请重试加载。"
+        } else {
+            null
+        }
         val loadedSessions = if (restoreRecoveryPending) {
             mutableListOf()
         } else {
-            store.loadAllSessions().toMutableList()
+            sessionsLoad.sessions.toMutableList()
         }
         val startupErrors = mutableListOf<String>()
         loadResult.errorMessage?.let(startupErrors::add)
-        if (restoreRecoveryPending) {
-            startupErrors.add(recovery.errorMessage ?: "备份恢复回滚尚未完成，历史已暂时隐藏，请检查存储后重试")
-            // P2-6: While an interrupted restore recovery is pending, perform ZERO cleanup side effects:
-            // do NOT delete session files or legacy mock entries, do NOT write settings_v1.json,
-            // and do NOT mutate PendingHistoryCleanupState until recovery completes cleanly.
+        if (historyLoadFailed) {
+            historyLoadErrorMessage?.let(startupErrors::add)
+        }
+        if (restoreRecoveryPending || historyLoadFailed) {
+            if (restoreRecoveryPending) {
+                startupErrors.add(recovery.errorMessage ?: "备份恢复回滚尚未完成，历史已暂时隐藏，请检查存储后重试")
+            }
+            // P2-6: While an interrupted restore recovery OR initial history load failure is pending,
+            // perform ZERO destructive cleanup/settings-pointer side effects: do NOT delete session files
+            // or legacy mock entries, do NOT write settings_v1.json, and do NOT mutate pending cleanup state.
+            // Valid sessions that could still be read stay available (never treat failed load as an empty session).
             settings = loadedSettings
             pendingCleanup = initialPendingCleanup
-            sessions = mutableListOf()
+            sessions = if (restoreRecoveryPending) mutableListOf() else loadedSessions
             _state = MutableStateFlow(
                 snapshotState(
                     lastError = startupErrors.takeIf { it.isNotEmpty() }?.joinToString("；"),
@@ -224,13 +245,18 @@ internal class InterviewHistoryController(
         }
         val existingCandidateSession = candidateActiveId
             ?.takeIf { id -> id !in tombstones }
-            ?.let { id -> loadedSessions.firstOrNull { it.id == id && it.kind == InterviewSessionKind.LIVE } }
+            ?.let { id ->
+                loadedSessions.firstOrNull {
+                    it.id == id && it.kind == InterviewSessionKind.LIVE && it.endedAtEpochMs == null
+                }
+            }
         // If settings_v1.json failed to update activeLiveSessionId after a newer LIVE session was written,
         // NEVER re-attach back to an older LIVE session on restart (including same-millisecond creation via monotonic startedAtEpochMs / updatedAtEpochMs)!
         val newerLiveOnDisk = if (!restoreRecoveryPending && fallbackActivePointer == null && existingCandidateSession != null) {
             loadedSessions
                 .filter {
                     it.kind == InterviewSessionKind.LIVE &&
+                        it.endedAtEpochMs == null &&
                         it.id !in tombstones &&
                         it.id != existingCandidateSession.id &&
                         (
@@ -300,12 +326,22 @@ internal class InterviewHistoryController(
     private fun isRestoreBlockedLocked(): Boolean =
         restoreRecoveryPending || store.hasInterruptedRestore()
 
+    private fun isWriteBlockedLocked(): Boolean =
+        isRestoreBlockedLocked() || historyLoadFailed
+
+    private fun writeBlockedMessageLocked(defaultRestoreMessage: String): String =
+        if (historyLoadFailed) {
+            historyLoadErrorMessage ?: "历史会话尚未成功加载，已保留原数据，请先在历史页重试加载。"
+        } else {
+            defaultRestoreMessage
+        }
+
     fun isRecordingEnabled(): Boolean = synchronized(lock) { settings.recordingEnabled }
 
     fun isTranscriptTimelineAuthorized(): Boolean = synchronized(lock) { settings.transcriptTimelineAuthorized }
 
     fun captureTranscriptWriteToken(): HistoryWriteToken? = synchronized(lock) {
-        if (isRestoreBlockedLocked()) return null
+        if (isWriteBlockedLocked()) return null
         if (!settings.recordingEnabled || !settings.transcriptTimelineAuthorized) return null
         val targetId = settings.activeLiveSessionId ?: pendingLiveSessionId
             ?: "sess-${UUID.randomUUID()}".also { pendingLiveSessionId = it }
@@ -314,7 +350,7 @@ internal class InterviewHistoryController(
 
     fun activeLiveSession(): InterviewHistorySession? = synchronized(lock) {
         val id = settings.activeLiveSessionId ?: return null
-        sessions.firstOrNull { it.id == id }
+        sessions.firstOrNull { it.id == id && it.endedAtEpochMs == null }
     }
 
     fun sessionById(sessionId: String): InterviewHistorySession? = synchronized(lock) {
@@ -331,7 +367,7 @@ internal class InterviewHistoryController(
      * Returns null when recording is OFF or interrupted restore recovery is pending.
      */
     fun captureLiveWriteToken(): HistoryWriteToken? = synchronized(lock) {
-        if (isRestoreBlockedLocked()) return null
+        if (isWriteBlockedLocked()) return null
         if (!settings.recordingEnabled) return null
         val targetId = settings.activeLiveSessionId
             ?: pendingLiveSessionId?.takeIf { it !in settings.deletedSessionTombstones }
@@ -409,7 +445,7 @@ internal class InterviewHistoryController(
      * Returns null if recording is OFF, restore recovery is pending, or the mock session is deleted/expired.
      */
     fun captureMockWriteToken(mockSessionId: String): HistoryWriteToken? = synchronized(lock) {
-        if (isRestoreBlockedLocked()) return null
+        if (isWriteBlockedLocked()) return null
         if (!settings.recordingEnabled) return null
         val historyId = mockSessionHistoryId(mockSessionId)
         if (historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds) return null
@@ -421,7 +457,7 @@ internal class InterviewHistoryController(
         token: HistoryWriteToken?,
         requireToken: Boolean,
     ): Boolean {
-        if (isRestoreBlockedLocked()) return false
+        if (isWriteBlockedLocked()) return false
         if (!settings.recordingEnabled) return false
         val historyId = mockSessionHistoryId(mockSessionId)
         if (historyId in settings.deletedSessionTombstones || historyId in pendingCleanup.pendingDeleteSessionIds) return false
@@ -510,8 +546,8 @@ internal class InterviewHistoryController(
      * without rewriting or duplicating any session turns or transcript entries.
      */
     fun retryPendingActiveSessionSync(): Result<Unit> = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val err = IllegalStateException("存在未完成的备份恢复回滚，请先完成恢复重试")
+        if (isWriteBlockedLocked()) {
+            val err = IllegalStateException(writeBlockedMessageLocked("存在未完成的备份恢复回滚，请先完成恢复重试"))
             publish(lastError = err.message)
             return Result.failure(err)
         }
@@ -550,8 +586,8 @@ internal class InterviewHistoryController(
             ).getOrNull()
         }
         return synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
-                publish(lastError = "存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
+            if (isWriteBlockedLocked()) {
+                publish(lastError = writeBlockedMessageLocked("存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试"))
                 return null
             }
             recordingGeneration++
@@ -583,8 +619,8 @@ internal class InterviewHistoryController(
         jdExcerpt: String = "",
         persistImmediately: Boolean = true,
     ): Result<InterviewHistorySession> = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试")
+        if (isWriteBlockedLocked()) {
+            val err = IllegalStateException(writeBlockedMessageLocked("存在未完成的备份恢复回滚，已禁止新建场次写入，请先完成恢复重试"))
             publish(lastError = err.message)
             return Result.failure(err)
         }
@@ -642,6 +678,122 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Archives the active live session under its stable session id with an explicit end timestamp.
+     * The existing auto-saved record is updated in place (never duplicated). Sessions without any
+     * recorded Q&A or transcript content are not turned into empty history records. On storage
+     * failure the active session stays untouched so callers can preserve content and retry.
+     */
+    fun endActiveLiveSession(
+        sessionId: String? = null,
+        endedAtEpochMs: Long? = null,
+    ): LiveSessionArchiveResult = synchronized(lock) {
+        if (isWriteBlockedLocked()) {
+            val msg = writeBlockedMessageLocked(
+                _state.value.lastError ?: "存在未完成的备份恢复回滚，已禁止归档本场记录，请先完成恢复重试",
+            )
+            publish(lastError = msg)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.RESTORE_BLOCKED,
+                sessionId = sessionId ?: settings.activeLiveSessionId ?: pendingLiveSessionId,
+                errorMessage = msg,
+            )
+        }
+        val activeId = settings.activeLiveSessionId
+        val pendingId = pendingLiveSessionId
+        val targetId = sessionId ?: activeId ?: pendingId
+        val existing = targetId?.let { id -> sessions.firstOrNull { it.id == id } }
+
+        fun cleanupPointer(currentTargetId: String?): String? {
+            val isBoundTarget = currentTargetId != null && (currentTargetId == activeId || currentTargetId == pendingId)
+            if (isBoundTarget) {
+                recordingGeneration++
+                liveSessionEpoch++
+                pendingLiveSessionId = null
+                val ptrRes = persistActiveLivePointerLocked(null)
+                return ptrRes.exceptionOrNull()?.message
+            }
+            if (activeLivePointerPersistPending) {
+                // Heal a previously failed pointer cleanup on retry without rotating any other active session.
+                val ptrRes = persistActiveLivePointerLocked(settings.activeLiveSessionId)
+                return ptrRes.exceptionOrNull()?.message
+            }
+            return null
+        }
+
+        fun pointerFailure(session: InterviewHistorySession?, id: String?, msg: String): LiveSessionArchiveResult {
+            publish(lastError = msg)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED,
+                sessionId = id,
+                errorMessage = msg,
+                session = session,
+            )
+        }
+
+        if (existing == null) {
+            val boundToCurrent = targetId != null && (targetId == activeId || targetId == pendingId)
+            if (boundToCurrent || activeLivePointerPersistPending) {
+                val ptrErr = cleanupPointer(if (boundToCurrent) targetId else null)
+                if (ptrErr != null) return pointerFailure(null, targetId, ptrErr)
+            }
+            publish(lastError = null)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.NO_CONTENT,
+                sessionId = targetId,
+            )
+        }
+
+        if (existing.endedAtEpochMs != null) {
+            val ptrErr = cleanupPointer(existing.id)
+            if (ptrErr != null) return pointerFailure(existing, existing.id, ptrErr)
+            publish(lastError = null)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.ALREADY_ARCHIVED,
+                sessionId = existing.id,
+                session = existing,
+            )
+        }
+
+        if (!existing.hasArchiveableContent) {
+            val ptrErr = cleanupPointer(existing.id)
+            if (ptrErr != null) return pointerFailure(existing, existing.id, ptrErr)
+            publish(lastError = null)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.NO_CONTENT,
+                sessionId = existing.id,
+            )
+        }
+
+        val now = nowProvider()
+        val endedAt = maxOf(endedAtEpochMs ?: now, existing.startedAtEpochMs)
+        val archived = existing.copy(
+            endedAtEpochMs = endedAt,
+            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, endedAt),
+        )
+        val saveResult = store.saveSession(archived)
+        if (saveResult.isFailure) {
+            val msg = saveResult.exceptionOrNull()?.message ?: "停止辅助时历史归档保存失败"
+            publish(lastError = msg)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.STORAGE_FAILED,
+                sessionId = existing.id,
+                errorMessage = msg,
+            )
+        }
+        upsertInMemory(archived)
+        storeStateVersion++
+        val ptrErr = cleanupPointer(archived.id)
+        if (ptrErr != null) return pointerFailure(archived, archived.id, ptrErr)
+        publish(lastError = null)
+        LiveSessionArchiveResult(
+            status = LiveSessionArchiveStatus.ARCHIVED,
+            sessionId = archived.id,
+            errorMessage = null,
+            session = archived,
+        )
+    }
+
+    /**
      * Persists a completed live Q&A turn using a pre-captured [HistoryWriteToken].
      * Strips any `<spoken_background>` wrapper so unauthorized ambient speech never leaks into history (P2-2).
      * Discards silently if recording was disabled or the session was deleted while in-flight (HIS-10).
@@ -687,8 +839,8 @@ internal class InterviewHistoryController(
         // 2. Restore recovery blocking: when recording is enabled and the token was not privacy-rejected,
         //    surface RESTORE_BLOCKED so the live screen warns the user (even if token == null because
         //    restore was already blocked before the turn started).
-        if (isRestoreBlockedLocked()) {
-            val msg = _state.value.lastError ?: "存在未完成的备份恢复回滚，当前问答未写入历史，请先完成恢复重试"
+        if (isWriteBlockedLocked()) {
+            val msg = writeBlockedMessageLocked(_state.value.lastError ?: "存在未完成的备份恢复回滚，当前问答未写入历史，请先完成恢复重试")
             publish(lastError = msg)
             return LiveTurnRecordResult(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
@@ -823,7 +975,7 @@ internal class InterviewHistoryController(
         if (settings.activeLiveSessionId != null && settings.activeLiveSessionId != effectiveToken.sessionId) {
             return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
         }
-        if (isRestoreBlockedLocked()) {
+        if (isWriteBlockedLocked()) {
             return LiveTurnRecordResult(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
                 errorMessage = "存在未完成的备份恢复回滚，暂未更新双语中文对照",
@@ -895,7 +1047,7 @@ internal class InterviewHistoryController(
         if (settings.activeLiveSessionId != null && settings.activeLiveSessionId != effectiveToken.sessionId) {
             return LiveTurnRecordResult(LiveTurnRecordStatus.PRIVACY_REJECTED)
         }
-        if (isRestoreBlockedLocked()) {
+        if (isWriteBlockedLocked()) {
             return LiveTurnRecordResult(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
                 errorMessage = "存在未完成的备份恢复回滚，暂未更新题目中文释义",
@@ -981,8 +1133,8 @@ internal class InterviewHistoryController(
                 return LiveTurnRecordResult(status = LiveTurnRecordStatus.PRIVACY_REJECTED)
             }
         }
-        if (isRestoreBlockedLocked()) {
-            val msg = "存在未完成的备份恢复回滚，转写时间线暂未写入，请先完成恢复重试"
+        if (isWriteBlockedLocked()) {
+            val msg = writeBlockedMessageLocked("存在未完成的备份恢复回滚，转写时间线暂未写入，请先完成恢复重试")
             publish(lastError = msg)
             return LiveTurnRecordResult(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
@@ -1268,7 +1420,7 @@ internal class InterviewHistoryController(
         round: String,
     ): Result<InterviewHistorySession> {
         val (result, handleToCancel) = synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
+            if (isWriteBlockedLocked()) {
                 val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改场次，请先完成恢复重试")
                 publish(lastError = err.message)
                 return Result.failure(err)
@@ -1336,7 +1488,7 @@ internal class InterviewHistoryController(
         actualAnswer: String,
     ): Result<InterviewHistorySession> {
         val (result, handleToCancel) = synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
+            if (isWriteBlockedLocked()) {
                 val err = IllegalStateException("存在未完成的备份恢复回滚，已禁止修改本人回答，请先完成恢复重试")
                 publish(lastError = err.message)
                 return Result.failure(err)
@@ -1416,7 +1568,7 @@ internal class InterviewHistoryController(
         onComplete: ((Result<SessionAiReview>) -> Unit)? = null,
     ): Boolean {
         val (sessionSnapshot, reviewGen, expectedRecordingGen, expectedDigest) = synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
+            if (isWriteBlockedLocked()) {
                 publish(lastError = "存在未完成的备份恢复回滚，请先完成恢复重试后再发起复盘")
                 return false
             }
@@ -1519,7 +1671,7 @@ internal class InterviewHistoryController(
 
             // P1 privacy & HIS-10 anti-revival: discard completely if recording was turned OFF (or toggled OFF->ON),
             // restore recovery is blocked, or session was deleted while AI review was in flight.
-            if (!settings.recordingEnabled || recordingGeneration != expectedRecordingGen || isRestoreBlockedLocked()) {
+            if (!settings.recordingEnabled || recordingGeneration != expectedRecordingGen || isWriteBlockedLocked()) {
                 publish(reviewingSessionId = null)
                 return
             }
@@ -1587,8 +1739,8 @@ internal class InterviewHistoryController(
      */
     fun deleteSession(sessionId: String, exactMockId: String? = null): Boolean {
         val (deletedCleanly, reviewHandleToCancel) = synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
-                publish(lastError = "存在未完成的备份恢复回滚，请先完成恢复重试后再删除场次")
+            if (isWriteBlockedLocked()) {
+                publish(lastError = writeBlockedMessageLocked("存在未完成的备份恢复回滚，请先完成恢复重试后再删除场次"))
                 return false
             }
             val targetSession = sessions.firstOrNull { it.id == sessionId }
@@ -1856,8 +2008,8 @@ internal class InterviewHistoryController(
      */
     fun setRetentionPolicy(policy: HistoryRetentionPolicy): HistoryRetentionUpdateResult {
         val (result, handleToCancel) = synchronized(lock) {
-            if (isRestoreBlockedLocked()) {
-                val msg = "存在未完成的备份恢复回滚，请先完成恢复重试后再修改保留期限"
+            if (isWriteBlockedLocked()) {
+                val msg = writeBlockedMessageLocked("存在未完成的备份恢复回滚，请先完成恢复重试后再修改保留期限")
                 publish(lastError = msg)
                 return HistoryRetentionUpdateResult(
                     policy = settings.retentionPolicy,
@@ -2029,6 +2181,28 @@ internal class InterviewHistoryController(
             publish(lastError = msg)
             return Result.failure(IOException(msg))
         }
+        // Load sessions BEFORE mutating in-memory settings/pending state. If the session files
+        // still cannot be read, keep fail-closed state (restoreRecoveryPending + historyLoadFailed)
+        // without mutating memory metadata or performing any destructive cleanup.
+        val sessionsReload = runCatching { store.loadAllSessionsResult() }
+            .getOrElse { error ->
+                val msg = error.message?.takeIf(String::isNotBlank)
+                    ?: "历史会话读取失败；已保留原始文件且未当作空场，请重试加载。"
+                historyLoadFailed = true
+                historyLoadErrorMessage = msg
+                publish(lastError = msg)
+                return Result.failure(IOException(msg))
+            }
+        if (sessionsReload.failed) {
+            historyLoadFailed = true
+            historyLoadErrorMessage = sessionsReload.errorMessage
+                ?: "历史会话读取失败；已保留原始文件且未当作空场，请重试加载。"
+            if (sessionsReload.sessions.isNotEmpty() || sessions.isEmpty()) {
+                sessions = sessionsReload.sessions.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+            }
+            publish(lastError = historyLoadErrorMessage)
+            return Result.failure(IOException(historyLoadErrorMessage))
+        }
         restoreRecoveryPending = false
         // Preserve any unpersisted fail-closed privacy OFF intents (from earlier dual write failures)
         // so reloading disk settings during recovery NEVER re-enables recording or transcript timeline.
@@ -2059,7 +2233,9 @@ internal class InterviewHistoryController(
         )
         pendingCleanup = runCatching { readPendingCleanup() }.getOrDefault(pendingCleanup)
 
-        val reloaded = store.loadAllSessions().toMutableList()
+        historyLoadFailed = false
+        historyLoadErrorMessage = null
+        val reloaded = sessionsReload.sessions.toMutableList()
         val tombstones = (settings.deletedSessionTombstones + pendingCleanup.pendingDeleteSessionIds).toMutableSet()
         val remainingPending = LinkedHashSet<String>()
         val remainingMockMap = LinkedHashMap<String, String>()
@@ -2115,7 +2291,9 @@ internal class InterviewHistoryController(
             activeLiveSessionId = if (!effectiveRecordingEnabled) {
                 null
             } else {
-                settings.activeLiveSessionId?.takeIf { id -> reloaded.any { it.id == id } }
+                settings.activeLiveSessionId?.takeIf { id ->
+                    reloaded.any { it.id == id && it.endedAtEpochMs == null }
+                }
             },
             deletedSessionTombstones = tombstones.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
             pendingLegacyMockDeletes = remainingLegacy.takeLastSet(HistoryLimits.MAX_TOMBSTONES),
@@ -2162,11 +2340,114 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Retries reading history after an initialization/load failure WITHOUT treating the failure as an
+     * empty history, without overwriting or deleting any preserved files, and reloads safely once readable.
+     */
+    fun retryLoadHistory(): Result<Int> = synchronized(lock) {
+        val recovery = runCatching { store.recoverInterruptedRestoreResult(writeCleanup = writePendingCleanup) }
+            .getOrElse { error ->
+                val msg = error.message?.takeIf(String::isNotBlank) ?: "检查备份恢复日志失败，请重试"
+                historyLoadFailed = true
+                historyLoadErrorMessage = msg
+                publish(lastError = msg)
+                return Result.failure(IOException(msg))
+            }
+        if (!recovery.isClean) {
+            restoreRecoveryPending = true
+            val msg = recovery.errorMessage ?: "备份恢复回滚或日志清理仍未完成，请检查存储后重试"
+            publish(lastError = msg)
+            return Result.failure(IOException(msg))
+        }
+        if (restoreRecoveryPending) {
+            // A real interrupted-restore recovery is pending: run the full verified recovery path.
+            return retryInterruptedRestoreRecovery()
+        }
+        // Only history loading failed. Retry is strictly read-only on failure: no file is deleted,
+        // no settings_v1.json is rewritten and no active-session pointer is rotated/mutated.
+        val reload = runCatching { store.loadAllSessionsResult() }
+            .getOrElse { error ->
+                val msg = error.message?.takeIf(String::isNotBlank) ?: "历史会话读取失败；已保留原始文件，请重试加载。"
+                historyLoadFailed = true
+                historyLoadErrorMessage = msg
+                publish(lastError = msg)
+                return Result.failure(IOException(msg))
+            }
+        if (reload.failed) {
+            val msg = reload.errorMessage ?: "历史会话读取失败；已保留原始文件，请重试加载。"
+            historyLoadFailed = true
+            historyLoadErrorMessage = msg
+            // Preserve already loaded valid sessions when a retry listing fails; if this retry did
+            // read a partial valid subset, surface that subset without dropping any preserved file.
+            if (reload.sessions.isNotEmpty() || sessions.isEmpty()) {
+                sessions = reload.sessions.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+            }
+            publish(lastError = msg)
+            return Result.failure(IOException(msg))
+        }
+        restoreRecoveryPending = false
+        historyLoadFailed = false
+        historyLoadErrorMessage = null
+        val reloaded = reload.sessions.sortedByDescending { it.updatedAtEpochMs }.toMutableList()
+        // Restore the previously active live session using the same fallback/newer-session rules as
+        // startup, without deleting or overwriting any session file. Tombstoned and already ended
+        // sessions are never re-attached as active.
+        val fallbackActivePointer = runCatching { readActiveLivePointerFallback() }.getOrNull()
+        val loadTombstones = settings.deletedSessionTombstones + pendingCleanup.pendingDeleteSessionIds
+        val candidateActiveId = when {
+            fallbackActivePointer == ACTIVE_LIVE_POINTER_NONE -> null
+            !fallbackActivePointer.isNullOrBlank() -> fallbackActivePointer
+            else -> settings.activeLiveSessionId
+        }
+        val existingCandidateSession = candidateActiveId
+            ?.takeIf { id -> id !in loadTombstones }
+            ?.let { id ->
+                reloaded.firstOrNull {
+                    it.id == id && it.kind == InterviewSessionKind.LIVE && it.endedAtEpochMs == null
+                }
+            }
+        val newerLiveOnDisk = if (fallbackActivePointer == null && existingCandidateSession != null) {
+            reloaded
+                .filter {
+                    it.kind == InterviewSessionKind.LIVE &&
+                        it.endedAtEpochMs == null &&
+                        it.id !in loadTombstones &&
+                        it.id != existingCandidateSession.id &&
+                        (
+                            it.startedAtEpochMs > existingCandidateSession.startedAtEpochMs ||
+                                (it.startedAtEpochMs == existingCandidateSession.startedAtEpochMs &&
+                                    it.updatedAtEpochMs > existingCandidateSession.updatedAtEpochMs)
+                            )
+                }
+                .maxWithOrNull(compareBy<InterviewHistorySession> { it.startedAtEpochMs }.thenBy { it.updatedAtEpochMs })
+        } else {
+            null
+        }
+        val validActiveId = newerLiveOnDisk?.id ?: existingCandidateSession?.id
+        var pointerSyncWarning: String? = null
+        if (validActiveId != settings.activeLiveSessionId || fallbackActivePointer != null) {
+            settings = settings.copy(activeLiveSessionId = validActiveId)
+            if (!settingsCorruptedOnLoad) {
+                val saved = store.saveSettings(settings)
+                if (saved.isFailure) {
+                    activeLivePointerPersistPending = true
+                    pointerSyncWarning = saved.exceptionOrNull()?.message ?: "活跃场次指针保存失败，请重试"
+                } else if (fallbackActivePointer != null) {
+                    runCatching { writeActiveLivePointerFallback(null) }
+                }
+            }
+        }
+        sessions = reloaded
+        storeStateVersion++
+        publish(lastError = pointerSyncWarning)
+        Result.success(sessions.size)
+    }
+
+    /**
      * Retries any pending single-session deletes, legacy mock deletes, or retention settings sync (P1-2).
      */
     fun retryPendingCleanup(): HistoryRetentionUpdateResult = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val msg = "存在未完成的备份恢复回滚，请先完成恢复重试"
+        if (isWriteBlockedLocked()) {
+            val msg = writeBlockedMessageLocked("存在未完成的备份恢复回滚，请先完成恢复重试")
             publish(lastError = msg)
             return HistoryRetentionUpdateResult(
                 policy = settings.retentionPolicy,
@@ -2266,8 +2547,8 @@ internal class InterviewHistoryController(
         appVersion: String = BuildConfig.VERSION_NAME,
         maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
     ): String = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val msg = "存在未完成的备份恢复回滚，当前历史暂不可导出，请先完成恢复重试"
+        if (isWriteBlockedLocked()) {
+            val msg = writeBlockedMessageLocked("存在未完成的备份恢复回滚，当前历史暂不可导出，请先完成恢复重试")
             publish(lastError = msg)
             throw IllegalStateException(msg)
         }
@@ -2283,8 +2564,8 @@ internal class InterviewHistoryController(
         appVersion: String = BuildConfig.VERSION_NAME,
         maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
     ): Result<Pair<ByteArray, Int>> = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            val err = IllegalStateException("存在未完成的备份恢复回滚，当前历史暂不可导出，请先完成恢复重试")
+        if (isWriteBlockedLocked()) {
+            val err = IllegalStateException(writeBlockedMessageLocked("存在未完成的备份恢复回滚，当前历史暂不可导出，请先完成恢复重试"))
             publish(lastError = err.message)
             return Result.failure(err)
         }
@@ -2297,8 +2578,8 @@ internal class InterviewHistoryController(
         rawBytes: ByteArray,
         maxBytes: Int = HistoryLimits.MAX_BACKUP_BYTES,
     ): Result<HistoryBackupPreview> = synchronized(lock) {
-        if (isRestoreBlockedLocked()) {
-            return Result.failure(IllegalStateException("存在未完成的备份恢复回滚，请先完成恢复重试后再导入备份"))
+        if (isWriteBlockedLocked()) {
+            return Result.failure(IllegalStateException(writeBlockedMessageLocked("存在未完成的备份恢复回滚，请先完成恢复重试后再导入备份")))
         }
         val effectiveRetention = pendingCleanup.pendingRetentionPolicy ?: settings.retentionPolicy
         InterviewHistoryBackupCodec.previewRestore(
@@ -2318,9 +2599,11 @@ internal class InterviewHistoryController(
      */
     fun applyBackupRestore(preview: HistoryBackupPreview): Result<HistoryRestoreOutcome> = synchronized(lock) {
         // P1-1: NEVER mutate tombstones or start a new restore while a prior interrupted restore journal exists!
-        if (isRestoreBlockedLocked()) {
-            restoreRecoveryPending = true
-            val err = IllegalStateException("存在未完成的备份恢复日志，已拒绝新恢复并保留原始快照，请先完成恢复重试")
+        if (isWriteBlockedLocked()) {
+            if (isRestoreBlockedLocked()) restoreRecoveryPending = true
+            val err = IllegalStateException(
+                writeBlockedMessageLocked("存在未完成的备份恢复日志，已拒绝新恢复并保留原始快照，请先完成恢复重试"),
+            )
             publish(lastError = err.message)
             return Result.failure(err)
         }
@@ -2465,6 +2748,8 @@ internal class InterviewHistoryController(
         liveSessionEpoch = liveSessionEpoch,
         stateVersion = storeStateVersion,
         restoreRecoveryPending = restoreRecoveryPending || store.hasInterruptedRestore(),
+        historyLoadFailed = historyLoadFailed,
+        historyLoadError = historyLoadErrorMessage,
         pendingCleanupCount = pendingCleanup.pendingDeleteSessionIds.size +
             (if (pendingCleanup.pendingRetentionPolicy != null) 1 else 0),
         hasPendingPrivacySettingsSync = recordingOffPersistPending || timelineOffPersistPending,

@@ -1,0 +1,359 @@
+{
+  "schemaVersion": 1,
+  "bankId": "mybatis-zh-cn",
+  "title": "MyBatis 与 MyBatis-Plus",
+  "language": "zh-CN",
+  "version": 1,
+  "questions": [
+    {
+      "id": "mybatis-zh-cn-0001",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "MyBatis",
+        "参数绑定",
+        "SQL注入"
+      ],
+      "question": "MyBatis 中 ${} 和 #{} 有什么区别？什么情况下必须使用 ${}？",
+      "aliases": [
+        "#{} 和 ${} 哪个能防 SQL 注入？",
+        "动态表名、排序字段为什么不能用 #{}？"
+      ],
+      "answer": "`#{}` 是预编译参数绑定：MyBatis 先把 SQL 中的 `#{}` 替换成 `?` 占位符，再通过 JDBC `PreparedStatement` 的 set 方法传入参数值，数据库把参数当作数据而非 SQL 结构，因此能有效防止 SQL 注入，也是绝大多数场景的默认选择。\n\n`${}` 是字符串直接替换：在 SQL 解析前就把参数值原样拼进 SQL 文本，相当于手写字符串拼接，参数内容会参与 SQL 语法解析，存在注入风险。\n\n必须用 `${}` 的场景是参数本身属于 SQL 结构、无法用占位符绑定的部分，例如动态表名、列名、排序字段与排序方向（`order by ${column} ${direction}`）、`in` 列表的整段拼接等。这类值不能来自用户自由输入，必须先做白名单校验，只允许枚举内的合法标识符通过，再拼入 SQL。",
+      "keyPoints": [
+        "#{} 生成 ? 占位符并用 PreparedStatement 绑定，防注入",
+        "${} 是 SQL 解析前的字符串替换，参数参与语法解析",
+        "表名、列名、排序字段等 SQL 结构无法绑定，只能用 ${}",
+        "使用 ${} 前必须做白名单校验，禁止直接拼用户输入"
+      ],
+      "followUps": [
+        "#{} 还能指定 jdbcType、javaType、typeHandler，这些分别有什么用？",
+        "order by 后面用 #{} 会发生什么？为什么排序失效？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "MyBatis",
+        "二级缓存",
+        "缓存淘汰"
+      ],
+      "question": "MyBatis 二级缓存有哪几种淘汰策略？如何配置？",
+      "aliases": [
+        "MyBatis cache 的 eviction 属性有哪些取值？",
+        "二级缓存的 LRU、FIFO、SOFT、WEAK 有什么区别？"
+      ],
+      "answer": "MyBatis 二级缓存通过装饰器模式实现淘汰，内置四种策略：\n\n- `LRU`（默认）：最近最少使用，缓存满时淘汰最久未被访问的条目，适合大多数场景。\n- `FIFO`：先进先出，按进入缓存的顺序淘汰最早的条目，不考虑访问频率。\n- `SOFT`：软引用，对象只被软引用持有，JVM 内存不足时由垃圾回收器回收。\n- `WEAK`：弱引用，对象只被弱引用持有，下一次 GC 即可回收，缓存命中率最低。\n\n在 Mapper XML 中通过 `<cache>` 标签配置，例如 `<cache eviction=\"LRU\" flushInterval=\"60000\" size=\"512\" readOnly=\"true\"/>`。其中 `flushInterval` 是刷新间隔（毫秒），`size` 是最大缓存对象数（默认 1024），`readOnly=true` 返回同一对象引用、性能好但调用方不能修改结果，`false` 则返回序列化深拷贝。注解方式可用 `@CacheNamespace(eviction = LruCache.class)` 指定实现类。",
+      "keyPoints": [
+        "四种策略：LRU（默认）、FIFO、SOFT、WEAK",
+        "SOFT/WEAK 依赖 GC 回收软/弱引用对象",
+        "XML 用 <cache eviction=.../> 配置，注解用 @CacheNamespace",
+        "size 默认 1024，readOnly 决定返回引用还是深拷贝"
+      ],
+      "followUps": [
+        "readOnly=false 时为什么要求实体类实现 Serializable？",
+        "自定义缓存实现（如接 Redis）需要实现哪个接口？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "MyBatis-Plus",
+        "分页",
+        "拦截器"
+      ],
+      "question": "MyBatis-Plus 是如何实现分页的？",
+      "aliases": [
+        "PaginationInnerInterceptor 的工作原理是什么？",
+        "MyBatis-Plus 分页的 count 查询是怎么生成的？"
+      ],
+      "answer": "MyBatis-Plus 的分页基于插件（拦截器）机制：注册 `PaginationInnerInterceptor` 后，它拦截 `Executor.query`，判断参数中是否包含 `Page`（`IPage`）对象。\n\n流程大致为：先根据配置的数据库类型（`DbType`，也可自动探测）选择方言；若需要总条数，把原 SQL 包装成 `select count(*) from (原SQL)` 执行 count 查询（可通过 `setOptimizeJoinOfCountSql` 等优化，或用 `@InterceptorIgnore`、自定义 count SQL 跳过）；然后按方言改写原 SQL 追加分页子句，如 MySQL 的 `limit ?, ?`、Oracle 的 rownum 包裹，再执行查询并把记录与总数回填到 `Page` 对象。\n\n使用上只需构造 `new Page<>(current, size)` 传入 Mapper 方法即可。还可配置 `maxLimit` 限制单页最大条数、`overflow` 处理页码越界。注意 count 优化对复杂 SQL 可能不准确，必要时应关闭优化或手写 count。",
+      "keyPoints": [
+        "基于拦截器拦截 Executor.query，识别 Page 参数",
+        "先执行包装后的 count SQL 查总数，再按方言改写分页 SQL",
+        "方言决定 limit、rownum 等分页语法",
+        "可配 maxLimit、overflow，复杂 SQL 注意 count 优化准确性"
+      ],
+      "followUps": [
+        "MyBatis-Plus 分页和 PageHelper 的实现有什么异同？",
+        "深分页（limit 100000, 10）慢的原因和优化方法是什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "MyBatis",
+        "Hibernate",
+        "JPA",
+        "ORM"
+      ],
+      "question": "MyBatis、Hibernate 和 Spring Data JPA 有什么区别？如何选型？",
+      "aliases": [
+        "MyBatis 和 JPA 哪个更适合复杂 SQL？",
+        "Spring Data JPA 和 Hibernate 是什么关系？"
+      ],
+      "answer": "三者定位不同。Hibernate 是全自动 ORM 框架：以实体对象为中心，自动生成 SQL，支持一级/二级缓存、脏检查、关联加载与级联操作，开发效率高，但生成的 SQL 不完全可控，复杂查询和性能调优较困难。\n\nJPA 是 Java 持久化规范（接口标准），Hibernate 是其主流实现；Spring Data JPA 是 Spring 在 JPA 之上的抽象，提供 `JpaRepository`、方法名派生查询、`@Query` 等，进一步减少样板代码，本质仍是走 JPA/Hibernate。\n\nMyBatis 是半自动 SQL 映射框架：SQL 由开发者手写，框架负责参数绑定、结果映射与动态 SQL，SQL 完全可控，适合复杂查询、报表、需要精细优化或老系统改造的场景；代价是 CRUD 样板多、数据库方言需自己处理。\n\n选型上，业务以标准 CRUD 为主、希望快速开发可选 Spring Data JPA；SQL 复杂、性能敏感或强依赖现有 SQL 资产可选 MyBatis；两者也可在同一项目混用。",
+      "keyPoints": [
+        "Hibernate 全自动 ORM，自动生成 SQL，有脏检查与级联",
+        "JPA 是规范，Hibernate 是实现，Spring Data JPA 是其上层抽象",
+        "MyBatis 半自动，手写 SQL、完全可控",
+        "复杂 SQL/性能敏感选 MyBatis，标准 CRUD 选 JPA"
+      ],
+      "followUps": [
+        "Hibernate 的 N+1 查询问题是怎么产生的，如何避免？",
+        "MyBatis-Plus 在多大程度上弥补了 MyBatis 的 CRUD 样板问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "MyBatis",
+        "设计模式",
+        "源码"
+      ],
+      "question": "MyBatis 源码中使用了哪些设计模式？分别体现在哪里？",
+      "aliases": [
+        "Mapper 接口没有实现类，为什么能直接调用？",
+        "MyBatis 插件机制用了什么模式？"
+      ],
+      "answer": "MyBatis 中常见的设计模式有：\n\n- **建造者**：`SqlSessionFactoryBuilder`、`XMLConfigBuilder` 分步解析配置，构建 `Configuration` 与 `SqlSessionFactory`。\n- **工厂**：`SqlSessionFactory` 创建 `SqlSession`，`MapperProxyFactory` 创建 Mapper 代理。\n- **代理**：Mapper 接口由 JDK 动态代理（`MapperProxy`）生成实现，把方法调用映射为 statement 执行。\n- **模板方法**：`BaseExecutor` 定义查询骨架，`SimpleExecutor`、`ReuseExecutor`、`BatchExecutor` 实现细节。\n- **装饰器**：二级缓存 `Cache` 层层包装，如 `LruCache`、`ScheduledCache` 装饰 `PerpetualCache`。\n- **适配器**：日志模块把 SLF4J、Log4j 等适配为统一 `Log` 接口。\n- **组合**：动态 SQL 的 `SqlNode` 树，`MixedSqlNode` 组合 `IfSqlNode`、`TextSqlNode` 等。\n- **责任链**：插件 `InterceptorChain` 依次包装 Executor、StatementHandler 等目标对象。",
+      "keyPoints": [
+        "建造者：SqlSessionFactoryBuilder 构建工厂",
+        "代理：MapperProxy 用 JDK 动态代理实现 Mapper 接口",
+        "装饰器：二级缓存 Cache 实现层层包装",
+        "模板方法：BaseExecutor 与三种 Executor 实现",
+        "责任链：InterceptorChain 包装四大组件"
+      ],
+      "followUps": [
+        "MyBatis 插件可以拦截哪四个组件的哪些方法？",
+        "为什么 Mapper 代理只能用 JDK 动态代理而不用 CGLIB？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "MyBatis",
+        "分页",
+        "RowBounds"
+      ],
+      "question": "MyBatis 中如何实现分页？逻辑分页和物理分页有什么区别？",
+      "aliases": [
+        "RowBounds 分页为什么不推荐用于大数据量？",
+        "PageHelper 是怎么拦截 SQL 做分页的？"
+      ],
+      "answer": "MyBatis 本身不提供开箱即用的物理分页，常见做法有三种：\n\n1. **手写分页 SQL**：在 SQL 中按数据库方言写 `limit #{offset}, #{size}`（MySQL）等，再单独查 count。最可控，但方言需自己适配。\n2. **RowBounds 逻辑分页**：把 `RowBounds(offset, limit)` 作为参数传入，MyBatis 先查出全部结果，再在内存中跳过 offset 行、截取 limit 行。实现简单但数据量大时内存和网络开销巨大，只适合小结果集。\n3. **插件物理分页**：如 PageHelper、MyBatis-Plus 的分页拦截器，拦截执行过程，先执行 count 查询，再改写 SQL 追加分页子句，让数据库只返回一页数据。\n\n区别在于：逻辑分页在应用层内存中截取，数据库返回全量数据；物理分页把分页条件下推到数据库，只返回所需行，性能和内存都好得多，生产环境应使用物理分页。",
+      "keyPoints": [
+        "手写 limit 是最可控的物理分页",
+        "RowBounds 是逻辑分页，全量查回内存再截取",
+        "PageHelper/MP 拦截器改写 SQL 实现物理分页",
+        "大数据量必须用物理分页"
+      ],
+      "followUps": [
+        "PageHelper 的 startPage 为什么必须紧跟查询语句？",
+        "分页查询为什么还要单独查 count，能否优化掉？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "MyBatis",
+        "结果映射",
+        "resultMap"
+      ],
+      "question": "MyBatis 中属性名和数据库字段名不一致时，有哪些解决方案？",
+      "aliases": [
+        "下划线字段怎么自动映射到驼峰属性？",
+        "resultMap 和列别名哪种更好？"
+      ],
+      "answer": "常见方案有四种，按侵入性从低到高：\n\n1. **开启驼峰映射**：配置 `mapUnderscoreToCamelCase=true`，`user_name` 自动映射到 `userName`，适合命名规范统一的项目，零额外代码。\n2. **SQL 列别名**：查询时写 `select user_name as userName`，简单直接，但每个查询都要写别名。\n3. **resultMap 显式映射**：在 XML 中用 `<resultMap>` 的 `<id>`、`<result>` 逐列指定 `column` 与 `property` 的对应关系，还能处理嵌套对象（`association`）、集合（`collection`）和类型转换，功能最全，适合复杂映射。\n4. **注解映射**：`@Results` 配合 `@Result(column=\"user_name\", property=\"userName\")`，是 resultMap 的注解版。\n\n实践中通常组合使用：全局开驼峰映射覆盖大多数情况，个别不一致或复杂关联再用 resultMap 精细处理。",
+      "keyPoints": [
+        "mapUnderscoreToCamelCase 自动下划线转驼峰",
+        "列别名简单但每条 SQL 都要写",
+        "resultMap 可处理嵌套对象与集合映射",
+        "注解版为 @Results + @Result"
+      ],
+      "followUps": [
+        "resultMap 中 association 和 collection 分别解决什么问题？",
+        "开启驼峰映射后，resultMap 里的映射还会生效吗？优先级如何？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "MyBatis",
+        "二级缓存",
+        "一级缓存"
+      ],
+      "question": "说一下 MyBatis 的二级缓存：如何开启，为什么默认不开启？",
+      "aliases": [
+        "MyBatis 一级缓存和二级缓存的作用域有什么区别？",
+        "二级缓存为什么容易读到脏数据？"
+      ],
+      "answer": "MyBatis 有两级缓存。一级缓存是 `SqlSession` 级别的本地缓存，默认开启，同一会话内相同查询直接命中；执行增删改、commit、rollback 或关闭会话时会清空。\n\n二级缓存是 Mapper 命名空间级别、跨 `SqlSession` 共享的缓存，作用域为整个 `SqlSessionFactory`。开启需要两步：全局配置 `cacheEnabled=true`（该开关默认就是 true），并在具体 Mapper 中声明 `<cache/>` 标签或 `@CacheNamespace` 注解——不声明的 Mapper 不启用二级缓存，这就是它“默认不开启”的含义。\n\n不默认启用的原因主要是数据一致性风险：缓存按命名空间隔离，某张表被其他命名空间的 SQL、其他应用或直接改库修改时，本命名空间的缓存不会失效，容易读到脏数据；关联查询涉及多表时问题更明显。分布式部署下各节点缓存互不感知，不一致更严重。此外 `readOnly=false` 时要求实体可序列化。所以二级缓存只适合读多写少、数据不常变且能接受短暂不一致的场景，生产中常改用 Redis 等外部缓存统一管理。",
+      "keyPoints": [
+        "一级缓存 SqlSession 级默认开启，写操作/commit 清空",
+        "二级缓存命名空间级、跨会话共享",
+        "开启需 cacheEnabled 加 Mapper 声明 <cache/> 或 @CacheNamespace",
+        "默认不启用是因跨命名空间/分布式下易脏读"
+      ],
+      "followUps": [
+        "二级缓存的脏读具体是怎么发生的？如何规避？",
+        "flushCache 和 useCache 属性分别控制什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "ORM",
+        "MyBatis",
+        "框架选型"
+      ],
+      "question": "什么是 ORM 框架？MyBatis 有哪些优缺点？",
+      "aliases": [
+        "MyBatis 算不算 ORM 框架？",
+        "为什么说 MyBatis 是半自动 ORM？"
+      ],
+      "answer": "ORM（Object-Relational Mapping，对象关系映射）指在面向对象模型与关系数据库之间建立映射，让开发者以操作对象的方式读写数据库，由框架完成对象与表、属性与字段之间的转换及 SQL 生成或执行。\n\nMyBatis 常被称为半自动 ORM：它不自动生成 SQL，SQL 由开发者编写，框架负责参数绑定、动态 SQL 拼接、结果集到对象的映射和缓存等。\n\n优点：SQL 完全可控，便于复杂查询、报表统计和性能优化；动态 SQL 灵活；学习成本低，与现有 SQL 资产和 DBA 协作友好；通过 Mapper 接口加 XML/注解，代码结构清晰。\n\n缺点：简单 CRUD 也要手写 SQL 和映射，样板代码多（MyBatis-Plus 可缓解）；SQL 与数据库方言绑定，换库成本高；字段变更时多处 SQL 需同步修改；二级缓存一致性弱。总体适合 SQL 复杂、性能敏感的业务系统。",
+      "keyPoints": [
+        "ORM 是对象模型与关系表之间的映射",
+        "MyBatis 半自动：手写 SQL，框架做绑定与映射",
+        "优点是 SQL 可控、动态 SQL 灵活、易优化",
+        "缺点是 CRUD 样板多、方言绑定、缓存一致性弱"
+      ],
+      "followUps": [
+        "MyBatis-Plus 的 BaseMapper 如何减少 CRUD 样板？",
+        "什么场景下全自动 ORM 反而比 MyBatis 更合适？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0010",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "SQL注入",
+        "安全",
+        "MyBatis"
+      ],
+      "question": "什么是 SQL 注入？在 MyBatis 项目中如何防止？",
+      "aliases": [
+        "用户输入拼进 SQL 会有什么后果？",
+        "排序字段防注入为什么只能用白名单？"
+      ],
+      "answer": "SQL 注入是攻击者把恶意 SQL 片段作为输入传入应用，应用未做隔离就拼进查询语句，使数据库执行了攻击者构造的逻辑，例如输入 `' or '1'='1` 绕过登录校验，或用 `union select` 窃取其他表数据，严重时可删表、提权。\n\n在 MyBatis 中防注入的核心原则是参数与 SQL 结构分离：\n\n- 所有值参数用 `#{}` 绑定，走 `PreparedStatement` 预编译，输入永远被当作数据。\n- 表名、列名、排序字段等必须用 `${}` 的位置，先做白名单校验，只允许预定义枚举值通过，禁止直接拼用户输入。\n- `like` 查询把 `%` 拼在参数值里（如 `concat('%', #{kw}, '%')`），不要拼进 SQL 文本。\n- 辅助措施：数据库账号最小权限、关闭多语句执行、输入长度与格式校验、ORM/框架统一入口避免手写拼接。\n\n注意转义引号、过滤关键字只是治标，参数化绑定才是根本手段。",
+      "keyPoints": [
+        "注入本质是输入被当作 SQL 结构执行",
+        "值参数一律 #{} 预编译绑定",
+        "${} 位置用白名单校验标识符",
+        "like 通配符拼进参数值而非 SQL 文本",
+        "最小权限等是辅助，参数化才是根本"
+      ],
+      "followUps": [
+        "PreparedStatement 为什么能防注入？预编译在驱动和数据库各做了什么？",
+        "in 列表参数用 foreach 绑定和用 ${} 拼接，安全性有何不同？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "MyBatis",
+        "动态SQL"
+      ],
+      "question": "什么是 MyBatis 动态 SQL？常用标签有哪些？",
+      "aliases": [
+        "where、set、trim 标签解决什么问题？",
+        "foreach 批量插入怎么写？"
+      ],
+      "answer": "动态 SQL 指根据参数条件在运行时拼装出不同 SQL 的能力，避免在 Java 代码里手写字符串拼接。MyBatis 在 XML 中提供一组标签，内部基于 OGNL 表达式求值：\n\n- `<if test=\"...\">`：条件成立时拼接片段，常用于可选查询条件。\n- `<choose>/<when>/<otherwise>`：多分支选择，类似 switch。\n- `<where>`：自动添加 where 关键字并去除片段开头多余的 and/or。\n- `<set>`：用于 update，自动添加 set 并去除末尾多余逗号。\n- `<trim>`：更通用的前后缀增删工具，where/set 都是其特例。\n- `<foreach>`：遍历集合，常用于 `in (...)` 和批量插入，支持 separator、open、close。\n- `<bind>`：把 OGNL 表达式结果绑定为变量，如拼接 like 模式。\n\n使用时注意：foreach 的集合为空会生成非法 SQL，需提前判空；动态条件仍应配合 `#{}` 绑定参数，不要为了省事改用 `${}`。",
+      "keyPoints": [
+        "动态 SQL 按条件运行时拼装 SQL，基于 OGNL",
+        "if/choose 做条件分支，where/set/trim 处理关键字与逗号",
+        "foreach 用于 in 查询和批量插入",
+        "集合为空需判空，参数仍用 #{} 绑定"
+      ],
+      "followUps": [
+        "<where> 标签内部是如何处理多余 and/or 的？",
+        "批量插入用 foreach 和用 ExecutorType.BATCH 有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "mybatis-zh-cn-0012",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "MyBatis",
+        "执行流程",
+        "源码"
+      ],
+      "question": "说一下 MyBatis 的执行流程：从加载配置到返回结果经历了哪些步骤？",
+      "aliases": [
+        "SqlSession 是如何创建的，是否线程安全？",
+        "Mapper 方法调用后内部发生了什么？"
+      ],
+      "answer": "MyBatis 执行流程分初始化与运行两段。\n\n初始化：`SqlSessionFactoryBuilder` 解析 `mybatis-config.xml` 与各 Mapper XML/注解，把配置、插件、每个 statement（`MappedStatement`）注册进 `Configuration`，构建线程安全的 `SqlSessionFactory`（通常单例）。\n\n运行：工厂 `openSession()` 得到 `SqlSession`（非线程安全，用完关闭）。调用 Mapper 方法时，动态代理 `MapperProxy` 按接口方法定位 `MappedStatement`，交给 `Executor` 执行；Executor 先查一级缓存，未命中则由 `StatementHandler` 生成 SQL（动态 SQL 在此求值），`ParameterHandler` 用 `TypeHandler` 把参数绑到 `PreparedStatement`，JDBC 执行后 `ResultSetHandler` 按 resultMap 把结果集映射为对象返回。\n\n插件可拦截 Executor、StatementHandler、ParameterHandler、ResultSetHandler 四大组件，分页、数据权限等都基于此；与 Spring 集成时会话的创建与提交由 Spring 事务接管。",
+      "keyPoints": [
+        "初始化解析配置与 Mapper，构建单例 SqlSessionFactory",
+        "SqlSession 非线程安全，Mapper 调用走动态代理定位 statement",
+        "Executor 查一级缓存后经 StatementHandler/ParameterHandler 执行 JDBC",
+        "ResultSetHandler 完成结果映射，插件可拦截四大组件"
+      ],
+      "followUps": [
+        "一级缓存的 key 是由什么组成的？什么情况下会失效？",
+        "MyBatis 与 Spring 集成时 SqlSession 是如何与事务绑定的？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

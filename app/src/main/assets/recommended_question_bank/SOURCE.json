@@ -1,0 +1,160 @@
+{
+    "schemaVersion":  1,
+    "repositoryId":  "github:tokayye/interview-assistant-question-bank",
+    "repository":  "tokayye/interview-assistant-question-bank",
+    "repositoryUrl":  "https://github.com/tokayye/interview-assistant-question-bank",
+    "commitSha":  "3fc21e533e7ce3c1e810d9f94998438e37554c00",
+    "license":  "MIT",
+    "licenseFile":  "LICENSE",
+    "snapshotVersion":  "2026-12-16-544",
+    "questionCount":  544,
+    "dataFiles":  [
+                      {
+                          "path":  "data/ai-application-zh-cn.json",
+                          "bankId":  "ai-application-zh-cn",
+                          "version":  6,
+                          "questionCount":  96,
+                          "sha256":  "0f2882f527de896bffe9a7dbd85212425df9c520f34b135c7c05c0afddbb03c4"
+                      },
+                      {
+                          "path":  "data/algorithms-zh-cn.json",
+                          "bankId":  "algorithms-zh-cn",
+                          "version":  1,
+                          "questionCount":  2,
+                          "sha256":  "8d9804f7d85bdbeece8604a34d0756d7f2f4ed9a47dc09f84114c7495bca93f7"
+                      },
+                      {
+                          "path":  "data/behavioral-zh-cn.json",
+                          "bankId":  "behavioral-zh-cn",
+                          "version":  2,
+                          "questionCount":  9,
+                          "sha256":  "c70130073c4312f7dc617e238c06067e5186812f8ebe8c2da33e7b121dcb99a9"
+                      },
+                      {
+                          "path":  "data/career-zh-cn.json",
+                          "bankId":  "career-zh-cn",
+                          "version":  1,
+                          "questionCount":  6,
+                          "sha256":  "9cb3ae9185336d42cf164beb8f5fc56b1498c4c6713ff3839a680b31dd1b032d"
+                      },
+                      {
+                          "path":  "data/collections-zh-cn.json",
+                          "bankId":  "collections-zh-cn",
+                          "version":  1,
+                          "questionCount":  23,
+                          "sha256":  "5cc5f23583675e7de08ec26522c6bae524249a6e825732c5dd81b748b7e435a3"
+                      },
+                      {
+                          "path":  "data/computer-network-zh-cn.json",
+                          "bankId":  "computer-network-zh-cn",
+                          "version":  3,
+                          "questionCount":  26,
+                          "sha256":  "91153479f1b79e79571dfe94e5701f4a1a020ac29feec1f7cdc9eb6cb12f8b46"
+                      },
+                      {
+                          "path":  "data/concurrency-zh-cn.json",
+                          "bankId":  "concurrency-zh-cn",
+                          "version":  4,
+                          "questionCount":  49,
+                          "sha256":  "37742282541217b85af43955b1077e83ae70cd9dfe36bf515d1b1a88772deffb"
+                      },
+                      {
+                          "path":  "data/design-patterns-zh-cn.json",
+                          "bankId":  "design-patterns-zh-cn",
+                          "version":  1,
+                          "questionCount":  11,
+                          "sha256":  "fa5185173f003999749a1edb62be3b3861af8462549eaab2934f5c92dc0331ac"
+                      },
+                      {
+                          "path":  "data/elasticsearch-zh-cn.json",
+                          "bankId":  "elasticsearch-zh-cn",
+                          "version":  1,
+                          "questionCount":  8,
+                          "sha256":  "4a48f463166c5dad2bdaf6cb4d88727766e1ef9ff7d64fe1d5dd6e7092bbdd1e"
+                      },
+                      {
+                          "path":  "data/java-zh-cn.json",
+                          "bankId":  "java-zh-cn",
+                          "version":  7,
+                          "questionCount":  49,
+                          "sha256":  "d35039f1c02a05540ab17b4fe14b278b68664e66bae54a564c5c28a47673f9cc"
+                      },
+                      {
+                          "path":  "data/jvm-zh-cn.json",
+                          "bankId":  "jvm-zh-cn",
+                          "version":  4,
+                          "questionCount":  31,
+                          "sha256":  "d313ae2abe09e0795e30801be8b00ab05f395c11dd165bb3a4e76decb3a5242c"
+                      },
+                      {
+                          "path":  "data/linux-zh-cn.json",
+                          "bankId":  "linux-zh-cn",
+                          "version":  1,
+                          "questionCount":  14,
+                          "sha256":  "a052e622b5243b9ecac442898d0efd923c8c1e753acf0f6ff7ecd56a998d9935"
+                      },
+                      {
+                          "path":  "data/message-queue-zh-cn.json",
+                          "bankId":  "message-queue-zh-cn",
+                          "version":  2,
+                          "questionCount":  26,
+                          "sha256":  "b314be9cce72a25d75981d0a15e62673cbd541fffb85960d1c8afd25045802d7"
+                      },
+                      {
+                          "path":  "data/microservices-zh-cn.json",
+                          "bankId":  "microservices-zh-cn",
+                          "version":  4,
+                          "questionCount":  30,
+                          "sha256":  "c53d0be9b5988785cccee6164cb20f35f430b13d6f66927663e68ffb73e7da17"
+                      },
+                      {
+                          "path":  "data/mybatis-zh-cn.json",
+                          "bankId":  "mybatis-zh-cn",
+                          "version":  1,
+                          "questionCount":  12,
+                          "sha256":  "b6a14ae86f9893ef46a410cf05cc8802a2e63eabe3bbfd886c33cd609ea18c5e"
+                      },
+                      {
+                          "path":  "data/mysql-zh-cn.json",
+                          "bankId":  "mysql-zh-cn",
+                          "version":  3,
+                          "questionCount":  36,
+                          "sha256":  "1ddce9cd605d210724d2d82a26aaf6a8ed49228f38746ec01de70dca3c5e4982"
+                      },
+                      {
+                          "path":  "data/netty-zh-cn.json",
+                          "bankId":  "netty-zh-cn",
+                          "version":  1,
+                          "questionCount":  9,
+                          "sha256":  "808ab2116741195feaa8aa01bd5c328de923d40dd04fada554a78b94dff0d689"
+                      },
+                      {
+                          "path":  "data/redis-zh-cn.json",
+                          "bankId":  "redis-zh-cn",
+                          "version":  4,
+                          "questionCount":  35,
+                          "sha256":  "4a9a694f3085456936ba0a3e92e35eb0c1b1468ed45122119ab31973e9ceadac"
+                      },
+                      {
+                          "path":  "data/scenario-zh-cn.json",
+                          "bankId":  "scenario-zh-cn",
+                          "version":  3,
+                          "questionCount":  22,
+                          "sha256":  "2c400e9845822d988688238787b45bfb6cfbcbf61f1b83a4499da4868523d173"
+                      },
+                      {
+                          "path":  "data/spring-zh-cn.json",
+                          "bankId":  "spring-zh-cn",
+                          "version":  6,
+                          "questionCount":  49,
+                          "sha256":  "0c7a166390e16a9cb10154e5e358cfea18de5de61cc6bd09f573f604f8e093a9"
+                      },
+                      {
+                          "path":  "data/system-design-zh-cn.json",
+                          "bankId":  "system-design-zh-cn",
+                          "version":  1,
+                          "questionCount":  1,
+                          "sha256":  "ca4c593af313a9a1a9485b8494bf47d20ce681ce5252c8575fab99a52212fbcc"
+                      }
+                  ]
+}

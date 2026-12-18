@@ -1,0 +1,284 @@
+{
+  "schemaVersion": 1,
+  "bankId": "netty-zh-cn",
+  "title": "Netty",
+  "language": "zh-CN",
+  "version": 1,
+  "questions": [
+    {
+      "id": "netty-zh-cn-0001",
+      "type": "scenario",
+      "difficulty": "hard",
+      "tags": [
+        "Netty",
+        "NIO",
+        "Selector",
+        "CPU"
+      ],
+      "question": "Java NIO 为什么会导致 CPU 占用率 100%？如何排查和解决？",
+      "aliases": [
+        "Selector 空轮询是怎么回事？",
+        "NIO 服务 CPU 飙高有哪些常见原因？"
+      ],
+      "answer": "最经典的是 JDK NIO 在 Linux 上的 epoll 空轮询 bug：连接被异常关闭或 RST 后，`Selector.select()` 不阻塞、立即返回且无就绪事件，循环空转把 CPU 吃满，老版本 JDK 尤甚。其他常见原因：注册了 `OP_WRITE` 却不取消，写就绪几乎恒成立导致忙循环；`select()` 返回 0 时不做退避直接重试；业务逻辑在 IO 线程里做自旋等待或死循环。Netty 的应对：统计连续空轮询次数，达到阈值（默认 512）就重建 Selector 并迁移 Channel，绕开失效的 epoll；同时只在写不完时注册 `OP_WRITE`，写完立即取消。排查时看线程栈是否卡在 `select` 附近、用 `top -H` 定位热点线程，再检查连接异常关闭与写事件注册逻辑。升级 JDK 也能修复部分 epoll 问题。",
+      "keyPoints": [
+        "epoll 空轮询：select 不阻塞且无事件",
+        "OP_WRITE 常驻注册导致忙循环",
+        "Netty 空轮询达阈值重建 Selector 迁移 Channel",
+        "只在写不完时注册 OP_WRITE",
+        "排查：top -H 加线程栈定位"
+      ],
+      "followUps": [
+        "Netty 重建 Selector 时如何迁移 Channel？",
+        "为什么 OP_WRITE 不能一直注册？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Netty",
+        "粘包拆包",
+        "编解码"
+      ],
+      "question": "Netty 如何解决 TCP 粘包和拆包问题？",
+      "aliases": [
+        "TCP 为什么会粘包？Netty 有哪些拆包器？",
+        "自定义协议如何做消息分帧？"
+      ],
+      "answer": "TCP 是字节流协议，没有消息边界：发送方多次写入可能被合并成一次读到（粘包），一条大消息也可能被拆成多次读到（拆包），应用层必须自己分帧。Netty 提供现成解码器：`FixedLengthFrameDecoder` 定长分帧；`DelimiterBasedFrameDecoder` 按分隔符切分；`LineBasedFrameDecoder` 按行切分；最常用的是 `LengthFieldBasedFrameDecoder`，协议头带长度字段，按长度读满一帧再交付，并可跳过长度字段本身。自定义协议一般设计为魔数、版本、长度、类型、校验加消息体，用长度字段解码器或继承 `ByteToMessageDecoder` 手动累积缓冲、判断可读字节是否够一帧，不够就等待下次数据。注意设置最大帧长防止恶意大包耗尽内存，解码失败要关闭连接或丢弃坏帧。",
+      "keyPoints": [
+        "TCP 字节流无消息边界导致粘包拆包",
+        "定长、分隔符、按行、长度字段四种分帧",
+        "LengthFieldBasedFrameDecoder 最常用",
+        "自定义协议：魔数加长度加类型加校验",
+        "设置最大帧长防内存耗尽"
+      ],
+      "followUps": [
+        "LengthFieldBasedFrameDecoder 的参数如何设置？",
+        "半包时 ByteToMessageDecoder 如何处理？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Netty",
+        "核心组件",
+        "Channel"
+      ],
+      "question": "Netty 有哪些核心组件？各自负责什么？",
+      "aliases": [
+        "Channel、EventLoop、ChannelPipeline 分别是什么？",
+        "Netty 的核心抽象有哪些？"
+      ],
+      "answer": "核心组件可分三组。连接与事件：`Channel` 代表一条网络连接，封装读写与状态；`EventLoop` 是单线程事件循环，绑定一个线程处理注册在其上的 Channel 的 IO 与任务，`EventLoopGroup` 是其线程池；`ChannelFuture` 表示异步操作结果，可加监听器。处理链：`ChannelPipeline` 是 Handler 的双向链表，入站事件从头到尾、出站事件从尾到头流经 `ChannelHandler`，编解码、业务逻辑都以 Handler 形式插拔。启动与缓冲：`ServerBootstrap`/`Bootstrap` 负责组装配置启动服务；`ByteBuf` 是 Netty 的字节容器，支持池化、引用计数、读写双指针，替代原生 `ByteBuffer`。理解主线：连接注册到 EventLoop，数据经 Pipeline 上的 Handler 逐级处理。",
+      "keyPoints": [
+        "Channel 代表一条连接",
+        "EventLoop 单线程处理 IO 与任务",
+        "ChannelPipeline 是 Handler 双向链表",
+        "入站头到尾、出站尾到头",
+        "Bootstrap 负责启动组装",
+        "ByteBuf 池化、引用计数、双指针"
+      ],
+      "followUps": [
+        "ChannelHandlerContext 有什么作用？",
+        "为什么 Handler 要区分入站和出站？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Netty",
+        "NIO",
+        "网络框架"
+      ],
+      "question": "什么是 Netty？为什么要用 Netty？",
+      "aliases": [
+        "Netty 解决了原生 NIO 的哪些问题？",
+        "什么场景适合引入 Netty？"
+      ],
+      "answer": "Netty 是基于 Java NIO 的异步事件驱动网络框架，用于快速开发高性能的 TCP/UDP 服务端与客户端。原生 NIO 虽然非阻塞，但 API 繁琐、需要自己处理粘包拆包、断线重连、线程模型，且有 epoll 空轮询等坑，直接用很容易写出不稳定的代码。Netty 把这些封装好：Reactor 线程模型开箱即用，Pipeline 机制让编解码与业务解耦，`ByteBuf` 池化减少内存分配与 GC，内置多种协议编解码器和 SSL 支持。Dubbo、RocketMQ、Elasticsearch 等中间件都用它做通信层。适合长连接、高并发、自定义协议的场景，如 RPC、消息推送、游戏网关；普通 HTTP 业务用 Spring MVC/WebFlux 即可，不必直接下沉到 Netty。",
+      "keyPoints": [
+        "异步事件驱动的 NIO 网络框架",
+        "原生 NIO API 繁琐且坑多",
+        "Reactor 模型、Pipeline、ByteBuf 池化",
+        "内置编解码器与 SSL 支持",
+        "适合长连接、高并发、自定义协议",
+        "普通 HTTP 业务不必直接用"
+      ],
+      "followUps": [
+        "Netty 和 Tomcat 的 NIO 模型有什么区别？",
+        "WebFlux 与 Netty 是什么关系？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Netty",
+        "FastThreadLocal",
+        "线程模型"
+      ],
+      "question": "Netty 的 FastThreadLocal 是什么？它比 JDK ThreadLocal 快在哪里？",
+      "aliases": [
+        "FastThreadLocal 的实现原理是什么？",
+        "为什么 Netty 不直接用 ThreadLocal？"
+      ],
+      "answer": "JDK `ThreadLocal` 用哈希表存储，`get/set` 要算哈希、处理冲突，频繁访问开销明显。Netty 的 `FastThreadLocal` 换思路：每个 `FastThreadLocal` 实例在创建时分配一个全局递增的索引，线程私有的 `InternalThreadLocalMap` 内部是一个数组，读写就是按索引下标直接访问数组元素，O(1) 且无哈希冲突。配合 `FastThreadLocalThread` 线程类，map 直接挂在线程对象上，取 map 也更快；普通线程则退化为用 JDK ThreadLocal 存放 map。Netty 内部用它存 `Recycler` 对象池、缓冲区等每线程数据，避免同步竞争。代价是索引只增不减、数组可能变大，且同样要注意线程池复用时的数据清理，防止内存泄漏。",
+      "keyPoints": [
+        "JDK ThreadLocal 基于哈希表有冲突开销",
+        "FastThreadLocal 用全局索引加数组下标访问",
+        "InternalThreadLocalMap 挂在 FastThreadLocalThread 上",
+        "用于每线程的对象池与缓冲区",
+        "注意索引增长与线程池清理"
+      ],
+      "followUps": [
+        "FastThreadLocal 如何避免内存泄漏？",
+        "普通线程使用 FastThreadLocal 会怎样？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Netty",
+        "对象池",
+        "ByteBuf",
+        "内存管理"
+      ],
+      "question": "Netty 对象池的实现原理是什么？",
+      "aliases": [
+        "PooledByteBufAllocator 如何分配内存？",
+        "Recycler 是如何回收对象的？"
+      ],
+      "answer": "Netty 对象池分两层。字节缓冲池 `PooledByteBufAllocator` 借鉴 jemalloc：预分配大块内存 Chunk（默认 16MB），按 Page 切分，用完全二叉树管理子页分配，记录节点使用状态实现快速分配与释放；按线程划分 `PoolArena` 减少锁竞争，线程本地缓存 `PoolThreadCache` 存放常用规格的缓冲，分配回收优先走本地缓存，无锁且快。普通对象池 `Recycler` 用每线程的栈式结构：对象回收时压入当前线程的回收栈，获取时优先弹出复用，跨线程回收则通过弱引用队列延迟处理，避免同步。池化的目的都是减少频繁分配带来的 GC 压力与内存碎片。代价是实现复杂，且池化对象必须手动 `release` 归还，漏放会泄漏、重复放会数据错乱，需靠引用计数与泄漏检测兜底。",
+      "keyPoints": [
+        "PooledByteBufAllocator 借鉴 jemalloc 分级分配",
+        "Chunk 切 Page，二叉树管理分配状态",
+        "PoolArena 分线程、PoolThreadCache 本地缓存",
+        "Recycler 用每线程栈回收普通对象",
+        "池化对象须手动 release，防泄漏与重复释放"
+      ],
+      "followUps": [
+        "ByteBuf 的引用计数如何工作？",
+        "如何开启 Netty 的内存泄漏检测？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Netty",
+        "延迟任务",
+        "HashedWheelTimer"
+      ],
+      "question": "Netty 延迟任务的实现算法是什么？",
+      "aliases": [
+        "HashedWheelTimer 的时间轮原理是什么？",
+        "EventLoop 的 schedule 如何实现？"
+      ],
+      "answer": "Netty 有两套延迟机制。`EventLoop.schedule` 用优先队列按截止时间排序任务，事件循环每轮计算最近任务的等待时间作为 `select` 超时，到期执行，适合数量不多的精确延迟。`HashedWheelTimer` 是时间轮算法：一个环形数组即轮子，每格代表一个时间刻度（默认 100ms），任务按延迟算出应落入的格子与剩余圈数，指针每刻度前进一步，执行该格中圈数归零的任务。插入和删除都是 O(1)，海量定时任务时远优于优先队列的 O(log n)，代价是精度只到刻度级别。它常用于连接空闲检测、超时关闭、心跳等允许误差的场景；需要精确到毫秒的少量任务用 `schedule`。注意时间轮线程要正确 `stop`，且任务执行应轻量，避免阻塞指针推进。",
+      "keyPoints": [
+        "EventLoop.schedule 用优先队列，精确延迟",
+        "HashedWheelTimer 时间轮：环形数组加圈数",
+        "时间轮插入删除 O(1)，适合海量任务",
+        "精度只到刻度，适合空闲检测与心跳",
+        "任务应轻量，避免阻塞时间轮"
+      ],
+      "followUps": [
+        "时间轮如何处理跨多圈的长延迟任务？",
+        "IdleStateHandler 底层用的是哪套机制？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Netty",
+        "零拷贝",
+        "ByteBuf"
+      ],
+      "question": "Netty 的零拷贝技术体现在哪些方面？",
+      "aliases": [
+        "Netty 如何减少数据拷贝？",
+        "CompositeByteBuf 和 slice 算零拷贝吗？"
+      ],
+      "answer": "Netty 的零拷贝是多层面的。操作系统层：发送文件时用 `FileRegion` 包装，底层走 `FileChannel.transferTo`，数据在内核中直接从文件到 socket，避免拷贝到用户态。缓冲层：`ByteBuf` 的 `slice`、`duplicate` 只创建共享底层内存的视图，不复制数据；`CompositeByteBuf` 把多个缓冲逻辑拼成一个，合并消息头与消息体时无需拷贝；`DirectByteBuf` 使用堆外内存，IO 时避免堆内存到堆外的额外拷贝。写出层：聚集写把多个缓冲一次 `writev` 发出，减少系统调用。要注意引用计数：视图共享内存，释放时机要协调；堆外内存分配释放成本高，靠池化摊薄。严格说只有 `transferTo` 是内核级零拷贝，其余是应用层免拷贝，但效果同样是减少内存搬运与 GC。",
+      "keyPoints": [
+        "FileRegion 走 transferTo 内核零拷贝",
+        "slice/duplicate 共享内存只建视图",
+        "CompositeByteBuf 逻辑拼接不拷贝",
+        "堆外内存避免 IO 时额外拷贝",
+        "聚集写减少系统调用",
+        "注意引用计数与释放时机"
+      ],
+      "followUps": [
+        "堆外内存有什么缺点？",
+        "sendfile 与 mmap 两种零拷贝如何选择？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "netty-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Netty",
+        "线程模型",
+        "Reactor"
+      ],
+      "question": "谈谈你对 Netty 线程模型的理解。",
+      "aliases": [
+        "Netty 的主从 Reactor 模型是怎样的？",
+        "bossGroup 和 workerGroup 分别做什么？"
+      ],
+      "answer": "Netty 采用主从 Reactor 多线程模型。`bossGroup` 负责监听端口、接受新连接（Accept），通常 1 个线程即可；`workerGroup` 负责已建立连接的读写 IO 与事件处理，线程数默认 CPU 核数两倍。新连接被接受后注册到 worker 组中某个 `EventLoop`，此后该连接的所有 IO 与任务都由这一个线程串行处理——这是关键设计：同一 Channel 的事件无并发，业务代码在 Handler 中无需加锁，也避免线程切换。`EventLoop` 本质是单线程事件循环，轮询 Selector、处理就绪事件、执行任务队列与定时任务。若业务逻辑耗时，应把任务提交到业务线程池，避免阻塞 EventLoop 拖垮其上所有连接；回写结果时 Netty 会自动切回对应 EventLoop 线程执行。",
+      "keyPoints": [
+        "主从 Reactor：boss 接受连接，worker 处理 IO",
+        "一个 Channel 绑定一个 EventLoop 串行处理",
+        "同连接事件无并发，Handler 免加锁",
+        "EventLoop 轮询 Selector 并执行任务队列",
+        "耗时业务须转业务线程池，防阻塞 IO 线程"
+      ],
+      "followUps": [
+        "为什么一个 EventLoop 可以处理多个 Channel？",
+        "在 Handler 里直接查数据库有什么问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

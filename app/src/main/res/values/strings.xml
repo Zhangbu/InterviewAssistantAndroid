@@ -492,6 +492,7 @@
     <string name="overlay_action_pause_answer_updates">Pause answer updates</string>
     <string name="overlay_action_resume_answer_updates">Resume answer updates</string>
     <string name="overlay_action_stop_generation">Stop generating</string>
+    <string name="overlay_action_stop_assist">Stop assist</string>
     <string name="overlay_action_latest">New content · Latest</string>
 <string name="overlay_action_new_question">New question · Latest</string>
 <string name="overlay_action_raw">Original transcript</string>
@@ -613,6 +614,7 @@
     <string name="ui_b_live_jump_to_latest">New content · Jump to latest</string>
     <string name="ui_b_live_action_pause_capture">Pause capture</string>
     <string name="ui_b_live_action_stop_generating">Stop generating</string>
+    <string name="ui_b_live_action_stop_assist">Stop assist</string>
     <string name="ui_b_live_action_close_overlay">Close overlay</string>
     <string name="ui_b_live_action_open_overlay">Show overlay</string>
     <string name="ui_b_live_action_semantics_hint">Pause capture keeps current answer; Stop generating cancels streaming; Close overlay hides only the floating window.</string>

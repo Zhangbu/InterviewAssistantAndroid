@@ -37,6 +37,9 @@
     <string name="history_kind_live">Live</string>
     <string name="history_kind_mock">Mock</string>
     <string name="history_session_counts">%1$d Qs · %2$d/%1$d my answers</string>
+    <string name="history_duration_value">Duration %1$s</string>
+    <string name="history_detail_started_at">Started %1$s</string>
+    <string name="history_detail_ended_at">Ended %1$s</string>
     <string name="history_badge_reviewed">AI Reviewed</string>
     <string name="history_badge_timeline_count">%1$d timeline lines</string>
 
@@ -163,6 +166,7 @@
     <string name="history_backup_import_success">Restore complete: %1$d added, %2$d merged, %3$d unchanged.</string>
     <string name="history_backup_import_failed">Backup validation or restore failed (existing data untouched): %1$s</string>
     <string name="history_action_retry_restore_recovery">Retry Restore Recovery</string>
+    <string name="history_action_retry_load_history">Retry Loading History</string>
     <string name="history_action_retry_pending_cleanup">Retry Pending Cleanup</string>
     <string name="history_action_retry_privacy_sync">Retry Saving Privacy Settings</string>
     <string name="history_live_status_saved">Saved to interview history</string>

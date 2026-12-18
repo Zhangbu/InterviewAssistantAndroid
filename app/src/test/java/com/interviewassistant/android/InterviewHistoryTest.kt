@@ -4648,4 +4648,483 @@ class InterviewHistoryTest {
                 enState.transcriptOverflowWarning.contains("non-recoverable"),
         )
     }
+
+    @Test
+    fun bankDefaults_endActiveLiveSessionArchivesInPlaceIdempotentlyAndSurvivesRestart() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+        val session = controller.startNewLiveSessionDetailed(company = "停止归档场", persistImmediately = true).getOrThrow()
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(
+            controller.recordLiveTurn(
+                token,
+                HistoryTurnRecord(
+                    id = "stop-turn-1",
+                    timestampEpochMs = now,
+                    question = "请介绍缓存穿透",
+                    aiSuggestedAnswer = "使用布隆过滤器。",
+                ),
+            ),
+        )
+        now += 65_000L
+        val archived = controller.endActiveLiveSession(session.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.ARCHIVED, archived.status)
+        assertTrue(archived.isArchived)
+        assertEquals(session.id, archived.sessionId)
+        assertEquals(now, archived.session!!.endedAtEpochMs)
+        assertEquals(65_000L, archived.session!!.durationMs)
+        assertNull(controller.activeLiveSession())
+        assertEquals(1, controller.state.value.sessions.count { it.id == session.id })
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+
+        // Late writes bound to the ended session token must be rejected after archiving.
+        assertFalse(
+            controller.recordLiveTurn(
+                token,
+                HistoryTurnRecord(id = "stop-late", timestampEpochMs = now, question = "迟到写入", aiSuggestedAnswer = "不应写入"),
+            ),
+        )
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+
+        // Repeated stop never duplicates the record or overwrites the original end time.
+        val repeated = controller.endActiveLiveSession(session.id, endedAtEpochMs = now + 10_000L)
+        assertEquals(LiveSessionArchiveStatus.ALREADY_ARCHIVED, repeated.status)
+        assertEquals(now, repeated.session!!.endedAtEpochMs)
+        assertEquals(1, controller.state.value.sessions.count { it.id == session.id })
+
+        // Restart keeps the ended record visible with time, duration and Q&A.
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 20_000L })
+        val restored = restarted.sessionById(session.id)!!
+        assertEquals(now, restored.endedAtEpochMs)
+        assertEquals(65_000L, restored.durationMs)
+        assertEquals("停止归档场", restored.company)
+        assertEquals("请介绍缓存穿透", restored.turns.single().question)
+        assertNull(restarted.activeLiveSession())
+
+        // Codec: endedAt round-trips, legacy records without endedAt stay readable; invalid earlier value is rejected.
+        val encoded = InterviewHistoryCodec.encodeSession(restored)
+        assertEquals(now, InterviewHistoryCodec.decodeSession(encoded).endedAtEpochMs)
+        val legacy = JSONObject(encoded.toString()).apply { remove("endedAtEpochMs") }
+        assertNull(InterviewHistoryCodec.decodeSession(legacy).endedAtEpochMs)
+        val invalid = JSONObject(encoded.toString()).put("endedAtEpochMs", restored.startedAtEpochMs - 1L)
+        assertNull(InterviewHistoryCodec.decodeSession(invalid).endedAtEpochMs)
+
+        assertEquals("01:05", InterviewHistoryExporter.formatDuration(65_000L))
+        assertEquals("1:01:05", InterviewHistoryExporter.formatDuration(3_665_000L))
+        val markdown = InterviewHistoryExporter.exportMarkdown(restored, useChinese = true)
+        assertTrue(markdown.contains("01:05"))
+        assertTrue(markdown.contains("时长"))
+    }
+
+    @Test
+    fun bankDefaults_endActiveLiveSessionNoContentAndStorageFailureRetry() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val failWrite = AtomicBoolean(false)
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    throw IOException("Injected stop archive disk failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+
+        // Empty active session: no turns/transcript, so stop must not fabricate content and releases the live pointer.
+        val empty = controller.startNewLiveSessionDetailed(company = "空场", persistImmediately = true).getOrThrow()
+        val emptyResult = controller.endActiveLiveSession(empty.id, endedAtEpochMs = now + 1_000L)
+        assertEquals(LiveSessionArchiveStatus.NO_CONTENT, emptyResult.status)
+        assertFalse(emptyResult.isArchived)
+        assertNull(controller.activeLiveSession())
+        assertEquals(1, controller.state.value.sessions.count { it.id == empty.id })
+        assertNull(controller.sessionById(empty.id)!!.endedAtEpochMs)
+
+        // Session with content: storage failure keeps active pointer/content intact for retry.
+        val content = controller.startNewLiveSessionDetailed(company = "重试场", persistImmediately = true).getOrThrow()
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(token, HistoryTurnRecord(id = "retry-1", question = "重试题", aiSuggestedAnswer = "重试答")))
+        now += 5_000L
+        val startOfContent = content.startedAtEpochMs
+        failWrite.set(true)
+        val failed = controller.endActiveLiveSession(content.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.STORAGE_FAILED, failed.status)
+        assertNotNull(failed.errorMessage)
+        assertEquals(content.id, controller.activeLiveSession()?.id)
+        assertNull(controller.sessionById(content.id)!!.endedAtEpochMs)
+        assertEquals(1, controller.sessionById(content.id)!!.turns.size)
+
+        failWrite.set(false)
+        val retried = controller.endActiveLiveSession(content.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.ARCHIVED, retried.status)
+        assertEquals(now, retried.session!!.endedAtEpochMs)
+        assertEquals(now - startOfContent, retried.session!!.durationMs)
+        assertEquals(1, controller.state.value.sessions.count { it.id == content.id })
+        assertEquals(1, controller.sessionById(content.id)!!.turns.size)
+        assertNull(controller.activeLiveSession())
+
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 1_000L })
+        assertEquals(now, restarted.sessionById(content.id)!!.endedAtEpochMs)
+        assertTrue(restarted.state.value.sessions.any { it.id == content.id && it.turns.size == 1 })
+    }
+
+    @Test
+    fun bankDefaults_historyInitializationFailureIsFailClosedPreservesDataAndRetryRecoversActiveSession() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val seededStore = InterviewHistoryStore(dir)
+        val seeder = InterviewHistoryController(seededStore, nowProvider = { now })
+        val archived = seeder.startNewLiveSessionDetailed(company = "已完成场", persistImmediately = true).getOrThrow()
+        assertTrue(
+            seeder.recordLiveTurn(
+                seeder.captureLiveWriteToken()!!,
+                HistoryTurnRecord(id = "init-1", timestampEpochMs = now, question = "已完成题", aiSuggestedAnswer = "已完成答"),
+            ),
+        )
+        now += 1_000L
+        assertEquals(
+            LiveSessionArchiveStatus.ARCHIVED,
+            seeder.endActiveLiveSession(archived.id, endedAtEpochMs = now).status,
+        )
+        val active = seeder.startNewLiveSessionDetailed(company = "活跃场", persistImmediately = true).getOrThrow()
+        assertTrue(
+            seeder.recordLiveTurn(
+                seeder.captureLiveWriteToken()!!,
+                HistoryTurnRecord(id = "init-2", timestampEpochMs = now, question = "活跃题", aiSuggestedAnswer = "活跃答"),
+            ),
+        )
+        val settingsBefore = File(dir, InterviewHistoryStore.SETTINGS_FILE).readBytes()
+        val filesBefore = dir.walkTopDown()
+            .filter { it.isFile }
+            .associate { it.relativeTo(dir).path to it.readBytes() }
+        assertTrue(File(dir, InterviewHistoryStore.SETTINGS_FILE).isFile)
+        assertTrue(File(dir, "${InterviewHistoryStore.SESSIONS_SUBDIR}/${archived.id}.json").isFile)
+        assertTrue(File(dir, "${InterviewHistoryStore.SESSIONS_SUBDIR}/${active.id}.json").isFile)
+
+        var failActiveRead = true
+        val writes = AtomicInteger(0)
+        val deletes = AtomicInteger(0)
+        val pendingCleanupWrites = AtomicInteger(0)
+        val fallbackWrites = AtomicInteger(0)
+        val failingStore = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                writes.incrementAndGet()
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+            deleteFile = { file ->
+                deletes.incrementAndGet()
+                file.delete()
+            },
+            readSessionText = { file ->
+                if (failActiveRead && file.name == "${active.id}.json") {
+                    throw IOException("Injected history read failure")
+                }
+                file.readText(StandardCharsets.UTF_8)
+            },
+        )
+        val controller = InterviewHistoryController(
+            store = failingStore,
+            nowProvider = { now },
+            readPendingCleanup = { PendingHistoryCleanupState(pendingDeleteSessionIds = setOf("sess-pending-other")) },
+            writePendingCleanup = {
+                pendingCleanupWrites.incrementAndGet()
+                true
+            },
+            writeActiveLivePointerFallback = {
+                fallbackWrites.incrementAndGet()
+                true
+            },
+        )
+
+        // Init failure: explicit failure state, valid readable sessions preserved, no destructive side effects.
+        assertTrue(controller.state.value.historyLoadFailed)
+        assertFalse(controller.state.value.restoreRecoveryPending)
+        assertNotNull(controller.state.value.lastError)
+        assertNotNull(controller.state.value.historyLoadError)
+        assertTrue(controller.state.value.sessions.any { it.id == archived.id })
+        assertFalse(controller.state.value.sessions.any { it.id == active.id })
+        assertNull(controller.activeLiveSession())
+        assertEquals(0, writes.get())
+        assertEquals(0, deletes.get())
+        assertEquals(0, pendingCleanupWrites.get())
+        assertEquals(0, fallbackWrites.get())
+        assertTrue(File(dir, InterviewHistoryStore.SETTINGS_FILE).readBytes().contentEquals(settingsBefore))
+        filesBefore.forEach { (path, bytes) ->
+            assertTrue("Expected preserved file $path", File(dir, path).readBytes().contentEquals(bytes))
+        }
+
+        // Fail-closed writes are blocked; loading failure is never treated as an empty session.
+        assertNull(controller.captureLiveWriteToken())
+        assertNull(controller.startNewLiveSession(company = "阻断新建", persistImmediately = true))
+        val blockedArchive = controller.endActiveLiveSession(active.id, endedAtEpochMs = now + 10_000L)
+        assertEquals(LiveSessionArchiveStatus.RESTORE_BLOCKED, blockedArchive.status)
+        assertFalse(blockedArchive.isArchived)
+        assertNull(controller.sessionById(active.id))
+        assertEquals(0, writes.get())
+        assertEquals(0, deletes.get())
+
+        // Retry while still unreadable stays fail-closed and keeps every file/session intact.
+        assertTrue(controller.retryLoadHistory().isFailure)
+        assertTrue(controller.state.value.historyLoadFailed)
+        assertTrue(controller.state.value.sessions.any { it.id == archived.id })
+        assertEquals(0, writes.get())
+        assertEquals(0, deletes.get())
+        assertEquals(0, pendingCleanupWrites.get())
+        filesBefore.forEach { (path, bytes) ->
+            assertTrue("Expected preserved file $path after failed retry", File(dir, path).readBytes().contentEquals(bytes))
+        }
+
+        // Once readable, retry succeeds, restores both sessions and the original active live session read-only.
+        failActiveRead = false
+        val retried = controller.retryLoadHistory()
+        assertTrue(retried.isSuccess)
+        assertEquals(2, retried.getOrThrow())
+        assertFalse(controller.state.value.historyLoadFailed)
+        assertNull(controller.state.value.historyLoadError)
+        assertNull(controller.state.value.lastError)
+        assertEquals(active.id, controller.activeLiveSession()?.id)
+        assertEquals(2, controller.state.value.sessions.size)
+        assertEquals(1, controller.sessionById(active.id)!!.turns.size)
+        assertEquals(0, writes.get())
+        assertEquals(0, deletes.get())
+        assertEquals(0, pendingCleanupWrites.get())
+        assertEquals(now, controller.sessionById(archived.id)!!.endedAtEpochMs)
+
+        // Real controller reconstruction confirms the recovered active session survives restart.
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 5_000L })
+        assertFalse(restarted.state.value.historyLoadFailed)
+        assertEquals(2, restarted.state.value.sessions.size)
+        assertEquals(active.id, restarted.activeLiveSession()?.id)
+        assertEquals(1, restarted.sessionById(active.id)!!.turns.size)
+        assertEquals(now, restarted.sessionById(archived.id)!!.endedAtEpochMs)
+    }
+
+    @Test
+    fun bankDefaults_historyDirectoryListingFailureIsNeverTreatedAsEmptyAndRecovers() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val seeded = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now })
+        val session = seeded.startNewLiveSessionDetailed(company = "目录失败场", persistImmediately = true).getOrThrow()
+        assertTrue(
+            seeded.recordLiveTurn(
+                seeded.captureLiveWriteToken()!!,
+                HistoryTurnRecord(id = "list-1", timestampEpochMs = now, question = "目录题", aiSuggestedAnswer = "目录答"),
+            ),
+        )
+        val sessionFile = File(dir, "${InterviewHistoryStore.SESSIONS_SUBDIR}/${session.id}.json")
+        val original = sessionFile.readBytes()
+        var failListing = true
+        val writes = AtomicInteger(0)
+        val failingStore = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                writes.incrementAndGet()
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+            listSessionFiles = { sessionsDir ->
+                if (failListing) null
+                else sessionsDir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+            },
+        )
+        val controller = InterviewHistoryController(failingStore, nowProvider = { now })
+        assertTrue(controller.state.value.historyLoadFailed)
+        assertNotNull(controller.state.value.lastError)
+        assertTrue(controller.state.value.sessions.isEmpty())
+        assertTrue(sessionFile.readBytes().contentEquals(original))
+        assertNull(controller.captureLiveWriteToken())
+        assertEquals(0, writes.get())
+
+        assertTrue(controller.retryLoadHistory().isFailure)
+        assertTrue(controller.state.value.historyLoadFailed)
+        assertTrue(sessionFile.readBytes().contentEquals(original))
+        assertEquals(0, writes.get())
+
+        failListing = false
+        assertTrue(controller.retryLoadHistory().isSuccess)
+        assertFalse(controller.state.value.historyLoadFailed)
+        assertEquals(session.id, controller.activeLiveSession()?.id)
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun bankDefaults_archivePointerCleanupFailureIsNeverSuccessAndRetryOrRestartHealsWithoutDuplicates() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        var failSettingsWrite = false
+        val sessionWrites = AtomicInteger(0)
+        val fallback = AtomicReference<String?>(null)
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (file.name == InterviewHistoryStore.SETTINGS_FILE && failSettingsWrite) {
+                    throw IOException("Injected active pointer settings write failure")
+                }
+                if (file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    sessionWrites.incrementAndGet()
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        fun newController(historyStore: InterviewHistoryStore, at: Long = now) = InterviewHistoryController(
+            store = historyStore,
+            nowProvider = { at },
+            readActiveLivePointerFallback = { fallback.get() },
+            writeActiveLivePointerFallback = { value ->
+                fallback.set(value)
+                true
+            },
+        )
+        val controller = newController(store)
+        val session = controller.startNewLiveSessionDetailed(company = "指针失败归档场", persistImmediately = true).getOrThrow()
+        assertTrue(
+            controller.recordLiveTurn(
+                controller.captureLiveWriteToken()!!,
+                HistoryTurnRecord(id = "ptr-1", timestampEpochMs = now, question = "指针题", aiSuggestedAnswer = "指针答"),
+            ),
+        )
+        now += 5_000L
+        val baselineSessionWrites = sessionWrites.get()
+        failSettingsWrite = true
+
+        val pointerFailed = controller.endActiveLiveSession(session.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED, pointerFailed.status)
+        assertFalse(pointerFailed.isArchived)
+        assertNotNull(pointerFailed.errorMessage)
+        assertEquals(session.id, pointerFailed.sessionId)
+        assertEquals(now, controller.sessionById(session.id)!!.endedAtEpochMs)
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+        assertNull(controller.activeLiveSession())
+        assertTrue(controller.state.value.hasPendingActiveSessionSync)
+        assertEquals(InterviewHistoryController.ACTIVE_LIVE_POINTER_NONE, fallback.get())
+        assertEquals(baselineSessionWrites + 1, sessionWrites.get())
+
+        // Repeated stop while pointer save still fails never rewrites the archived session or changes endedAt.
+        val repeatedFailed = controller.endActiveLiveSession(session.id, endedAtEpochMs = now + 99_000L)
+        assertEquals(LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED, repeatedFailed.status)
+        assertFalse(repeatedFailed.isArchived)
+        assertNotNull(repeatedFailed.errorMessage)
+        assertEquals(now, controller.sessionById(session.id)!!.endedAtEpochMs)
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+        assertEquals(baselineSessionWrites + 1, sessionWrites.get())
+
+        // Restart after pointer failure: disk settings still had the old active pointer, fallback says NONE.
+        // Startup must clear it, never re-attach or duplicate the already archived session.
+        val restartedAfterFailure = newController(InterviewHistoryStore(dir), at = now + 1_000L)
+        assertFalse(restartedAfterFailure.state.value.historyLoadFailed)
+        assertNull(restartedAfterFailure.activeLiveSession())
+        assertNull(restartedAfterFailure.state.value.activeLiveSessionId)
+        assertNull(fallback.get())
+        assertEquals(1, restartedAfterFailure.state.value.sessions.count { it.id == session.id })
+        assertEquals(now, restartedAfterFailure.sessionById(session.id)!!.endedAtEpochMs)
+        assertEquals(1, restartedAfterFailure.sessionById(session.id)!!.turns.size)
+        assertEquals(baselineSessionWrites + 1, sessionWrites.get())
+
+        // Retry in the original controller after storage recovers only heals the pointer, no duplicate archive.
+        failSettingsWrite = false
+        val healed = controller.endActiveLiveSession(session.id, endedAtEpochMs = now + 120_000L)
+        assertEquals(LiveSessionArchiveStatus.ALREADY_ARCHIVED, healed.status)
+        assertTrue(healed.isArchived)
+        assertNull(healed.errorMessage)
+        assertEquals(now, healed.session!!.endedAtEpochMs)
+        assertEquals(now, controller.sessionById(session.id)!!.endedAtEpochMs)
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+        assertFalse(controller.state.value.hasPendingActiveSessionSync)
+        assertNull(controller.activeLiveSession())
+        assertNull(fallback.get())
+        assertEquals(baselineSessionWrites + 1, sessionWrites.get())
+        assertEquals(1, controller.state.value.sessions.count { it.id == session.id })
+
+        val restartedAfterHeal = newController(InterviewHistoryStore(dir), at = now + 2_000L)
+        assertEquals(1, restartedAfterHeal.state.value.sessions.count { it.id == session.id })
+        assertEquals(now, restartedAfterHeal.sessionById(session.id)!!.endedAtEpochMs)
+        assertNull(restartedAfterHeal.activeLiveSession())
+    }
+
+    @Test
+    fun bankDefaults_emptyAndAlreadyArchivedPointerCleanupFailureStayDistinctFromSuccess() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        var failSettingsWrite = false
+        val fallback = AtomicReference<String?>(null)
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (file.name == InterviewHistoryStore.SETTINGS_FILE && failSettingsWrite) {
+                    throw IOException("Injected pointer settings write failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        fun newController(historyStore: InterviewHistoryStore, at: Long = now) = InterviewHistoryController(
+            store = historyStore,
+            nowProvider = { at },
+            readActiveLivePointerFallback = { fallback.get() },
+            writeActiveLivePointerFallback = { value ->
+                fallback.set(value)
+                true
+            },
+        )
+        val controller = newController(store)
+
+        // Empty session: pointer cleanup failure must surface as POINTER_CLEANUP_FAILED, not NO_CONTENT success.
+        val empty = controller.startNewLiveSessionDetailed(company = "空场指针失败", persistImmediately = true).getOrThrow()
+        val sessionFile = File(dir, "${InterviewHistoryStore.SESSIONS_SUBDIR}/${empty.id}.json")
+        val emptyOriginal = sessionFile.readBytes()
+        failSettingsWrite = true
+        val emptyFailed = controller.endActiveLiveSession(empty.id, endedAtEpochMs = now + 1_000L)
+        assertEquals(LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED, emptyFailed.status)
+        assertFalse(emptyFailed.isArchived)
+        assertNotNull(emptyFailed.errorMessage)
+        assertNull(controller.sessionById(empty.id)!!.endedAtEpochMs)
+        assertTrue(controller.state.value.hasPendingActiveSessionSync)
+        assertTrue(sessionFile.readBytes().contentEquals(emptyOriginal))
+
+        failSettingsWrite = false
+        val emptyHealed = controller.endActiveLiveSession(empty.id, endedAtEpochMs = now + 2_000L)
+        assertEquals(LiveSessionArchiveStatus.NO_CONTENT, emptyHealed.status)
+        assertFalse(emptyHealed.isArchived)
+        assertNull(emptyHealed.errorMessage)
+        assertFalse(controller.state.value.hasPendingActiveSessionSync)
+        assertNull(controller.activeLiveSession())
+        assertNull(controller.sessionById(empty.id)!!.endedAtEpochMs)
+
+        // Already archived session with a stale persisted active pointer: cleanup failure must not report
+        // ALREADY_ARCHIVED success and retry must neither rewrite nor change endedAt or duplicate turns.
+        val archived = controller.startNewLiveSessionDetailed(company = "已归档指针场", persistImmediately = true).getOrThrow()
+        assertTrue(
+            controller.recordLiveTurn(
+                controller.captureLiveWriteToken()!!,
+                HistoryTurnRecord(id = "arch-1", timestampEpochMs = now, question = "归档题", aiSuggestedAnswer = "归档答"),
+            ),
+        )
+        now += 3_000L
+        assertEquals(LiveSessionArchiveStatus.ARCHIVED, controller.endActiveLiveSession(archived.id, endedAtEpochMs = now).status)
+        val archivedFile = File(dir, "${InterviewHistoryStore.SESSIONS_SUBDIR}/${archived.id}.json")
+        val archivedBytes = archivedFile.readBytes()
+        // Simulate a stale settings pointer left behind by a crash before pointer persistence.
+        val seededSettings = InterviewHistoryStore(dir).loadSettings().copy(activeLiveSessionId = archived.id)
+        assertTrue(InterviewHistoryStore(dir).saveSettings(seededSettings).isSuccess)
+
+        failSettingsWrite = true
+        val staleController = newController(store, at = now + 100L)
+        assertTrue(staleController.state.value.hasPendingActiveSessionSync)
+        assertNull(staleController.activeLiveSession())
+        val alreadyFailed = staleController.endActiveLiveSession(archived.id, endedAtEpochMs = now + 50_000L)
+        assertEquals(LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED, alreadyFailed.status)
+        assertFalse(alreadyFailed.isArchived)
+        assertNotNull(alreadyFailed.errorMessage)
+        assertEquals(now, staleController.sessionById(archived.id)!!.endedAtEpochMs)
+        assertEquals(1, staleController.sessionById(archived.id)!!.turns.size)
+        assertTrue(archivedFile.readBytes().contentEquals(archivedBytes))
+
+        failSettingsWrite = false
+        val alreadyHealed = staleController.endActiveLiveSession(archived.id, endedAtEpochMs = now + 60_000L)
+        assertEquals(LiveSessionArchiveStatus.ALREADY_ARCHIVED, alreadyHealed.status)
+        assertTrue(alreadyHealed.isArchived)
+        assertEquals(now, alreadyHealed.session!!.endedAtEpochMs)
+        assertEquals(now, staleController.sessionById(archived.id)!!.endedAtEpochMs)
+        assertEquals(1, staleController.sessionById(archived.id)!!.turns.size)
+        assertFalse(staleController.state.value.hasPendingActiveSessionSync)
+        assertTrue(archivedFile.readBytes().contentEquals(archivedBytes))
+        assertNull(staleController.activeLiveSession())
+    }
 }

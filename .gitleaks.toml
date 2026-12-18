@@ -7,3 +7,10 @@ condition = "AND"
 paths = ['''app/src/main/java/com/interviewassistant/android/OfflineAsrModelStore\.kt$''', '''app/src/main/assets/sensevoice\.properties$''']
 regexTarget = "match"
 regexes = ['''f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc''']
+
+[[allowlists]]
+description = "The bilingual gate unit test sentinel SECRET_BILINGUAL_GATE_009 in LocalKnowledgeTest is a test fixture, not a credential."
+condition = "AND"
+paths = ['''app/src/test/java/com/interviewassistant/android/LocalKnowledgeTest\.kt$''']
+regexTarget = "match"
+regexes = ['''SECRET_BILINGUAL_GATE_009''']

@@ -141,7 +141,7 @@ internal fun HistoryTabContent(
                 )
             }
 
-            if (historyState.restoreRecoveryPending || historyState.hasPendingCleanup) {
+            if (historyState.historyLoadFailed || historyState.restoreRecoveryPending || historyState.hasPendingCleanup) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -157,6 +157,14 @@ internal fun HistoryTabContent(
                                 text = runtimeMessage(historyState.lastError!!),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (historyState.historyLoadFailed) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_load_history),
+                                irisTint = true,
+                                onClick = { historyController.retryLoadHistory() },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         if (historyState.restoreRecoveryPending) {
@@ -405,8 +413,17 @@ private fun HistorySessionListCard(
                 }
             }
 
+            val dateLine = buildString {
+                append(dateText)
+                session.durationMs?.let { duration ->
+                    append(" · ")
+                    append(stringResource(R.string.history_duration_value, InterviewHistoryExporter.formatDuration(duration)))
+                }
+                append(" · ")
+                append(stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount))
+            }
             Text(
-                text = "$dateText · ${stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount)}",
+                text = dateLine,
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkSecondary,
             )
@@ -650,6 +667,31 @@ internal fun HistorySessionDetailScreen(
             },
         )
 
+        val detailDateLine = buildString {
+            append(stringResource(
+                R.string.history_detail_started_at,
+                InterviewHistoryExporter.formatTimestamp(session.startedAtEpochMs, "yyyy-MM-dd HH:mm"),
+            ))
+            session.endedAtEpochMs?.let { endedAt ->
+                append(" · ")
+                append(stringResource(
+                    R.string.history_detail_ended_at,
+                    InterviewHistoryExporter.formatTimestamp(endedAt, "yyyy-MM-dd HH:mm"),
+                ))
+            }
+            session.durationMs?.let { duration ->
+                append(" · ")
+                append(stringResource(R.string.history_duration_value, InterviewHistoryExporter.formatDuration(duration)))
+            }
+            append(" · ")
+            append(stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount))
+        }
+        Text(
+            text = detailDateLine,
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
+
         SchemeBSegmentedControl(
             options = listOf(
                 "questions" to stringResource(R.string.history_detail_tab_questions),
@@ -835,6 +877,22 @@ private fun QuestionByQuestionSection(
                         color = palette.inkMuted,
                     )
                 }
+            }
+        }
+
+        if (turn.localKnowledgeSources.isNotEmpty()) {
+            HorizontalDivider(color = palette.borderHairline)
+            Text(
+                text = stringResource(R.string.local_kb_live_sources_title),
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.inkSecondary,
+            )
+            localKnowledgeSourceDisplayEntries(turn.localKnowledgeSources).forEach { label ->
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkMuted,
+                )
             }
         }
 
@@ -1230,7 +1288,7 @@ internal fun HistorySettingsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                    enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                     onClick = {
                         showExportPrivacyConfirm = false
                         onRequestBackupExport()
@@ -1325,7 +1383,7 @@ internal fun HistorySettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Explicit error banner + recovery/cleanup retry controls (P1-1, P1-2, P1-4, P2-3)
-            if (!state.lastError.isNullOrBlank() || state.restoreRecoveryPending || state.hasPendingCleanup) {
+            if (!state.lastError.isNullOrBlank() || state.restoreRecoveryPending || state.historyLoadFailed || state.hasPendingCleanup) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -1341,6 +1399,14 @@ internal fun HistorySettingsScreen(
                                 text = runtimeMessage(state.lastError!!),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (state.historyLoadFailed) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_load_history),
+                                irisTint = true,
+                                onClick = { historyController.retryLoadHistory() },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         if (state.restoreRecoveryPending) {
@@ -1484,7 +1550,7 @@ internal fun HistorySettingsScreen(
                     first = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_export),
-                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                             irisTint = true,
                             onClick = { showExportPrivacyConfirm = true },
                             modifier = mod,
@@ -1493,7 +1559,7 @@ internal fun HistorySettingsScreen(
                     second = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_import),
-                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                             onClick = onRequestBackupImport,
                             modifier = mod,
                         )

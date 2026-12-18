@@ -1,0 +1,1455 @@
+{
+  "schemaVersion": 1,
+  "bankId": "spring-zh-cn",
+  "title": "Spring 与 Spring Boot",
+  "language": "zh-CN",
+  "version": 6,
+  "questions": [
+    {
+      "aliases": [
+        "Spring 事务自调用为什么失效？",
+        "@Transactional 标注后不回滚可能有哪些原因？",
+        "如何让同类内部调用也进入 Spring 事务代理？"
+      ],
+      "answer": "Spring 声明式事务通常由 AOP 代理拦截。外部调用先进入代理，代理开启事务后再调用目标对象；同一对象内部使用 `this.method()` 时绕过了代理，因此目标方法上的 `@Transactional` 不会被拦截。\n\n可靠修复方式包括：\n\n1. **拆分 Bean**：把事务方法移到另一个 Bean，并通过注入的代理调用。这通常最清晰，也便于划分职责。\n2. **注入自身代理**：通过 `ObjectProvider<Service>` 或自注入取得代理后调用，但会增加耦合，应避免循环依赖和滥用。\n3. **编程式事务**：在确需细粒度控制时使用 `TransactionTemplate` 明确事务边界。\n\n还应检查其他失效原因：方法是否为可被代理拦截的公开方法、异常是否被捕获后吞掉、受检异常是否配置了 `rollbackFor`、传播行为是否符合预期、数据库表引擎是否支持事务，以及数据源和事务管理器是否正确绑定。默认情况下，Spring 对 `RuntimeException` 和 `Error` 回滚，受检异常不自动回滚。\n\n```java\n@Transactional(rollbackFor = Exception.class)\npublic void createOrder() throws Exception {\n    // 数据库写入\n}\n```",
+      "difficulty": "medium",
+      "followUps": [
+        "JDK 动态代理与 CGLIB 代理对事务方法有什么不同限制？",
+        "REQUIRES_NEW 传播行为在什么场景下使用，代价是什么？",
+        "事务中调用远程接口会带来哪些一致性和连接占用问题？"
+      ],
+      "id": "spring-zh-cn-0001",
+      "keyPoints": [
+        "指出内部 this 调用绕过 Spring AOP 代理",
+        "给出拆分 Bean、自注入代理或 TransactionTemplate 等修复方式",
+        "说明默认回滚异常范围及 rollbackFor 的作用",
+        "检查异常吞没、传播行为、事务管理器和数据库引擎"
+      ],
+      "question": "Spring 服务中，同一个 Bean 的普通方法直接调用本类标有 @Transactional 的方法，事务没有生效。原因是什么？有哪些可靠的修复方式？",
+      "references": [
+        "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html"
+      ],
+      "source": {
+        "kind": "original"
+      },
+      "tags": [
+        "Spring",
+        "事务",
+        "AOP",
+        "代理",
+        "@Transactional"
+      ],
+      "type": "scenario"
+    },
+    {
+      "id": "spring-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "依赖注入",
+        "Autowired",
+        "Resource"
+      ],
+      "question": "@Autowired 和 @Resource 有什么区别？实际开发中如何选择？",
+      "aliases": [
+        "Spring 注入注解 Autowired 与 Resource 怎么选？",
+        "@Autowired 按类型还是按名称注入？"
+      ],
+      "answer": "`@Autowired` 是 Spring 注解，默认按类型匹配；同类型有多个候选时，再结合 `@Qualifier`、字段名或 `@Primary` 消歧。`@Resource` 来自 Jakarta EE，默认按名称查找，找不到同名 Bean 时才按类型匹配，也可通过 `name`、`type` 显式指定。\n\n两者都能用在字段、setter 上，`@Autowired` 还可用于构造器。现代 Spring 更推荐构造器注入：依赖不可变、便于测试，也能在启动时暴露缺失依赖。`@Resource` 适合明确按名称选择某个实现；普通业务代码用构造器加 `@Qualifier` 通常更清晰。注意注入发生在 Bean 初始化阶段，不能在构造器中直接使用尚未注入的字段依赖。",
+      "keyPoints": [
+        "Autowired 默认按类型，Resource 默认按名称",
+        "多候选可用 Qualifier、Primary 消歧",
+        "构造器注入更利于不可变与测试",
+        "Resource 属于 Jakarta EE 注解"
+      ],
+      "followUps": [
+        "多个同类型 Bean 时注入规则的优先级是什么？",
+        "为什么字段注入不利于单元测试？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Spring",
+        "事务",
+        "AOP",
+        "Transactional"
+      ],
+      "question": "Spring 的 @Transactional 底层是如何实现的？Spring Boot 中如何开启事务？",
+      "aliases": [
+        "声明式事务的代理与拦截器原理是什么？",
+        "Spring Boot 使用 @Transactional 需要哪些条件？"
+      ],
+      "answer": "Spring Boot 引入 `spring-boot-starter-jdbc` 或 JPA 等数据访问依赖后，会自动配置事务管理器，并通过 `@EnableTransactionManagement` 的等价自动配置启用声明式事务；一般只需在服务方法上加 `@Transactional`。\n\n底层依赖 AOP 代理：调用先进入代理，事务拦截器根据注解属性和传播行为判断新建、加入或挂起事务，再由 `PlatformTransactionManager` 获取连接、设置隔离级别与只读标记。目标方法正常返回后提交；抛出符合回滚规则的异常时回滚，默认回滚 `RuntimeException` 与 `Error`，受检异常默认不回滚，可用 `rollbackFor` 调整。事务上下文通过线程绑定资源传播，因此异步线程不会自动继承当前事务。",
+      "keyPoints": [
+        "Boot 自动配置事务管理器",
+        "代理拦截器管理事务边界",
+        "默认只回滚运行时异常和 Error",
+        "事务上下文与线程绑定"
+      ],
+      "followUps": [
+        "传播行为 REQUIRED 与 REQUIRES_NEW 有何区别？",
+        "只读事务在不同数据库驱动下是否一定生效？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Spring",
+        "AOP",
+        "动态代理",
+        "CGLIB"
+      ],
+      "question": "Spring AOP 底层是如何实现的？",
+      "aliases": [
+        "Spring AOP 的代理创建和拦截链原理是什么？",
+        "切面通知在方法调用时如何执行？"
+      ],
+      "answer": "Spring AOP 基于代理模式。容器在 Bean 初始化后，由自动代理创建器检查切点是否匹配目标 Bean；匹配时生成代理对象并替换容器中暴露的引用。目标实现接口且未强制类代理时可使用 JDK 动态代理，否则使用 CGLIB 生成子类代理。\n\n调用代理方法时，拦截器链按顺序执行：`@Before`、`@Around` 前半段、目标方法、`@AfterReturning` 或 `@AfterThrowing`、最后 `@After`。切点表达式决定哪些连接点被增强，通知决定增强逻辑。Spring AOP 只增强容器管理的 Bean 方法调用，无法像 AspectJ 那样织入字段访问、构造器或任意代码位置；`final` 方法也不能被 CGLIB 子类覆写增强。",
+      "keyPoints": [
+        "容器生成并暴露代理 Bean",
+        "JDK 代理与 CGLIB 二选一",
+        "拦截器链包裹目标方法",
+        "能力边界弱于 AspectJ 织入"
+      ],
+      "followUps": [
+        "多个切面的执行顺序如何控制？",
+        "为什么 final 方法无法被类代理增强？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "AOP",
+        "切面",
+        "通知"
+      ],
+      "question": "什么是 AOP？它由哪些部分组成，有几种增强方法？",
+      "aliases": [
+        "AOP 的切点、连接点、通知和切面分别是什么？",
+        "Spring AOP 有哪些通知类型？"
+      ],
+      "answer": "AOP 即面向切面编程，把日志、事务、权限、监控等横切逻辑从业务方法中抽离，集中声明在切面中。核心概念包括：连接点是可被增强的方法执行点；切点是筛选连接点的规则；通知是增强逻辑；切面是切点与通知的组合；织入是把增强应用到目标对象的过程。\n\nSpring 常用通知有五种：`@Before` 前置、`@AfterReturning` 返回后、`@AfterThrowing` 异常后、`@After` 最终通知，以及功能最强的 `@Around` 环绕通知。环绕通知可决定是否调用目标方法、修改参数与返回值，也必须负责异常传播。典型场景包括事务、审计日志、接口耗时统计、权限校验和防重复提交。设计切面时应控制切点范围，避免误伤基础组件。",
+      "keyPoints": [
+        "横切逻辑与业务逻辑分离",
+        "切面由切点和通知组成",
+        "五种常用通知类型",
+        "Around 可控制目标调用"
+      ],
+      "followUps": [
+        "@After 与 @AfterReturning 的区别是什么？",
+        "切点表达式 execution 与 @annotation 如何选？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "BeanFactory",
+        "FactoryBean",
+        "IoC"
+      ],
+      "question": "BeanFactory 和 FactoryBean 有什么区别？",
+      "aliases": [
+        "Spring 中 FactoryBean 为什么名字里也有 Factory？",
+        "如何获取 FactoryBean 本身而不是它创建的对象？"
+      ],
+      "answer": "`BeanFactory` 是 Spring IoC 容器的核心接口，负责 Bean 定义的注册、依赖解析、实例化、初始化和销毁；`ApplicationContext` 在其上扩展了事件、资源加载、国际化等能力。\n\n`FactoryBean` 则是一个特殊的 Bean，作用是定制复杂对象的创建过程。它实现 `getObject()` 返回真正暴露的产品对象，`getObjectType()` 声明类型，`isSingleton()` 决定产品是否单例。容器中按名称获取时默认拿到产品；若要拿到工厂本身，名称前加 `&`。例如 MyBatis 的 `SqlSessionFactoryBean`、Spring 的代理工厂 Bean 都用这种方式封装复杂构建逻辑。两者一个是容器，一个是容器管理的工厂对象。",
+      "keyPoints": [
+        "BeanFactory 是 IoC 容器接口",
+        "FactoryBean 是定制创建逻辑的 Bean",
+        "默认获取的是产品对象",
+        "加 & 前缀获取工厂本身"
+      ],
+      "followUps": [
+        "FactoryBean 与普通 @Bean 工厂方法如何选择？",
+        "FactoryBean 产品单例与工厂单例有何区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0007",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "Bean",
+        "线程安全",
+        "单例"
+      ],
+      "question": "Spring Bean 是线程安全的吗？实际工作中如何保证线程安全？",
+      "aliases": [
+        "单例 Bean 在并发请求下为什么可能出问题？",
+        "Controller 和 Service 应如何避免共享可变状态？"
+      ],
+      "answer": "Spring 默认 Bean 作用域是单例，但单例只表示容器中通常只有一个实例，并不保证线程安全。若 Bean 只有不可变依赖和局部变量，多个线程可安全共享；若它保存请求参数、计数器、临时集合等可变成员状态，就会发生竞态。\n\n实践上优先把 Controller、Service 设计为无状态：请求数据放方法参数和局部变量，依赖用 `final` 注入。确实需要共享状态时，可用原子类、并发集合、锁或数据库原子更新，并明确一致性要求。把 Bean 改成 prototype 只能减少实例共享，不能自动解决静态变量、外部资源和下游单例的并发问题，还会增加创建成本。线程安全最终取决于状态设计，而非作用域本身。",
+      "keyPoints": [
+        "单例不等于线程安全",
+        "无状态设计是首选",
+        "共享状态需并发控制",
+        "prototype 不是万能解法"
+      ],
+      "followUps": [
+        "单例 Bean 注入 prototype Bean 时有什么问题？",
+        "ThreadLocal 保存请求上下文要注意什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0008",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "依赖注入",
+        "构造器注入"
+      ],
+      "question": "Spring Bean 有几种注入方式？它们有什么区别？",
+      "aliases": [
+        "构造器、setter、字段注入如何选择？",
+        "为什么推荐构造器注入？"
+      ],
+      "answer": "常见注入方式有构造器注入、setter 注入和字段注入。构造器注入在对象创建时一次性提供必需依赖，可把字段声明为 `final`，缺失依赖会启动失败，也方便脱离容器写单元测试，是默认推荐方式。单个构造器时 Spring 可自动注入，通常不必写 `@Autowired`。\n\nsetter 注入适合可选依赖或需要后置替换的场景，但对象可能处于依赖未齐全状态。字段注入写法最简，却隐藏依赖数量、难以手动构造测试对象，也容易形成循环依赖。接口注入在现代 Spring 中很少使用。依赖过多时，与其改用字段注入掩盖问题，不如拆分职责或引入门面对象，并重新划分模块职责。无论哪种方式，都应避免在注入完成前于构造器中调用依赖方法。",
+      "keyPoints": [
+        "构造器注入适合必需依赖",
+        "setter 适合可选依赖",
+        "字段注入隐藏依赖",
+        "依赖过多提示职责需拆分"
+      ],
+      "followUps": [
+        "构造器参数过多说明什么设计问题？",
+        "可选依赖如何用 ObjectProvider 表达？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0009",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "IoC",
+        "解耦",
+        "依赖注入"
+      ],
+      "question": "Spring IoC 如何实现对象解耦？",
+      "aliases": [
+        "控制反转为什么能降低模块耦合？",
+        "IoC 与依赖注入是什么关系？"
+      ],
+      "answer": "IoC 是控制反转：对象不再自己 `new` 依赖或查找实现，而是把创建、组装和生命周期控制交给容器。依赖注入是实现 IoC 的主要方式，业务类只声明需要什么接口，容器根据配置把具体实现传入。\n\n这样调用方依赖抽象而非实现，替换数据库、消息发送或支付渠道时，只需调整 Bean 定义或配置，不必改业务代码；测试时也能注入替身。解耦并非自动完成：如果业务代码到处调用 `ApplicationContext.getBean()`，或直接依赖具体实现类，仍会形成强耦合。合理做法是面向接口设计、构造器注入，并把环境差异收敛到配置层。配置类负责组装，业务类只表达用例，是保持边界清晰的关键，也便于按环境替换实现。",
+      "keyPoints": [
+        "创建与组装控制交给容器",
+        "依赖注入是 IoC 的实现方式",
+        "面向接口便于替换与测试",
+        "滥用 getBean 会重新耦合"
+      ],
+      "followUps": [
+        "IoC 与服务定位器模式有何区别？",
+        "自动装配如何决定注入哪个实现？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0010",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "JDK动态代理",
+        "CGLIB",
+        "AOP"
+      ],
+      "question": "JDK 动态代理和 CGLIB 有什么区别？",
+      "aliases": [
+        "接口代理与子类代理如何选择？",
+        "CGLIB 为什么不能代理 final 类和方法？"
+      ],
+      "answer": "JDK 动态代理由 JDK 在运行时生成实现目标接口的代理类，调用经 `InvocationHandler` 转发。它要求目标至少实现一个接口，代理对象只能按接口类型使用，生成机制标准、兼容性好。\n\nCGLIB 通过字节码生成目标类的子类并覆写方法，因此不要求接口，代理可按目标类类型注入；但目标类和方法不能是 `final`，构造过程也更复杂。Spring AOP 会根据配置与目标类型选择。性能差异在现代 JVM 中通常不是选型主因，类型可见性、final 限制、框架兼容性和调用方式更重要。无论哪种代理，增强都发生在代理入口，绕过代理的内部调用不会触发拦截链。选型前还应确认代理对象最终以接口还是实现类类型被注入。",
+      "keyPoints": [
+        "JDK 代理基于接口",
+        "CGLIB 基于子类覆写",
+        "final 限制只影响 CGLIB",
+        "性能通常不是首要因素"
+      ],
+      "followUps": [
+        "目标类同时有接口时 Spring 如何决定代理方式？",
+        "代理对象注入时为什么可能出现类型不匹配？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring Boot",
+        "注解",
+        "自动配置"
+      ],
+      "question": "Spring Boot 中常用注解有哪些？可以按用途如何分类？",
+      "aliases": [
+        "Spring Boot 核心注解速览",
+        "@SpringBootApplication 由哪些注解组成？"
+      ],
+      "answer": "启动类常用 `@SpringBootApplication`，它组合了 `@SpringBootConfiguration`、`@EnableAutoConfiguration` 和 `@ComponentScan`，负责配置类标记、自动配置与组件扫描。Web 层常用 `@RestController`、`@RequestMapping`、`@GetMapping`、`@PathVariable`、`@RequestParam`、`@RequestBody`。\n\n组件与配置常用 `@Service`、`@Repository`、`@Component`、`@Configuration`、`@Bean`、`@ConfigurationProperties`、`@Value`。横切与数据访问常用 `@Transactional`、`@Cacheable`、`@Async`、`@Scheduled`。理解注解时应关注它触发的自动配置和条件，而不是只记名字；例如 `@EnableAutoConfiguration` 会依据类路径与配置决定装配哪些 Bean。",
+      "keyPoints": [
+        "SpringBootApplication 是组合注解",
+        "Web 注解负责路由与参数绑定",
+        "配置注解管理 Bean 与属性",
+        "横切注解依赖代理等机制"
+      ],
+      "followUps": [
+        "@ComponentScan 默认扫描范围是什么？",
+        "@ConfigurationProperties 与 @Value 如何选择？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0012",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "缓存预热",
+        "启动优化"
+      ],
+      "question": "Spring Boot 如何实现缓存预热？需要注意什么？",
+      "aliases": [
+        "应用启动时如何提前加载热点缓存？",
+        "缓存预热会不会拖慢启动或影响可用性？"
+      ],
+      "answer": "缓存预热是在流量进入前，把字典、配置、热点商品等高频数据提前写入本地缓存或 Redis，避免上线瞬间大量请求穿透到数据库。常见做法是在 `ApplicationRunner` 或 `CommandLineRunner` 中批量查询并写入；数据量大时分页加载、限速，并记录完成指标。\n\n预热不应无条件阻塞启动：核心小数据可同步加载，非核心数据异步预热，同时用就绪探针区分进程存活与可接流量。若数据库暂时不可用，应设置超时、重试和降级，避免应用永远起不来。多实例同时预热还要防止重复回源，可用分布式锁、随机抖动或只由任务实例执行。预热后仍需 TTL 与失效策略，不能把旧数据永久留在缓存中。预热范围应以访问日志和命中率数据为依据，避免无差别全量加载。",
+      "keyPoints": [
+        "启动后批量加载热点数据",
+        "核心同步、非核心异步",
+        "配合就绪探针与降级",
+        "防多实例重复回源"
+      ],
+      "followUps": [
+        "@PostConstruct 做预热有什么局限？",
+        "预热失败时应用应启动还是拒绝接流量？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0013",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "CORS",
+        "跨域",
+        "Web"
+      ],
+      "question": "Spring Boot 如何实现跨域？跨域问题的本质是什么？",
+      "aliases": [
+        "前后端分离时 CORS 如何配置？",
+        "为什么浏览器会拦截跨域响应？"
+      ],
+      "answer": "跨域本质是浏览器同源策略：协议、域名、端口任一不同即不同源。浏览器通常会发出请求，但若响应没有合适的 CORS 头，前端脚本无法读取结果；带自定义头或非简单方法时，还会先发 `OPTIONS` 预检请求。CORS 不是后端拒绝访问，也不能替代鉴权。\n\nSpring Boot 可用 `@CrossOrigin` 做局部配置，或通过 `WebMvcConfigurer.addCorsMappings`、`CorsConfigurationSource` 做全局配置，明确允许的源、方法、请求头和暴露头。携带 Cookie 时必须允许凭据，且不能把允许源写成通配符 `*`，应列出可信域名。生产环境还要注意网关与应用重复添加 CORS 头导致浏览器报错。",
+      "keyPoints": [
+        "同源由协议域名端口决定",
+        "预检请求使用 OPTIONS",
+        "全局或局部配置 CORS",
+        "凭据模式不能通配来源"
+      ],
+      "followUps": [
+        "简单请求与预检请求如何区分？",
+        "为什么 Postman 能调通而浏览器不行？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0014",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "Spring Boot",
+        "自动配置"
+      ],
+      "question": "Spring 和 Spring Boot 有什么区别？Spring Boot 的优点是什么？",
+      "aliases": [
+        "为什么有了 Spring 还需要 Spring Boot？",
+        "Spring Boot 的约定优于配置体现在哪里？"
+      ],
+      "answer": "Spring Framework 提供 IoC、AOP、事务、Web MVC、数据访问等基础能力，但传统项目需要大量 XML 或 Java 配置，并自行管理依赖版本与服务器部署。Spring Boot 建立在 Spring 之上，通过 starter 聚合依赖、自动配置、外部化配置和内嵌服务器，让应用以约定优于配置的方式快速启动。\n\nBoot 的优势是减少样板配置、统一版本管理、提供 Actuator 健康检查与指标、便于打包为可执行 Jar。它并不替代 Spring 核心机制，事务、代理、Bean 生命周期仍遵循 Spring 规则；自动配置也可通过条件注解退让或被自定义 Bean 覆盖。理解 Boot 时既要会用 starter，也要知道自动配置何时生效、何时关闭。",
+      "keyPoints": [
+        "Boot 基于 Spring Framework",
+        "starter 与自动配置减少样板",
+        "内嵌服务器简化部署",
+        "核心机制仍是 Spring"
+      ],
+      "followUps": [
+        "自动配置的条件注解有哪些？",
+        "如何排查某个 Bean 为什么被自动装配？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0015",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "动态代理",
+        "CGLIB",
+        "AOP"
+      ],
+      "question": "Spring Boot 默认使用 JDK 动态代理还是 CGLIB？与 Spring Framework 有何不同？",
+      "aliases": [
+        "proxyTargetClass 默认值在 Boot 中是多少？",
+        "为什么注入 Service 时拿到的是子类代理？"
+      ],
+      "answer": "Spring Boot 2 以后，`spring.aop.proxy-target-class` 默认是 `true`，因此 AOP 默认优先使用 CGLIB 类代理，即使目标类实现了接口，代理也可按目标类类型注入。这样能减少因接口与实现类类型不一致导致的注入问题。\n\nSpring Framework 本身的 `ProxyFactory` 默认 `proxyTargetClass=false`：目标实现接口时倾向 JDK 动态代理，没有接口时才使用 CGLIB。需要接口代理时，可在 Boot 中把该属性设为 `false`。无论默认如何，`final` 类或方法都无法被 CGLIB 覆写；若事务、缓存等增强落在 final 方法上，代理无法拦截，应调整设计而不是只改配置。",
+      "keyPoints": [
+        "Boot 默认 proxyTargetClass=true",
+        "Boot 默认优先 CGLIB",
+        "Framework 默认倾向 JDK 接口代理",
+        "final 方法仍无法增强"
+      ],
+      "followUps": [
+        "改回 JDK 代理后注入类型要注意什么？",
+        "类代理对构造器有什么要求？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0016",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "设计模式",
+        "源码"
+      ],
+      "question": "Spring 中使用了哪些设计模式？请结合具体机制说明。",
+      "aliases": [
+        "Spring 框架里的工厂、单例、代理模式体现在哪？",
+        "模板方法模式在 Spring 中如何应用？"
+      ],
+      "answer": "Spring 大量使用经典设计模式。工厂模式体现在 `BeanFactory` 与 `FactoryBean`；单例模式体现在默认单例作用域，但由容器管理而非类自身写死；代理模式用于 AOP、事务和缓存增强；观察者模式用于 `ApplicationEvent` 事件发布与监听。\n\n模板方法模式常见于 `JdbcTemplate`、`RestTemplate`，框架固定流程骨架，把 SQL、回调等可变部分交给使用者。策略模式体现在资源加载、事务管理器、视图解析等可替换接口。适配器模式用于把不同处理器适配为统一调用接口。回答时应把模式与解决的问题对应起来，而不是只罗列名称。能指出模式带来的扩展点与代价，才算真正理解框架设计。",
+      "keyPoints": [
+        "工厂与单例由容器体现",
+        "代理支撑 AOP 与事务",
+        "事件机制属于观察者模式",
+        "Template 属于模板方法模式"
+      ],
+      "followUps": [
+        "Spring 单例与 GoF 单例有何不同？",
+        "策略模式如何帮助替换事务管理器？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0017",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "事务隔离级别",
+        "数据库"
+      ],
+      "question": "Spring 中有几种事务隔离级别？与数据库隔离级别是什么关系？",
+      "aliases": [
+        "@Transactional isolation 如何设置？",
+        "DEFAULT 隔离级别是什么意思？"
+      ],
+      "answer": "Spring 在 `Isolation` 枚举中定义了 `DEFAULT` 加四种标准级别：`READ_UNCOMMITTED`、`READ_COMMITTED`、`REPEATABLE_READ`、`SERIALIZABLE`。`DEFAULT` 表示使用底层数据库或驱动的默认设置，不额外指定。\n\n隔离级别越高，越能避免脏读、不可重复读和幻读，但并发性能与死锁风险通常越差。Spring 只是把级别传给事务管理器和 JDBC 连接，最终语义由数据库实现；例如 MySQL InnoDB 默认 `REPEATABLE_READ`，并通过 MVCC 与间隙锁处理多数幻读。设置隔离级别通常只对新事务生效，加入已有事务时不会中途改变。选择级别应结合一致性要求、索引与锁范围，而不是一味调高。",
+      "keyPoints": [
+        "DEFAULT 加四种标准级别",
+        "最终语义由数据库决定",
+        "级别越高并发代价越大",
+        "加入已有事务不改变级别"
+      ],
+      "followUps": [
+        "读已提交与可重复读在 MySQL 中如何实现？",
+        "隔离级别与传播行为有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0018",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Spring",
+        "循环依赖",
+        "三级缓存"
+      ],
+      "question": "Spring 如何解决循环依赖问题？什么是三级缓存，为什么需要三级？",
+      "aliases": [
+        "A 依赖 B、B 依赖 A 时 Spring 如何创建？",
+        "二级缓存为什么不够解决代理循环依赖？"
+      ],
+      "answer": "Spring 主要解决单例 Bean 的 setter 或字段注入循环依赖，构造器循环依赖和 prototype 循环依赖无法靠缓存解决。创建 A 时先实例化并提前暴露引用，再填充属性；填充时需要 B，创建 B 又需要 A，于是 B 拿到 A 的早期引用，B 完成后再回填 A。Spring Boot 2.6 后默认禁止循环依赖，需显式开启 `spring.main.allow-circular-references=true` 才允许这类场景。\n\n三级缓存分别是：一级完整单例池，二级早期引用缓存，三级保存 `ObjectFactory`。三级缓存的关键是延迟决定早期引用是否需要 AOP 代理：只有被循环依赖提前取用时才通过工厂生成代理，避免所有 Bean 都提前代理，也保证最终注入的是代理对象。若只有二级缓存直接放原始对象，代理场景可能注入未增强对象；直接放代理又会过早创建。三级缓存因此兼顾正确性与时机。",
+      "keyPoints": [
+        "仅单例非构造器注入可解",
+        "提前暴露早期引用",
+        "三级缓存保存 ObjectFactory",
+        "延迟决定是否生成代理"
+      ],
+      "followUps": [
+        "为什么构造器循环依赖无法解决？",
+        "循环依赖在设计上应如何消除？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0019",
+      "type": "scenario",
+      "difficulty": "hard",
+      "tags": [
+        "Spring",
+        "事务",
+        "Transactional失效"
+      ],
+      "question": "哪些情况会导致 @Transactional 失效？如何排查？",
+      "aliases": [
+        "加了事务注解为什么没有回滚？",
+        "事务不生效的常见原因有哪些？"
+      ],
+      "answer": "常见失效原因包括：方法不是 `public`，代理无法按预期拦截；异常被捕获后未重新抛出，拦截器看不到失败；抛出受检异常但未配置 `rollbackFor`；事务管理器或数据源配置错误，方法实际用了另一套连接；传播行为设置为 `NOT_SUPPORTED`、`NEVER` 或新事务边界理解错误。\n\n异步执行也会脱离原事务线程，子线程异常不会回滚主事务。数据库表引擎不支持事务、自动提交未关闭，同样会让注解看似无效。排查时先确认调用是否经过代理、日志中的事务开启与提交信息、异常类型和传播行为，再检查数据源与表引擎。修复应针对根因，例如统一异常策略、明确 `rollbackFor = Exception.class` 的适用范围，而不是盲目给所有方法加事务。",
+      "keyPoints": [
+        "非 public 与异常被吞常见",
+        "受检异常默认不回滚",
+        "异步线程脱离事务",
+        "数据源与表引擎需核对"
+      ],
+      "followUps": [
+        "如何通过日志确认事务是否开启？",
+        "rollbackFor=Exception.class 有什么副作用？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0020",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "IoC",
+        "DI"
+      ],
+      "question": "什么是依赖注入（DI）？它和控制反转（IoC）是什么关系？",
+      "aliases": [
+        "DI 和 IoC 有什么区别？",
+        "为什么说 DI 是 IoC 的一种实现方式？"
+      ],
+      "answer": "IoC（控制反转）是一种设计思想：对象不再自己创建和管理所依赖的对象，而是把创建、组装和生命周期管理的控制权交给外部容器。DI（依赖注入）是实现 IoC 的主要方式，容器在创建 Bean 时把其依赖通过构造器、Setter 或字段注入进来。\n\n例如 `OrderService` 需要 `OrderRepository`，传统写法是在类内部 `new` 一个具体实现，耦合写死；使用 DI 后只声明构造器参数，由 Spring 容器传入实现类。这样业务类只依赖接口，替换实现、做单元测试时传 Mock 都很容易。\n\n两者关系是：IoC 是目标和原则，DI 是达成该目标的手段；除 DI 外，服务定位器（Service Locator）也属于 IoC，但因为隐藏依赖、难以测试，现代 Spring 应用以构造器注入为首选。",
+      "keyPoints": [
+        "IoC 是把对象创建与组装控制权交给容器",
+        "DI 是实现 IoC 的主要方式",
+        "注入方式有构造器、Setter、字段三种",
+        "构造器注入依赖显式、便于测试，为首选",
+        "服务定位器也是 IoC 但隐藏依赖"
+      ],
+      "followUps": [
+        "构造器注入和字段注入各有什么优缺点？",
+        "为什么不推荐用 ApplicationContext.getBean 主动取 Bean？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0021",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "事务",
+        "传播机制"
+      ],
+      "question": "什么是 Spring 事务传播机制？常用传播级别有哪些？",
+      "aliases": [
+        "@Transactional 的 propagation 有哪些取值？",
+        "方法 A 调用带事务的方法 B，事务如何合并？"
+      ],
+      "answer": "事务传播机制决定：当一个带 `@Transactional` 的方法被另一个方法调用时，是加入已有事务、开启新事务，还是以非事务方式运行。它通过 `Propagation` 枚举配置，默认是 `REQUIRED`。\n\n常用级别：`REQUIRED` 有事务就加入、没有就新建，最常用；`REQUIRES_NEW` 挂起当前事务并开启独立新事务，内外互不影响，适合写审计日志；`NESTED` 在当前事务内建保存点，内层失败可回滚到保存点而不影响外层；`SUPPORTS` 有事务就加入、没有就非事务运行；`NOT_SUPPORTED` 挂起事务以非事务运行；`MANDATORY` 必须在已有事务中运行否则抛异常；`NEVER` 不允许在事务中运行。\n\n选型原则是默认 `REQUIRED` 保证整体一致性，只有明确需要独立提交或局部回滚时才用 `REQUIRES_NEW` 或 `NESTED`，且要注意它们对连接占用和锁持有时间的影响。",
+      "keyPoints": [
+        "传播机制决定嵌套调用时事务如何合并",
+        "默认 REQUIRED：有则加入、无则新建",
+        "REQUIRES_NEW 独立新事务，内外互不影响",
+        "NESTED 用保存点实现局部回滚",
+        "MANDATORY 与 NEVER 是约束型级别"
+      ],
+      "followUps": [
+        "REQUIRES_NEW 为什么可能造成死锁或连接池耗尽？",
+        "传播机制和隔离级别分别解决什么问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0022",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "自动配置",
+        "条件装配"
+      ],
+      "question": "Spring Boot 的自动配置是什么？它的执行流程是怎样的？",
+      "aliases": [
+        "什么是自动装配？举例说明",
+        "SpringBoot 自动配置原理是什么？",
+        "@EnableAutoConfiguration 做了什么？"
+      ],
+      "answer": "自动配置是 Spring Boot 根据类路径上的依赖和已有 Bean，自动注册常用组件的机制。例如引入 `spring-boot-starter-web` 后，Boot 会自动配置嵌入式 Tomcat、`DispatcherServlet` 和 JSON 转换器，开发者不用手写 XML 或 `@Bean`。它与 `@Autowired` 的依赖注入不是一回事。\n\n流程上，`@SpringBootApplication` 包含 `@EnableAutoConfiguration`，它通过 `@Import(AutoConfigurationImportSelector.class)` 导入选择器。选择器读取各 jar 包 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 中登记的自动配置类，再逐个评估类上的条件注解，如 `@ConditionalOnClass`（类路径有某类）、`@ConditionalOnMissingBean`（用户未自定义）、`@ConditionalOnProperty`（配置开关）。条件满足的配置类才被注册，其中的 `@Bean` 方法随之生效。\n\n因为有 `@ConditionalOnMissingBean` 兜底，用户自己声明同类型 Bean 即可覆盖默认配置，这正是 Boot「约定优于配置」又可定制的关键。",
+      "keyPoints": [
+        "自动配置按类路径与条件自动注册组件",
+        "入口是 @EnableAutoConfiguration 导入选择器",
+        "候选类登记在 AutoConfiguration.imports 文件",
+        "条件注解决定配置类是否生效",
+        "用户自定义 Bean 可覆盖默认配置"
+      ],
+      "followUps": [
+        "如何排查某个自动配置为什么没生效？",
+        "如何写一个自己的 starter？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0023",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Spring",
+        "事务",
+        "嵌套事务"
+      ],
+      "question": "REQUIRED、REQUIRES_NEW 和 NESTED 三种传播级别有什么区别？",
+      "aliases": [
+        "加入已有事务和嵌套事务有什么区别？",
+        "内层方法失败时外层事务会怎样？"
+      ],
+      "answer": "三者区别在内层方法与外层事务的关系。`REQUIRED` 是加入：内层与外层共用同一个物理事务和数据库连接，内层抛异常会把事务标记为 rollback-only，即使外层捕获异常，最终提交时也会整体回滚并可能抛 `UnexpectedRollbackException`。\n\n`REQUIRES_NEW` 是独立：外层事务被挂起，内层开启全新事务、用另一条连接独立提交或回滚，内层结果不影响外层，适合审计日志、发消息记录等必须落库的场景；代价是同时占用两条连接，且内外操作同一行数据时可能互相等锁。\n\n`NESTED` 是嵌套：仍在同一物理事务内，但内层开始时设置 JDBC 保存点（Savepoint），内层失败只回滚到保存点，外层可捕获后继续并最终提交；它依赖驱动对保存点的支持，且内层不真正提交，外层回滚时内层修改一并回滚。简单记：REQUIRED 同生共死，REQUIRES_NEW 各过各的，NESTED 是大事务里可撤销的小段。",
+      "keyPoints": [
+        "REQUIRED 共用同一物理事务，失败整体回滚",
+        "内层异常会标记 rollback-only",
+        "REQUIRES_NEW 挂起外层、独立连接独立提交",
+        "NESTED 用保存点实现局部回滚",
+        "REQUIRES_NEW 需注意连接占用与锁等待"
+      ],
+      "followUps": [
+        "为什么内层 REQUIRED 抛异常被捕获后提交仍失败？",
+        "NESTED 在 MyBatis 等框架中有什么限制？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0024",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring MVC",
+        "拦截器",
+        "HandlerInterceptor"
+      ],
+      "question": "如何实现 Spring MVC 拦截器？它的执行原理是什么？",
+      "aliases": [
+        "说一下拦截器的实现原理",
+        "HandlerInterceptor 的三个方法何时执行？"
+      ],
+      "answer": "实现拦截器只需实现 `HandlerInterceptor` 接口，并通过实现 `WebMvcConfigurer` 的 `addInterceptors` 方法注册，可用 `addPathPatterns`、`excludePathPatterns` 指定拦截与放行路径。\n\n接口有三个回调：`preHandle` 在 Controller 执行前调用，返回 `false` 则中断请求，常用于登录校验、权限判断、限流；`postHandle` 在 Controller 返回后、视图渲染前调用，可修改 `ModelAndView`；`afterCompletion` 在整个请求完成后调用，无论是否异常都会执行，适合清理 ThreadLocal、记录耗时。\n\n原理上，`DispatcherServlet` 处理请求时先根据映射找到 `HandlerExecutionChain`（处理器加拦截器链），依次执行各拦截器的 `preHandle`，全部通过后调用 Controller，再逆序执行 `postHandle` 和 `afterCompletion`。多个拦截器按注册顺序（或 `order` 值）正序进入、逆序退出，类似栈结构。注意拦截器只能拦截进入 DispatcherServlet 的请求，静态资源等需单独配置。",
+      "keyPoints": [
+        "实现 HandlerInterceptor 并在 WebMvcConfigurer 注册",
+        "preHandle 返回 false 中断请求",
+        "afterCompletion 总会执行，适合清理资源",
+        "DispatcherServlet 维护拦截器执行链",
+        "多拦截器正序进入、逆序退出"
+      ],
+      "followUps": [
+        "拦截器里如何获取当前登录用户并传递给 Controller？",
+        "拦截器抛异常时 afterCompletion 还执行吗？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0025",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "自定义注解",
+        "AOP"
+      ],
+      "question": "如何实现自定义注解？实际工作中哪些场景会用到？",
+      "aliases": [
+        "自定义注解加切面怎么实现？",
+        "工作中哪里用过自定义注解？"
+      ],
+      "answer": "自定义注解分两步：先用 `@interface` 定义注解，用 `@Target` 指定作用范围（方法、类、字段）、`@Retention(RetentionPolicy.RUNTIME)` 保证运行时可通过反射读取，并声明属性及默认值；再写处理逻辑，通常配合 AOP 切面，在切点表达式 `@annotation(...)` 匹配的方法执行前后读取注解属性并做增强。\n\n例如定义 `@RateLimit(limit = 100)`，切面在方法执行前从 `MethodSignature` 拿到注解和限流阈值，超限抛异常。其他常见场景：`@Log` 记录操作日志、`@Cacheable` 式的方法缓存、`@Retry` 失败重试、权限校验注解、参数校验注解（配合 Bean Validation 的 `ConstraintValidator`）、防重复提交注解等。\n\n注意注解本身只是元数据标记，不写处理逻辑就毫无作用；`@Retention` 若设为 `SOURCE` 或 `CLASS`，运行时反射将读不到。组合注解（如 Spring 的 `@SpringBootApplication`）也是自定义注解的典型用法。",
+      "keyPoints": [
+        "@interface 定义，@Target 与 @Retention 限定范围与保留期",
+        "运行时处理需 RetentionPolicy.RUNTIME",
+        "处理逻辑通常由 AOP 切面读取注解属性执行",
+        "常见场景：日志、限流、重试、权限、校验",
+        "注解只是标记，无处理逻辑则不生效"
+      ],
+      "followUps": [
+        "自定义校验注解如何与 Bean Validation 结合？",
+        "注解属性为什么只能是常量、枚举、Class 等有限类型？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0026",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Servlet",
+        "过滤器",
+        "Spring Boot"
+      ],
+      "question": "在 Spring Boot 中如何实现一个过滤器（Filter）？",
+      "aliases": [
+        "Filter 怎么注册和排序？",
+        "OncePerRequestFilter 有什么用？"
+      ],
+      "answer": "过滤器是 Servlet 规范的组件，位于请求进入 `DispatcherServlet` 之前。实现方式有三种：一是实现 `jakarta.servlet.Filter` 接口的 `doFilter` 方法，用 `@Component` 或 `@WebFilter` 注册；二是用 `FilterRegistrationBean` 显式注册，可精确控制 URL 模式和执行顺序 `order`；三是继承 Spring 的 `OncePerRequestFilter`，它保证一次请求只执行一次（转发、包含时不重复执行），是写业务过滤器的推荐基类，只需重写 `doFilterInternal`。\n\n`doFilter` 中处理完前置逻辑后必须调用 `chain.doFilter(request, response)` 放行，否则请求被截断；调用之后的代码在响应返回时执行，可做耗时统计等后置处理。\n\n典型用途：字符编码设置、跨域处理、请求日志与链路追踪 ID 注入、JWT 解析与安全过滤（Spring Security 本质就是一条过滤器链）。注意过滤器拿不到 Controller 的方法信息，只能处理原始请求与响应。",
+      "keyPoints": [
+        "Filter 在 DispatcherServlet 之前执行",
+        "注册方式：@Component、@WebFilter、FilterRegistrationBean",
+        "OncePerRequestFilter 保证单次请求只执行一次",
+        "必须调用 chain.doFilter 放行",
+        "适合编码、跨域、日志、安全等通用处理"
+      ],
+      "followUps": [
+        "过滤器中如何读取请求体又不影响后续 Controller？",
+        "多个过滤器的执行顺序如何确定？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0027",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring MVC",
+        "拦截器",
+        "过滤器"
+      ],
+      "question": "拦截器和过滤器有什么区别？分别适合什么场景？",
+      "aliases": [
+        "Filter 和 Interceptor 怎么选？",
+        "登录校验应该用过滤器还是拦截器？"
+      ],
+      "answer": "两者都能在请求处理前后做增强，但层次不同。过滤器（Filter）属于 Servlet 规范，由 Servlet 容器（如 Tomcat）管理，在请求进入 `DispatcherServlet` 之前执行，能拦截所有请求，包括静态资源；它只能拿到原始 `HttpServletRequest/Response`，不知道最终由哪个 Controller 处理。\n\n拦截器（Interceptor）属于 Spring MVC，由 `DispatcherServlet` 管理，只拦截映射到 Controller 的请求；它能拿到处理器对象和方法信息，也能方便地注入 Spring Bean，执行点更细，分为处理前、处理后、完成后三个阶段。\n\n选型上：编码、跨域、安全过滤、全局日志等与框架无关的通用处理用过滤器；登录校验、权限判断、接口限流等需要知道目标方法、依赖业务 Bean 的逻辑用拦截器。两者可共存，顺序上过滤器先于拦截器执行，响应时逆序返回。",
+      "keyPoints": [
+        "Filter 属 Servlet 规范，容器管理，拦截所有请求",
+        "Interceptor 属 Spring MVC，只拦截 Controller 请求",
+        "拦截器能拿到处理器与方法信息并注入 Bean",
+        "通用处理用过滤器，业务校验用拦截器",
+        "过滤器先执行，响应时逆序"
+      ],
+      "followUps": [
+        "Spring Security 为什么用过滤器链而不是拦截器？",
+        "拦截器中抛出的异常由谁处理？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0028",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "Bean",
+        "生命周期"
+      ],
+      "question": "说一下 Spring Bean 的生命周期。",
+      "aliases": [
+        "Bean 从创建到销毁经历哪些阶段？",
+        "BeanPostProcessor 在生命周期中起什么作用？"
+      ],
+      "answer": "以单例 Bean 为例，生命周期大致分五步。第一，实例化：容器通过构造器（或工厂方法）创建对象。第二，属性填充：注入依赖、设置属性值，此时可通过 `BeanNameAware`、`ApplicationContextAware` 等 Aware 接口感知容器。第三，初始化前处理：`BeanPostProcessor.postProcessBeforeInitialization` 执行，`@PostConstruct` 方法在此阶段被调用。第四，初始化：执行 `InitializingBean.afterPropertiesSet()` 和配置的 `init-method`。第五，初始化后处理：`postProcessAfterInitialization` 执行，AOP 代理通常在这一步生成，最终把（可能被代理的）Bean 放入单例池供使用。\n\n容器关闭时进入销毁阶段：依次调用 `@PreDestroy` 方法、`DisposableBean.destroy()` 和配置的 `destroy-method`。注意原型（prototype）作用域的 Bean 容器只负责创建和初始化，不管理销毁；懒加载 Bean 则在首次获取时才走完整创建流程。",
+      "keyPoints": [
+        "实例化、属性填充、初始化、使用、销毁五阶段",
+        "Aware 接口在属性填充后回调",
+        "@PostConstruct 在初始化前处理阶段执行",
+        "AOP 代理多在初始化后处理阶段生成",
+        "prototype Bean 不由容器销毁"
+      ],
+      "followUps": [
+        "为什么在构造器里使用注入的依赖会为空？",
+        "循环依赖时 Bean 生命周期有什么特殊之处？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0029",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "IoC",
+        "反射"
+      ],
+      "question": "什么是 IoC？为什么要使用它？Spring 的 IoC 底层是如何实现的？",
+      "aliases": [
+        "说一下 IoC 的底层实现",
+        "IoC 解决了什么问题？"
+      ],
+      "answer": "IoC（控制反转）指把对象的创建、依赖组装和生命周期管理从业务代码中反转给容器。没有 IoC 时，类内部直接 `new` 依赖对象，耦合具体实现，改实现要改代码、做测试难以替换 Mock；有了 IoC，业务类只声明需要什么，容器负责提供，类与类之间只依赖接口，解耦且易扩展。\n\nSpring IoC 底层实现分三步：第一，读取配置元数据（注解、XML 或 JavaConfig），把每个 Bean 解析为 `BeanDefinition`，记录类名、作用域、依赖关系等；第二，容器启动时根据 `BeanDefinition` 用反射调用构造器实例化对象；第三，通过反射把依赖注入字段或构造器参数，并执行初始化回调、AOP 代理等后处理，最终把单例 Bean 存入容器缓存供 `getBean` 获取。\n\n核心组件是 `BeanFactory` 及其子接口 `ApplicationContext`，前者负责 Bean 的创建与装配，后者在之上增加了事件、国际化、资源加载等企业级功能。",
+      "keyPoints": [
+        "IoC 把对象创建与组装交给容器",
+        "解耦具体实现，便于替换与测试",
+        "配置先解析为 BeanDefinition",
+        "反射实例化并注入依赖",
+        "单例 Bean 缓存于容器供获取"
+      ],
+      "followUps": [
+        "BeanDefinition 是如何从注解解析出来的？",
+        "Spring 如何解决构造器注入的循环依赖？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0030",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "ApplicationContext",
+        "BeanFactory"
+      ],
+      "question": "ApplicationContext 和 BeanFactory 有什么区别？",
+      "aliases": [
+        "为什么平时都用 ApplicationContext？",
+        "BeanFactory 是懒加载吗？"
+      ],
+      "answer": "`BeanFactory` 是 Spring IoC 容器的根接口，定义了 `getBean`、`containsBean` 等最基本的 Bean 获取与管理能力，默认懒加载，Bean 在首次 `getBean` 时才创建。\n\n`ApplicationContext` 继承自 `BeanFactory`（经由 `ListableBeanFactory` 等接口），是功能更完整的容器：启动时即预实例化所有单例 Bean，能提前暴露配置错误；额外提供事件发布（`ApplicationEventPublisher`）、国际化消息（`MessageSource`）、资源加载（`ResourceLoader`）、环境与配置（`Environment`）等企业级服务，并自动注册 `BeanPostProcessor`、`BeanFactoryPostProcessor`。\n\n实际开发几乎都用 `ApplicationContext`，如 Spring Boot 的 `AnnotationConfigServletWebServerApplicationContext`；`BeanFactory` 仅在资源极度受限或框架底层代码中直接使用。简单说，BeanFactory 是容器内核，ApplicationContext 是开箱即用的完整容器。",
+      "keyPoints": [
+        "BeanFactory 是 IoC 根接口，能力最基础",
+        "BeanFactory 默认懒加载",
+        "ApplicationContext 启动时预实例化单例",
+        "额外提供事件、国际化、资源、环境等服务",
+        "实际开发基本都用 ApplicationContext"
+      ],
+      "followUps": [
+        "ApplicationContext 启动时单例 Bean 的创建顺序由什么决定？",
+        "如何监听容器启动完成事件？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0031",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "Tomcat",
+        "并发"
+      ],
+      "question": "Spring Boot 应用同时能处理多少请求？由什么决定？",
+      "aliases": [
+        "Tomcat 默认多少个工作线程？",
+        "接口并发上不去先看哪些配置？"
+      ],
+      "answer": "没有固定数字，取决于嵌入式 Web 容器的线程模型和业务处理耗时。以默认 Tomcat 为例：`server.tomcat.threads.max` 默认 200，即最多 200 个工作线程同时处理请求；连接数上限 `server.tomcat.max-connections` 默认 8192，超出工作线程的请求先进入等待队列（`accept-count` 默认 100），队列也满则拒绝连接。\n\n但真正吞吐量还受下游限制：数据库连接池（如 HikariCP 默认 10 条连接）往往先成为瓶颈，线程再多也只能排队等连接；接口耗时越长，线程占用越久，可用并发越低。粗略估算：并发量 ≈ 吞吐量 × 平均响应时间。\n\n调优时应结合压测看线程池、连接池、CPU 与 GC 指标，盲目调大线程数只会增加上下文切换和内存占用；若接口以阻塞 IO 为主，可考虑虚拟线程或 WebFlux 响应式模型提升并发。",
+      "keyPoints": [
+        "并发能力无固定值，取决于容器与业务耗时",
+        "Tomcat 默认最大工作线程 200",
+        "max-connections 默认 8192，队列满后拒绝",
+        "数据库连接池常是先到的瓶颈",
+        "调优需压测而非盲目调大线程数"
+      ],
+      "followUps": [
+        "HikariCP 连接池大小如何估算？",
+        "虚拟线程开启后 Tomcat 线程模型有何变化？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0032",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "优雅停机",
+        "部署"
+      ],
+      "question": "Spring Boot 如何实现优雅停机？",
+      "aliases": [
+        "发版时如何不中断正在处理的请求？",
+        "server.shutdown=graceful 是什么作用？"
+      ],
+      "answer": "优雅停机指应用收到终止信号后，先停止接收新请求，等正在处理的请求完成后再退出，避免发版时请求被硬生生掐断。Spring Boot 2.3 起内置支持：配置 `server.shutdown=graceful`，并用 `spring.lifecycle.timeout-per-shutdown-phase` 设置等待上限（默认 30 秒），超时后强制关闭。\n\n原理是容器关闭时，Web 服务器先关闭监听端口拒绝新连接，同时等待活跃请求处理完毕；Spring 上下文随后按生命周期顺序销毁 Bean。触发方式是向进程发送 SIGTERM 信号（如 `kill` 命令、Kubernetes 删除 Pod），注意 `kill -9` 是强制杀进程，无法优雅停机。\n\n在 Kubernetes 中还要配合：`terminationGracePeriodSeconds` 要大于应用的等待上限；就绪探针应先失败让流量摘除，再等应用退出；若有定时任务、消息消费者，也需在 `@PreDestroy` 或生命周期回调中停止拉取并处理完在途任务。",
+      "keyPoints": [
+        "配置 server.shutdown=graceful 开启",
+        "先拒新请求，等在途请求完成再退出",
+        "timeout-per-shutdown-phase 控制等待上限",
+        "靠 SIGTERM 触发，kill -9 无效",
+        "K8s 中需配合宽限期与就绪探针"
+      ],
+      "followUps": [
+        "优雅停机时消息队列消费者如何处理在途消息？",
+        "为什么容器关闭时 Bean 销毁顺序与创建相反？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0033",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring Boot",
+        "异常处理",
+        "ControllerAdvice"
+      ],
+      "question": "Spring Boot 如何实现统一异常处理？",
+      "aliases": [
+        "@RestControllerAdvice 怎么用？",
+        "全局异常处理如何区分业务异常和系统异常？"
+      ],
+      "answer": "常用做法是写一个类标注 `@RestControllerAdvice`（相当于 `@ControllerAdvice` 加 `@ResponseBody`），在里面用多个 `@ExceptionHandler` 方法分别处理不同异常类型，返回统一格式的响应体和合适的 HTTP 状态码。\n\n通常分三层：自定义业务异常（如 `BizException` 带错误码）返回业务错误信息；参数校验异常（`MethodArgumentNotValidException`）提取字段错误提示；兜底的 `Exception` 处理未知错误，只返回「系统繁忙」等通用文案，同时打印完整堆栈日志，避免把内部细节暴露给前端。多个处理方法匹配时，Spring 选择与异常类型最接近的那个。\n\n注意：统一异常处理只覆盖进入 `DispatcherServlet` 后 Controller 层抛出的异常，过滤器中抛出的异常不会被它捕获，需在过滤器内自行处理；异步方法、定时任务中的异常同样不在其范围内。",
+      "keyPoints": [
+        "@RestControllerAdvice 加 @ExceptionHandler",
+        "业务异常、校验异常、兜底异常分层处理",
+        "未知异常只返回通用文案并记录堆栈",
+        "匹配最接近的异常类型处理方法",
+        "过滤器与异步异常不在覆盖范围"
+      ],
+      "followUps": [
+        "如何让统一异常处理同时返回正确的 HTTP 状态码？",
+        "为什么异常处理方法里不应该吞掉堆栈日志？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0034",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "统一返回值",
+        "ResponseBodyAdvice"
+      ],
+      "question": "Spring Boot 如何实现统一返回值格式？",
+      "aliases": [
+        "如何自动把接口返回值包装成 code/data/message？",
+        "ResponseBodyAdvice 有什么注意事项？"
+      ],
+      "answer": "先定义统一响应结构，如 `Result<T>` 包含 `code`、`message`、`data` 三个字段。实现自动包装有两种方式：一是让所有 Controller 手动返回 `Result.success(data)`，简单直观但重复代码多、容易遗漏；二是实现 `ResponseBodyAdvice` 接口并标注 `@RestControllerAdvice`，在 `supports` 中判断是否需要包装，在 `beforeBodyWrite` 中把原始返回值包进 `Result`，Controller 只需返回业务数据本身。\n\n用 `ResponseBodyAdvice` 时要注意：返回值是 `String` 时消息转换器处理方式不同，直接返回对象会报类型转换错误，需手动序列化为 JSON 字符串或排除 String 类型；已是 `Result` 类型的不要重复包装；文件下载、流式响应等特殊接口应通过注解或路径排除；异常响应通常已是统一格式，也要避免二次包装。\n\n统一格式的价值在于前端可按固定结构处理成功与失败，配合统一异常处理形成完整的接口规范。",
+      "keyPoints": [
+        "定义 Result 结构含 code、message、data",
+        "手动返回或 ResponseBodyAdvice 自动包装",
+        "String 返回值需特殊处理避免转换错误",
+        "避免重复包装与特殊接口误包装",
+        "与统一异常处理配套形成接口规范"
+      ],
+      "followUps": [
+        "如何排除某个接口不走统一包装？",
+        "统一返回值与 HTTP 状态码如何配合？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0035",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot",
+        "虚拟线程",
+        "JDK 21"
+      ],
+      "question": "Spring Boot 如何开启虚拟线程？开启后要注意什么？",
+      "aliases": [
+        "spring.threads.virtual.enabled 是什么作用？",
+        "虚拟线程适合什么场景？"
+      ],
+      "answer": "在 JDK 21 及以上、Spring Boot 3.2 及以上，配置 `spring.threads.virtual.enabled=true` 即可开启。开启后，嵌入式 Tomcat 会用虚拟线程处理每个请求，`@Async` 方法和 `@Scheduled` 任务的执行器也会切换为虚拟线程执行器。\n\n虚拟线程是 JVM 管理的轻量线程，创建成本极低，阻塞等待 IO 时会自动让出底层平台线程，因此适合高并发、IO 密集型接口（如大量调用下游 HTTP、数据库查询），可以用同步阻塞的编程模型获得接近异步的吞吐量。\n\n注意事项：虚拟线程不适合 CPU 密集型任务，不会提升计算速度；避免在虚拟线程中使用 `synchronized` 包裹阻塞操作或调用本地方法，这会把虚拟线程钉在平台线程上（pinning），JDK 24 已修复 synchronized 钉住问题，但旧版本需留意；也不要对虚拟线程做池化复用，应按需创建；下游连接池、限流等瓶颈依然存在，虚拟线程只是让等待更便宜。",
+      "keyPoints": [
+        "JDK 21 与 Boot 3.2 起配置 spring.threads.virtual.enabled=true",
+        "Tomcat、@Async、@Scheduled 切换为虚拟线程",
+        "适合 IO 密集高并发，同步写法获高吞吐",
+        "不适合 CPU 密集任务",
+        "注意 pinning 与不要池化虚拟线程"
+      ],
+      "followUps": [
+        "虚拟线程和 WebFlux 响应式如何选型？",
+        "如何排查虚拟线程被钉住的问题？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0036",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Spring",
+        "Bean",
+        "作用域"
+      ],
+      "question": "什么是 Bean 的作用域？Spring Bean 有哪些作用域？",
+      "aliases": [
+        "singleton 和 prototype 有什么区别？",
+        "request 作用域的 Bean 如何注入单例？"
+      ],
+      "answer": "作用域决定容器何时创建 Bean、创建多少个实例以及存活多久，用 `@Scope` 注解指定。核心两种：`singleton` 是默认值，整个容器只有一个实例，启动时（或首次获取时）创建，所有注入点共享同一对象；`prototype` 每次获取都创建新实例，容器不管理其销毁，适合有状态、非线程安全的对象。\n\nWeb 环境还有三种：`request` 每个 HTTP 请求一个实例，请求结束销毁；`session` 每个 HTTP 会话一个实例；`application` 整个 ServletContext 一个实例，与单例类似但生命周期绑定 Web 上下文。\n\n注意把短生命周期 Bean（如 request、prototype）注入单例时，直接注入只会拿到创建时的那一个实例，需要用代理模式 `@Scope(proxyMode = ScopedProxyMode.TARGET_CLASS)` 或 `ObjectProvider` 每次获取新实例。单例 Bean 应设计为无状态，否则多线程共享成员变量会有并发问题。",
+      "keyPoints": [
+        "作用域决定实例数量与生命周期",
+        "singleton 默认，容器内唯一实例",
+        "prototype 每次获取新建，容器不销毁",
+        "Web 作用域：request、session、application",
+        "短生命周期注入单例需代理或 ObjectProvider"
+      ],
+      "followUps": [
+        "为什么单例 Bean 里注入 prototype 每次拿到的都是同一个？",
+        "单例 Bean 如何保证线程安全？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0037",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring",
+        "Async",
+        "异步"
+      ],
+      "question": "说说 @Async 的实现原理和使用注意事项。",
+      "aliases": [
+        "@Async 为什么同类调用不生效？",
+        "@Async 的线程池如何配置？"
+      ],
+      "answer": "`@Async` 让方法在独立线程中异步执行，前提是配置类标注 `@EnableAsync`。原理与事务类似，基于 AOP 代理：Spring 为 Bean 生成代理对象，调用标注 `@Async` 的方法时，代理把实际方法执行封装成任务提交给 `TaskExecutor` 线程池，调用线程立即返回；方法返回 `Future` 或 `CompletableFuture` 时可获取异步结果，返回 `void` 则无法感知异常。\n\n注意事项：第一，同类内部自调用不经过代理，`@Async` 不生效，需拆到另一个 Bean 或自注入代理；第二，方法不能是 `private`，代理无法拦截；第三，默认使用 `SimpleAsyncTaskExecutor`，它不复用线程、每次新建，高并发下有风险，应自定义线程池并通过 `@Async(\"executorName\")` 指定，同时设置拒绝策略和异常处理器；第四，异步线程中拿不到原线程的 ThreadLocal 上下文（如登录用户、链路 ID），需要用 `TaskDecorator` 传递；第五，异步方法中的事务是独立的，与调用方事务无关。",
+      "keyPoints": [
+        "需 @EnableAsync，基于 AOP 代理提交线程池",
+        "同类自调用不生效",
+        "方法不能为 private",
+        "默认执行器不复用线程，应自定义线程池",
+        "ThreadLocal 上下文需 TaskDecorator 传递"
+      ],
+      "followUps": [
+        "@Async 方法抛异常如何捕获和处理？",
+        "异步方法里开启的事务与调用方有什么关系？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0038",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring AI",
+        "大模型",
+        "RAG"
+      ],
+      "question": "谈谈你对 Spring AI 的理解。",
+      "aliases": [
+        "Spring AI 解决了什么问题？",
+        "Spring AI 的核心抽象有哪些？"
+      ],
+      "answer": "Spring AI 是 Spring 官方推出的 AI 应用开发框架，目标是把大模型能力以 Spring 开发者熟悉的方式接入 Java 应用：用自动配置和 starter 屏蔽各模型厂商的 API 差异，让切换模型只改配置和依赖。\n\n核心抽象包括：`ChatModel` 与更高层的 `ChatClient`（流式 API 发起对话、设置系统提示词），`EmbeddingModel` 把文本转向量，`VectorStore` 统一对接 pgvector、Redis、Elasticsearch 等向量库；在此之上提供 RAG 支持，如文档读取与切分（`DocumentReader`、`TextSplitter`）、检索增强的 Advisor 机制；还有 Function Calling（工具调用），让模型能调用 Java 方法完成查订单、查库存等真实动作；以及结构化输出，把模型回复直接映射为 Java 对象。\n\n它的价值在于把提示词管理、向量检索、工具调用等 AI 工程环节纳入 Spring 的依赖注入、配置和可观测体系，适合已有 Spring 技术栈的团队快速落地智能客服、知识库问答等应用；局限是生态与迭代速度仍不及 Python 侧的 LangChain 等框架。",
+      "keyPoints": [
+        "Spring 官方 AI 框架，屏蔽模型厂商差异",
+        "ChatClient、EmbeddingModel、VectorStore 为核心抽象",
+        "内置 RAG 文档切分与检索增强",
+        "支持工具调用与结构化输出",
+        "融入 Spring 配置与依赖注入体系"
+      ],
+      "followUps": [
+        "用 Spring AI 实现一个 RAG 问答的流程是什么？",
+        "工具调用（Function Calling）的安全风险有哪些？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0039",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot 4.1",
+        "数据源",
+        "事务"
+      ],
+      "question": "Spring Boot 4.1 的 spring.datasource.connection-fetch=lazy 适合什么场景，开启前要验证什么？",
+      "aliases": [
+        "懒获取数据库连接为什么能缓解连接池占用，又有哪些坑？"
+      ],
+      "answer": "该配置把连接池包装为懒获取代理，事务开始时不立即占用物理连接，真正执行语句时才从池中取连接。它适合事务内先做远程调用、计算或校验，数据库操作靠后的服务，可减少连接被空占、降低池等待。风险是连接获取失败被推迟到业务中段，错误处理和超时预算随之变化；依赖事务开始即拿到连接做只读路由、多租户路由、会话变量设置或连接定制的逻辑，也可能因时机改变而失效。开启前要用慢下游和池耗尽场景压测，并核对读写分离、隔离级别与监控指标，确认收益来自空占减少而非把排队转移到后段。",
+      "keyPoints": [
+        "执行语句时才取物理连接",
+        "适合事务前段非数据库工作多",
+        "失败与路由时机被推迟",
+        "需验证多租户与读写分离逻辑"
+      ],
+      "followUps": [
+        "它与缩短事务边界相比，哪个优先？",
+        "连接池指标应如何调整告警阈值？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0040",
+      "type": "scenario",
+      "difficulty": "hard",
+      "tags": [
+        "Spring Boot 4.1",
+        "SSRF",
+        "InetAddressFilter"
+      ],
+      "question": "Spring Boot 4.1 用 InetAddressFilter 防 SSRF 时，为什么只校验 URL 字符串不够？",
+      "aliases": [
+        "RestClient 访问用户提供的地址时，如何做纵深 SSRF 防护？"
+      ],
+      "answer": "SSRF 的危险在于服务端代替攻击者访问内网地址，仅校验 URL 字符串会被重定向、DNS 解析变化、域名绑定到私网 IP、不同 IP 表示形式等绕过。Spring Boot 4.1 的 InetAddressFilter 在自动配置的 HTTP 客户端连接层面按解析后的地址做黑白名单，校验点更接近真实连接，能覆盖 RestClient、WebClient 等统一出口。但它不是完整方案：还要限制协议与端口、控制重定向、设置超时和响应大小，并用网络策略隔离元数据服务与内网。白名单应按业务域名和地址段最小化，拒绝日志要告警，避免把过滤器配成形式上的全放行。",
+      "keyPoints": [
+        "字符串校验可被重定向与 DNS 绕过",
+        "按解析后地址在连接层过滤",
+        "同时限制协议端口与重定向",
+        "配合网络隔离与告警"
+      ],
+      "followUps": [
+        "DNS 重绑定攻击为什么难以只靠一次解析防住？",
+        "必须访问动态第三方地址时白名单如何维护？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0041",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Framework 7",
+        "ConcurrencyLimit",
+        "虚拟线程"
+      ],
+      "question": "虚拟线程让并发不再稀缺后，为什么 Spring Framework 7 的 @ConcurrencyLimit 反而更重要？",
+      "aliases": [
+        "虚拟线程场景下如何保护下游连接池与限流配额？"
+      ],
+      "answer": "虚拟线程降低的是等待成本，不会增加下游数据库连接、第三方配额或 CPU 算力。若入口无限制创建虚拟线程，瓶颈只会从线程池转移到连接池、锁竞争和下游过载，排队时间甚至更不可控。@ConcurrencyLimit 把某个方法的并发执行数显式封顶，相当于在业务边界做舱壁隔离，让超额请求快速失败或有序等待，保护稀缺资源。限额应按下游容量、单请求占用时长和优先级设定，并配合超时、熔断与指标告警。取舍在于限额太低浪费吞吐，太高失去保护，因此要用压测和线上饱和度持续校准，而非凭经验拍数。",
+      "keyPoints": [
+        "虚拟线程不增加下游容量",
+        "并发上限实现舱壁隔离",
+        "配合超时熔断与指标",
+        "限额需按饱和度校准"
+      ],
+      "followUps": [
+        "并发限制与信号量、连接池大小如何联动？",
+        "超额请求应排队还是快速失败？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0042",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot 4.1",
+        "@Async",
+        "上下文传播",
+        "Micrometer"
+      ],
+      "question": "Spring Boot 4.1 让 @Async 自动传播 Micrometer 上下文后，旧的 TaskDecorator 应如何清理与验证？",
+      "aliases": [
+        "异步方法里 traceId 丢失怎么办？"
+      ],
+      "answer": "4.1 通过 spring.task.execution.propagate-context 让 @Async 执行时自动带上调用方的 Micrometer 观察上下文，trace 与 baggage 不再依赖手写 TaskDecorator 拷贝。迁移时先盘点现有装饰器：只做上下文传播的可删除，兼做租户、审计或线程池指标的要保留并明确顺序，避免双重传播导致上下文被覆盖或串话。验证要覆盖成功、异常与嵌套异步三条路径，检查子任务 span 的父子关系和日志中的 traceId，并确认虚拟线程与平台线程执行器行为一致。上下文传播不等于事务传播，事务边界仍需单独设计。",
+      "keyPoints": [
+        "自动传播观察上下文，减少手写 TaskDecorator",
+        "清理前区分纯传播与租户审计等附加职责",
+        "验证成功、异常、嵌套异步的 span 父子关系",
+        "上下文传播不替代事务边界设计"
+      ],
+      "followUps": [
+        "baggage 里放租户标识有什么风险？",
+        "@Async 与 CompletableFuture 链式调用的传播有何不同？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0043",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Boot 4.1",
+        "JPA",
+        "启动优化"
+      ],
+      "question": "Spring Boot 4.1 的 spring.jpa.bootstrap 异步初始化 JPA 能缩短启动时间，什么情况下反而会埋坑？",
+      "aliases": [
+        "大型 JPA 模型启动慢如何优化？"
+      ],
+      "answer": "该配置把 Spring Data JPA 的仓库与实体模型引导放到后台线程，应用主线程可更早完成启动，对实体多、仓库多的服务收益明显。风险在于就绪语义被拆开：端口已监听不代表 JPA 已可用，首批请求可能阻塞等待或失败；引导期错误也从启动失败变成运行时暴露，健康检查若不包含 JPA 状态会误报健康。落地时要把 readiness 探针与 JPA 完成状态绑定，压测冷启动首批请求延迟，并确认迁移脚本、二级缓存预热等依赖顺序。模型不大的服务收益有限，不值得增加这层不确定性。",
+      "keyPoints": [
+        "后台引导 JPA 模型，缩短主线程启动时间",
+        "端口监听不等于 JPA 就绪，需绑定 readiness",
+        "引导错误延后暴露，健康检查要覆盖",
+        "评估首批请求延迟与迁移、预热的依赖顺序"
+      ],
+      "followUps": [
+        "如何区分 liveness 与 readiness 在此场景的职责？",
+        "与 AOT 缓存、懒加载相比如何选？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0044",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Framework 7.1",
+        "RestTemplate",
+        "RestClient",
+        "迁移"
+      ],
+      "question": "Spring Framework 7.1 把 RestTemplate 标记为待移除后，存量服务应如何分阶段迁移到 RestClient？",
+      "aliases": [
+        "RestTemplate 被弃用后要马上改吗？"
+      ],
+      "answer": "7.1 对 RestTemplate 加了 forRemoval 的弃用标记，计划在 Framework 8.0 移除，Boot 4.2 同步弃用 RestTemplateBuilder 与 TestRestTemplate；现在仍可运行，不必大爆炸重写。合理路径是先用 RestClient.create(restTemplate) 复用既有配置承接新代码，再按调用量逐个迁移，注意两者在 URI 变量编码、错误处理与拦截器挂载点上的细微差异，迁移前后用契约测试对拍状态码与请求头。测试侧同步转向 RestTestClient，并把弃用警告纳入 CI 统计，防止新增存量。",
+      "keyPoints": [
+        "7.1 弃用待移除、8.0 计划删除，非立即失效",
+        "先复用旧配置承接新代码，再逐个迁移",
+        "对拍 URI 编码、错误处理与拦截器差异",
+        "测试转 RestTestClient，CI 跟踪弃用警告"
+      ],
+      "followUps": [
+        "RestClient 与 WebClient 的选型边界是什么？",
+        "如何盘点全仓 RestTemplate 的实际调用面？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "spring-zh-cn-0045",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "Spring Framework 7",
+        "API 版本管理",
+        "Spring MVC"
+      ],
+      "question": "Spring Framework 7 内置 API 版本管理后，版本策略应如何选型才能避免客户端兼容事故？",
+      "aliases": [
+        "@GetMapping 的 version 属性怎么用？"
+      ],
+      "answer": "Framework 7 让 MVC 与 WebFlux 原生支持 API 版本：映射上声明 version，框架按路径、请求头、查询参数或媒体类型等策略选方法，并提供弃用提示。选型先看客户端形态：公开 API 适合路径版本，直观且易缓存；内部服务可用请求头版本保持 URL 稳定，但要确保网关与日志能透传记录。必须预先定义未带版本、带未知版本时的默认与报错行为，约定版本生命周期与下线通知，并用契约测试覆盖每个受支持版本。版本管理解决的是路由分发，字段级兼容仍靠 DTO 设计与灰度发布。",
+      "keyPoints": [
+        "映射声明 version，框架按策略路由",
+        "公开 API 偏路径版本，内部服务可用请求头",
+        "定义缺省与未知版本的行为和下线流程",
+        "字段兼容仍需 DTO 设计与灰度配合"
+      ],
+      "followUps": [
+        "媒体类型版本与请求头版本各有什么坑？",
+        "如何统计旧版本调用量以决定下线时机？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "aliases": [
+        "QUERY 方法和 GET、POST 的语义差别是什么？"
+      ],
+      "answer": "QUERY 是 RFC 10008 定义的方法：像 GET 一样安全、幂等，又像 POST 一样可带请求体，正适合条件复杂、放不进 URL 的搜索。Spring Framework 7.1 提供最小支持，用 @RequestMapping 配合 RequestMethod.QUERY，尚无 @QueryMapping 快捷注解。是否迁移取决于链路：代理、网关、WAF、CDN 与客户端库都必须认识新方法，否则会被拒绝或降级；缓存与重试语义也要逐段验证。稳妥做法是先在内部服务或可控客户端试点，保留 POST 入口双跑，监控各跳的状态码，再决定是否对外推广，而不是一次性改名。",
+      "difficulty": "medium",
+      "followUps": [
+        "QUERY 的响应能被缓存吗，条件是什么？",
+        "客户端不支持 QUERY 时如何回退？"
+      ],
+      "id": "spring-zh-cn-0046",
+      "keyPoints": [
+        "安全幂等且可带请求体",
+        "7.1 最小支持，无快捷注解",
+        "全链路组件都要支持新方法",
+        "双跑试点再推广"
+      ],
+      "question": "Spring Framework 7.1 支持 HTTP QUERY 后，复杂搜索接口该不该把 POST /search 改成 QUERY？",
+      "source": {
+        "kind": "original"
+      },
+      "tags": [
+        "Spring Framework 7.1",
+        "HTTP QUERY",
+        "RFC 10008"
+      ],
+      "type": "technical"
+    },
+    {
+      "aliases": [
+        "renderUnhandledExceptions 打开后错误响应有什么变化？"
+      ],
+      "answer": "此前 RFC 9457 问题详情主要覆盖被 @ControllerAdvice 处理的异常，其余异常落入 Boot 默认错误处理，格式不一。7.1 可通过 ProblemDetailsConfigurer.renderUnhandledExceptions(true) 选择加入，让未处理异常也返回 application/problem+json，且通用异常不暴露异常消息。开启前要定清：哪些异常仍需业务化映射状态码与 type 字段、traceId 如何放入扩展成员方便排障、客户端是否按旧格式解析、以及日志侧保留完整堆栈而响应侧只给稳定字段。收益是错误契约统一，风险是把内部细节或不一致状态码固化给客户端，需契约测试兜底。",
+      "difficulty": "medium",
+      "followUps": [
+        "ProblemDetail 的扩展成员适合放哪些字段？"
+      ],
+      "id": "spring-zh-cn-0047",
+      "keyPoints": [
+        "未处理异常统一 problem+json",
+        "通用异常不暴露消息",
+        "状态码与 type 需业务映射",
+        "响应脱敏、日志留全"
+      ],
+      "question": "Spring Framework 7.1 可把未处理异常统一渲染为 ProblemDetail，开启前要设计哪些边界？",
+      "source": {
+        "kind": "original"
+      },
+      "tags": [
+        "Spring MVC",
+        "ProblemDetail",
+        "RFC 9457"
+      ],
+      "type": "technical"
+    },
+    {
+      "aliases": [
+        "OTel 语义约定切换对指标名有什么影响？"
+      ],
+      "answer": "语义约定决定指标与属性的命名，切换到 OpenTelemetry 约定后，HTTP 等指标名和标签可能改名，旧的指标名覆盖配置也不再生效。应用本身运行正常，但基于旧指标名的仪表盘、告警规则和 SLO 查询会查不到数据，表现为静默失效，比报错更危险。工程做法是把约定切换当作可观测性迁移项目：先在预发导出新旧指标清单做 diff，同步更新告警与看板，保留双写或过渡期查询，并给关键告警加无数据告警。不要与版本升级同批无意识打开，应单独开关、单独验证、单独回滚。",
+      "difficulty": "medium",
+      "followUps": [
+        "如何验证切换后 trace 与 metric 仍能关联？"
+      ],
+      "id": "spring-zh-cn-0048",
+      "keyPoints": [
+        "约定切换会改指标与属性命名",
+        "旧覆盖配置失效",
+        "告警查无数据而静默失效",
+        "指标 diff 与无数据告警"
+      ],
+      "question": "Spring Boot 4.2 可切换 OpenTelemetry 语义约定，为什么这可能让现有告警静默失效？",
+      "source": {
+        "kind": "original"
+      },
+      "tags": [
+        "Spring Boot 4.2",
+        "OpenTelemetry",
+        "可观测性"
+      ],
+      "type": "scenario"
+    },
+    {
+      "aliases": [
+        "spring.jackson.factory.constraints 能限制哪些维度？"
+      ],
+      "answer": "Jackson 工厂约束可限制文档长度、嵌套深度、字符串长度等解析维度，防的是恶意或异常 JSON 让解析器消耗过多内存与 CPU 的拒绝服务面：超大载荷、深层嵌套、超长字符串都会在进入业务校验前先被解析层放大。把限制放在工厂层的好处是所有入口统一生效，不靠每个接口手写检查。取舍是阈值要按真实业务最大值留余量，批量导入、大文本字段等合法场景可能误伤，应先以观测模式统计载荷分布再收紧，并给超限返回明确的 4xx 而非 500，方便客户端修正。约束防资源耗尽，不替代字段级业务校验。",
+      "difficulty": "easy",
+      "followUps": [
+        "网关层限流与 Jackson 约束如何分工？"
+      ],
+      "id": "spring-zh-cn-0049",
+      "keyPoints": [
+        "限制长度/深度/字符串防解析型 DoS",
+        "工厂层统一生效",
+        "阈值按业务分布校准防误伤",
+        "超限返回明确 4xx"
+      ],
+      "question": "Spring Boot 4.1 可配置 Jackson 工厂约束，这类限制防的是什么攻击面？",
+      "source": {
+        "kind": "original"
+      },
+      "tags": [
+        "Spring Boot 4.1",
+        "Jackson 3",
+        "输入校验"
+      ],
+      "type": "technical"
+    }
+  ]
+}

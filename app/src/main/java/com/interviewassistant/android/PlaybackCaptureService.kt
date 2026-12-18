@@ -86,6 +86,7 @@ class PlaybackCaptureService : Service() {
     @Volatile private var collaboration: SpeechCollaborationCoordinator? = null
     @Volatile private var reviewSegmenter: SpeechSegmenter? = null
     @Volatile private var reviewCredentials: Credentials? = null
+    @Volatile private var assistStopGeneration = 0L
     private val reviewSegmentCounter = java.util.concurrent.atomic.AtomicLong(0)
     private val reviewHandler = Handler(Looper.getMainLooper())
     private val liveDiagnostics: LiveDiagnosticsRecorder?
@@ -98,9 +99,14 @@ class PlaybackCaptureService : Service() {
     private val phoneStartupHandler = Handler(Looper.getMainLooper())
     private var phoneStartupTimeout: Runnable? = null
     private var assistStartup: PendingAssistStartup? = null
+    private var lastAssistActivationAtEpochMs: Long = 0L
 
     private class PendingAssistStartup(val reply: ResultReceiver, val source: String?) {
         lateinit var timeout: Runnable
+    }
+
+    private fun markAssistActivation() {
+        lastAssistActivationAtEpochMs = System.currentTimeMillis()
     }
 
     private val userServiceConnection = object : ServiceConnection {
@@ -155,6 +161,7 @@ class PlaybackCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopCapture("已停止采集", "user_stop")
+            ACTION_STOP_ASSIST -> stopAssistSession(intent)
             ACTION_BRIDGE -> if (!ownsCapture) startBridge()
             ACTION_PHONE_BRIDGE -> if (!ownsCapture) startPhoneBridge()
             ACTION_EMBEDDED_ADB_BRIDGE -> if (!ownsCapture) startEmbeddedAdbBridge()
@@ -184,6 +191,7 @@ class PlaybackCaptureService : Service() {
     }
 
     private fun startBridge() {
+        markAssistActivation()
         ownsCapture = true
         val alive = AtomicBoolean(true)
         recording = alive
@@ -240,6 +248,7 @@ class PlaybackCaptureService : Service() {
             return
         }
 
+        markAssistActivation()
         ownsCapture = true
         recording = AtomicBoolean(true)
         phoneCaptureSession = UUID.randomUUID().toString().replace("-", "")
@@ -279,6 +288,7 @@ class PlaybackCaptureService : Service() {
             return
         }
 
+        markAssistActivation()
         ownsCapture = true
         val alive = AtomicBoolean(true)
         recording = alive
@@ -428,6 +438,7 @@ class PlaybackCaptureService : Service() {
             stopCapture("缺少音频采集授权")
             return
         }
+        markAssistActivation()
         ownsCapture = true
         try {
             startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -515,6 +526,7 @@ class PlaybackCaptureService : Service() {
     }
 
     private fun requestTranscription(language: String, source: String?, reply: ResultReceiver?) {
+        markAssistActivation()
         cancelAssistStartup("转写启动已被替换")
         if (reply == null) {
             startTranscription(language, source) {}
@@ -544,7 +556,7 @@ class PlaybackCaptureService : Service() {
                 "收音或转写已经结束，请重新开始辅助"
             else -> {
                 interviewSession.setAutoAssist(true)
-                if (interviewSession.state.value.autoAssist) null else interviewSession.state.value.notice
+                if (interviewSession.state.value.autoAssist) null else "自动辅助未能开启，请检查模型与凭证配置"
             }
         }
         if (error == null && startupError != null) stopTranscription(startupError)
@@ -666,15 +678,16 @@ class PlaybackCaptureService : Service() {
             // before its delayed local/online review can return.
             coordinator.beginQuestion(questionId, 1, "", segmentId = segmentId)
             // Wait briefly for the local realtime decoder; only suspicious/blank fragments are reviewed.
+            val stopGeneration = assistStopGeneration
             reviewHandler.postDelayed({
-                if (collaboration !== coordinator || !ownsCapture) return@postDelayed
+                if (stopGeneration != assistStopGeneration || collaboration !== coordinator || !ownsCapture) return@postDelayed
                 val current = TranscriptStore.state.value
                 val localText = if (current.finalizedCount > baseline) {
                     current.finalized.takeLast((current.finalizedCount - baseline).toInt().coerceAtLeast(1)).joinToString(" ")
                 } else current.partial.trim()
                 val creds = reviewCredentials ?: return@postDelayed
                 coordinator.submitReview(binding, pcm, localText, creds) { decision ->
-                    if (!ownsCapture) return@submitReview
+                    if (stopGeneration != assistStopGeneration || !ownsCapture) return@submitReview
                     val source = if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
                     else TranscriptEntrySource.DEEPSEEK_ASR
                     if (decision.selection == SpeechReviewSelection.ONLINE && decision.selectedText.isNotBlank()) {
@@ -705,6 +718,50 @@ class PlaybackCaptureService : Service() {
                     }
                 }
             }, 700L)
+        }
+    }
+
+    private fun stopAssistSession(intent: Intent?) {
+        val requestId = intent?.getLongExtra(EXTRA_STOP_REQUEST_ID, -1L) ?: -1L
+        val sessionId = intent?.getStringExtra(EXTRA_STOP_SESSION_ID)
+        val sessionEpoch = intent?.getLongExtra(EXTRA_STOP_SESSION_EPOCH, -1L) ?: -1L
+        val requestedAt = intent?.getLongExtra(EXTRA_STOP_REQUESTED_AT_EPOCH_MS, -1L) ?: -1L
+        @Suppress("DEPRECATION")
+        val reply = intent?.getParcelableExtra<ResultReceiver>(EXTRA_STOP_REPLY)
+        var failureMessage: String? = null
+        try {
+            if (requestedAt > 0L && lastAssistActivationAtEpochMs > requestedAt) {
+                // A newer assist activation already started after this stop was requested. Never let
+                // a delayed stop intent tear down the next session; reject it as stale.
+                failureMessage = "停止请求已过期，已忽略，不会停止当前新场次"
+            } else {
+                assistStopGeneration++
+                cancelAssistStartup("已停止辅助")
+                interviewSession.setAutoAssist(false, keepNotice = true)
+                stopTranscription("已停止辅助")
+                if (ownsCapture) {
+                    stopCapture("已停止辅助", "user_stop_assist")
+                } else {
+                    captureState.value = captureState.value.copy(running = false, level = 0)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        } catch (error: Exception) {
+            failureMessage = error.message?.takeIf(String::isNotBlank) ?: "停止辅助服务失败"
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
+        }
+        if (reply != null) {
+            val data = Bundle().apply {
+                putLong(EXTRA_STOP_REQUEST_ID, requestId)
+                putString(EXTRA_STOP_SESSION_ID, sessionId)
+                putLong(EXTRA_STOP_SESSION_EPOCH, sessionEpoch)
+                putLong(EXTRA_STOP_FINAL_SEQUENCE, TranscriptStore.latestTimelineSequence())
+                failureMessage?.let { putString(EXTRA_ERROR, it) }
+            }
+            val resultCode = if (failureMessage == null) STOP_ASSIST_RESULT_CONFIRMED else STOP_ASSIST_RESULT_FAILED
+            runCatching { reply.send(resultCode, data) }
         }
     }
 
@@ -741,7 +798,7 @@ class PlaybackCaptureService : Service() {
         ownsCapture = false
         cancelAssistStartup(transcriptStatus)
         if (TranscriptStore.state.value.active) interviewSession.notice(transcriptStatus)
-        interviewSession.setAutoAssist(false)
+        interviewSession.setAutoAssist(false, keepNotice = true)
         stopTranscription(transcriptStatus)
         runCatching { liveDiagnostics?.requestStop("capture_released") }
         recording.set(false)
@@ -836,11 +893,20 @@ class PlaybackCaptureService : Service() {
         const val ACTION_PHONE_BRIDGE = "phone_bridge"
         const val ACTION_EMBEDDED_ADB_BRIDGE = "embedded_adb_phone_bridge"
         const val ACTION_STOP = "stop"
+        const val ACTION_STOP_ASSIST = "stop_assist"
         const val ACTION_TRANSCRIBE = "transcribe"
         const val ACTION_PAUSE_TRANSCRIPTION = "pause_transcription"
         const val EXTRA_LANGUAGE = "language"
         const val EXTRA_SOURCE = "source"
         const val EXTRA_START_REPLY = "start_reply"
+        const val EXTRA_STOP_REQUEST_ID = "stop_request_id"
+        const val EXTRA_STOP_SESSION_ID = "stop_session_id"
+        const val EXTRA_STOP_SESSION_EPOCH = "stop_session_epoch"
+        const val EXTRA_STOP_REPLY = "stop_reply"
+        const val EXTRA_STOP_REQUESTED_AT_EPOCH_MS = "stop_requested_at_epoch_ms"
+        const val EXTRA_STOP_FINAL_SEQUENCE = "stop_final_sequence"
+        const val STOP_ASSIST_RESULT_CONFIRMED = 0
+        const val STOP_ASSIST_RESULT_FAILED = 1
         const val EXTRA_PAUSE_REASON = "pause_reason"
         const val EXTRA_ERROR = "error"
         const val EXTRA_RESULT = "projection_result"

@@ -86,8 +86,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 37
-        versionName = "0.0.8"
+        versionCode = 38
+        versionName = "0.0.9"
         buildConfigField("String", "RAG_BASE_URL", "\"$escapedRagBaseUrl\"")
     }
     signingConfigs {
@@ -115,6 +115,12 @@ android {
     }
     androidResources { noCompress += "onnx" }
 
+    testOptions {
+        // pdfbox-android references android.util.Log; unit tests exercise the real PDFBox text
+        // extractor on the JVM against generated test resources unpacked from the same AAR.
+        unitTests.isReturnDefaultValues = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -126,6 +132,23 @@ kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
+}
+
+val pdfBoxTestResourcesDir = layout.buildDirectory.dir("generated/pdfbox-test-resources")
+val pdfBoxTestAar = configurations.detachedConfiguration(
+    dependencies.create("com.tom-roush:pdfbox-android:2.0.27.0"),
+).apply { isTransitive = false }.singleFile
+val extractPdfBoxTestResources by tasks.registering(Sync::class) {
+    from(zipTree(pdfBoxTestAar)) {
+        include("assets/com/tom_roush/**")
+        eachFile { path = path.removePrefix("assets/") }
+        includeEmptyDirs = false
+    }
+    into(pdfBoxTestResourcesDir)
+}
+android.sourceSets.getByName("test").resources.srcDir(pdfBoxTestResourcesDir)
+tasks.matching { it.name == "processDebugUnitTestJavaRes" }.configureEach {
+    dependsOn(extractPdfBoxTestResources)
 }
 
 androidComponents.onVariants { variant ->

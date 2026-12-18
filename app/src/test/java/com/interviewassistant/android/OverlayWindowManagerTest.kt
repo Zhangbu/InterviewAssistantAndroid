@@ -95,6 +95,7 @@ class OverlayWindowManagerTest {
         assertEquals("stop_overlay", OverlayService.ACTION_STOP)
         assertEquals("update_overlay", OverlayService.ACTION_UPDATE)
         assertEquals("stop_generation", OverlayService.ACTION_STOP_GENERATION)
+        assertEquals("stop_assist", OverlayService.ACTION_STOP_ASSIST)
         assertEquals("immediate_answer", OverlayService.ACTION_IMMEDIATE_ANSWER)
     }
 
@@ -106,6 +107,7 @@ class OverlayWindowManagerTest {
             hide = { calls += "hide" },
             stop = { calls += "stop" },
             stopGeneration = { calls += "stopGeneration" },
+            stopAssist = { calls += "stopAssist" },
             immediateAnswer = { calls += "immediateAnswer" },
             refreshLocale = { calls += "refreshLocale" },
         )
@@ -114,9 +116,12 @@ class OverlayWindowManagerTest {
         // The overlay "stop generation" action stays separate from immediate answer.
         assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_STOP_GENERATION, callbacks))
         assertEquals(listOf("immediateAnswer", "stopGeneration"), calls)
+        // Independent stop-assist action is distinct from stop-generation and stop-overlay.
+        assertTrue(OverlayActionRouter.dispatch(OverlayService.ACTION_STOP_ASSIST, callbacks))
+        assertEquals(listOf("immediateAnswer", "stopGeneration", "stopAssist"), calls)
         assertFalse(OverlayActionRouter.dispatch("unknown_action", callbacks))
         assertFalse(OverlayActionRouter.dispatch(null, callbacks))
-        assertEquals(2, calls.size)
+        assertEquals(3, calls.size)
     }
 
     @Test

@@ -1,0 +1,443 @@
+{
+  "schemaVersion": 1,
+  "bankId": "linux-zh-cn",
+  "title": "Linux",
+  "language": "zh-CN",
+  "version": 1,
+  "questions": [
+    {
+      "id": "linux-zh-cn-0001",
+      "type": "scenario",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "日志",
+        "排查"
+      ],
+      "question": "在 Linux 上如何查看应用日志？实时跟踪、按关键字过滤和看历史日志分别用什么命令？",
+      "aliases": [
+        "Linux 中如何查看日志信息？",
+        "线上服务日志怎么查？",
+        "tail 和 journalctl 有什么区别？"
+      ],
+      "answer": "先确认日志位置：应用文件日志常见于 `/var/log/` 或部署目录的 `logs/`，systemd 服务则用 `journalctl`。\n\n```bash\ntail -n 200 app.log          # 看最后 200 行\ntail -f app.log              # 实时跟踪新增日志\ntail -f app.log | grep -i error   # 只看错误行\ngrep -n \"NullPointer\" app.log     # 按关键字查并显示行号\nless app.log                 # 分页浏览，/关键字 搜索\njournalctl -u myapp -f       # 跟踪 systemd 服务日志\njournalctl -u myapp --since \"1 hour ago\"  # 看最近一小时\n```\n\n排查时先用 `tail -f` 复现问题，再用 `grep` 缩小范围；日志被轮转压缩后可用 `zgrep` 直接查 `.gz` 文件。注意不要用 `cat` 打开大文件，会刷屏且浪费资源。",
+      "keyPoints": [
+        "先定位日志位置：文件日志与 journalctl",
+        "tail -f 实时跟踪，grep 过滤关键字",
+        "less 分页搜索，zgrep 查压缩日志",
+        "避免 cat 大文件"
+      ],
+      "followUps": [
+        "日志文件被删了但磁盘空间没释放，可能是什么原因？",
+        "如何配置 logrotate 做日志轮转？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0002",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "命令",
+        "运维"
+      ],
+      "question": "Linux 常用命令有哪些？请按文件、进程、网络、磁盘几类举例说明。",
+      "aliases": [
+        "Linux 中的常用命令有哪些？",
+        "后端开发需要掌握哪些 Linux 命令？",
+        "日常运维高频命令有哪些？"
+      ],
+      "answer": "按用途分类记忆更实用：\n\n- **文件**：`ls -la` 列目录、`cd` 切换、`cp/mv/rm` 复制移动删除、`mkdir -p` 建多级目录、`find / -name \"*.log\"` 查找文件、`grep -rn \"key\" .` 递归搜索内容、`chmod/chown` 改权限与属主、`tar -czf a.tgz dir` 打包压缩。\n- **进程**：`ps -ef | grep java` 查进程、`top` 看实时占用、`kill -15 PID` 优雅终止（`-9` 强杀）、`nohup java -jar app.jar &` 后台运行。\n- **网络**：`ss -tlnp` 看监听端口、`curl -v http://localhost:8080` 测接口、`ping` 测连通、`netstat` 为旧工具。\n- **磁盘与系统**：`df -h` 看分区用量、`du -sh *` 看目录大小、`free -h` 看内存、`uptime` 看负载。\n\n组合管道是关键，如 `ps -ef | grep java | grep -v grep` 排除自身。删除类命令执行前先 `ls` 确认路径，避免误删。",
+      "keyPoints": [
+        "文件类：ls、find、grep、tar、chmod",
+        "进程类：ps、top、kill、nohup",
+        "网络类：ss、curl、ping",
+        "磁盘类：df、du、free、uptime",
+        "善用管道组合，删除前先确认"
+      ],
+      "followUps": [
+        "kill -15 和 kill -9 有什么区别？",
+        "如何统计一个日志文件里某关键字的出现次数？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0003",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "目录结构",
+        "FHS"
+      ],
+      "question": "Linux 常见目录有哪些？各自存放什么内容？",
+      "aliases": [
+        "Linux 常见目录有哪些？",
+        "/etc、/var、/usr 分别放什么？",
+        "Linux 目录结构是怎样的？"
+      ],
+      "answer": "Linux 遵循 FHS 目录标准，根目录下常见目录：\n\n- `/bin`、`/sbin`：基础命令（现代发行版多软链接到 `/usr/bin`、`/usr/sbin`）。\n- `/etc`：系统与服务配置文件，如 `/etc/hosts`、`/etc/nginx/`。\n- `/home`：普通用户家目录；`/root` 是 root 的家目录。\n- `/var`：经常变化的数据，如 `/var/log` 日志、`/var/lib` 服务数据。\n- `/usr`：用户程序与共享资源，`/usr/local` 常放手动安装的软件。\n- `/opt`：第三方独立软件包的安装位置。\n- `/tmp`：临时文件，重启可能被清理。\n- `/proc`、`/sys`：虚拟文件系统，暴露内核与进程信息，如 `/proc/cpuinfo`。\n- `/dev`：设备文件，如磁盘 `/dev/sda`。\n\n部署应用时通常把程序放 `/opt` 或 `/usr/local`，日志放 `/var/log` 或应用目录，配置可放 `/etc` 并注意权限。",
+      "keyPoints": [
+        "/etc 配置，/var/log 日志",
+        "/home 用户目录，/root 管理员目录",
+        "/usr 系统程序，/opt 第三方软件",
+        "/proc、/sys 为虚拟文件系统",
+        "/tmp 临时文件不可靠"
+      ],
+      "followUps": [
+        "为什么 /proc 下的文件大小显示为 0 却能读出内容？",
+        "应用部署到 /opt 和 /home 有什么区别？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0004",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "SFTP",
+        "FTP",
+        "安全"
+      ],
+      "question": "SFTP 和 FTP 有什么区别？为什么生产环境应优先用 SFTP？",
+      "aliases": [
+        "sftp 和 ftp 有什么区别？",
+        "FTP 为什么不安全？",
+        "SCP、SFTP、FTP 怎么选？"
+      ],
+      "answer": "两者都是文件传输协议，但安全性和实现完全不同：\n\n- **FTP** 是老协议，控制连接默认 21 端口、数据连接另开端口，账号密码和文件内容都**明文传输**，容易被窃听；防火墙和 NAT 下还要处理主动/被动模式，配置麻烦。\n- **SFTP** 是 SSH 协议的子系统，默认走 22 端口，认证与数据全程加密，只用一条连接，穿防火墙简单；可复用 SSH 的密钥登录。注意它和 FTPS（FTP over TLS）不是一回事。\n\n```bash\nsftp user@host            # 交互式传输\nscp app.jar user@host:/opt/   # 一次性拷贝\nrsync -avz dir/ user@host:/opt/dir/  # 增量同步，断点友好\n```\n\n生产环境传包、传配置一律用 SFTP/SCP/rsync over SSH，禁用明文 FTP，避免凭据和代码泄露。",
+      "keyPoints": [
+        "FTP 明文、双通道、21 端口",
+        "SFTP 基于 SSH 加密、单连接、22 端口",
+        "SFTP 与 FTPS 不是同一协议",
+        "生产用 SFTP/SCP/rsync，禁用 FTP"
+      ],
+      "followUps": [
+        "rsync 增量同步的原理是什么？",
+        "如何用密钥免密登录并禁用密码登录？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0005",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "操作系统",
+        "Windows"
+      ],
+      "question": "什么是 Linux？它和 Windows 有什么区别？为什么服务器多用 Linux？",
+      "aliases": [
+        "什么是 Linux？它和 Windows 有什么区别？",
+        "为什么服务器普遍用 Linux？",
+        "Linux 和 Windows 选型差异有哪些？"
+      ],
+      "answer": "Linux 是开源的操作系统内核，由 Linus Torvalds 于 1991 年发布；日常说的 Linux 系统是内核加 GNU 工具、包管理器等组成的发行版，如 Ubuntu、Debian、CentOS/Rocky、Alpine。\n\n与 Windows 的主要区别：\n\n- **授权与成本**：Linux 多为免费开源，Windows 需授权费。\n- **交互方式**：Linux 以命令行和脚本自动化见长，远程 SSH 管理方便；Windows 图形界面友好。\n- **文件与权限**：Linux 一切皆文件、权限模型为属主/组/其他人，路径大小写敏感；Windows 以盘符和 ACL 为主。\n- **生态**：服务器、云、容器、嵌入式以 Linux 为主；桌面办公和游戏以 Windows 为主。\n\n服务器选 Linux 是因为稳定、资源占用低、可脚本化运维、容器生态（Docker/K8s 本质依赖 Linux 内核特性）成熟，且无授权成本。",
+      "keyPoints": [
+        "Linux 是内核，发行版是完整系统",
+        "开源免费 vs Windows 授权收费",
+        "命令行/SSH 自动化 vs 图形界面",
+        "权限模型与大小写敏感差异",
+        "容器生态依赖 Linux 内核"
+      ],
+      "followUps": [
+        "Docker 容器为什么在 Windows 上也要跑 Linux 虚拟机？",
+        "常见发行版 Ubuntu、CentOS、Alpine 怎么选？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0006",
+      "type": "technical",
+      "difficulty": "hard",
+      "tags": [
+        "Linux",
+        "零拷贝",
+        "sendfile",
+        "性能"
+      ],
+      "question": "什么是零拷贝技术？它减少了哪些拷贝，典型使用场景有哪些？",
+      "aliases": [
+        "什么是零拷贝技术？它有哪些使用场景？",
+        "sendfile 和 mmap 有什么区别？",
+        "Kafka 为什么用零拷贝？"
+      ],
+      "answer": "传统文件发送要经历：磁盘→内核缓冲区→用户缓冲区→Socket 缓冲区→网卡，多次拷贝和上下文切换。零拷贝指数据不经过用户态缓冲区（或尽量减少拷贝），在内核内直接从文件缓冲区送到网卡。\n\nLinux 主要机制：\n\n- `sendfile()`：内核直接把文件数据发到 Socket，配合 DMA 还可只传描述符。Nginx 静态文件、Kafka 消费端拉取都用它。\n- `mmap()`：把文件映射到用户地址空间，省一次拷贝，但仍需 `write` 拷贝到 Socket；适合随机读写、RocketMQ 的存储。\n- Java 中 `FileChannel.transferTo()` 底层即 `sendfile`，Netty 的 `FileRegion` 也是。\n\n适用场景：静态文件下载、消息队列投递、文件服务器等「读文件直接发网络」的路径。若需要对数据加工（如加密、压缩），就无法完全零拷贝。注意零拷贝不是字面零次拷贝，而是消除用户态参与的冗余拷贝。",
+      "keyPoints": [
+        "传统路径多次拷贝与上下文切换",
+        "sendfile 内核直达 Socket",
+        "mmap 省一次拷贝、适合随机访问",
+        "Nginx、Kafka、Netty FileRegion 应用",
+        "需加工数据时不能完全零拷贝"
+      ],
+      "followUps": [
+        "为什么 HTTPS 场景下 sendfile 效果打折？",
+        "DirectByteBuffer 与零拷贝有什么关系？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0007",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Linux",
+        "Spring Boot",
+        "部署",
+        "systemd"
+      ],
+      "question": "在 Linux 上如何部署 Spring Boot 项目？请说明从打包、上传到守护进程的完整流程。",
+      "aliases": [
+        "在 Linux 中如何部署 SpringBoot 项目？",
+        "Spring Boot jar 包怎么上线？",
+        "如何用 systemd 托管 Java 服务？"
+      ],
+      "answer": "以 jar 为例：\n\n1. **打包**：本地或 CI 执行 `mvn clean package -DskipTests`，得到 `app.jar`。\n2. **准备环境**：服务器装对应版本 JDK，`java -version` 确认；建专用用户和目录，如 `/opt/myapp`。\n3. **上传**：`scp app.jar user@host:/opt/myapp/`，配置文件用环境变量或外部 `application.yml` 注入，密钥不进包。\n4. **守护运行**：用 systemd unit 托管：\n\n```ini\n[Unit]\nAfter=network.target\n[Service]\nUser=app\nWorkingDirectory=/opt/myapp\nExecStart=/usr/bin/java -Xmx1g -jar app.jar --spring.profiles.active=prod\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n```\n\n`systemctl daemon-reload && systemctl enable --now myapp` 启动，`journalctl -u myapp -f` 看日志。再用 Nginx 反代并配 HTTPS，防火墙只开必要端口。更新时备份旧 jar，替换后 `systemctl restart myapp`，便于回滚。",
+      "keyPoints": [
+        "mvn 打包、确认 JDK 版本",
+        "scp 上传，配置与密钥外置",
+        "systemd 托管：自启、重启、日志",
+        "Nginx 反代 + HTTPS + 防火墙",
+        "备份旧包以便回滚"
+      ],
+      "followUps": [
+        "nohup 方式部署有什么缺点？",
+        "如何做到不停机滚动更新？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0008",
+      "type": "scenario",
+      "difficulty": "medium",
+      "tags": [
+        "Linux",
+        "排查",
+        "部署"
+      ],
+      "question": "项目本地能运行，发布到 Linux 后运行不了，可能是什么原因？该如何系统排查？",
+      "aliases": [
+        "场景题：项目本地能运行，发布到 Linux 后运行不了，可能是什么原因？该如何解决？",
+        "本地正常线上起不来怎么排查？",
+        "Windows 开发、Linux 部署的常见坑有哪些？"
+      ],
+      "answer": "先看启动日志定位报错，再按清单逐项排除：\n\n- **环境差异**：JDK 版本不一致（`java -version`）、缺少依赖库、CPU 架构不同（x86 与 ARM 的 native 库）。\n- **路径与大小写**：Windows 路径用 `\\`、不区分大小写；Linux 用 `/` 且大小写敏感，配置文件名、资源路径写错就找不到。代码里应使用 `File.separator` 或相对路径、classpath 资源加载。\n- **权限**：脚本无执行权限（`chmod +x`）、日志目录不可写、端口低于 1024 需特权。\n- **配置与网络**：数据库/Redis 地址仍是 localhost、防火墙或安全组未放行、端口被占用。\n- **文件格式**：脚本是 CRLF 换行导致 `bad interpreter`，用 `dos2unix` 转换；编码不一致导致中文乱码。\n- **资源**：内存不足被 OOM Killer 杀掉，查 `dmesg | grep -i oom`；磁盘满 `df -h`。\n\n排查顺序：日志报错→版本与配置→权限与端口→网络连通（`curl`、`telnet`/`nc`）→资源。把环境差异固化进部署脚本或容器镜像，可避免「我机器上是好的」。",
+      "keyPoints": [
+        "先看启动日志定位报错",
+        "JDK 版本、架构、依赖差异",
+        "路径分隔符与大小写敏感",
+        "权限、端口、防火墙、安全组",
+        "CRLF 换行与编码问题",
+        "OOM 与磁盘满检查"
+      ],
+      "followUps": [
+        "如何用 Docker 消除环境差异？",
+        "进程被 OOM Killer 杀掉后如何调整内存？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0009",
+      "type": "scenario",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "负载",
+        "监控"
+      ],
+      "question": "如何查看 Linux 负载情况？load average 三个数字分别代表什么？",
+      "aliases": [
+        "如何查看 Linux 负载情况？",
+        "load average 怎么解读？",
+        "服务器卡顿先看哪些指标？"
+      ],
+      "answer": "常用命令：\n\n```bash\nuptime          # 负载均值与运行时间\ntop             # 实时 CPU、内存、进程（htop 更友好）\nfree -h         # 内存与 swap 使用\nvmstat 1        # 每秒输出 CPU、内存、IO、上下文切换\ndf -h; iostat -x 1   # 磁盘空间与 IO 压力\n```\n\n`uptime` 输出的 load average 三个数字分别是最近 1、5、15 分钟的平均负载，表示处于运行或不可中断等待（多为 IO 等待）状态的平均任务数。判断时要除以 CPU 核数（`nproc`）：4 核机器负载 4 约等于满载，长期明显高于核数说明 CPU 或 IO 排队。\n\n注意负载高不等于 CPU 高：大量进程等磁盘 IO 时负载也会飙升，要结合 `top` 的 `%wa`（IO 等待）和 `vmstat` 的 `b` 列判断。",
+      "keyPoints": [
+        "uptime、top、free、vmstat、iostat 组合看",
+        "load average 为 1/5/15 分钟均值",
+        "负载需结合 CPU 核数判断",
+        "IO 等待也会推高负载，看 %wa"
+      ],
+      "followUps": [
+        "负载高但 CPU 使用率低，可能是什么原因？",
+        "如何查看历史负载趋势？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0010",
+      "type": "scenario",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "端口",
+        "网络"
+      ],
+      "question": "如何查询某个端口是否被占用？被占用时如何找到并处理对应进程？",
+      "aliases": [
+        "如何查询某个端口是否被占用？",
+        "Address already in use 怎么排查？",
+        "ss 和 netstat 有什么区别？"
+      ],
+      "answer": "推荐用 `ss`（iproute2 工具集，速度快），`netstat` 已逐渐淘汰：\n\n```bash\nss -tlnp | grep :8080        # 查 8080 是否在监听及进程\nlsof -i :8080                # 另一种查法，显示进程与用户\nss -tnp | grep :3306         # 看已建立的连接\n```\n\n参数含义：`-t` TCP、`-u` UDP、`-l` 监听、`-n` 不解析域名直接显示数字、`-p` 显示进程（需 root 才能看到他人进程）。\n\n若端口被占用，先确认进程身份：`ps -fp PID`。是旧实例未退出就正常停止它（`systemctl stop` 或 `kill PID`）；是其他服务就改本应用端口。切忌不看进程直接 `kill -9`，可能误杀数据库等关键服务。服务起不来报 `Address already in use` 时，也先按此流程查。",
+      "keyPoints": [
+        "ss -tlnp 查监听端口与进程",
+        "lsof -i :端口 辅助确认",
+        "-p 需 root 看他人进程",
+        "先确认进程身份再处理，勿盲目 kill -9"
+      ],
+      "followUps": [
+        "TIME_WAIT 状态的连接为什么会影响端口复用？",
+        "如何查看某个进程打开了哪些端口？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0011",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "Linux",
+        "权限",
+        "chmod"
+      ],
+      "question": "如何给脚本添加运行权限？chmod 的数字表示法和字母表示法分别怎么用？",
+      "aliases": [
+        "如何给某个脚本赋值运行权限？",
+        "chmod +x 是什么意思？",
+        "755 和 644 分别代表什么权限？"
+      ],
+      "answer": "脚本默认没有执行位，运行会报 `Permission denied`，加执行权限即可：\n\n```bash\nchmod +x deploy.sh     # 给所有人加执行权限\n./deploy.sh            # 然后可直接运行\nbash deploy.sh         # 或用解释器运行，无需执行位\n```\n\n权限分属主、属组、其他人三组，每组读=4、写=2、执行=1，相加得数字：`chmod 755 deploy.sh` 表示属主可读可写可执行、其他人可读可执行；普通文件常用 `644`。字母法更直观：`chmod u+x` 只给属主加执行，`chmod g-w` 去掉属组写权限，`chmod a+r` 所有人可读。\n\n用 `ls -l` 查看：`-rwxr-xr-x` 首字符是文件类型，后面三组即三类用户权限。注意目录的执行权限表示「可进入」，只给读权限无法 `cd` 进去。生产环境避免 `chmod 777`，按最小权限原则授权。",
+      "keyPoints": [
+        "chmod +x 加执行权限",
+        "数字法：读4写2执行1，755/644 常见",
+        "字母法：u/g/o/a 与 +/-",
+        "目录执行位表示可进入",
+        "避免 777，最小权限原则"
+      ],
+      "followUps": [
+        "文件有执行权限但运行仍报 Permission denied，可能是什么原因？",
+        "umask 是什么，如何影响新建文件权限？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0012",
+      "type": "scenario",
+      "difficulty": "hard",
+      "tags": [
+        "Linux",
+        "CPU",
+        "Java",
+        "排查"
+      ],
+      "question": "实际工作中如何排查 CPU 飙升问题？以 Java 应用为例说明完整步骤。",
+      "aliases": [
+        "实际工作中如何排查 CPU 飙升问题？",
+        "线上 CPU 100% 怎么定位到代码？",
+        "top 显示 Java 进程 CPU 很高怎么办？"
+      ],
+      "answer": "先止血再定位：若影响线上可用性，先扩容或摘流量、保留现场信息再排查。\n\n1. **找进程**：`top` 按 CPU 排序，确认是哪个进程；按 `H` 或 `top -H -p PID` 看线程级占用，记下高 CPU 线程 ID。\n2. **转十六进制**：线程 ID 转 hex，如 `printf \"%x\\n\" 12345`。\n3. **抓堆栈**：`jstack PID > stack.txt`，在文件中搜 `nid=0x...` 对应线程，看它卡在哪段代码。\n4. **分析原因**：常见有死循环、频繁 GC（用 `jstat -gcutil PID 1s` 看 GC 频率，`jmap` 导堆分析泄漏）、正则回溯、锁自旋、序列化大对象、突发流量。\n5. **系统层佐证**：`vmstat` 看上下文切换与 IO 等待，区分是用户态计算高还是内核态/IO 问题。\n\n修复后观察 CPU 与接口耗时是否回落，并补监控告警（如 CPU 持续超阈值自动抓 `jstack`），避免下次无现场。",
+      "keyPoints": [
+        "先止血保留现场",
+        "top -H 定位高 CPU 线程",
+        "线程 ID 转 hex 对应 jstack nid",
+        "区分死循环、频繁 GC、锁自旋等原因",
+        "修复后验证并补告警"
+      ],
+      "followUps": [
+        "频繁 Full GC 导致 CPU 高，如何进一步定位内存泄漏？",
+        "没有 JDK 工具时如何用 arthas 排查？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0013",
+      "type": "technical",
+      "difficulty": "medium",
+      "tags": [
+        "操作系统",
+        "内核",
+        "进程"
+      ],
+      "question": "操作系统是如何运行的？从开机到程序执行，内核扮演什么角色？",
+      "aliases": [
+        "操作系统是如何运行的？",
+        "内核和用户程序是什么关系？",
+        "系统调用是什么？"
+      ],
+      "answer": "开机时固件（BIOS/UEFI）自检后加载引导程序，把操作系统内核载入内存；内核初始化 CPU、内存、设备驱动，挂载根文件系统，再启动第一个用户进程（如 systemd），由它拉起各种服务和登录界面。\n\n运行时分工：\n\n- **内核态**：内核运行在最高特权级，负责进程调度、内存管理（虚拟内存、分页）、文件系统、网络协议栈和设备驱动。\n- **用户态**：应用程序在受限特权级运行，不能直接访问硬件和他人内存。\n- **系统调用**：程序需要读文件、发网络包时，通过系统调用（如 `read`、`write`、`socket`）陷入内核，由内核代办后返回结果，这是隔离与安全的边界。\n\n多任务靠调度器在进程/线程间快速切换并保存恢复上下文；虚拟内存让每个进程以为自己独占连续内存，实际由页表映射到物理内存。理解这点，就能解释为什么 IO 要走内核缓冲区、为什么进程崩溃不影响其他进程。",
+      "keyPoints": [
+        "固件→引导→内核→init/systemd 启动链",
+        "内核管调度、内存、文件、网络、驱动",
+        "用户态受限，靠系统调用进内核",
+        "调度切换与虚拟内存实现多任务隔离"
+      ],
+      "followUps": [
+        "进程和线程在内核调度上有什么区别？",
+        "一次 read 系统调用经历了什么？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    },
+    {
+      "id": "linux-zh-cn-0014",
+      "type": "technical",
+      "difficulty": "easy",
+      "tags": [
+        "计算机组成",
+        "CPU",
+        "内存"
+      ],
+      "question": "计算机的基本组成结构是什么？CPU、内存、磁盘和 IO 设备如何协作？",
+      "aliases": [
+        "说一下计算机的基本组成结构？",
+        "冯·诺依曼结构包含哪些部分？",
+        "为什么内存比磁盘快？"
+      ],
+      "answer": "现代计算机基本遵循冯·诺依曼结构，五大部件：运算器与控制器（合称 CPU）、存储器、输入设备、输出设备。程序和数据都以二进制存放在存储器中，CPU 按「取指—译码—执行」循环逐条运行指令。\n\n协作方式：\n\n- **CPU**：执行指令，内部有寄存器和多级缓存（L1/L2/L3），速度最快但容量小。\n- **内存（RAM）**：存放正在运行的程序和数据，断电即失，速度比磁盘快几个数量级。\n- **磁盘（SSD/HDD）**：持久化存储，容量大、速度慢，数据要先加载进内存才能被 CPU 使用。\n- **IO 设备**：网卡、键盘、显示器等通过总线和中断与 CPU 通信，DMA 可让设备直接与内存传数据，减轻 CPU 负担。\n\n存储层次从寄存器、缓存、内存到磁盘，速度递减、容量递增、单价递减。写程序时利用局部性、减少磁盘 IO 和网络往返，本质都是在顺应这个层次结构。",
+      "keyPoints": [
+        "冯·诺依曼五大部件",
+        "取指-译码-执行循环",
+        "缓存/内存/磁盘层次与速度差异",
+        "IO 经总线、中断、DMA 协作",
+        "局部性原理指导性能优化"
+      ],
+      "followUps": [
+        "CPU 缓存一致性如何保证？",
+        "为什么顺序读磁盘比随机读快？"
+      ],
+      "source": {
+        "kind": "original"
+      }
+    }
+  ]
+}

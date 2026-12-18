@@ -28,6 +28,7 @@ internal object InterviewHistoryCodec {
         put("language", session.language)
         put("startedAtEpochMs", session.startedAtEpochMs)
         put("updatedAtEpochMs", session.updatedAtEpochMs)
+        session.endedAtEpochMs?.let { put("endedAtEpochMs", it) }
         put("transcriptAuthorized", session.transcriptAuthorized)
         put("resumeName", session.resumeName)
         put("jdExcerpt", session.jdExcerpt)
@@ -56,7 +57,15 @@ internal object InterviewHistoryCodec {
         require(HistoryLimits.isSafeId(id)) { "Invalid session id" }
 
         val startedAt = root.optLong("startedAtEpochMs", 0L).coerceAtLeast(0L)
-        val updatedAt = root.optLong("updatedAtEpochMs", startedAt).coerceAtLeast(startedAt)
+        val endedAt = if (root.has("endedAtEpochMs") && !root.isNull("endedAtEpochMs")) {
+            root.optLong("endedAtEpochMs", 0L).takeIf { it >= startedAt }
+        } else {
+            null
+        }
+        val updatedAt = maxOf(
+            root.optLong("updatedAtEpochMs", startedAt).coerceAtLeast(startedAt),
+            endedAt ?: startedAt,
+        )
 
         val turnsArray = root.optJSONArray("turns") ?: JSONArray()
         require(turnsArray.length() <= HistoryLimits.MAX_TURNS_PER_SESSION) {
@@ -101,6 +110,7 @@ internal object InterviewHistoryCodec {
             language = language,
             startedAtEpochMs = startedAt,
             updatedAtEpochMs = updatedAt,
+            endedAtEpochMs = endedAt,
             transcriptAuthorized = root.optBoolean("transcriptAuthorized", false),
             resumeName = HistoryLimits.sanitizeMeta(root.optString("resumeName", "")),
             jdExcerpt = HistoryLimits.sanitizeBody(root.optString("jdExcerpt", ""), HistoryLimits.MAX_JD_EXCERPT_LENGTH),
@@ -131,7 +141,44 @@ internal object InterviewHistoryCodec {
         put("candidateAnswerSource", turn.candidateAnswerSource.wireValue)
         turn.candidateAnswerUpdatedAtEpochMs?.let { put("candidateAnswerUpdatedAtEpochMs", it) }
         turn.mockAnswerDigest?.let { put("mockAnswerDigest", it) }
+        // Always write all provenance collections, even when empty. Together with the explicit
+        // completeness marker this distinguishes a trusted no-provenance turn from a modern record
+        // whose provenance fields were lost or corrupted.
+        put("localKnowledgeSources", encodeKnowledgeSources(turn.localKnowledgeSources))
+        put("derivedKnowledgeSources", encodeKnowledgeSources(turn.derivedKnowledgeSources))
+        put("derivedKnowledgeLibraryIds", JSONArray().apply {
+            turn.derivedKnowledgeLibraryIds.forEach { libraryId ->
+                put(libraryId.take(80))
+            }
+        })
+        put("knowledgeProvenanceComplete", turn.knowledgeProvenanceComplete)
     }
+
+    private fun encodeKnowledgeSources(sources: List<KnowledgeSourceRef>): JSONArray =
+        JSONArray().apply {
+            sources.forEach { source ->
+                put(JSONObject().apply {
+                    put("libraryId", source.libraryId.take(80))
+                    put("libraryName", source.libraryName.take(80))
+                    put("documentId", source.documentId.take(80))
+                    put("documentTitle", source.documentTitle.take(160))
+                    put("sourceType", source.sourceType.wire)
+                    put("sourceUri", source.sourceUri.take(400))
+                    put("sourcePath", source.sourcePath.take(240))
+                    put("locator", source.locator.take(160))
+                    source.page?.let { put("page", it) }
+                    put("license", source.license.take(80))
+                    put("attribution", source.attribution.take(240))
+                    if (source.metadata.isNotEmpty()) {
+                        put("metadata", JSONObject().apply {
+                            source.metadata.entries.take(16).forEach { (key, value) ->
+                                put(key.take(40), value.take(160))
+                            }
+                        })
+                    }
+                })
+            }
+        }
 
     private fun decodeTurn(obj: JSONObject): HistoryTurnRecord {
         val id = obj.optString("id", "").trim()
@@ -152,6 +199,30 @@ internal object InterviewHistoryCodec {
         } else {
             null
         }
+        val hasMarker = obj.has("knowledgeProvenanceComplete")
+        val hasLocalKey = obj.has("localKnowledgeSources")
+        val hasDerivedKey = obj.has("derivedKnowledgeSources")
+        val hasLibraryKey = obj.has("derivedKnowledgeLibraryIds")
+        val hasAnyProvenanceField = hasLocalKey || hasDerivedKey || hasLibraryKey
+        val decodedLocalSources = decodeKnowledgeSourcesStrict(obj.optJSONArray("localKnowledgeSources"))
+        val decodedDerivedSources = decodeKnowledgeSourcesStrict(obj.optJSONArray("derivedKnowledgeSources"))
+        val decodedLibraryIds = decodeKnowledgeLibraryIdsStrict(obj.optJSONArray("derivedKnowledgeLibraryIds"))
+        val declaredComplete = hasMarker &&
+            (obj.opt("knowledgeProvenanceComplete") as? Boolean) == true
+        // Modern records always encode the marker plus all three collections. Any missing/null,
+        // wrong-typed or corrupted provenance field invalidates the completeness proof and the turn
+        // is withheld fail-closed. Legacy records that never had provenance fields at all (no marker
+        // and no provenance keys) remain trusted unrelated history. A legacy record carrying any
+        // provenance key has no completeness proof and also fails closed.
+        val provenanceComplete = if (hasMarker) {
+            declaredComplete &&
+                hasLocalKey && hasDerivedKey && hasLibraryKey &&
+                decodedLocalSources.valid &&
+                decodedDerivedSources.valid &&
+                decodedLibraryIds.valid
+        } else {
+            !hasAnyProvenanceField
+        }
         return HistoryTurnRecord(
             id = id,
             timestampEpochMs = obj.optLong("timestampEpochMs", 0L).coerceAtLeast(0L),
@@ -166,6 +237,112 @@ internal object InterviewHistoryCodec {
             candidateAnswerSource = effectiveSource,
             candidateAnswerUpdatedAtEpochMs = updatedAt,
             mockAnswerDigest = obj.optString("mockAnswerDigest", "").takeIf(HistoryLimits::isValidMockAnswerDigest),
+            localKnowledgeSources = decodedLocalSources.items,
+            derivedKnowledgeSources = decodedDerivedSources.items,
+            derivedKnowledgeLibraryIds = decodedLibraryIds.ids,
+            knowledgeProvenanceComplete = provenanceComplete,
+        )
+    }
+
+    private data class DecodedKnowledgeSources(
+        val items: List<KnowledgeSourceRef>,
+        val valid: Boolean,
+    )
+
+    private data class DecodedKnowledgeLibraryIds(
+        val ids: Set<String>,
+        val valid: Boolean,
+    )
+
+    private fun strictStringField(obj: JSONObject, key: String): String? {
+        if (!obj.has(key)) return null
+        return obj.opt(key) as? String
+    }
+
+    private fun decodeKnowledgeLibraryIdsStrict(array: JSONArray?): DecodedKnowledgeLibraryIds {
+        if (array == null) return DecodedKnowledgeLibraryIds(emptySet(), valid = false)
+        val result = LinkedHashSet<String>()
+        var valid = true
+        for (index in 0 until array.length()) {
+            val raw = array.opt(index)
+            if (raw !is String) {
+                valid = false
+                continue
+            }
+            val libraryId = HistoryLimits.sanitizeMeta(raw)
+            if (libraryId.isBlank()) {
+                valid = false
+                continue
+            }
+            result.add(libraryId.take(80))
+        }
+        return DecodedKnowledgeLibraryIds(result, valid)
+    }
+
+    private fun decodeKnowledgeSourcesStrict(array: JSONArray?): DecodedKnowledgeSources {
+        if (array == null) return DecodedKnowledgeSources(emptyList(), valid = false)
+        val result = ArrayList<KnowledgeSourceRef>(array.length())
+        var valid = true
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index)
+            val decoded = item?.let(::decodeKnowledgeSourceStrict)
+            if (decoded == null) {
+                valid = false
+            } else {
+                result.add(decoded)
+            }
+        }
+        return DecodedKnowledgeSources(result, valid)
+    }
+
+    private fun decodeKnowledgeSourceStrict(item: JSONObject): KnowledgeSourceRef? {
+        val libraryId = HistoryLimits.sanitizeMeta(strictStringField(item, "libraryId") ?: return null)
+        val libraryName = HistoryLimits.sanitizeMeta(strictStringField(item, "libraryName") ?: return null)
+        val documentId = HistoryLimits.sanitizeMeta(strictStringField(item, "documentId") ?: return null)
+        val documentTitle = HistoryLimits.sanitizeMeta(strictStringField(item, "documentTitle") ?: return null)
+        if (libraryId.isBlank() || documentId.isBlank() || documentTitle.isBlank()) return null
+        val sourceTypeWire = strictStringField(item, "sourceType") ?: return null
+        val sourceType = KnowledgeSourceType.entries.firstOrNull { it.wire == sourceTypeWire } ?: return null
+        val sourceUri = strictStringField(item, "sourceUri")?.trim()?.take(400) ?: return null
+        val sourcePath = strictStringField(item, "sourcePath")?.trim()?.take(240) ?: return null
+        val locator = HistoryLimits.sanitizeMeta(strictStringField(item, "locator") ?: return null)
+        val page = if (!item.has("page")) {
+            null
+        } else {
+            val raw = item.opt("page")
+            if (raw !is Number) return null
+            val value = raw.toInt()
+            if (value <= 0 || raw.toDouble() != value.toDouble()) return null
+            value
+        }
+        val license = HistoryLimits.sanitizeMeta(strictStringField(item, "license") ?: return null)
+        val attribution = HistoryLimits.sanitizeMeta(strictStringField(item, "attribution") ?: return null)
+        val metadata = LinkedHashMap<String, String>()
+        if (item.has("metadata")) {
+            val meta = item.optJSONObject("metadata") ?: return null
+            if (meta.length() > 16) return null
+            val keys = meta.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key.isBlank()) continue
+                val rawValue = meta.opt(key)
+                if (rawValue !is String) return null
+                if (rawValue.isNotBlank()) metadata[key.take(40)] = rawValue.take(160)
+            }
+        }
+        return KnowledgeSourceRef(
+            libraryId = libraryId,
+            libraryName = libraryName,
+            documentId = documentId,
+            documentTitle = documentTitle,
+            sourceType = sourceType,
+            sourceUri = sourceUri,
+            sourcePath = sourcePath,
+            locator = locator,
+            page = page,
+            license = license,
+            attribution = attribution,
+            metadata = metadata,
         )
     }
 
@@ -346,6 +523,10 @@ internal class InterviewHistoryStore(
     private val storageDir: File,
     private val atomicFileWriter: (File, ByteArray) -> Unit = ::defaultAtomicWrite,
     private val deleteFile: (File) -> Boolean = { it.delete() },
+    private val listSessionFiles: (File) -> Array<File>? = { dir ->
+        dir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+    },
+    private val readSessionText: (File) -> String = { it.readText(StandardCharsets.UTF_8) },
 ) {
     constructor(context: Context) : this(File(context.noBackupFilesDir, STORAGE_DIR))
 
@@ -408,28 +589,77 @@ internal class InterviewHistoryStore(
         atomicFileWriter(settingsFile, bytes)
     }
 
-    fun loadAllSessions(): List<InterviewHistorySession> {
+    /**
+     * Loads all sessions with explicit failure reporting (P1 initialization/recovery):
+     * - An interrupted restore that cannot be verified is a failure (never an empty history).
+     * - An unreadable sessions directory / file listing failure is a failure.
+     * - Corrupted, empty, oversized, or unreadable session files are reported as failures while
+     *   preserving every original file on disk and still returning valid readable sessions.
+     */
+    fun loadAllSessionsResult(): HistorySessionsLoadResult {
         // Only hide history while on-disk data is NOT verified consistent (uncommitted & not rolled back).
         // A committed restore (all-new) or verified rollback (all-old) whose journal cleanup is still pending
         // is consistent and may be read; writes stay blocked by [hasInterruptedRestore].
-        if (!recoverInterruptedRestoreResult().recovered) return emptyList()
-        if (!sessionsDir.isDirectory) return emptyList()
-        val files = sessionsDir.listFiles { file ->
-            file.isFile && file.name.endsWith(".json")
-        } ?: return emptyList()
+        val recovery = runCatching { recoverInterruptedRestoreResult() }
+            .getOrElse { error ->
+                return HistorySessionsLoadResult(
+                    sessions = emptyList(),
+                    failed = true,
+                    errorMessage = "无法检查备份恢复日志（${error.message ?: "读取失败"}）；已保留原始历史数据，请重试加载。",
+                )
+            }
+        if (!recovery.recovered) {
+            return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = recovery.errorMessage ?: "备份恢复回滚尚未完成，历史暂不可读取，请重试恢复。",
+            )
+        }
+        if (!sessionsDir.exists()) return HistorySessionsLoadResult()
+        if (!sessionsDir.isDirectory) {
+            return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = "历史会话目录不可读取；已保留原始文件，请检查存储后重试加载。",
+            )
+        }
+        val files = runCatching { listSessionFiles(sessionsDir) }.getOrNull()
+            ?: return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = "无法列出历史会话文件；已保留原始文件，请检查存储后重试加载。",
+            )
 
         val loaded = ArrayList<InterviewHistorySession>(files.size)
+        val failedFiles = ArrayList<String>()
         for (file in files) {
-            if (file.length() <= 0L || file.length() > HistoryLimits.MAX_SINGLE_SESSION_BYTES) continue
+            val length = runCatching { file.length() }.getOrDefault(-1L)
+            if (length <= 0L || length > HistoryLimits.MAX_SINGLE_SESSION_BYTES) {
+                failedFiles.add(file.name)
+                continue
+            }
             runCatching {
-                val json = JSONObject(file.readText(StandardCharsets.UTF_8))
+                val json = JSONObject(readSessionText(file))
                 InterviewHistoryCodec.decodeSession(json)
             }.onSuccess { session ->
                 loaded.add(session)
+            }.onFailure {
+                failedFiles.add(file.name)
             }
         }
-        return loaded.sortedByDescending { it.updatedAtEpochMs }
+        val sorted = loaded.sortedByDescending { it.updatedAtEpochMs }
+        if (failedFiles.isNotEmpty()) {
+            return HistorySessionsLoadResult(
+                sessions = sorted,
+                failed = true,
+                errorMessage = "有 ${failedFiles.size} 个历史会话文件读取失败（${failedFiles.take(3).joinToString("、")}${if (failedFiles.size > 3) " 等" else ""}）；已保留原文件且未当作空场，请检查存储后重试加载。",
+                failedFileNames = failedFiles.toList(),
+            )
+        }
+        return HistorySessionsLoadResult(sessions = sorted)
     }
+
+    fun loadAllSessions(): List<InterviewHistorySession> = loadAllSessionsResult().sessions
 
     private val restoreDir: File get() = File(storageDir, RESTORE_JOURNAL_DIR)
     private val restoreActiveMarker: File get() = File(restoreDir, RESTORE_ACTIVE_MARKER)
@@ -1273,13 +1503,21 @@ internal object InterviewHistoryBackupCodec {
 
         val mergedLanguage = if (preferIncomingMeta && incoming.language.isNotBlank()) incoming.language else existing.language
         val mergedTranscriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized
+        val mergedStartedAt = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs)
+        val mergedEndedAt = listOfNotNull(existing.endedAtEpochMs, incoming.endedAtEpochMs)
+            .maxOrNull()
+            ?.coerceAtLeast(mergedStartedAt)
         val candidateMerged = existing.copy(
             company = company,
             position = position,
             round = round,
             language = mergedLanguage,
-            startedAtEpochMs = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs),
-            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+            startedAtEpochMs = mergedStartedAt,
+            updatedAtEpochMs = maxOf(
+                maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+                mergedEndedAt ?: 0L,
+            ),
+            endedAtEpochMs = mergedEndedAt,
             transcriptAuthorized = mergedTranscriptAuthorized,
             resumeName = resumeName,
             jdExcerpt = jdExcerpt,

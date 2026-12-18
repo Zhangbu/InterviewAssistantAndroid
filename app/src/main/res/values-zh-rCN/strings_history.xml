@@ -37,6 +37,9 @@
     <string name="history_kind_live">实战</string>
     <string name="history_kind_mock">模拟</string>
     <string name="history_session_counts">%1$d 题 · 已补录本人回答 %2$d/%1$d</string>
+    <string name="history_duration_value">时长 %1$s</string>
+    <string name="history_detail_started_at">开始 %1$s</string>
+    <string name="history_detail_ended_at">结束 %1$s</string>
     <string name="history_badge_reviewed">已 AI 复盘</string>
     <string name="history_badge_timeline_count">时间线 %1$d 条</string>
 
@@ -163,6 +166,7 @@
     <string name="history_backup_import_success">备份恢复完成：新增 %1$d 场，合并 %2$d 场，未变 %3$d 场。</string>
     <string name="history_backup_import_failed">备份校验或恢复失败（原有数据未受损）：%1$s</string>
     <string name="history_action_retry_restore_recovery">重试恢复与清理日志</string>
+    <string name="history_action_retry_load_history">重试加载历史记录</string>
     <string name="history_action_retry_pending_cleanup">重试待完成清理</string>
     <string name="history_action_retry_privacy_sync">重试保存隐私关闭设置</string>
     <string name="history_live_status_saved">已保存到面试历史</string>
