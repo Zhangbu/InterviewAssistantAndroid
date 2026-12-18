@@ -674,12 +674,12 @@ class MainActivity : ComponentActivity() {
                          historyRestoreInProgress = historyRestoreInProgress,
                          onExportHistorySession = ::startHistoryExport,
                          onRequestHistoryBackupExport = {
-                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending && !historyController.state.value.historyLoadFailed) {
                                  exportBackupLauncher.launch(InterviewHistoryExporter.suggestBackupFileName())
                              }
                          },
                          onRequestHistoryBackupImport = {
-                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending) {
+                             if (!historyRestoreInProgress && !historyController.state.value.restoreRecoveryPending && !historyController.state.value.historyLoadFailed) {
                                  importBackupLauncher.launch(arrayOf("application/json", "text/*", "application/octet-stream"))
                              }
                          },
@@ -1151,6 +1151,10 @@ class MainActivity : ComponentActivity() {
 
     private fun startAssist(source: String): List<String>? {
         if (assistStartup.isPending || interview.state.value.autoAssist) return emptyList()
+        if (interview.state.value.stopAssistArchivePending) {
+            interview.notice("正在停止上一场辅助，请稍候再开始。")
+            return null
+        }
         val capture = PlaybackCaptureService.state.value
         val credentials = interview.credentials()
         val missingModel = when (selectedSpeechRouteMode(credentials)) {

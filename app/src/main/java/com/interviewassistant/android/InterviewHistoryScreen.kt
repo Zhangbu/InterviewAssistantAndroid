@@ -141,7 +141,7 @@ internal fun HistoryTabContent(
                 )
             }
 
-            if (historyState.restoreRecoveryPending || historyState.hasPendingCleanup) {
+            if (historyState.historyLoadFailed || historyState.restoreRecoveryPending || historyState.hasPendingCleanup) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -157,6 +157,14 @@ internal fun HistoryTabContent(
                                 text = runtimeMessage(historyState.lastError!!),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (historyState.historyLoadFailed) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_load_history),
+                                irisTint = true,
+                                onClick = { historyController.retryLoadHistory() },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         if (historyState.restoreRecoveryPending) {
@@ -1280,7 +1288,7 @@ internal fun HistorySettingsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                    enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                     onClick = {
                         showExportPrivacyConfirm = false
                         onRequestBackupExport()
@@ -1375,7 +1383,7 @@ internal fun HistorySettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Explicit error banner + recovery/cleanup retry controls (P1-1, P1-2, P1-4, P2-3)
-            if (!state.lastError.isNullOrBlank() || state.restoreRecoveryPending || state.hasPendingCleanup) {
+            if (!state.lastError.isNullOrBlank() || state.restoreRecoveryPending || state.historyLoadFailed || state.hasPendingCleanup) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -1391,6 +1399,14 @@ internal fun HistorySettingsScreen(
                                 text = runtimeMessage(state.lastError!!),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.semanticDangerInk,
+                            )
+                        }
+                        if (state.historyLoadFailed) {
+                            SchemeBSecondaryButton(
+                                text = stringResource(R.string.history_action_retry_load_history),
+                                irisTint = true,
+                                onClick = { historyController.retryLoadHistory() },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                         if (state.restoreRecoveryPending) {
@@ -1534,7 +1550,7 @@ internal fun HistorySettingsScreen(
                     first = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_export),
-                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                             irisTint = true,
                             onClick = { showExportPrivacyConfirm = true },
                             modifier = mod,
@@ -1543,7 +1559,7 @@ internal fun HistorySettingsScreen(
                     second = { mod ->
                         SchemeBSecondaryButton(
                             text = stringResource(R.string.history_backup_action_import),
-                            enabled = !restoreInProgress && !state.restoreRecoveryPending,
+                            enabled = !restoreInProgress && !state.restoreRecoveryPending && !state.historyLoadFailed,
                             onClick = onRequestBackupImport,
                             modifier = mod,
                         )

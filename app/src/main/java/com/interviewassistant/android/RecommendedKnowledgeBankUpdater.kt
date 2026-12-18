@@ -43,7 +43,28 @@ internal class GitHubRecommendedKnowledgeRemoteFetcher(
             throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库固定提交无效。")
         }
         coroutineContext.ensureActive()
-        val treeJson = fetchJson("$apiBase/git/trees/$commit?recursive=1", "推荐题库文件树")
+        // Bind the requested commit to its exact tree first; a commit response for any other SHA
+        // (or a mutable branch) is rejected instead of being trusted by name.
+        val commitJson = fetchJson("$apiBase/commits/$commit", "推荐题库固定提交")
+        val resolvedCommit = commitJson.optString("sha").trim().lowercase(Locale.ROOT)
+        if (resolvedCommit != commit) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库提交 SHA 与固定版本不一致。")
+        }
+        val expectedTreeSha = commitJson.optJSONObject("commit")
+            ?.optJSONObject("tree")
+            ?.optString("sha")
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        if (!COMMIT_PATTERN.matches(expectedTreeSha)) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库提交缺少有效文件树 SHA。")
+        }
+        coroutineContext.ensureActive()
+        val treeJson = fetchJson("$apiBase/git/trees/$expectedTreeSha?recursive=1", "推荐题库文件树")
+        val resolvedTreeSha = treeJson.optString("sha").trim().lowercase(Locale.ROOT)
+        if (resolvedTreeSha != expectedTreeSha) {
+            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树 SHA 与固定提交不一致。")
+        }
         if (treeJson.optBoolean("truncated", false)) {
             throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树不完整，已中止更新。")
         }
@@ -52,79 +73,120 @@ internal class GitHubRecommendedKnowledgeRemoteFetcher(
         if (tree.length() > MAX_TREE_ENTRIES) {
             throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库文件树超过限制，已中止更新。")
         }
-        val blobSizes = HashMap<String, Long?>()
+        data class TreeEntry(
+            val path: String,
+            val mode: String,
+            val type: String,
+            val sha: String,
+            val size: Long?,
+        )
+        val entriesByPath = HashMap<String, TreeEntry>()
         for (index in 0 until tree.length()) {
             val item = tree.optJSONObject(index) ?: continue
-            if (item.optString("type") != "blob") continue
             val path = item.optString("path").trim()
             if (path.isBlank()) continue
-            blobSizes[path] = if (item.has("size")) item.optLong("size").takeIf { it > 0 } else null
+            if (path != item.optString("path") || path.startsWith("/") || path.contains('\\') || path.contains("..")) {
+                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树包含无效路径。")
+            }
+            if (entriesByPath.containsKey(path)) {
+                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树包含重复路径：$path")
+            }
+            val type = item.optString("type").trim()
+            val mode = item.optString("mode").trim()
+            val blobSha = item.optString("sha").trim().lowercase(Locale.ROOT)
+            val size = if (item.has("size") && !item.isNull("size")) {
+                val raw = item.opt("size")
+                if (raw !is Number) {
+                    throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树大小字段无效：$path")
+                }
+                raw.toLong().also { if (it < 0L) throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件树大小字段无效：$path") }
+            } else {
+                null
+            }
+            entriesByPath[path] = TreeEntry(path, mode, type, blobSha, size)
         }
-        if (!blobSizes.containsKey("SOURCE.json") || !blobSizes.containsKey("LICENSE")) {
-            throw KnowledgeImportException(
-                KnowledgeImportFailure.INVALID_INPUT,
-                "推荐题库固定提交缺少 SOURCE.json 或 MIT LICENSE，已中止更新。",
-            )
+        val requiredPaths = listOf("LICENSE", "docs/data-format.md")
+        for (requiredPath in requiredPaths) {
+            val entry = entriesByPath[requiredPath]
+                ?: throw KnowledgeImportException(
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    "推荐题库固定提交缺少 $requiredPath，已中止更新。",
+                )
+            if (entry.type != "blob" || entry.mode != "100644" || !COMMIT_PATTERN.matches(entry.sha)) {
+                throw KnowledgeImportException(
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    "推荐题库固定提交的 $requiredPath 类型或哈希无效。",
+                )
+            }
+            if (entry.size != null && entry.size > maxFileBytes) {
+                throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库文件超过大小限制：$requiredPath")
+            }
         }
-        val sourceRaw = fetchRawText("SOURCE.json", commit, maxFileBytes)
-        val licenseRaw = fetchRawText("LICENSE", commit, maxFileBytes)
-        val manifest = try {
-            JSONObject(sourceRaw.removePrefix("\uFEFF").trim())
-        } catch (_: Exception) {
-            throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库清单格式无效。")
-        }
-        val dataFiles: JSONArray = manifest.optJSONArray("dataFiles")
-            ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库清单缺少 dataFiles。")
-        if (dataFiles.length() !in 1..maxFiles) {
+        // Formal question banks are discovered strictly from regular data/*.json blobs in the
+        // verified tree; inbox/docs/example/other paths can never be imported.
+        val dataPaths = entriesByPath.values
+            .filter { RecommendedKnowledgeSnapshotParser.isFormalDataPath(it.path) }
+            .sortedBy { it.path }
+        if (dataPaths.isEmpty() || dataPaths.size > maxFiles) {
             throw KnowledgeImportException(
                 KnowledgeImportFailure.TOO_LARGE,
-                "推荐题库文件数量超出限制（最多 $maxFiles 个）。",
+                "推荐题库文件数量无效（允许 1..$maxFiles 个正式题目文件）。",
             )
         }
-        val paths = ArrayList<String>(dataFiles.length())
-        val seen = HashSet<String>()
-        for (index in 0 until dataFiles.length()) {
-            val item = dataFiles.optJSONObject(index)
-                ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库清单第 ${index + 1} 项格式无效。")
-            val path = item.optString("path").trim()
-            if (!RecommendedKnowledgeSnapshotParser.isFormalDataPath(path)) {
-                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库仅允许 data/ 正式题目文件：$path")
+        var declaredTotal = 0L
+        for (entry in dataPaths) {
+            if (entry.type != "blob" || entry.mode != "100644" || !COMMIT_PATTERN.matches(entry.sha)) {
+                throw KnowledgeImportException(
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    "推荐题库文件类型或哈希无效：${entry.path}",
+                )
             }
-            if (!seen.add(path)) {
-                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库清单存在重复文件：$path")
+            if (entry.size == null || entry.size <= 0L) {
+                throw KnowledgeImportException(
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    "推荐题库文件缺少有效大小：${entry.path}",
+                )
             }
-            if (!blobSizes.containsKey(path)) {
-                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库固定提交缺少清单文件：$path")
+            if (entry.size > maxFileBytes) {
+                throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库文件超过大小限制：${entry.path}")
             }
-            val declaredSize = blobSizes[path]
-            if (declaredSize != null && declaredSize > maxFileBytes) {
-                throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库文件超过大小限制：$path")
-            }
-            paths.add(path)
-        }
-        val assets = HashMap<String, String>()
-        val root = RecommendedKnowledgeBank.ASSET_ROOT
-        assets["$root/SOURCE.json"] = sourceRaw
-        assets["$root/LICENSE"] = licenseRaw
-        var totalBytes = sourceRaw.toByteArray(Charsets.UTF_8).size +
-            licenseRaw.toByteArray(Charsets.UTF_8).size
-        for (path in paths) {
-            coroutineContext.ensureActive()
-            val raw = fetchRawText(path, commit, maxFileBytes)
-            val size = raw.toByteArray(Charsets.UTF_8).size
-            if (totalBytes + size > maxTotalBytes) {
+            declaredTotal += entry.size
+            if (declaredTotal > maxTotalBytes) {
                 throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库内容超过总大小限制，已中止更新。")
             }
-            totalBytes += size
-            assets["$root/$path"] = raw
+        }
+        val blobs = ArrayList<RecommendedGitBlob>(dataPaths.size + 2)
+        var fetchedTotal = 0L
+        for (entry in (requiredPaths.map { entriesByPath.getValue(it) }) + dataPaths) {
+            coroutineContext.ensureActive()
+            val raw = fetchRawText(entry.path, commit, maxFileBytes)
+            val actualBytes = raw.toByteArray(Charsets.UTF_8).size.toLong()
+            if (actualBytes > maxFileBytes) {
+                throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库文件超过大小限制：${entry.path}")
+            }
+            if (entry.size != null && actualBytes != entry.size) {
+                throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "推荐题库文件大小与文件树不一致：${entry.path}")
+            }
+            fetchedTotal += actualBytes
+            if (fetchedTotal > maxTotalBytes) {
+                throw KnowledgeImportException(KnowledgeImportFailure.TOO_LARGE, "推荐题库内容超过总大小限制，已中止更新。")
+            }
+            blobs.add(
+                RecommendedGitBlob(
+                    path = entry.path,
+                    mode = entry.mode,
+                    type = entry.type,
+                    blobSha = entry.sha,
+                    size = entry.size,
+                    raw = raw,
+                ),
+            )
         }
         return try {
-            RecommendedKnowledgeSnapshotParser.parse(
-                readAsset = { path ->
-                    assets[path] ?: throw IllegalArgumentException("缺少推荐题库文件：$path")
-                },
-                expectedCommitSha = commit,
-                bundled = false,
+            RecommendedKnowledgeSnapshotParser.parseRemoteGitTree(
+                commitSha = commit,
+                treeSha = expectedTreeSha,
+                blobs = blobs,
             )
         } catch (error: IllegalArgumentException) {
             throw KnowledgeImportException(

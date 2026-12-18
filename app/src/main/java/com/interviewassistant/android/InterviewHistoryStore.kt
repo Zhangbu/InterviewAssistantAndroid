@@ -523,6 +523,10 @@ internal class InterviewHistoryStore(
     private val storageDir: File,
     private val atomicFileWriter: (File, ByteArray) -> Unit = ::defaultAtomicWrite,
     private val deleteFile: (File) -> Boolean = { it.delete() },
+    private val listSessionFiles: (File) -> Array<File>? = { dir ->
+        dir.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+    },
+    private val readSessionText: (File) -> String = { it.readText(StandardCharsets.UTF_8) },
 ) {
     constructor(context: Context) : this(File(context.noBackupFilesDir, STORAGE_DIR))
 
@@ -585,28 +589,77 @@ internal class InterviewHistoryStore(
         atomicFileWriter(settingsFile, bytes)
     }
 
-    fun loadAllSessions(): List<InterviewHistorySession> {
+    /**
+     * Loads all sessions with explicit failure reporting (P1 initialization/recovery):
+     * - An interrupted restore that cannot be verified is a failure (never an empty history).
+     * - An unreadable sessions directory / file listing failure is a failure.
+     * - Corrupted, empty, oversized, or unreadable session files are reported as failures while
+     *   preserving every original file on disk and still returning valid readable sessions.
+     */
+    fun loadAllSessionsResult(): HistorySessionsLoadResult {
         // Only hide history while on-disk data is NOT verified consistent (uncommitted & not rolled back).
         // A committed restore (all-new) or verified rollback (all-old) whose journal cleanup is still pending
         // is consistent and may be read; writes stay blocked by [hasInterruptedRestore].
-        if (!recoverInterruptedRestoreResult().recovered) return emptyList()
-        if (!sessionsDir.isDirectory) return emptyList()
-        val files = sessionsDir.listFiles { file ->
-            file.isFile && file.name.endsWith(".json")
-        } ?: return emptyList()
+        val recovery = runCatching { recoverInterruptedRestoreResult() }
+            .getOrElse { error ->
+                return HistorySessionsLoadResult(
+                    sessions = emptyList(),
+                    failed = true,
+                    errorMessage = "无法检查备份恢复日志（${error.message ?: "读取失败"}）；已保留原始历史数据，请重试加载。",
+                )
+            }
+        if (!recovery.recovered) {
+            return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = recovery.errorMessage ?: "备份恢复回滚尚未完成，历史暂不可读取，请重试恢复。",
+            )
+        }
+        if (!sessionsDir.exists()) return HistorySessionsLoadResult()
+        if (!sessionsDir.isDirectory) {
+            return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = "历史会话目录不可读取；已保留原始文件，请检查存储后重试加载。",
+            )
+        }
+        val files = runCatching { listSessionFiles(sessionsDir) }.getOrNull()
+            ?: return HistorySessionsLoadResult(
+                sessions = emptyList(),
+                failed = true,
+                errorMessage = "无法列出历史会话文件；已保留原始文件，请检查存储后重试加载。",
+            )
 
         val loaded = ArrayList<InterviewHistorySession>(files.size)
+        val failedFiles = ArrayList<String>()
         for (file in files) {
-            if (file.length() <= 0L || file.length() > HistoryLimits.MAX_SINGLE_SESSION_BYTES) continue
+            val length = runCatching { file.length() }.getOrDefault(-1L)
+            if (length <= 0L || length > HistoryLimits.MAX_SINGLE_SESSION_BYTES) {
+                failedFiles.add(file.name)
+                continue
+            }
             runCatching {
-                val json = JSONObject(file.readText(StandardCharsets.UTF_8))
+                val json = JSONObject(readSessionText(file))
                 InterviewHistoryCodec.decodeSession(json)
             }.onSuccess { session ->
                 loaded.add(session)
+            }.onFailure {
+                failedFiles.add(file.name)
             }
         }
-        return loaded.sortedByDescending { it.updatedAtEpochMs }
+        val sorted = loaded.sortedByDescending { it.updatedAtEpochMs }
+        if (failedFiles.isNotEmpty()) {
+            return HistorySessionsLoadResult(
+                sessions = sorted,
+                failed = true,
+                errorMessage = "有 ${failedFiles.size} 个历史会话文件读取失败（${failedFiles.take(3).joinToString("、")}${if (failedFiles.size > 3) " 等" else ""}）；已保留原文件且未当作空场，请检查存储后重试加载。",
+                failedFileNames = failedFiles.toList(),
+            )
+        }
+        return HistorySessionsLoadResult(sessions = sorted)
     }
+
+    fun loadAllSessions(): List<InterviewHistorySession> = loadAllSessionsResult().sessions
 
     private val restoreDir: File get() = File(storageDir, RESTORE_JOURNAL_DIR)
     private val restoreActiveMarker: File get() = File(restoreDir, RESTORE_ACTIVE_MARKER)

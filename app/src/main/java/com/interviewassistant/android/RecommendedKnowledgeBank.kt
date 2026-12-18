@@ -81,6 +81,20 @@ internal data class RecommendedKnowledgeSnapshot(
     val documents: List<KnowledgeDocumentDraft>,
 )
 
+/**
+ * One blob fetched from the fixed commit's Git tree together with the exact tree metadata it is
+ * verified against. The parser never trusts the HTTP response alone: the raw bytes must hash to
+ * the blob SHA declared by the tree and match its declared size.
+ */
+internal data class RecommendedGitBlob(
+    val path: String,
+    val mode: String,
+    val type: String,
+    val blobSha: String,
+    val size: Long?,
+    val raw: String,
+)
+
 internal fun interface RecommendedKnowledgeSeedProvider {
     fun load(): Result<RecommendedKnowledgeSnapshot>
 }
@@ -253,6 +267,184 @@ internal object RecommendedKnowledgeSnapshotParser {
         if (fileName == "example.json" || fileName == "example-zh-cn.json") return false
         return Regex("[a-z0-9][a-z0-9-]{0,63}\\.json").matches(fileName)
     }
+
+    /**
+     * Parses a snapshot fetched from a real Git tree at a fixed commit. Unlike the bundled
+     * snapshot, the public repository has no SOURCE.json manifest (a file cannot contain its own
+     * commit SHA); instead the commit -> tree SHA -> blob SHA/size chain and the per-file data
+     * contract from docs/data-format.md are verified directly.
+     */
+    fun parseRemoteGitTree(
+        commitSha: String,
+        treeSha: String,
+        blobs: List<RecommendedGitBlob>,
+    ): RecommendedKnowledgeSnapshot {
+        val commit = commitSha.trim().lowercase(Locale.ROOT)
+        val tree = treeSha.trim().lowercase(Locale.ROOT)
+        require(commitPattern.matches(commit)) { "推荐题库来源提交无效" }
+        require(commitPattern.matches(tree)) { "推荐题库文件树 SHA 无效" }
+        val byPath = HashMap<String, RecommendedGitBlob>()
+        for (blob in blobs) {
+            require(blob.path.isNotBlank() && blob.path.length <= 500) { "推荐题库文件路径无效" }
+            require(blob.path == blob.path.trim() && !blob.path.contains('\\') && !blob.path.contains("..")) {
+                "推荐题库文件路径无效：${blob.path}"
+            }
+            require(blob.path !in byPath) { "推荐题库文件树存在重复路径：${blob.path}" }
+            byPath[blob.path] = blob
+        }
+        val licenseBlob = byPath["LICENSE"]
+            ?: throw IllegalArgumentException("推荐题库固定提交缺少 MIT LICENSE")
+        val formatDocBlob = byPath["docs/data-format.md"]
+            ?: throw IllegalArgumentException("推荐题库固定提交缺少 docs/data-format.md")
+        val dataBlobs = blobs.filter { isFormalDataPath(it.path) }.sortedBy { it.path }
+        require(dataBlobs.isNotEmpty()) { "推荐题库固定提交缺少 data/ 正式题目文件" }
+        require(dataBlobs.size <= KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) { "推荐题库文件数量超出限制" }
+        // Verified blobs must be regular files bound to the fetched tree.
+        val verifiedPaths = ArrayList<String>(dataBlobs.size + 2)
+        for (blob in blobs) {
+            require(blob.path == "LICENSE" || blob.path == "docs/data-format.md" || isFormalDataPath(blob.path)) {
+                "推荐题库包含不允许的文件：${blob.path}"
+            }
+        }
+        for (blob in listOf(licenseBlob, formatDocBlob) + dataBlobs) {
+            require(blob.type == "blob" && blob.mode == "100644") {
+                "推荐题库文件类型无效：${blob.path}"
+            }
+            require(gitBlobShaPattern.matches(blob.blobSha.lowercase(Locale.ROOT))) {
+                "推荐题库文件哈希无效：${blob.path}"
+            }
+            val rawBytes = blob.raw.toByteArray(Charsets.UTF_8)
+            require(rawBytes.isNotEmpty() || blob.size == 0L) { "推荐题库文件为空：${blob.path}" }
+            require(rawBytes.size <= KnowledgeTextLimits.MAX_GITHUB_FILE_BYTES) {
+                "推荐题库文件超过大小限制：${blob.path}"
+            }
+            if (blob.size != null) {
+                require(blob.size == rawBytes.size.toLong()) {
+                    "推荐题库文件大小校验失败：${blob.path}"
+                }
+            }
+            val actualBlobSha = gitBlobSha1Hex(rawBytes)
+            require(actualBlobSha == blob.blobSha.lowercase(Locale.ROOT)) {
+                "推荐题库文件 blob 哈希校验失败：${blob.path}"
+            }
+            verifiedPaths.add(blob.path)
+        }
+        check(verifiedPaths.size == dataBlobs.size + 2) { "推荐题库文件校验不完整" }
+        val licenseText = licenseBlob.raw.removePrefix("\uFEFF")
+        require(
+            licenseText.contains("MIT License") &&
+                licenseText.contains("Permission is hereby granted, free of charge") &&
+                licenseText.contains("THE SOFTWARE IS PROVIDED \"AS IS\""),
+        ) { "推荐题库 MIT 许可文件不完整" }
+        val formatDoc = formatDocBlob.raw.removePrefix("\uFEFF")
+        require(formatDoc.isNotBlank() && formatDoc.contains("schemaVersion") && formatDoc.contains("bankId")) {
+            "推荐题库数据格式文档无效"
+        }
+        val snapshotVersion = "git-${commit.take(12)}"
+        val seenBankIds = HashSet<String>()
+        val drafts = ArrayList<KnowledgeDocumentDraft>(dataBlobs.size)
+        var totalQuestions = 0
+        for (blob in dataBlobs) {
+            val path = blob.path
+            val fileName = path.removePrefix("data/")
+            val bankId = fileName.removeSuffix(".json")
+            require(bankIdPattern.matches(bankId)) { "推荐题库 bankId 无效：$bankId" }
+            require(bankId != "example-zh-cn" && bankId != "example") { "推荐题库不得包含格式示例" }
+            require(seenBankIds.add(bankId)) { "推荐题库存在重复 bankId：$bankId" }
+            val raw = blob.raw.removePrefix("\uFEFF")
+            val root = try {
+                JSONObject(raw)
+            } catch (error: Exception) {
+                throw IllegalArgumentException("推荐题库文件解析失败：$path（JSON 格式无效）")
+            }
+            val schemaVersion = root.opt("schemaVersion")
+            require(schemaVersion is Int && schemaVersion == 1) {
+                "推荐题库文件 schemaVersion 无效：$path"
+            }
+            val declaredBankId = root.optString("bankId").trim()
+            require(declaredBankId == bankId) { "推荐题库 bankId 不匹配：$path" }
+            val version = root.opt("version")
+            require(version is Int && version > 0) { "推荐题库版本号无效：$path" }
+            val language = root.optString("language").trim()
+            require(language == "zh-CN" || language == "en") { "推荐题库语言无效：$path" }
+            val rawQuestions = root.optJSONArray("questions")
+                ?: throw IllegalArgumentException("推荐题库文件缺少题目数组：$path")
+            require(rawQuestions.length() > 0) { "推荐题库题量无效：$path" }
+            val questionCount = rawQuestions.length()
+            if (root.has("questionCount")) {
+                val declaredCount = root.opt("questionCount")
+                require(declaredCount is Int && declaredCount == questionCount) {
+                    "推荐题库题量与声明不一致：$path"
+                }
+            }
+            val parsed = try {
+                KnowledgeDocumentParser.parseJson("$bankId.json", raw)
+            } catch (error: KnowledgeImportException) {
+                throw IllegalArgumentException("推荐题库文件解析失败：$path（${error.message}）")
+            }
+            require(parsed.metadata["format"] == "question-bank-json") { "推荐题库格式无效：$path" }
+            require(parsed.metadata["schemaVersion"] == "1") { "推荐题库 schemaVersion 不匹配：$path" }
+            require(parsed.metadata["bankId"] == bankId) { "推荐题库 bankId 不匹配：$path" }
+            require(parsed.metadata["language"] == language) { "推荐题库语言不匹配：$path" }
+            require(parsed.metadata["version"] == version.toString()) { "推荐题库版本不匹配：$path" }
+            require(parsed.metadata["questionCount"] == questionCount.toString()) { "推荐题库题量不匹配：$path" }
+            val repoAttribution =
+                "GitHub ${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}@${commit.take(12)} · $path · 许可：${RecommendedKnowledgeBank.LICENSE_NAME}"
+            val sections = parsed.sections.map { section ->
+                section.copy(
+                    attribution = if (section.attribution.isBlank()) {
+                        repoAttribution
+                    } else {
+                        "${section.attribution.take(260)} · $repoAttribution"
+                    }.take(400),
+                )
+            }
+            val metadata = LinkedHashMap<String, String>().apply {
+                putAll(parsed.metadata)
+                put("repo", RecommendedKnowledgeBank.REPOSITORY_FULL_NAME)
+                put("branch", "main")
+                put("commitSha", commit)
+                put("path", path)
+                put("license", RecommendedKnowledgeBank.LICENSE_NAME)
+                put("licenseUrl", "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/$commit/LICENSE")
+                put("recommendedRepositoryId", RecommendedKnowledgeBank.REPOSITORY_ID)
+                put("snapshotVersion", snapshotVersion)
+                put("bundled", "false")
+            }
+            drafts.add(
+                KnowledgeDocumentDraft(
+                    title = parsed.suggestedTitle.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS),
+                    sourceType = KnowledgeSourceType.GITHUB,
+                    sourceUri = "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/$commit/$path",
+                    sourcePath = path,
+                    sections = sections,
+                    metadata = metadata,
+                    license = RecommendedKnowledgeBank.LICENSE_NAME,
+                    contentHash = contentHashForSections(sections),
+                    originalChars = parsed.originalChars,
+                ),
+            )
+            totalQuestions += questionCount
+        }
+        return RecommendedKnowledgeSnapshot(
+            repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID,
+            commitSha = commit,
+            snapshotVersion = snapshotVersion,
+            licenseName = RecommendedKnowledgeBank.LICENSE_NAME,
+            questionCount = totalQuestions,
+            documents = drafts,
+        )
+    }
+
+    internal fun gitBlobSha1Hex(bytes: ByteArray): String {
+        val header = "blob ${bytes.size}\u0000".toByteArray(Charsets.US_ASCII)
+        val digest = MessageDigest.getInstance("SHA-1")
+        digest.update(header)
+        digest.update(bytes)
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    private val gitBlobShaPattern = Regex("[0-9a-f]{40}")
 
     private fun contentHashForSections(sections: List<KnowledgeSection>): String {
         val text = sections.joinToString("\n\n") { section ->

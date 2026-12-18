@@ -32,6 +32,9 @@ internal object KnowledgeJsonCodec {
         root.put("defaultLibraryIds", JSONArray().apply {
             state.defaultSelectedLibraryIds.forEach { put(it) }
         })
+        root.put("deletedRecommendedSourceKeys", JSONArray().apply {
+            state.deletedRecommendedSourceKeys.forEach { put(it) }
+        })
         return root.toString()
     }
 
@@ -64,11 +67,23 @@ internal object KnowledgeJsonCodec {
             }
             result
         } ?: emptySet()
+        val deletedRecommendedKeys = optionalArray(root, "deletedRecommendedSourceKeys")?.let { array ->
+            val result = LinkedHashSet<String>()
+            for (index in 0 until array.length()) {
+                val value = array.opt(index)
+                require(value is String && value.isNotBlank() && value.length <= 500) {
+                    "Invalid local knowledge deletedRecommendedSourceKeys[$index]"
+                }
+                result.add(value)
+            }
+            result
+        } ?: emptySet()
         return KnowledgePersistedState(
             libraries = libraries,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
             recommendedBanks = recommendedBanks,
             defaultSelectedLibraryIds = defaultLibraryIds,
+            deletedRecommendedSourceKeys = deletedRecommendedKeys,
         )
     }
 

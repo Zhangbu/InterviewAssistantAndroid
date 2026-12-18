@@ -74,6 +74,12 @@ internal data class KnowledgePersistedState(
      * apply to libraries that still exist and are enabled; deleting a library removes it here.
      */
     val defaultSelectedLibraryIds: Set<String> = emptySet(),
+    /**
+     * Source identity keys of recommended-bank categories the user explicitly removed. These
+     * tokens survive restarts and snapshot refreshes so automatic/manual merges never resurrect a
+     * deleted category; only explicit re-import of the recommended bank clears them.
+     */
+    val deletedRecommendedSourceKeys: Set<String> = emptySet(),
 )
 
 internal data class KnowledgeSection(

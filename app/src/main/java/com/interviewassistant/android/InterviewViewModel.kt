@@ -8,8 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ResultReceiver
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.delay
@@ -20,6 +22,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import okhttp3.Call
+
+private const val STOP_ASSIST_FINAL_CALLBACK_SETTLE_MS = 50L
 
 internal data class InterviewState(
     val language: String = "zh-CN",
@@ -95,6 +99,8 @@ internal data class InterviewState(
     val transcriptOverflowWarning: String = "",
     val unsavedHistoryCanRetrySave: Boolean = false,
     val stopAssistArchivePending: Boolean = false,
+    val stopAssistAwaitingConfirmation: Boolean = false,
+    val stopAssistHomeEventId: Long = 0L,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
     val answerStatus get() = when {
@@ -186,6 +192,8 @@ internal fun InterviewState.copyHistorySaveFieldsFrom(other: InterviewState): In
     transcriptOverflowWarning = other.transcriptOverflowWarning,
     unsavedHistoryCanRetrySave = other.unsavedHistoryCanRetrySave,
     stopAssistArchivePending = other.stopAssistArchivePending,
+    stopAssistAwaitingConfirmation = other.stopAssistAwaitingConfirmation,
+    stopAssistHomeEventId = other.stopAssistHomeEventId,
 )
 
 internal class LiveHistorySaveCoordinator(
@@ -440,7 +448,7 @@ internal class LiveHistorySaveCoordinator(
             val entry = pendingTurns[idx]
             if (entry.token == null) {
                 // Null-token RESTORE_BLOCKED turn: NEVER mint a token or make retry-writable.
-                if (controller.state.value.restoreRecoveryPending && controller.isRecordingEnabled()) {
+                if ((controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed) && controller.isRecordingEnabled()) {
                     false to applyPendingSnapshotLocked(currentState)
                 } else {
                     pendingTurns.removeAt(idx)
@@ -582,7 +590,7 @@ internal class LiveHistorySaveCoordinator(
             if (idx < 0) return@synchronized null
             val entry = pendingTurns[idx]
             if (entry.token == null) {
-                if (controller.state.value.restoreRecoveryPending && controller.isRecordingEnabled()) {
+                if ((controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed) && controller.isRecordingEnabled()) {
                     false to applyPendingSnapshotLocked(currentState)
                 } else {
                     pendingTurns.removeAt(idx)
@@ -854,10 +862,12 @@ internal class LiveHistorySaveCoordinator(
     ): Pair<Boolean, InterviewState> = synchronized(lock) {
         if (!hasPendingLocked()) {
             if (currentState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED &&
-                controller.state.value.restoreRecoveryPending
+                (controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed)
             ) {
-                val recovery = runCatching { controller.retryInterruptedRestoreRecovery() }
-                    .getOrElse { Result.failure(it) }
+                val recovery = runCatching {
+                    if (controller.state.value.historyLoadFailed) controller.retryLoadHistory()
+                    else controller.retryInterruptedRestoreRecovery()
+                }.getOrElse { Result.failure(it) }
                 return@synchronized if (recovery.isSuccess) {
                     true to currentState.copy(
                         liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
@@ -895,10 +905,12 @@ internal class LiveHistorySaveCoordinator(
                 pendingTranscripts.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
                 pendingChineseUpdates.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED } ||
                 pendingQuestionTranslationUpdates.any { it.status == LiveTurnRecordStatus.RESTORE_BLOCKED }
-            ) && controller.state.value.restoreRecoveryPending
+            ) && (controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed)
         if (needsRestoreRecovery) {
-            val recovery = runCatching { controller.retryInterruptedRestoreRecovery() }
-                .getOrElse { Result.failure(it) }
+            val recovery = runCatching {
+                if (controller.state.value.historyLoadFailed) controller.retryLoadHistory()
+                else controller.retryInterruptedRestoreRecovery()
+            }.getOrElse { Result.failure(it) }
             if (recovery.isFailure) {
                 val err = recovery.exceptionOrNull()?.message.orEmpty()
                 for (idx in pendingTurns.indices) {
@@ -936,7 +948,7 @@ internal class LiveHistorySaveCoordinator(
         for (entry in pendingTurns) {
             if (entry.token == null) {
                 // NEVER mint a replacement token or auto-write a null-token turn.
-                if (controller.state.value.restoreRecoveryPending && controller.isRecordingEnabled()) {
+                if ((controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed) && controller.isRecordingEnabled()) {
                     remainingTurns.add(entry)
                 } else {
                     clearedNullRestoreBlocked = true
@@ -974,7 +986,7 @@ internal class LiveHistorySaveCoordinator(
         for (entry in pendingTranscripts) {
             if (entry.token == null) {
                 // NEVER mint a replacement token or auto-write a null-token transcript entry.
-                if (controller.state.value.restoreRecoveryPending &&
+                if ((controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed) &&
                     controller.isRecordingEnabled() &&
                     controller.isTranscriptTimelineAuthorized()
                 ) {
@@ -1168,7 +1180,7 @@ internal class LiveHistorySaveCoordinator(
             } else {
                 entry.status == LiveTurnRecordStatus.RESTORE_BLOCKED &&
                     controller.isRecordingEnabled() &&
-                    controller.state.value.restoreRecoveryPending
+                    (controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed)
             }
         }
         pendingTranscripts.retainAll { entry ->
@@ -1178,7 +1190,7 @@ internal class LiveHistorySaveCoordinator(
                 entry.status == LiveTurnRecordStatus.RESTORE_BLOCKED &&
                     controller.isRecordingEnabled() &&
                     controller.isTranscriptTimelineAuthorized() &&
-                    controller.state.value.restoreRecoveryPending
+                    (controller.state.value.restoreRecoveryPending || controller.state.value.historyLoadFailed)
             }
         }
         pendingChineseUpdates.retainAll { entry ->
@@ -1375,6 +1387,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         },
     )
     private var historyControllerOverrideForTest: InterviewHistoryController? = null
+    private val stopAssistCoordinator = StopAssistCoordinator()
+    private var stopAssistTimeoutRunnable: Runnable? = null
+    private var stopAssistReceiver: ResultReceiver? = null
+    private var stopAssistSettlePending: Boolean = false
+    private var stopAssistFinalSequence: Long? = null
     internal var answerRequesterForTest: LiveAnswerRequester? = null
     internal var translationRequesterForTest: LiveAnswerRequester? = null
     internal var retrievalSuspendHookForTest: (suspend () -> Unit)? = null
@@ -1836,6 +1853,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun setHistoryControllerForTest(controller: InterviewHistoryController?) {
         synchronized(historySyncLock) {
+            invalidateStopAssistPending()
             cancelActiveTranslations()
             historyObserverJob?.cancel()
             historyControllerOverrideForTest = controller
@@ -1852,6 +1870,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             mutable.update { current ->
                 liveHistorySaveCoordinator.clearAll(
                     current.copy(
+                        stopAssistArchivePending = false,
+                        stopAssistAwaitingConfirmation = false,
+                        unsavedHistoryCanRetrySave = false,
                         history = activeSession?.turns.orEmpty().takeLast(30).map { turn -> turn.toInterviewTurn() },
                     ),
                 )
@@ -1881,8 +1902,16 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             historyState.activeLiveSessionId != null &&
             historyState.activeLiveSessionId != currentBoundId
         val epochAdvanced = historyState.liveSessionEpoch != boundLiveSessionEpoch
+        // Archiving or failing to clean up the active pointer advances the controller epoch for the
+        // very session whose stop is pending. That is our own transition, not a session switch:
+        // keep the pending stop/retry state and UI content until the stop flow itself finishes.
+        val stopOwnsEpochAdvance = mutable.value.stopAssistArchivePending &&
+            !wasDeleted &&
+            !switchedToDifferentActive &&
+            (historyState.activeLiveSessionId == null || historyState.activeLiveSessionId == currentBoundId)
 
-        if (wasDeleted || switchedToDifferentActive || epochAdvanced) {
+        if (wasDeleted || switchedToDifferentActive || (epochAdvanced && !stopOwnsEpochAdvance)) {
+            invalidateStopAssistPending()
             cancelActiveTranslations()
             answerRequests.invalidate()
             oralAnswers.clearDedupKey()
@@ -1899,6 +1928,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 liveHistorySaveCoordinator.reconcile(
                     controller = controller,
                     currentState = overflowCleared.copy(
+                        stopAssistArchivePending = false,
+                        stopAssistAwaitingConfirmation = false,
+                        unsavedHistoryCanRetrySave = false,
                         generating = false,
                         answer = "",
                         answerShort = "",
@@ -1962,7 +1994,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun retryUnsavedHistorySaves(): Boolean {
         val controller = runCatching { historyController() }.getOrNull() ?: return false
         if (mutable.value.stopAssistArchivePending) {
-            return completeStopAssistArchive(controller)
+            return retryPendingStopAssist(controller)
         }
         val (succeeded, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
         mutable.update { current ->
@@ -2027,7 +2059,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         val surfaceRestoreBlockForNullToken = controllerForFastSkip != null &&
             controllerForFastSkip.isRecordingEnabled() &&
             controllerForFastSkip.isTranscriptTimelineAuthorized() &&
-            controllerForFastSkip.state.value.restoreRecoveryPending
+            (controllerForFastSkip.state.value.restoreRecoveryPending || controllerForFastSkip.state.value.historyLoadFailed)
 
         fun persistOneEvent(ev: FinalizedTranscriptEvent) {
             if (ev.historyToken == null && !surfaceRestoreBlockForNullToken) return
@@ -4758,6 +4790,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             revision = mutable.value.activeQuestionRevision,
             outcome = "assist_stopped",
         )
+        val hasPendingStop = stopAssistCoordinator.snapshot().requestId != null
         // 1. Immediately stop current generation, translations, retrieval, queued questions and mic.
         cancelActiveTranslations()
         answerRequests.invalidate()
@@ -4778,6 +4811,12 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         questions.baseline(TranscriptStore.state.value.finalizedCount)
         observedTranscriptCount = TranscriptStore.state.value.finalizedCount
         setAutoAssist(false, keepNotice = true)
+        runCatching {
+            val app = getApplication<Application>()
+            if (OverlayService.state.value.enabled) {
+                app.startService(Intent(app, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
+            }
+        }
         mutable.value = mutable.value.copy(
             generating = false,
             queuedQuestions = 0,
@@ -4789,76 +4828,325 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             translationRetryBlocked = false,
             pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
         )
-        // 2. Stop capture, transcription, overlay and other background resources.
-        runCatching {
-            val app = getApplication<Application>()
-            app.startService(
-                Intent(app, PlaybackCaptureService::class.java)
-                    .setAction(PlaybackCaptureService.ACTION_STOP_ASSIST),
-            )
-        }
-        runCatching {
-            val app = getApplication<Application>()
-            if (OverlayService.state.value.enabled) {
-                app.startService(Intent(app, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
-            }
-        }
-        // Persist any finalized transcript events already queued for this session before archiving.
-        runCatching { processTranscriptTimelineDelta(TranscriptStore.state.value) }
-
         val controller = runCatching { historyController() }.getOrNull()
         if (controller == null) {
+            stopAssistCoordinator.invalidate()
+            cancelStopAssistPendingResources()
+            runCatching {
+                val app = getApplication<Application>()
+                app.startService(
+                    Intent(app, PlaybackCaptureService::class.java)
+                        .setAction(PlaybackCaptureService.ACTION_STOP_ASSIST),
+                )
+            }
             return finishStopAssistWithoutHistory("已停止辅助，本场没有可保存的问答内容，未生成历史记录。")
         }
-        return completeStopAssistArchive(controller)
+        val decision = if (hasPendingStop) {
+            stopAssistCoordinator.retryPending()
+        } else {
+            val sessionId = controller.activeLiveSession()?.id
+                ?: controller.state.value.activeLiveSessionId
+                ?: boundLiveSessionId
+            val sessionEpoch = controller.currentLiveSessionEpoch()
+            stopAssistCoordinator.beginStop(sessionId, sessionEpoch)
+        } ?: return false
+        return when (decision) {
+            is StopAssistStartDecision.SendRequest -> dispatchStopAssistRequest(decision)
+            is StopAssistStartDecision.AlreadyWaiting -> false
+            is StopAssistStartDecision.AlreadyConfirmedRetryArchive -> {
+                if (stopAssistSettlePending) return false
+                completeConfirmedStopAssist(
+                    controller = controller,
+                    requestId = decision.requestId,
+                    sessionId = decision.sessionId,
+                    sessionEpoch = decision.sessionEpoch,
+                    stopRequestedAtEpochMs = decision.stopRequestedAtEpochMs,
+                    finalSequence = stopAssistFinalSequence,
+                )
+            }
+        }
     }
 
-    private fun completeStopAssistArchive(controller: InterviewHistoryController): Boolean {
-        // 3. Flush any pending auto-save retries for the active session first.
-        val (_, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
-        mutable.value = mutable.value.copyHistorySaveFieldsFrom(updatedState)
-        if (liveHistorySaveCoordinator.pendingCount() > 0) {
-            return failStopAssistArchive(
-                status = if (updatedState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED) {
-                    LiveTurnRecordStatus.RESTORE_BLOCKED
+    private fun retryPendingStopAssist(controller: InterviewHistoryController): Boolean {
+        if (stopAssistSettlePending) return false
+        val decision = stopAssistCoordinator.retryPending() ?: run {
+            cancelStopAssistPendingResources()
+            mutable.update {
+                it.copy(
+                    stopAssistArchivePending = false,
+                    stopAssistAwaitingConfirmation = false,
+                    unsavedHistoryCanRetrySave = false,
+                )
+            }
+            return false
+        }
+        return when (decision) {
+            is StopAssistStartDecision.SendRequest -> dispatchStopAssistRequest(decision)
+            is StopAssistStartDecision.AlreadyWaiting -> false
+            is StopAssistStartDecision.AlreadyConfirmedRetryArchive -> completeConfirmedStopAssist(
+                controller = controller,
+                requestId = decision.requestId,
+                sessionId = decision.sessionId,
+                sessionEpoch = decision.sessionEpoch,
+                stopRequestedAtEpochMs = decision.stopRequestedAtEpochMs,
+                finalSequence = stopAssistFinalSequence,
+            )
+        }
+    }
+
+    /**
+     * Dispatches the bounded, non-blocking stop request to [PlaybackCaptureService] and waits for
+     * its per-session confirmation result. The UI thread never sleeps; a handler timeout marks a
+     * retryable failure while preserving all session data and the exact stop target.
+     */
+    private fun dispatchStopAssistRequest(decision: StopAssistStartDecision.SendRequest): Boolean {
+        cancelStopAssistPendingResources()
+        val app = getApplication<Application>()
+        val reply = object : ResultReceiver(Handler(Looper.getMainLooper())) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                if (stopAssistReceiver !== this) return
+                val requestId = resultData?.getLong(PlaybackCaptureService.EXTRA_STOP_REQUEST_ID, -1L) ?: -1L
+                val sessionId = resultData?.getString(PlaybackCaptureService.EXTRA_STOP_SESSION_ID)
+                val sessionEpoch = resultData?.getLong(PlaybackCaptureService.EXTRA_STOP_SESSION_EPOCH, -1L) ?: -1L
+                if (resultCode == PlaybackCaptureService.STOP_ASSIST_RESULT_CONFIRMED) {
+                    val finalSequence = resultData?.getLong(
+                        PlaybackCaptureService.EXTRA_STOP_FINAL_SEQUENCE,
+                        -1L,
+                    ) ?: -1L
+                    onStopAssistServiceConfirmed(requestId, sessionId, sessionEpoch, finalSequence)
                 } else {
-                    LiveTurnRecordStatus.STORAGE_FAILED
-                },
-                message = updatedState.liveHistorySaveError.ifBlank { "停止辅助时仍有问答尚未保存，请点击重试保存。" },
+                    val message = resultData?.getString(PlaybackCaptureService.EXTRA_ERROR)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "采集服务未能确认停止辅助，请重试。"
+                    onStopAssistServiceFailed(requestId, message)
+                }
+            }
+        }
+        stopAssistReceiver = reply
+        mutable.update { current ->
+            current.copy(
+                stopAssistArchivePending = true,
+                stopAssistAwaitingConfirmation = true,
+                liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+                liveHistorySaveError = "",
+                unsavedHistoryCanRetrySave = false,
+                notice = "正在停止辅助，等待采集服务确认…",
             )
         }
-        // 4. Save the currently visible partial answer if valid and not already persisted.
-        val partialFailure = persistPartialAnswerForStop(controller)
-        if (partialFailure != null) {
-            return failStopAssistArchive(
-                status = partialFailure.status,
-                message = partialFailure.errorMessage ?: "停止辅助时当前问答保存失败，内容已保留，请点击重试保存。",
-            )
+        val intent = Intent(app, PlaybackCaptureService::class.java)
+            .setAction(PlaybackCaptureService.ACTION_STOP_ASSIST)
+            .putExtra(PlaybackCaptureService.EXTRA_STOP_REQUEST_ID, decision.requestId)
+            .putExtra(PlaybackCaptureService.EXTRA_STOP_SESSION_ID, decision.sessionId)
+            .putExtra(PlaybackCaptureService.EXTRA_STOP_SESSION_EPOCH, decision.sessionEpoch)
+            .putExtra(PlaybackCaptureService.EXTRA_STOP_REQUESTED_AT_EPOCH_MS, decision.stopRequestedAtEpochMs)
+            .putExtra(PlaybackCaptureService.EXTRA_STOP_REPLY, reply)
+        val deliveryError = runCatching {
+            checkNotNull(app.startService(intent)) { "无法发送停止辅助请求" }
+        }.exceptionOrNull()
+        if (deliveryError != null) {
+            if (stopAssistReceiver === reply) stopAssistReceiver = null
+            val marked = stopAssistCoordinator.onDeliveryFailure(decision.requestId) ==
+                StopAssistTimeoutResult.MARKED_FAILED
+            if (marked) {
+                failStopAssistArchive(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    message = "停止辅助请求发送失败（${deliveryError.message ?: "系统服务不可用"}），本场内容已保留，请点击重试。",
+                    noticeText = "停止辅助请求发送失败，本场内容已保留，请点击重试。",
+                )
+            }
+            return false
         }
-        // 5. Archive the active session in place under its stable id with explicit endedAt.
-        val archive = controller.endActiveLiveSession(
-            sessionId = controller.state.value.activeLiveSessionId ?: boundLiveSessionId,
-            endedAtEpochMs = System.currentTimeMillis(),
+        val delayMs = (decision.deadlineEpochMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val timeoutRunnable = Runnable {
+            stopAssistTimeoutRunnable = null
+            onStopAssistConfirmationTimeout(decision.requestId)
+        }
+        stopAssistTimeoutRunnable = timeoutRunnable
+        main.postDelayed(timeoutRunnable, delayMs)
+        return false
+    }
+
+    private fun onStopAssistConfirmationTimeout(requestId: Long) {
+        if (stopAssistCoordinator.onTimeout(requestId) != StopAssistTimeoutResult.MARKED_FAILED) return
+        cancelStopAssistPendingResources()
+        failStopAssistArchive(
+            status = LiveTurnRecordStatus.STORAGE_FAILED,
+            message = "等待采集服务确认停止辅助超时，本场内容已保留，请点击重试。",
+            noticeText = "等待采集服务停止确认超时，本场内容已保留，请点击重试。",
         )
+    }
+
+    private fun onStopAssistServiceFailed(requestId: Long, message: String) {
+        if (stopAssistCoordinator.onServiceRejected(requestId) != StopAssistTimeoutResult.MARKED_FAILED) return
+        cancelStopAssistPendingResources()
+        failStopAssistArchive(
+            status = LiveTurnRecordStatus.STORAGE_FAILED,
+            message = "采集服务停止确认失败（$message），本场内容已保留，请点击重试。",
+            noticeText = "采集服务未能确认停止辅助，本场内容已保留，请点击重试。",
+        )
+    }
+
+    private fun onStopAssistServiceConfirmed(
+        requestId: Long,
+        sessionId: String?,
+        sessionEpoch: Long,
+        finalSequence: Long,
+    ) {
+        val result = stopAssistCoordinator.onServiceConfirmation(requestId, sessionId, sessionEpoch)
+        if (result != StopAssistConfirmationResult.ACCEPTED) return
+        cancelStopAssistPendingResources()
+        stopAssistFinalSequence = finalSequence
+        mutable.update { current ->
+            current.copy(
+                stopAssistArchivePending = true,
+                stopAssistAwaitingConfirmation = false,
+                notice = "正在停止辅助，正在保存最后记录…",
+            )
+        }
+        // Let transcript finalization callbacks already queued before the service confirmation run
+        // on the main looper, then flush those last valid callbacks before archiving the session.
+        val settleRunnable = Runnable {
+            stopAssistTimeoutRunnable = null
+            stopAssistSettlePending = false
+            completeConfirmedStopAssistAfterSettle(requestId, sessionId, sessionEpoch, finalSequence)
+        }
+        stopAssistSettlePending = true
+        stopAssistTimeoutRunnable = settleRunnable
+        main.postDelayed(settleRunnable, STOP_ASSIST_FINAL_CALLBACK_SETTLE_MS)
+    }
+
+    private fun completeConfirmedStopAssistAfterSettle(
+        requestId: Long,
+        sessionId: String?,
+        sessionEpoch: Long,
+        finalSequence: Long,
+    ): Boolean {
+        if (!stopAssistCoordinator.canFlushAndArchive(requestId, sessionId, sessionEpoch)) return false
+        val controller = runCatching { historyController() }.getOrNull()
+        if (controller == null) {
+            return failStopAssistArchive(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                message = "历史存储不可用，停止辅助尚未完成，本场内容已保留，请点击重试。",
+                noticeText = "停止辅助尚未完成，本场内容已保留，请点击重试。",
+            )
+        }
+        val snapshot = stopAssistCoordinator.snapshot()
+        val stopRequestedAt = snapshot.stopRequestedAtEpochMs ?: System.currentTimeMillis()
+        // finalSequence is the service-confirmed transcript barrier; the consumer flush below
+        // persists every retained event up to at least this sequence before archive.
+        if (finalSequence < 0L) {
+            return failStopAssistArchive(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                message = "采集服务未返回有效的停止确认序列，本场内容已保留，请点击重试。",
+                noticeText = "停止辅助确认无效，本场内容已保留，请点击重试。",
+            )
+        }
+        return completeConfirmedStopAssist(
+            controller = controller,
+            requestId = requestId,
+            sessionId = sessionId,
+            sessionEpoch = sessionEpoch,
+            stopRequestedAtEpochMs = stopRequestedAt,
+            finalSequence = finalSequence,
+        )
+    }
+
+    private fun completeConfirmedStopAssist(
+        controller: InterviewHistoryController,
+        requestId: Long,
+        sessionId: String?,
+        sessionEpoch: Long,
+        stopRequestedAtEpochMs: Long,
+        finalSequence: Long? = null,
+    ): Boolean {
+        if (!stopAssistCoordinator.canFlushAndArchive(requestId, sessionId, sessionEpoch)) return false
+        val targetSessionId = sessionId
+            ?: controller.state.value.activeLiveSessionId
+            ?: boundLiveSessionId
+        val existingTarget = targetSessionId?.let { controller.sessionById(it) }
+        val alreadyArchived = existingTarget?.endedAtEpochMs != null
+        if (!alreadyArchived) {
+            // Flush any finalized transcript events that arrived before the service stopped.
+            val flushError = runCatching { processTranscriptTimelineDelta(TranscriptStore.state.value) }
+                .exceptionOrNull()
+            if (flushError != null) {
+                return failStopAssistArchive(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    message = "停止辅助时最后转写回调保存失败（${flushError.message ?: "读取失败"}），本场内容已保留，请点击重试。",
+                    noticeText = "停止辅助时最后记录保存失败，本场内容已保留，请点击重试。",
+                )
+            }
+            if (finalSequence != null && lastProcessedTimelineSeq < finalSequence) {
+                return failStopAssistArchive(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    message = "停止辅助时最后转写回调尚未落盘（已处理至 $lastProcessedTimelineSeq，服务确认至 $finalSequence），本场内容已保留，请点击重试。",
+                    noticeText = "停止辅助时最后记录尚未保存完成，本场内容已保留，请点击重试。",
+                )
+            }
+            // Flush any pending auto-save retries for the active session first.
+            val (_, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
+            mutable.value = mutable.value.copyHistorySaveFieldsFrom(updatedState)
+            if (liveHistorySaveCoordinator.pendingCount() > 0) {
+                return failStopAssistArchive(
+                    status = if (updatedState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED) {
+                        LiveTurnRecordStatus.RESTORE_BLOCKED
+                    } else {
+                        LiveTurnRecordStatus.STORAGE_FAILED
+                    },
+                    message = updatedState.liveHistorySaveError.ifBlank { "停止辅助时仍有问答尚未保存，请点击重试保存。" },
+                )
+            }
+            // Save the currently visible partial answer if valid and not already persisted.
+            val partialFailure = persistPartialAnswerForStop(controller)
+            if (partialFailure != null) {
+                return failStopAssistArchive(
+                    status = partialFailure.status,
+                    message = partialFailure.errorMessage ?: "停止辅助时当前问答保存失败，内容已保留，请点击重试保存。",
+                )
+            }
+        }
+        // Archive the active session in place under its stable id with explicit endedAt.
+        val archive = controller.endActiveLiveSession(
+            sessionId = targetSessionId ?: controller.state.value.activeLiveSessionId ?: boundLiveSessionId,
+            endedAtEpochMs = stopRequestedAtEpochMs,
+        )
+        boundLiveSessionEpoch = controller.currentLiveSessionEpoch()
         return when (archive.status) {
             LiveSessionArchiveStatus.ARCHIVED,
-            LiveSessionArchiveStatus.ALREADY_ARCHIVED ->
+            LiveSessionArchiveStatus.ALREADY_ARCHIVED -> {
+                if (!stopAssistCoordinator.onArchiveSuccess(requestId)) return false
                 finishStopAssistSuccess("已停止辅助，本场记录已保存到历史。")
-            LiveSessionArchiveStatus.NO_CONTENT -> finishStopAssistWithoutHistory(
-                if (controller.isRecordingEnabled()) {
-                    "已停止辅助，本场没有可保存的问答内容，未生成历史记录。"
-                } else {
-                    "已停止辅助，历史记录已关闭，本场未保存历史记录。"
-                },
-            )
+            }
+            LiveSessionArchiveStatus.NO_CONTENT -> {
+                if (!stopAssistCoordinator.onArchiveSuccess(requestId)) return false
+                finishStopAssistWithoutHistory(
+                    if (controller.isRecordingEnabled()) {
+                        "已停止辅助，本场没有可保存的问答内容，未生成历史记录。"
+                    } else {
+                        "已停止辅助，历史记录已关闭，本场未保存历史记录。"
+                    },
+                )
+            }
             LiveSessionArchiveStatus.STORAGE_FAILED -> failStopAssistArchive(
                 status = LiveTurnRecordStatus.STORAGE_FAILED,
                 message = archive.errorMessage ?: "停止辅助时历史归档保存失败，内容已保留，请点击重试保存。",
             )
             LiveSessionArchiveStatus.RESTORE_BLOCKED -> failStopAssistArchive(
                 status = LiveTurnRecordStatus.RESTORE_BLOCKED,
-                message = archive.errorMessage ?: "存在未完成的备份恢复，本场内容已保留，请先完成恢复重试。",
+                message = archive.errorMessage ?: "停止辅助时历史保存受阻，内容已保留，请完成恢复后重试。",
+                noticeText = "停止辅助时历史保存受阻，内容已保留，请完成恢复后重试。",
             )
+            LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED -> {
+                // Keep the exact bound session so retries only heal the pointer cleanup and never
+                // re-save partial turns or re-mint write tokens for the already archived record.
+                boundLiveSessionId = archive.sessionId ?: targetSessionId ?: boundLiveSessionId
+                boundLiveSessionEpoch = controller.currentLiveSessionEpoch()
+                failStopAssistArchive(
+                    status = LiveTurnRecordStatus.STORAGE_FAILED,
+                    message = archive.errorMessage ?: "本场记录已保存，但活动场次指针清理失败，请重试完成停止辅助。",
+                    noticeText = "停止辅助时活动场次指针清理失败，本场尚未完成归档，请点击重试保存。",
+                )
+            }
         }
     }
 
@@ -4925,10 +5213,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun failStopAssistArchive(status: LiveTurnRecordStatus, message: String): Boolean {
+    private fun failStopAssistArchive(
+        status: LiveTurnRecordStatus,
+        message: String,
+        noticeText: String? = null,
+    ): Boolean {
         val isRestoreBlocked = status == LiveTurnRecordStatus.RESTORE_BLOCKED
         mutable.value = mutable.value.copy(
             stopAssistArchivePending = true,
+            stopAssistAwaitingConfirmation = false,
             liveHistorySaveStatus = if (isRestoreBlocked) {
                 LiveHistorySaveStatus.RESTORE_BLOCKED
             } else {
@@ -4937,7 +5230,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             liveHistorySaveError = message,
             unsavedHistoryTurnCount = maxOf(mutable.value.unsavedHistoryTurnCount, 1),
             unsavedHistoryCanRetrySave = true,
-            notice = if (isRestoreBlocked) {
+            notice = noticeText ?: if (isRestoreBlocked) {
                 "停止辅助时历史保存受阻，内容已保留，请完成恢复后重试。"
             } else {
                 "停止辅助时历史保存失败，内容已保留，请点击重试保存。"
@@ -4948,26 +5241,49 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun finishStopAssistSuccess(notice: String): Boolean {
         val controller = runCatching { historyController() }.getOrNull()
+        cancelStopAssistPendingResources()
         boundLiveSessionId = null
         boundLiveSessionEpoch = controller?.currentLiveSessionEpoch() ?: boundLiveSessionEpoch
         stopPartialTurn = null
-        resetUiAfterStoppedAssist(notice)
+        val nextHomeEventId = mutable.value.stopAssistHomeEventId + 1L
+        resetUiAfterStoppedAssist(notice, nextHomeEventId)
         localKnowledgeControllerOrNull()?.resetForNewSession()
         return true
     }
 
     private fun finishStopAssistWithoutHistory(notice: String): Boolean {
         val controller = runCatching { historyController() }.getOrNull()
+        cancelStopAssistPendingResources()
         boundLiveSessionId = null
         boundLiveSessionEpoch = controller?.currentLiveSessionEpoch() ?: boundLiveSessionEpoch
         stopPartialTurn = null
         val effectiveNotice = if (mutable.value.notice.contains("已停止辅助")) mutable.value.notice else notice
-        resetUiAfterStoppedAssist(effectiveNotice)
+        val nextHomeEventId = mutable.value.stopAssistHomeEventId + 1L
+        resetUiAfterStoppedAssist(effectiveNotice, nextHomeEventId)
         localKnowledgeControllerOrNull()?.resetForNewSession()
         return true
     }
 
-    private fun resetUiAfterStoppedAssist(notice: String) {
+    private fun cancelStopAssistPendingResources() {
+        stopAssistTimeoutRunnable?.let { main.removeCallbacks(it) }
+        stopAssistTimeoutRunnable = null
+        stopAssistReceiver = null
+        stopAssistSettlePending = false
+        stopAssistFinalSequence = null
+    }
+
+    private fun invalidateStopAssistPending() {
+        stopAssistCoordinator.invalidate()
+        cancelStopAssistPendingResources()
+    }
+
+    internal fun acknowledgeStopAssistHomeEvent() {
+        mutable.update { current ->
+            if (current.stopAssistHomeEventId == 0L) current else current.copy(stopAssistHomeEventId = 0L)
+        }
+    }
+
+    private fun resetUiAfterStoppedAssist(notice: String, stopAssistHomeEventId: Long) {
         cancelActiveTranslations()
         answerRequests.invalidate()
         oralAnswers.cancelActiveRequest()
@@ -5036,6 +5352,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 transcriptOverflowWarning = "",
                 unsavedHistoryCanRetrySave = false,
                 stopAssistArchivePending = false,
+                stopAssistAwaitingConfirmation = false,
+                stopAssistHomeEventId = stopAssistHomeEventId,
                 notice = notice,
             ),
         )
@@ -5077,6 +5395,8 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun resetInterview() {
         cancel()
+        invalidateStopAssistPending()
+        stopPartialTurn = null
         localKnowledgeControllerOrNull()?.resetForNewSession()
         fragmentFlushJob?.cancel()
         fragmentFlushJob = null
@@ -5110,12 +5430,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
                 showingOfflinePreview = false, history = emptyList(),
                 remoteQuestionSources = emptyList(), remoteQuestionStatus = "",
                 localKnowledgeStatus = "", localKnowledgeSources = emptyList(), notice = "已开始新会话",
-                translationRetryMessage = "", translationRetryBlocked = false),
+                translationRetryMessage = "", translationRetryBlocked = false,
+                stopAssistArchivePending = false, stopAssistAwaitingConfirmation = false,
+                unsavedHistoryCanRetrySave = false),
         )
     }
 
     override fun onCleared() {
         viewModelCleared = true
+        invalidateStopAssistPending()
         localMicStartPending = false
         stopLocalMicTrigger()
         cancelActiveTranslations()

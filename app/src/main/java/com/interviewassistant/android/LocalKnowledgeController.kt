@@ -680,12 +680,27 @@ internal class LocalKnowledgeController(
         val library = current.libraries.firstOrNull { it.id == libraryId }
             ?: return failResult("目标知识库不存在。")
         if (library.documents.none { it.id == documentId }) return failResult("目标文档不存在。")
+        val targetDocument = library.documents.first { it.id == documentId }
+        val recommendedLibraryId = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.libraryId
+        val isRecommendedLibrary = library.id == RecommendedKnowledgeBank.LIBRARY_ID ||
+            recommendedLibraryId == library.id ||
+            RecommendedKnowledgeBank.isRecommendedLibrary(library)
+        val deletedKeys = if (
+            isRecommendedLibrary &&
+            (targetDocument.metadata["recommendedRepositoryId"] == RecommendedKnowledgeBank.REPOSITORY_ID ||
+                RecommendedKnowledgeBank.isRecommendedRepositoryDocument(targetDocument))
+        ) {
+            current.deletedRecommendedSourceKeys + documentSourceIdentityKey(targetDocument)
+        } else {
+            current.deletedRecommendedSourceKeys
+        }
         val updatedLibrary = library.copy(
             documents = library.documents.filterNot { it.id == documentId },
             updatedAtEpochMs = now(),
         )
         val updated = current.copy(
             libraries = current.libraries.map { if (it.id == libraryId) updatedLibrary else it },
+            deletedRecommendedSourceKeys = deletedKeys,
         )
         val result = commit(updated, "已删除文档，后续检索不再召回。")
         if (result.isSuccess) clearSemanticCacheForDocument(documentId)
@@ -913,7 +928,7 @@ internal class LocalKnowledgeController(
             return recordRecommendedUpdateFailure(token, "推荐题库来源提交无效，已保留原题库。")
         }
         val merged = try {
-            mergeRecommendedUpdate(library, snapshot)
+            mergeRecommendedUpdate(library, snapshot, current.deletedRecommendedSourceKeys)
         } catch (_: Exception) {
             return recordRecommendedUpdateFailure(token, "推荐题库更新内容解析失败，已保留原题库。")
         }
@@ -1023,7 +1038,9 @@ internal class LocalKnowledgeController(
         val existingRecommended = current.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
         if (existingRecommended != null) {
             val merged = try {
-                mergeRecommendedDocuments(existingRecommended, snapshot)
+                // Explicit re-import is the only action that clears deletion tokens and restores
+                // previously removed categories.
+                mergeRecommendedDocuments(existingRecommended, snapshot, emptySet())
             } catch (_: Exception) {
                 return failResult("内置推荐题库解析失败，未导入。")
             }
@@ -1033,7 +1050,8 @@ internal class LocalKnowledgeController(
                 existingRecord.decision != RecommendedBankDecision.SEEDED ||
                 existingRecord.libraryId != existingRecommended.id ||
                 existingRecord.snapshotCommit != snapshot.commitSha ||
-                existingRecord.snapshotVersion != snapshot.snapshotVersion
+                existingRecord.snapshotVersion != snapshot.snapshotVersion ||
+                current.deletedRecommendedSourceKeys.isNotEmpty()
             if (!needsSave) {
                 _state.value = applyPersistedFields(
                     _state.value.copy(
@@ -1064,6 +1082,7 @@ internal class LocalKnowledgeController(
                     if (it.id == existingRecommended.id) merged.library else it
                 },
                 recommendedBanks = current.recommendedBanks + (repositoryId to record),
+                deletedRecommendedSourceKeys = emptySet(),
             )
             if (storage.save(updated).isFailure) {
                 return failResult("本地知识库保存失败，推荐题库未写入。")
@@ -1144,6 +1163,7 @@ internal class LocalKnowledgeController(
         val updated = current.copy(
             libraries = current.libraries + library,
             recommendedBanks = current.recommendedBanks + (repositoryId to record),
+            deletedRecommendedSourceKeys = emptySet(),
         )
         if (storage.save(updated).isFailure) {
             return failResult("本地知识库保存失败，推荐题库未写入。")
@@ -1167,6 +1187,7 @@ internal class LocalKnowledgeController(
     private fun mergeRecommendedDocuments(
         existing: KnowledgeLibrary,
         snapshot: RecommendedKnowledgeSnapshot,
+        deletedSourceKeys: Set<String>,
     ): MergedRecommendedLibrary {
         val existingBySourceKey = existing.documents.associateBy { documentSourceIdentityKey(it) }
         val existingHashes = HashSet<String>()
@@ -1179,6 +1200,7 @@ internal class LocalKnowledgeController(
         val timestamp = now()
         snapshot.documents.forEachIndexed { index, draft ->
             val sourceKey = draftSourceIdentityKey(draft)
+            if (sourceKey in deletedSourceKeys) return@forEachIndexed
             val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
             if (existingBySourceKey.containsKey(sourceKey) || hash in existingHashes) return@forEachIndexed
             val documentId = uniqueRecommendedDocumentId(recommendedDocumentId(draft, index), usedIds)
@@ -1216,6 +1238,7 @@ internal class LocalKnowledgeController(
     private fun mergeRecommendedUpdate(
         existing: KnowledgeLibrary,
         snapshot: RecommendedKnowledgeSnapshot,
+        deletedSourceKeys: Set<String>,
     ): UpdatedRecommendedLibrary {
         val existingBySourceKey = existing.documents.associateBy { documentSourceIdentityKey(it) }
         val existingHashes = HashSet<String>()
@@ -1231,6 +1254,7 @@ internal class LocalKnowledgeController(
         val timestamp = now()
         snapshot.documents.forEachIndexed { index, draft ->
             val sourceKey = draftSourceIdentityKey(draft)
+            if (sourceKey in deletedSourceKeys) return@forEachIndexed
             val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
             val existingDocument = existingBySourceKey[sourceKey]
             if (existingDocument != null) {

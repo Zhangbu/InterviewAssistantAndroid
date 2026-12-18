@@ -1809,8 +1809,14 @@ internal fun SchemeBLiveTabContent(
             else R.string.ui_b_live_action_open_overlay,
         )
 
-        val onStopAssistClick = {
-            if (stopAssist()) onStoppedToHome()
+        val onStopAssistClick: () -> Unit = {
+            stopAssist()
+        }
+        LaunchedEffect(session.stopAssistHomeEventId) {
+            if (session.stopAssistHomeEventId > 0L) {
+                interview.acknowledgeStopAssistHomeEvent()
+                onStoppedToHome()
+            }
         }
 
         if (shouldStackCompactActions()) {

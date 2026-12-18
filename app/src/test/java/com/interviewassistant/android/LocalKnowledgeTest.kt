@@ -45,6 +45,7 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.net.UnknownHostException
+import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -75,6 +76,7 @@ class LocalKnowledgeTest {
     ) : RecommendedKnowledgeRemoteFetcher {
         var failure: Exception? = null
         var gate: CompletableDeferred<Unit>? = null
+        var snapshotGate: CompletableDeferred<Unit>? = null
         var commitCalls = 0
         var snapshotCalls = 0
         override suspend fun fetchLatestCommitSha(): String {
@@ -85,6 +87,7 @@ class LocalKnowledgeTest {
         }
         override suspend fun fetchSnapshot(commitSha: String): RecommendedKnowledgeSnapshot {
             snapshotCalls++
+            snapshotGate?.await()
             failure?.let { throw it }
             return snapshot ?: error("no snapshot configured")
         }
@@ -296,6 +299,163 @@ class LocalKnowledgeTest {
         Result.success(snapshot)
     }
 
+    private class RealGitRepository(val root: File) {
+        fun git(vararg args: String): ByteArray {
+            val command = listOf("git", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false") + args
+            val process = ProcessBuilder(command)
+                .directory(root)
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.readBytes()
+            val finished = process.waitFor(30, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                error("git ${args.joinToString(" ")} timed out")
+            }
+            check(process.exitValue() == 0) {
+                "git ${args.joinToString(" ")} failed (${process.exitValue()}): ${String(output, Charsets.UTF_8)}"
+            }
+            return output
+        }
+
+        fun gitText(vararg args: String): String = git(*args).toString(Charsets.UTF_8).trim()
+
+        fun initRepo() {
+            root.mkdirs()
+            git("init", "-b", "main")
+            git("config", "user.name", "Bank Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "core.autocrlf", "false")
+            git("config", "commit.gpgsign", "false")
+        }
+
+        fun write(relativePath: String, content: String) {
+            val target = File(root, relativePath)
+            target.parentFile?.mkdirs()
+            target.writeText(content, Charsets.UTF_8)
+        }
+
+        fun commit(message: String): String {
+            git("add", "-A")
+            git("commit", "-m", message)
+            return head()
+        }
+
+        fun head(): String = gitText("rev-parse", "HEAD")
+
+        fun treeSha(commit: String = "HEAD"): String = gitText("rev-parse", "$commit^{tree}")
+
+        fun treeEntries(commit: String = "HEAD"): JSONArray {
+            val output = gitText("ls-tree", "-r", "--long", commit)
+            val array = JSONArray()
+            output.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+                val tab = line.indexOf('\t')
+                require(tab > 0) { "unexpected ls-tree line: $line" }
+                val left = line.substring(0, tab).trim().split(Regex("\\s+"))
+                val path = line.substring(tab + 1)
+                array.put(
+                    JSONObject()
+                        .put("mode", left[0])
+                        .put("type", left[1])
+                        .put("sha", left[2])
+                        .put("size", left[3].toLong())
+                        .put("path", path),
+                )
+            }
+            return array
+        }
+
+        fun show(commit: String, path: String): ByteArray = git("show", "$commit:$path")
+    }
+
+    private class RealGitKnowledgeHttp(private val repo: RealGitRepository) : KnowledgeHttpClient {
+        private val apiBase = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+        private val rawBase = "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+        val requests = ArrayList<String>()
+        var commitJsonTransform: ((JSONObject) -> Unit)? = null
+        var treeJsonTransform: ((JSONObject) -> Unit)? = null
+        val rawOverrides = HashMap<String, String>()
+
+        override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult {
+            requests.add(url)
+            return when {
+                url == "$apiBase/commits/main" -> {
+                    val sha = repo.head()
+                    KnowledgeHttpResult.Success(200, JSONObject().put("sha", sha).toString())
+                }
+                url.startsWith("$apiBase/commits/") -> {
+                    val sha = url.substringAfter("$apiBase/commits/")
+                    if (!Regex("[0-9a-f]{40}").matches(sha)) {
+                        return KnowledgeHttpResult.Success(404, "")
+                    }
+                    val treeSha = runCatching { repo.treeSha(sha) }.getOrNull()
+                        ?: return KnowledgeHttpResult.Success(404, "")
+                    val json = JSONObject()
+                        .put("sha", sha)
+                        .put("commit", JSONObject().put("tree", JSONObject().put("sha", treeSha)))
+                    commitJsonTransform?.invoke(json)
+                    KnowledgeHttpResult.Success(200, json.toString())
+                }
+                url.startsWith("$apiBase/git/trees/") -> {
+                    val requestedTree = url.substringAfter("$apiBase/git/trees/").substringBefore("?")
+                    val head = repo.head()
+                    if (requestedTree != repo.treeSha(head)) {
+                        return KnowledgeHttpResult.Success(404, "")
+                    }
+                    val json = JSONObject()
+                        .put("sha", requestedTree)
+                        .put("truncated", false)
+                        .put("tree", repo.treeEntries(head))
+                    treeJsonTransform?.invoke(json)
+                    KnowledgeHttpResult.Success(200, json.toString())
+                }
+                url.startsWith("$rawBase/") -> {
+                    val rest = url.substringAfter("$rawBase/")
+                    val slash = rest.indexOf('/')
+                    if (slash <= 0) return KnowledgeHttpResult.Success(404, "")
+                    val sha = rest.substring(0, slash)
+                    val path = URLDecoder.decode(rest.substring(slash + 1), "UTF-8")
+                    val bytes = rawOverrides[path]?.toByteArray(Charsets.UTF_8)
+                        ?: runCatching { repo.show(sha, path) }.getOrNull()
+                        ?: return KnowledgeHttpResult.Success(404, "")
+                    if (bytes.size > maxBytes) {
+                        KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE)
+                    } else {
+                        KnowledgeHttpResult.Success(200, String(bytes, Charsets.UTF_8))
+                    }
+                }
+                else -> KnowledgeHttpResult.Success(404, "")
+            }
+        }
+    }
+
+    private fun remoteMitLicenseText(): String = """
+        MIT License
+
+        Copyright (c) 2026 tokayye
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+    """.trimIndent() + "\n"
+
+    private fun remoteFormatDoc(): String =
+        "# 数据格式\n\n题库 JSON 必须包含 schemaVersion（当前为 1）、bankId、language、version 与 questions 数组。\n"
+
     private fun bundledRecommendedAssetsDir(): File = listOf(
         File("src/main/assets/recommended_question_bank"),
         File("app/src/main/assets/recommended_question_bank"),
@@ -333,6 +493,8 @@ class LocalKnowledgeTest {
         bankId: String = "redis-zh-cn",
         title: String = "Redis 面试题库",
         sourceLicense: String = "CC-BY-4.0",
+        question: String = "什么是缓存穿透？",
+        answer: String = "查询不存在的数据时，请求会穿过缓存直达数据库，可用布隆过滤器拦截。",
     ): String = JSONObject().apply {
         put("schemaVersion", 1)
         put("bankId", bankId)
@@ -344,8 +506,8 @@ class LocalKnowledgeTest {
             put("type", "concept")
             put("difficulty", "medium")
             put("tags", JSONArray().put("Redis").put("缓存"))
-            put("question", "什么是缓存穿透？")
-            put("answer", "查询不存在的数据时，请求会穿过缓存直达数据库，可用布隆过滤器拦截。")
+            put("question", question)
+            put("answer", answer)
             put("keyPoints", JSONArray().put("布隆过滤器").put("空值缓存"))
             put("aliases", JSONArray().put("缓存穿透怎么解决"))
             put("followUps", JSONArray().put("布谷鸟过滤器有什么区别"))
@@ -5398,6 +5560,595 @@ class LocalKnowledgeTest {
         assertTrue(KnowledgeJsonCodec.decode(legacy.toString()).defaultSelectedLibraryIds.isEmpty())
     }
 
+    private suspend fun expectKnowledgeImportFailure(block: suspend () -> Unit): KnowledgeImportException {
+        try {
+            block()
+        } catch (error: KnowledgeImportException) {
+            return error
+        }
+        throw AssertionError("Expected KnowledgeImportException but call succeeded")
+    }
+
+    @Test
+    fun bankDefaults_realGitRepositoryUpdatesThroughProductionFetcherAndPreservesOldSnapshot() = runBlocking {
+        val repoDir = Files.createTempDirectory("recommended-git-fixture-").toFile()
+        try {
+            val repo = RealGitRepository(repoDir)
+            repo.initRepo()
+            repo.write("LICENSE", remoteMitLicenseText())
+            repo.write("docs/data-format.md", remoteFormatDoc())
+            repo.write("data/redis-zh-cn.json", questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"))
+            repo.write("data/example.json", questionBankJson(bankId = "example", title = "格式示例"))
+            repo.write("README.md", "# Real git fixture\n")
+            val commit1 = repo.commit("initial bank snapshot")
+            val http = RealGitKnowledgeHttp(repo)
+            val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
+            val storage = InMemoryKnowledgeStorage()
+            var now = 1_700_000_000_000L
+            val controller = testController(
+                storage = storage,
+                now = { now },
+                recommendedBankProvider = recommendedProvider(),
+                recommendedBankFetcher = fetcher,
+                timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+            )
+            val seededLibrary = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+            val seededRedis = seededLibrary.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+            assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, controller.state.value.recommendedBankSnapshotCommit)
+            assertEquals(2, seededLibrary.documents.size)
+
+            // First update through the production fetcher + parser from a real git commit.
+            val first = controller.refreshRecommendedBank()
+            assertEquals(RecommendedBankUpdateStatus.UPDATED, first.status)
+            assertEquals(0, first.addedCount)
+            assertEquals(1, first.updatedCount)
+            val library1 = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+            assertEquals(2, library1.documents.size)
+            assertFalse(library1.documents.any { it.sourcePath == "data/example.json" })
+            val redis1 = library1.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+            assertEquals(seededRedis.id, redis1.id)
+            assertEquals(commit1, redis1.metadata["commitSha"])
+            assertEquals("git-${commit1.take(12)}", redis1.metadata["snapshotVersion"])
+            assertEquals("false", redis1.metadata["bundled"])
+            assertEquals("MIT", redis1.metadata["license"])
+            assertEquals("data/redis-zh-cn.json", redis1.metadata["path"])
+            assertEquals("zh-CN", redis1.metadata["language"])
+            assertEquals("question-bank-json", redis1.metadata["format"])
+            assertEquals("1", redis1.metadata["questionCount"])
+            assertEquals(RecommendedKnowledgeBank.REPOSITORY_FULL_NAME, redis1.metadata["repo"])
+            assertEquals("main", redis1.metadata["branch"])
+            assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, redis1.metadata["recommendedRepositoryId"])
+            assertTrue(redis1.sourceUri.endsWith("/blob/$commit1/data/redis-zh-cn.json"))
+            assertTrue(redis1.chunks.any { it.attribution.contains("@${commit1.take(12)}") })
+            assertEquals(commit1, controller.state.value.recommendedBankSnapshotCommit)
+            assertEquals("git-${commit1.take(12)}", controller.state.value.recommendedBankSnapshotVersion)
+            val repoPrefix = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+            assertTrue(http.requests.contains("$repoPrefix/commits/$commit1"))
+            assertTrue(http.requests.contains("$repoPrefix/git/trees/${repo.treeSha(commit1)}?recursive=1"))
+            assertTrue(
+                http.requests.contains(
+                    "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$commit1/LICENSE",
+                ),
+            )
+            assertTrue(http.requests.none { it.contains("SOURCE.json") })
+
+            // Second real commit: redis content changes and a new Go category is added.
+            repo.write(
+                "data/redis-zh-cn.json",
+                questionBankJson(
+                    bankId = "redis-zh-cn",
+                    title = "Redis 面试题库",
+                    answer = "第二版答案：布隆过滤器与空值缓存。",
+                ),
+            )
+            repo.write(
+                "data/go-zh-cn.json",
+                questionBankJson(
+                    bankId = "go-zh-cn",
+                    title = "Go 面试题库",
+                    question = "slice 如何扩容？",
+                    answer = "容量不足时扩容并复制。",
+                ),
+            )
+            val commit2 = repo.commit("second bank snapshot")
+            now += 86_400_000L
+            val second = controller.refreshRecommendedBank()
+            assertEquals(RecommendedBankUpdateStatus.UPDATED, second.status)
+            assertEquals(1, second.addedCount)
+            assertEquals(1, second.updatedCount)
+            val library2 = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+            val redis2 = library2.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+            assertEquals(redis1.id, redis2.id)
+            assertEquals(commit2, redis2.metadata["commitSha"])
+            assertTrue(redis2.chunks.any { it.text.contains("第二版答案") })
+            val go2 = library2.documents.first { it.sourcePath == "data/go-zh-cn.json" }
+            assertEquals(commit2, go2.metadata["commitSha"])
+            assertEquals(commit2, controller.state.value.recommendedBankSnapshotCommit)
+            val snapshotLibrariesAfterCommit2 = controller.state.value.libraries
+
+            // Third real commit with tampered raw bytes (same byte length) must fail blob hash
+            // verification and keep the previously committed snapshot untouched.
+            repo.write(
+                "data/redis-zh-cn.json",
+                questionBankJson(
+                    bankId = "redis-zh-cn",
+                    title = "Redis 面试题库",
+                    answer = "第三版答案：不应生效。",
+                ),
+            )
+            val commit3 = repo.commit("third bank snapshot")
+            val original3 = String(repo.show(commit3, "data/redis-zh-cn.json"), Charsets.UTF_8)
+            http.rawOverrides["data/redis-zh-cn.json"] = original3.replace("redis-001", "redis-002")
+            val tampered = controller.refreshRecommendedBank()
+            assertEquals(RecommendedBankUpdateStatus.FAILED, tampered.status)
+            assertTrue(controller.state.value.recommendedBankUpdateError.contains("blob 哈希校验失败"))
+            assertEquals(commit2, controller.state.value.recommendedBankSnapshotCommit)
+            assertEquals(snapshotLibrariesAfterCommit2, controller.state.value.libraries)
+
+            // Fourth real commit with a non-MIT license passes tree/blob binding but fails the
+            // content contract; the old snapshot is still preserved.
+            http.rawOverrides.clear()
+            repo.write("LICENSE", "All rights reserved. No permission is granted.\n")
+            repo.commit("license changed")
+            val licenseFailed = controller.refreshRecommendedBank()
+            assertEquals(RecommendedBankUpdateStatus.FAILED, licenseFailed.status)
+            assertTrue(controller.state.value.recommendedBankUpdateError.contains("MIT 许可"))
+            assertEquals(commit2, controller.state.value.recommendedBankSnapshotCommit)
+            assertEquals(snapshotLibrariesAfterCommit2, controller.state.value.libraries)
+            assertTrue(http.requests.none { it.contains("SOURCE.json") })
+        } finally {
+            repoDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bankDefaults_productionFetcherBindsCommitTreeBlobsAndRejectsTamperingAndInvalidContent() = runBlocking {
+        val repoDir = Files.createTempDirectory("recommended-git-contract-").toFile()
+        try {
+            val repo = RealGitRepository(repoDir)
+            repo.initRepo()
+            repo.write("LICENSE", remoteMitLicenseText())
+            repo.write("docs/data-format.md", remoteFormatDoc())
+            repo.write("data/redis-zh-cn.json", questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"))
+            repo.write(
+                "data/java-zh-cn.json",
+                questionBankJson(bankId = "java-zh-cn", title = "Java 面试题库", question = "HashMap 如何扩容？"),
+            )
+            repo.write("README.md", "# Fixture\n")
+            repo.write("docs/example.json", questionBankJson(bankId = "example-zh-cn", title = "格式示例"))
+            repo.commit("contract baseline")
+            val head = repo.head()
+            val http = RealGitKnowledgeHttp(repo)
+            val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
+
+            val valid = fetcher.fetchSnapshot(head)
+            assertEquals(head, valid.commitSha)
+            assertEquals("git-${head.take(12)}", valid.snapshotVersion)
+            assertEquals(RecommendedKnowledgeBank.LICENSE_NAME, valid.licenseName)
+            assertEquals(2, valid.documents.size)
+            assertEquals(2, valid.questionCount)
+            assertTrue(valid.documents.none { it.sourcePath == "docs/example.json" })
+            val draft = valid.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+            assertEquals("false", draft.metadata["bundled"])
+            assertEquals(head, draft.metadata["commitSha"])
+            assertEquals("data/redis-zh-cn.json", draft.metadata["path"])
+            assertEquals("MIT", draft.metadata["license"])
+            assertTrue(draft.sections.all { it.attribution.contains("@${head.take(12)}") })
+            assertTrue(http.requests.none { it.contains("SOURCE.json") })
+
+            // Commit -> tree binding failures.
+            http.commitJsonTransform = { it.put("sha", "0".repeat(40)) }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("提交 SHA"),
+            )
+            http.commitJsonTransform = {
+                it.put("commit", JSONObject().put("tree", JSONObject().put("sha", "not-a-sha")))
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("文件树 SHA"),
+            )
+            http.commitJsonTransform = null
+            http.treeJsonTransform = { it.put("sha", "f".repeat(40)) }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("文件树 SHA"),
+            )
+            http.treeJsonTransform = { it.put("truncated", true) }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("文件树不完整"),
+            )
+            http.treeJsonTransform = null
+
+            // Tree entry path/type/mode/size/duplicate validation.
+            http.treeJsonTransform = { root ->
+                root.getJSONArray("tree").put(
+                    JSONObject()
+                        .put("mode", "100644")
+                        .put("type", "blob")
+                        .put("sha", "a".repeat(40))
+                        .put("size", 1)
+                        .put("path", "data/redis-zh-cn.json"),
+                )
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("重复路径"),
+            )
+            http.treeJsonTransform = { root ->
+                root.getJSONArray("tree").put(
+                    JSONObject()
+                        .put("mode", "100644")
+                        .put("type", "blob")
+                        .put("sha", "a".repeat(40))
+                        .put("size", 1)
+                        .put("path", "../evil.json"),
+                )
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("无效路径"),
+            )
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in tree.length() - 1 downTo 0) {
+                    if (tree.getJSONObject(index).getString("path") == "LICENSE") tree.remove(index)
+                }
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("缺少 LICENSE"),
+            )
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in tree.length() - 1 downTo 0) {
+                    if (tree.getJSONObject(index).getString("path") == "docs/data-format.md") tree.remove(index)
+                }
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("缺少 docs/data-format.md"),
+            )
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in 0 until tree.length()) {
+                    val entry = tree.getJSONObject(index)
+                    if (entry.getString("path") == "LICENSE") entry.put("mode", "100755")
+                }
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("类型或哈希无效"),
+            )
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in 0 until tree.length()) {
+                    val entry = tree.getJSONObject(index)
+                    if (entry.getString("path") == "data/redis-zh-cn.json") entry.put("type", "tree")
+                }
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("类型或哈希无效"),
+            )
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in 0 until tree.length()) {
+                    val entry = tree.getJSONObject(index)
+                    if (entry.getString("path") == "data/redis-zh-cn.json") {
+                        entry.put("size", entry.getLong("size") + 1)
+                    }
+                }
+            }
+            val sizeError = expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+            assertTrue(sizeError.message.orEmpty().contains("大小与文件树不一致"))
+            http.treeJsonTransform = { root ->
+                val tree = root.getJSONArray("tree")
+                for (index in 0 until tree.length()) {
+                    val entry = tree.getJSONObject(index)
+                    if (entry.getString("path") == "LICENSE") entry.put("size", 1_000_000L)
+                }
+            }
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("超过大小限制"),
+            )
+            http.treeJsonTransform = null
+
+            // Raw bytes must hash/size-match the declared tree blob.
+            http.rawOverrides["data/redis-zh-cn.json"] =
+                questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库").replace("redis-001", "redis-002")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("blob 哈希校验失败"),
+            )
+            http.rawOverrides["data/redis-zh-cn.json"] =
+                questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库") + " "
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
+                    .message.orEmpty().contains("大小与文件树不一致"),
+            )
+            http.rawOverrides.clear()
+
+            // File count and total byte limits remain enforced.
+            assertTrue(
+                expectKnowledgeImportFailure {
+                    GitHubRecommendedKnowledgeRemoteFetcher(http, maxFiles = 1).fetchSnapshot(head)
+                }.message.orEmpty().contains("文件数量无效"),
+            )
+            assertTrue(
+                expectKnowledgeImportFailure {
+                    GitHubRecommendedKnowledgeRemoteFetcher(http, maxTotalBytes = 100).fetchSnapshot(head)
+                }.message.orEmpty().contains("超过总大小限制"),
+            )
+
+            // Real git commits with valid blob hashes but contract-violating content are rejected.
+            repo.write("LICENSE", "All rights reserved.\n")
+            repo.commit("bad license")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("MIT 许可"),
+            )
+
+            repo.write("LICENSE", remoteMitLicenseText())
+            repo.write("docs/data-format.md", "# Data\n\nNo contract keywords here.\n")
+            repo.commit("bad format doc")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("数据格式文档无效"),
+            )
+
+            repo.write("docs/data-format.md", remoteFormatDoc())
+            fun bankWith(transform: (JSONObject) -> Unit): String =
+                JSONObject(questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库")).apply(transform).toString()
+
+            repo.write("data/redis-zh-cn.json", bankWith { it.put("schemaVersion", 2) })
+            repo.commit("bad schema version")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("schemaVersion 无效"),
+            )
+
+            repo.write("data/redis-zh-cn.json", bankWith { it.put("bankId", "other-bank") })
+            repo.commit("bankId mismatch")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("bankId 不匹配"),
+            )
+
+            repo.write("data/redis-zh-cn.json", bankWith { it.put("version", 0) })
+            repo.commit("bad version")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("版本号无效"),
+            )
+
+            repo.write("data/redis-zh-cn.json", bankWith { it.put("language", "fr") })
+            repo.commit("bad language")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("语言无效"),
+            )
+
+            repo.write("data/redis-zh-cn.json", bankWith { it.put("questions", JSONArray()) })
+            repo.commit("empty questions")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("题量无效"),
+            )
+
+            repo.write(
+                "data/redis-zh-cn.json",
+                bankWith { it.put("questionCount", 2) },
+            )
+            repo.commit("declared question count mismatch")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("题量与声明不一致"),
+            )
+
+            repo.write("data/redis-zh-cn.json", "{ not valid json")
+            repo.commit("invalid json")
+            assertTrue(
+                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
+                    .message.orEmpty().contains("JSON 格式无效"),
+            )
+        } finally {
+            repoDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bankDefaults_removedRecommendedCategoryStaysDeletedAcrossRefreshRestartAndConcurrentUpdate() = runBlocking {
+        val storage = InMemoryKnowledgeStorage()
+        var now = 1_700_000_000_000L
+        val fetcher = FakeRecommendedFetcher(commitSha = RecommendedKnowledgeBank.SNAPSHOT_COMMIT)
+        val controller = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        val initialLibrary = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertEquals(2, initialLibrary.documents.size)
+        val javaDoc = initialLibrary.documents.first { it.sourcePath == "data/java-zh-cn.json" }
+        val expectedJavaKey = "GITHUB|${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}|main|data/java-zh-cn.json"
+
+        // Removing a single recommended category records a durable deletion token.
+        assertTrue(controller.removeDocument(RecommendedKnowledgeBank.LIBRARY_ID, javaDoc.id).isSuccess)
+        assertTrue(
+            controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+                .documents.none { it.id == javaDoc.id },
+        )
+        assertEquals(setOf(expectedJavaKey), storage.persisted.deletedRecommendedSourceKeys)
+
+        // A normal refresh whose snapshot still contains Java must not resurrect it.
+        val commitB = "b".repeat(40)
+        val versionB = "2026.12.2"
+        fetcher.commitSha = commitB
+        fetcher.snapshot = recommendedSnapshot(
+            commitSha = commitB,
+            snapshotVersion = versionB,
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "第二版 Redis 问题", commitB, versionB),
+                recommendedDraft("java-zh-cn", "Java 面试题库", "第二版 Java 问题", commitB, versionB),
+                recommendedDraft("go-zh-cn", "Go 面试题库", "slice 如何扩容？", commitB, versionB),
+            ),
+        )
+        now += 1_000L
+        val refreshed = controller.refreshRecommendedBank()
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, refreshed.status)
+        assertEquals(1, refreshed.addedCount)
+        assertEquals(1, refreshed.updatedCount)
+        val libraryB = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertTrue(libraryB.documents.any { it.sourcePath == "data/redis-zh-cn.json" })
+        assertTrue(libraryB.documents.any { it.sourcePath == "data/go-zh-cn.json" })
+        assertFalse(libraryB.documents.any { it.sourcePath == "data/java-zh-cn.json" })
+
+        // Restart preserves the deletion token and the missing category, and later updates still
+        // skip it.
+        val restarted = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        assertEquals(commitB, restarted.state.value.recommendedBankSnapshotCommit)
+        assertFalse(
+            restarted.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+                .documents.any { it.sourcePath == "data/java-zh-cn.json" },
+        )
+        assertEquals(setOf(expectedJavaKey), storage.persisted.deletedRecommendedSourceKeys)
+
+        val commitC = "c".repeat(40)
+        val versionC = "2026.12.3"
+        fetcher.commitSha = commitC
+        fetcher.snapshot = recommendedSnapshot(
+            commitSha = commitC,
+            snapshotVersion = versionC,
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "第三版 Redis 问题", commitC, versionC),
+                recommendedDraft("java-zh-cn", "Java 面试题库", "第三版 Java 问题", commitC, versionC),
+            ),
+        )
+        now += 1_000L
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, restarted.refreshRecommendedBank().status)
+        val libraryC = restarted.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertTrue(libraryC.documents.any { it.chunks.any { chunk -> chunk.text.contains("第三版 Redis 问题") } })
+        assertFalse(libraryC.documents.any { it.sourcePath == "data/java-zh-cn.json" })
+
+        // Deterministic interleaving: a refresh suspends in fetchSnapshot while the user removes a
+        // currently present category; resuming the update must not resurrect the removed category.
+        val commitD = "d".repeat(40)
+        val versionD = "2026.12.4"
+        fetcher.commitSha = commitD
+        fetcher.snapshot = recommendedSnapshot(
+            commitSha = commitD,
+            snapshotVersion = versionD,
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "第四版 Redis 问题", commitD, versionD),
+                recommendedDraft("java-zh-cn", "Java 面试题库", "第四版 Java 问题", commitD, versionD),
+                recommendedDraft("rust-zh-cn", "Rust 面试题库", "所有权规则是什么？", commitD, versionD),
+            ),
+        )
+        fetcher.snapshotGate = CompletableDeferred()
+        val inFlight = CompletableDeferred<RecommendedBankUpdateResult>()
+        launch(Dispatchers.Unconfined) { inFlight.complete(restarted.refreshRecommendedBank()) }
+        assertEquals(3, fetcher.snapshotCalls)
+        val redisC = libraryC.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+        assertTrue(restarted.removeDocument(RecommendedKnowledgeBank.LIBRARY_ID, redisC.id).isSuccess)
+        fetcher.snapshotGate?.complete(Unit)
+        val concurrentResult = inFlight.await()
+        fetcher.snapshotGate = null
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, concurrentResult.status)
+        assertEquals(1, concurrentResult.addedCount)
+        val libraryD = restarted.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertFalse(libraryD.documents.any { it.sourcePath == "data/redis-zh-cn.json" })
+        assertFalse(libraryD.documents.any { it.sourcePath == "data/java-zh-cn.json" })
+        assertTrue(libraryD.documents.any { it.sourcePath == "data/rust-zh-cn.json" })
+        assertTrue(libraryD.documents.any { it.sourcePath == "data/go-zh-cn.json" })
+        assertEquals(
+            setOf(expectedJavaKey, "GITHUB|${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}|main|data/redis-zh-cn.json"),
+            storage.persisted.deletedRecommendedSourceKeys,
+        )
+
+        // Restart after the concurrent update still hides both deleted categories.
+        val restartedAfterConcurrent = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        val libraryRestarted = restartedAfterConcurrent.state.value.libraries
+            .first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertFalse(libraryRestarted.documents.any { it.sourcePath == "data/redis-zh-cn.json" })
+        assertFalse(libraryRestarted.documents.any { it.sourcePath == "data/java-zh-cn.json" })
+
+        // Explicit re-import is the only action that clears tokens and restores deleted categories.
+        val reimported = restartedAfterConcurrent.reimportRecommendedBank().getOrThrow()
+        val restoredPaths = reimported.documents.map { it.sourcePath }.toSet()
+        assertTrue("data/redis-zh-cn.json" in restoredPaths)
+        assertTrue("data/java-zh-cn.json" in restoredPaths)
+        assertTrue("data/rust-zh-cn.json" in restoredPaths)
+        assertTrue(storage.persisted.deletedRecommendedSourceKeys.isEmpty())
+
+        // After explicit re-import, later updates may update restored categories again.
+        val commitE = "e".repeat(40)
+        val versionE = "2026.12.5"
+        fetcher.commitSha = commitE
+        fetcher.snapshot = recommendedSnapshot(
+            commitSha = commitE,
+            snapshotVersion = versionE,
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "第五版 Redis 问题", commitE, versionE),
+                recommendedDraft("java-zh-cn", "Java 面试题库", "第五版 Java 问题", commitE, versionE),
+            ),
+        )
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, restartedAfterConcurrent.refreshRecommendedBank().status)
+        val libraryE = restartedAfterConcurrent.state.value.libraries
+            .first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        val javaE = libraryE.documents.first { it.sourcePath == "data/java-zh-cn.json" }
+        assertEquals(commitE, javaE.metadata["commitSha"])
+        assertTrue(javaE.chunks.any { it.text.contains("第五版 Java 问题") })
+        assertTrue(storage.persisted.deletedRecommendedSourceKeys.isEmpty())
+    }
+
+    @Test
+    fun bankDefaults_deletedRecommendedSourceKeysCodecRoundTripAndRejectInvalidEntries() {
+        val state = KnowledgePersistedState(
+            libraries = emptyList(),
+            deletedRecommendedSourceKeys = setOf(
+                "GITHUB|tokayye/interview-assistant-question-bank|main|data/java-zh-cn.json",
+                "GITHUB|tokayye/interview-assistant-question-bank|main|data/redis-zh-cn.json",
+            ),
+        )
+        val encoded = KnowledgeJsonCodec.encode(state)
+        assertEquals(state, KnowledgeJsonCodec.decode(encoded))
+
+        // Legacy files without the new field remain readable with no deletion tokens.
+        val legacy = JSONObject(encoded).apply { remove("deletedRecommendedSourceKeys") }.toString()
+        assertTrue(KnowledgeJsonCodec.decode(legacy).deletedRecommendedSourceKeys.isEmpty())
+
+        val mutations: List<Pair<String, (JSONObject) -> Unit>> = listOf(
+            "not-array" to { root -> root.put("deletedRecommendedSourceKeys", "deleted") },
+            "non-string" to { root -> root.put("deletedRecommendedSourceKeys", JSONArray().put(123)) },
+            "blank" to { root -> root.put("deletedRecommendedSourceKeys", JSONArray().put("  ")) },
+            "too-long" to { root -> root.put("deletedRecommendedSourceKeys", JSONArray().put("k".repeat(501))) },
+        )
+        mutations.forEach { (name, mutate) ->
+            val broken = JSONObject(encoded)
+            mutate(broken)
+            assertThrows(name, IllegalArgumentException::class.java) {
+                KnowledgeJsonCodec.decode(broken.toString())
+            }
+        }
+    }
+
     @Test
     fun bankDefaults_startNoticeAndIndependentStopAssistWiringCoverAllEntryPoints() {
         val zhNone = formatStartAssistKnowledgeNotice(emptyList(), useEnglish = false)
@@ -5426,6 +6177,15 @@ class LocalKnowledgeTest {
         assertTrue(viewModel.contains("triggerRecommendedBankDailyCheck()"))
         assertTrue(viewModel.contains("controller.checkRecommendedBankIfDue()"))
         assertTrue(viewModel.contains("internal fun startAssistKnowledgeNotice(): String"))
+        assertTrue(viewModel.contains("StopAssistCoordinator"))
+        assertTrue(viewModel.contains("stopAssistAwaitingConfirmation"))
+        assertTrue(viewModel.contains("STOP_ASSIST_FINAL_CALLBACK_SETTLE_MS"))
+        assertTrue(viewModel.contains("PlaybackCaptureService.EXTRA_STOP_REPLY"))
+        assertTrue(viewModel.contains("PlaybackCaptureService.EXTRA_STOP_FINAL_SEQUENCE"))
+        assertTrue(viewModel.contains("lastProcessedTimelineSeq < finalSequence"))
+        assertTrue(viewModel.contains("POINTER_CLEANUP_FAILED"))
+        assertTrue(viewModel.contains("controller.retryLoadHistory()"))
+        assertTrue(source("InterviewHistoryController.kt").contains("fun retryLoadHistory()"))
         assertTrue(viewModel.contains("internal fun stopAssist(): Boolean"))
         assertTrue(viewModel.contains("PlaybackCaptureService.ACTION_STOP_ASSIST"))
         assertTrue(viewModel.contains("OverlayService.ACTION_STOP"))
@@ -5439,20 +6199,27 @@ class LocalKnowledgeTest {
         assertTrue(main.contains("interview.notice(interview.startAssistKnowledgeNotice())"))
         assertTrue(main.contains("interview.stopAssist()"))
         assertTrue(main.contains("stopAssist = {"))
+        assertTrue(main.contains("if (interview.state.value.stopAssistArchivePending)"))
 
         val scheme = source("SchemeBInterviewScreen.kt")
         assertTrue(scheme.contains("R.string.ui_b_live_action_stop_assist"))
-        assertTrue(scheme.contains("val onStopAssistClick = {"))
-        assertTrue(scheme.contains("if (stopAssist()) onStoppedToHome()"))
+        assertTrue(scheme.contains("val onStopAssistClick: () -> Unit = {"))
+        assertTrue(scheme.contains("LaunchedEffect(session.stopAssistHomeEventId)"))
+        assertTrue(scheme.contains("interview.acknowledgeStopAssistHomeEvent()"))
+        assertTrue(scheme.contains("onStoppedToHome()"))
         assertTrue(scheme.contains("NoticeSurface(runtimeMessage(session.notice))"))
         assertTrue(Regex("R\\.string\\.ui_b_live_action_stop_generating").findAll(scheme).count() >= 1)
 
         val capture = source("PlaybackCaptureService.kt")
         assertTrue(capture.contains("const val ACTION_STOP_ASSIST = \"stop_assist\""))
-        assertTrue(capture.contains("ACTION_STOP_ASSIST -> stopAssistSession()"))
+        assertTrue(capture.contains("ACTION_STOP_ASSIST -> stopAssistSession(intent)"))
         assertTrue(capture.contains("assistStopGeneration++"))
         assertTrue(capture.contains("stopGeneration != assistStopGeneration"))
         assertTrue(capture.contains("stopTranscription(\"已停止辅助\")"))
+        assertTrue(capture.contains("EXTRA_STOP_REQUESTED_AT_EPOCH_MS"))
+        assertTrue(capture.contains("lastAssistActivationAtEpochMs > requestedAt"))
+        assertTrue(capture.contains("STOP_ASSIST_RESULT_CONFIRMED"))
+        assertTrue(capture.contains("STOP_ASSIST_RESULT_FAILED"))
 
         val overlay = source("OverlayService.kt")
         assertTrue(overlay.contains("const val ACTION_STOP_ASSIST = \"stop_assist\""))
@@ -5470,6 +6237,9 @@ class LocalKnowledgeTest {
         assertTrue(historyController.contains("fun endActiveLiveSession("))
         assertTrue(historyController.contains("LiveSessionArchiveStatus.ALREADY_ARCHIVED"))
         assertTrue(historyController.contains("LiveSessionArchiveStatus.NO_CONTENT"))
+        assertTrue(historyController.contains("LiveSessionArchiveStatus.POINTER_CLEANUP_FAILED"))
+        assertTrue(historyController.contains("fun retryLoadHistory()"))
+        assertTrue(historyController.contains("historyLoadFailed"))
         assertTrue(historyController.contains("if (saveResult.isFailure)"))
         val historyScreen = source("InterviewHistoryScreen.kt")
         assertTrue(historyScreen.contains("R.string.history_detail_ended_at"))

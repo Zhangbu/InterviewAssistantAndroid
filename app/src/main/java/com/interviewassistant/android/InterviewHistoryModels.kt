@@ -286,6 +286,13 @@ internal data class HistorySettingsLoadResult(
     val errorMessage: String? = null,
 )
 
+internal data class HistorySessionsLoadResult(
+    val sessions: List<InterviewHistorySession> = emptyList(),
+    val failed: Boolean = false,
+    val errorMessage: String? = null,
+    val failedFileNames: List<String> = emptyList(),
+)
+
 internal data class HistoryRetentionUpdateResult(
     val policy: HistoryRetentionPolicy,
     val purgedCount: Int,
@@ -422,6 +429,7 @@ internal enum class LiveSessionArchiveStatus {
     NO_CONTENT,
     STORAGE_FAILED,
     RESTORE_BLOCKED,
+    POINTER_CLEANUP_FAILED,
 }
 
 internal data class LiveSessionArchiveResult(
@@ -431,7 +439,8 @@ internal data class LiveSessionArchiveResult(
     val session: InterviewHistorySession? = null,
 ) {
     val isArchived: Boolean
-        get() = status == LiveSessionArchiveStatus.ARCHIVED || status == LiveSessionArchiveStatus.ALREADY_ARCHIVED
+        get() = (status == LiveSessionArchiveStatus.ARCHIVED || status == LiveSessionArchiveStatus.ALREADY_ARCHIVED) &&
+            errorMessage == null
 }
 
 internal enum class LiveHistorySaveStatus {
