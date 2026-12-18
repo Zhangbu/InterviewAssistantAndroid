@@ -233,6 +233,53 @@ internal fun mockInterviewInsertFollowUp(
     return session.copy(questions = updated, updatedAt = System.currentTimeMillis())
 }
 
+internal data class MockInterviewFollowUpApplyResult(
+    val session: MockInterviewSession,
+    val followUpId: String,
+    val followUpIndex: Int,
+    val resultingQuestionIndex: Int,
+    val focusFollowUp: Boolean,
+)
+
+/**
+ * Applies a completed follow-up callback to [session] using the root attribution carried by
+ * [request]. Returns null when the callback belongs to another session or the session is no longer
+ * answering, so late callbacks are isolated. The current question is tracked by ID because an
+ * out-of-order follow-up for an earlier root can shift the indices of later questions.
+ */
+internal fun mockInterviewApplyFollowUp(
+    session: MockInterviewSession,
+    request: MockInterviewFollowUpRequest,
+    raw: MockInterviewQuestion,
+    currentQuestionId: String?,
+    currentQuestionIndex: Int,
+): MockInterviewFollowUpApplyResult? {
+    if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) return null
+    val parent = session.questions.firstOrNull { it.id == request.parentQuestionId } ?: return null
+    val followUpId = mockInterviewNewFollowUpId(session, parent)
+    val followUp = raw.copy(
+        id = followUpId,
+        parentQuestionId = request.rootId,
+        source = MOCK_INTERVIEW_SOURCE_FOLLOW_UP,
+    )
+    val updated = mockInterviewInsertFollowUp(session, parent, followUp)
+    val followUpIndex = updated.questions.indexOfFirst { it.id == followUpId }
+    if (followUpIndex < 0) return null
+    val focusFollowUp = currentQuestionId == parent.id
+    val resultingQuestionIndex = if (focusFollowUp) {
+        followUpIndex
+    } else {
+        updated.questions.indexOfFirst { it.id == currentQuestionId }.takeIf { it >= 0 } ?: currentQuestionIndex
+    }
+    return MockInterviewFollowUpApplyResult(
+        session = updated,
+        followUpId = followUpId,
+        followUpIndex = followUpIndex,
+        resultingQuestionIndex = resultingQuestionIndex,
+        focusFollowUp = focusFollowUp,
+    )
+}
+
 internal fun mockInterviewNextQuestionIndex(
     questions: List<MockInterviewQuestion>,
     fromIndex: Int,

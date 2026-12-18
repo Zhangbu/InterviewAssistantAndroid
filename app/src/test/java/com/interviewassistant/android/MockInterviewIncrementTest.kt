@@ -270,6 +270,62 @@ class MockInterviewIncrementTest {
     }
 
     @Test
+    fun scoreDimensionParserRejectsOutOfRangeAndAcceptsBoundaryValues() {
+        val questions = listOf(MockInterviewQuestion("q1", "Question 1", "technical"))
+        fun report(overallDims: JSONObject, answerDims: JSONObject): String = JSONObject()
+            .put("overallScore", 80)
+            .put("summary", "Solid")
+            .put("strengths", JSONArray().put("Clear"))
+            .put("improvements", JSONArray().put("Add metrics"))
+            .put("dimensions", overallDims)
+            .put("answers", JSONArray().put(JSONObject()
+                .put("questionId", "q1")
+                .put("score", 80)
+                .put("feedback", "Good")
+                .put("suggestedAnswer", "Better")
+                .put("dimensions", answerDims)))
+            .toString()
+
+        // Overall dimensions: -1 and 101 are rejected on every dimension.
+        listOf(
+            dimsJson(technical = -1),
+            dimsJson(logic = -1),
+            dimsJson(communication = -1),
+            dimsJson(jobFit = -1),
+            dimsJson(technical = 101),
+            dimsJson(logic = 101),
+            dimsJson(communication = 101),
+            dimsJson(jobFit = 101),
+        ).forEach { dims ->
+            assertThrows(IllegalArgumentException::class.java) {
+                parseMockInterviewReport(report(dims, dimsJson()), questions)
+            }
+        }
+        // Per-question dimensions: -1 and 101 are rejected on every dimension.
+        listOf(
+            dimsJson(technical = -1),
+            dimsJson(logic = -1),
+            dimsJson(communication = -1),
+            dimsJson(jobFit = -1),
+            dimsJson(technical = 101),
+            dimsJson(logic = 101),
+            dimsJson(communication = 101),
+            dimsJson(jobFit = 101),
+        ).forEach { dims ->
+            assertThrows(IllegalArgumentException::class.java) {
+                parseMockInterviewReport(report(dimsJson(), dims), questions)
+            }
+        }
+        // Boundary values 0 and 100 are accepted for both overall and per-question dimensions.
+        val zero = parseMockInterviewReport(report(dimsJson(0, 0, 0, 0), dimsJson(0, 0, 0, 0)), questions)
+        assertEquals(dimensions(0, 0, 0, 0), zero.dimensions)
+        assertEquals(dimensions(0, 0, 0, 0), zero.answers.single().dimensions)
+        val hundred = parseMockInterviewReport(report(dimsJson(100, 100, 100, 100), dimsJson(100, 100, 100, 100)), questions)
+        assertEquals(dimensions(100, 100, 100, 100), hundred.dimensions)
+        assertEquals(dimensions(100, 100, 100, 100), hundred.answers.single().dimensions)
+    }
+
+    @Test
     fun weaknessTrainingSessionStartsFreshWithFocusAndPreservedSettings() {
         val settings = MockInterviewSettings(role = "Android", questionCount = 5,
             interviewerRole = MockInterviewInterviewerRole.TECHNICAL,

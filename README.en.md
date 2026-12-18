@@ -63,9 +63,34 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 - 📚 **Optional remote question library:** Off by default, with no endpoint in the default build. It can be enabled only after building with your own HTTPS service configuration. Regular question generation waits at most two seconds; the Prepare page offers an explicit, cancellable question-bank preparation that can wait up to 120 seconds. Failures distinguish connectivity, HTTP, malformed-response, and timeout cases. Valid hits are reused only within the matching interview session and configuration.
 - 👀 **Offline preview:** Show a built-in sample answer without calling a cloud API, so you can learn the interface first.
 
+## 🎯 Mock interview (MOCK-01–11, local development)
+
+> **Published release vs. local development:** the mock-interview increment (target v0.0.11, Jira AI-69–AI-79) currently exists only in a local development branch. No APK has been released from it, and it has not passed user acceptance. **For published versions, rely on [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases) only**; do not treat a local debug build as a formal release.
+
+**Start a mock interview in three steps**
+
+1. On **Prepare**, open **Mock Interview**. Enter a target role, choose 5/10/20 questions and the interview language, and add a job description or select an existing resume/project document (imports are also available in the screen).
+2. Optionally choose the interviewer role (technical interviewer / HR / hiring manager / peer engineer), difficulty (junior / intermediate / senior), normal or pressure style, TTS read-aloud, and full-voice mode. After confirming a text model is configured, tap **Generate questions**.
+3. Answer each question by typing or with voice input, then confirm. Confirmation can trigger an adaptive follow-up based on your answer (1 per root in normal mode, 2 in pressure mode, at most 60 questions per session). When finished, tap **Finish and generate report** to see the overall score, overall and per-question four-dimension scores (technical accuracy, logic/structure, communication, job fit), per-question feedback, expression feedback in English sessions, and weaknesses with targeted-training actions. Mock sessions and reports are stored in the **History** tab separately from formal meeting history.
+
+**Capabilities and limits**
+
+- Question generation, adaptive follow-ups, evaluation, and weakness training all call the currently selected online text model and may incur provider fees. Without a configured text model, new generation and evaluation requests cannot start. If the model returns invalid JSON or out-of-range values (for example, a four-dimension score that is not an integer from 0 to 100), the app never fabricates a score and preserves existing answer drafts.
+- Multi-source generation combines the selected resume, project documents, job description, local knowledge libraries, and the optional remote question bank, and labels each question's source. The remote question bank is off by default and its endpoint is absent from default builds; it is available only after building with your own HTTPS service configuration. Local knowledge retrieval runs on-device.
+- Local microphone voice answers reuse the on-device offline ASR model that is already installed and only transcribe answers into drafts. If the model is missing, microphone permission is denied, formal meeting capture is running, or recognition is empty, you can keep typing or fall back to text mode. TTS and full-voice rotation depend on the system TTS engine and local ASR; read-aloud failures, missing permission, or other unavailable cases fall back to text mode. Whether TTS works offline depends on the device's system TTS engine and voice data.
+- The mock-interview microphone and formal meeting audio capture are mutually exclusive. Voice paths, real paid providers, and end-to-end flows across vendor devices have not yet completed device or user acceptance.
+
+**Privacy notes**
+
+- Mock settings (role/JD), answer drafts, reports, selected resume/project IDs, and retrieved excerpts and source labels are stored in app-private mock-interview storage and are not written into formal meeting history. The app does not additionally encrypt this text. API credentials remain protected by Android Keystore.
+- When you tap generate, follow-up, evaluate, or weakness training, the app sends the role, job description, selected resume/project text, selected local-knowledge excerpts (if any), questions, and answers to the configured text model. When the remote question bank is enabled, preparation/retrieval sends only the role and allowlisted technical keywords extracted from the JD. Process only materials you are authorized to use.
+- Local knowledge retrieval and offline speech recognition run on-device; the app does not persist mock-interview recordings. Whether system TTS uses the network is determined by the device's TTS engine. See [PRIVACY.md](PRIVACY.md).
+
 ## 📥 Download the APK
 
 Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). Formal releases and prereleases both ship a Debug-signed APK (same stable signing key); an in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
+
+> **Release status:** GitHub Releases is the only source of published versions. The formal release previously recorded in this README is `v0.0.8` (`versionCode` 37); the `v0.0.11` mock-interview changes in this branch remain local-development and verification work and have not gone through the release process. Check the Releases page for what is actually published. Local development builds are for testing only and are not a formal release or user acceptance.
 
 An upgrade also requires a higher `versionCode` than the installed build. Changing display-version numbering must not reset this counter. Check the version code and certificate before proceeding; do not uninstall or clear data to work around a lower version code.
 
@@ -171,6 +196,7 @@ The SHA-256 fingerprint must match the one above; if it does not, that keystore 
 - Without signing secrets, the release workflow fails outright and **never** publishes a temporarily signed APK.
 - Pull requests from external forks receive no signing or release secrets; their builds use a temporary debug signature.
 - The release pipeline can only be fully verified with a real tag; do not create version tags or republish just for testing.
+- **Mock interview (v0.0.11, local development)** is currently verified only by offline JVM unit tests and a local Debug build. Real-device microphone/TTS/local ASR, paid text providers, the remote question bank, and user acceptance are still pending; see the **Mock interview** section above.
 
 ## ✅ Verification scope
 
@@ -184,7 +210,7 @@ The v0.0.8 wrap-up changes (bounded answer retry and partial-answer retention, o
 
 Resumes, job descriptions, project documents, and service settings are stored in Android app-private storage. Resume, job description, and project text are not additionally encrypted by the app. API credentials are protected with Android Keystore. Local technical vocabulary extraction, post-ASR context correction, optional voiceprint verification, and local SenseVoice (INT8/FP32) inference run entirely on-device without uploading audio or voiceprint profiles and without persisting raw recordings. Chinese meanings for English questions reuse the existing single answer request with no extra translation service. Answer requests may include the selected resume context, job description, current question, locally retrieved project excerpts, and recent interview context. Explicit resume or project summaries also send the corresponding document text. Online transcription audio is sent only to the explicitly selected provider. The optional remote question library receives only the current question. Capture, document import, local project retrieval, and offline preview do not call cloud services.
 
-Provider privacy terms, retention, and fees are determined by each provider. Process only meeting audio and personal information you are authorized to use. Before starting online assistance, ensure participants are informed and follow applicable rules. See [PRIVACY.md](PRIVACY.md).
+Provider privacy terms, retention, and fees are determined by each provider. Process only meeting audio and personal information you are authorized to use. Before starting online assistance, ensure participants are informed and follow applicable rules. Mock interview has its own privacy and data-flow notes in **Mock interview → Privacy notes** above: its drafts and reports live in app-private mock storage rather than formal meeting history, and recordings are not persisted. See [PRIVACY.md](PRIVACY.md).
 
 Read the [security guidance](SECURITY.md) before contributing or filing an issue, and keep real credentials, resumes, and meeting recordings private.
 

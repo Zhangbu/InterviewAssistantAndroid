@@ -30,6 +30,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     private val mutable = MutableStateFlow(MockInterviewUiState())
     val state = mutable.asStateFlow()
     private val main = Handler(Looper.getMainLooper())
+    private val followUpRequests = MockInterviewFollowUpCoordinator(post = { block -> main.post(block) })
     private var request: Call? = null
     private var ragJob: Job? = null
     private var preparationJob: Job? = null
@@ -52,11 +53,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     private var pendingSaveRequiresToken: Boolean = false
     private var speaker: MockInterviewSpeaker? = null
     private var speakingToken = 0L
-    private var followUpCall: Call? = null
-    private var followUpGeneration = 0L
     private var latestInterview: InterviewViewModel? = null
     private var voicePhase: MockInterviewVoicePhase = MockInterviewVoicePhase.IDLE
-    private val followUpInFlightRoots = mutableSetOf<String>()
     internal var speakerFactory: (() -> MockInterviewSpeaker)? = null
 
     private sealed class SaveSessionOutcome {
@@ -145,7 +143,10 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     fun dispatch(action: MockInterviewAction, interview: InterviewViewModel, onExternal: (MockInterviewAction) -> Unit = {}) {
         latestInterview = interview
         when (action) {
-            MockInterviewAction.NavigateBack -> { stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false); onExternal(action) }
+            MockInterviewAction.NavigateBack -> {
+                followUpCancelled()
+                stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false); onExternal(action)
+            }
             MockInterviewAction.OpenProviderSettings -> onExternal(action)
             MockInterviewAction.RequestImportResume, MockInterviewAction.RequestImportProject,
             MockInterviewAction.RequestImportJdFromScreenshots -> onExternal(action)
@@ -283,10 +284,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     }
 
     private fun followUpCancelled() {
-        followUpGeneration++
-        followUpCall?.cancel()
-        followUpCall = null
-        followUpInFlightRoots.clear()
+        followUpRequests.cancelAll()
     }
 
     fun startRecording(meetingCaptureActive: () -> Boolean) {
@@ -491,60 +489,72 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         val question = session.questions.firstOrNull { it.id == questionId }
         val credentials = interview?.credentials()
         val rootId = question?.let(::mockInterviewFollowUpRootId)
-        val canFollowUp = question != null && credentials != null &&
-            selectedTextProvider(credentials) != null &&
-            rootId !in followUpInFlightRoots &&
+        if (question == null || credentials == null || rootId == null) {
+            if (autoAdvance) advanceFullVoice()
+            return
+        }
+        // A second confirmation for the same root must neither start a duplicate request nor
+        // advance away from the pending follow-up.
+        if (followUpRequests.isPending(session.id, rootId)) return
+        val canFollowUp = selectedTextProvider(credentials) != null &&
             mockInterviewFollowUpEligible(session, questionId)
         if (!canFollowUp) {
             if (autoAdvance) advanceFullVoice()
             return
         }
         val parent = question
-        val root = rootId ?: parent.id
-        val generation = ++followUpGeneration
+        val root = rootId
         val parentSession = session
-        val parentIndex = parentSession.questions.indexOfFirst { it.id == questionId }
         val settings = parentSession.settings
         val context = mockInterviewContext(settings, resumes, projects, parentSession.ragReference,
             trainingFocus = parentSession.trainingFocus)
         val answer = parentSession.answers[questionId].orEmpty()
-        followUpInFlightRoots += root
         publish(notice = "正在根据你的回答生成追问…")
-        runCatching {
-            MockInterviewAi.generateFollowUp(
-                credentials, settings, parent, answer, context,
-                mockInterviewNewFollowUpId(parentSession, parent),
-            ) { result ->
-                main.post {
-                    if (generation != followUpGeneration) return@post
-                    followUpInFlightRoots -= root
-                    followUpCall = null
-                    if (session.id != parentSession.id || session.stage != MockInterviewStage.ANSWERING) return@post
-                    result.onSuccess { raw ->
-                        val followUpId = mockInterviewNewFollowUpId(session, parent)
-                        val followUp = raw.copy(id = followUpId, parentQuestionId = root, source = MOCK_INTERVIEW_SOURCE_FOLLOW_UP)
-                        session = mockInterviewInsertFollowUp(session, parent, followUp)
-                        save()
-                        val newIndex = session.questions.indexOfFirst { it.id == followUpId }
-                        val currentlyOnParent = state.value.currentQuestionIndex == parentIndex &&
-                            session.questions.getOrNull(state.value.currentQuestionIndex)?.id == parent.id
-                        if (newIndex >= 0 && (autoAdvance || currentlyOnParent)) {
-                            publish(questionIndex = newIndex, notice = "已根据你的回答生成追问。")
-                            beginVoiceForCurrentQuestion()
-                        } else {
-                            publish(notice = "已根据你的回答生成追问。")
-                        }
-                    }.onFailure {
-                        publish(notice = "追问生成失败：" + (it.message ?: "请继续下一题。"))
-                        if (autoAdvance) advanceFullVoice()
-                    }
-                }
-            }
-        }.onSuccess { call -> followUpCall = call }.onFailure {
-            followUpInFlightRoots -= root
-            followUpCall = null
-            publish(notice = "追问生成失败：" + (it.message ?: "请继续下一题。"))
-            if (autoAdvance) advanceFullVoice()
+        val request = MockInterviewFollowUpRequest(
+            sessionId = parentSession.id,
+            rootId = root,
+            parentQuestionId = parent.id,
+            autoAdvance = autoAdvance,
+        )
+        followUpRequests.start(
+            request = request,
+            submit = { onResult ->
+                MockInterviewAi.generateFollowUp(
+                    credentials, settings, parent, answer, context,
+                    mockInterviewNewFollowUpId(parentSession, parent),
+                    onResult,
+                )
+            },
+            onSuccess = { completed, raw -> onFollowUpSuccess(completed, raw) },
+            onFailure = { completed, failure -> onFollowUpFailure(completed, failure) },
+        )
+    }
+
+    private fun onFollowUpSuccess(request: MockInterviewFollowUpRequest, raw: MockInterviewQuestion) {
+        val applied = mockInterviewApplyFollowUp(
+            session = session,
+            request = request,
+            raw = raw,
+            currentQuestionId = state.value.currentQuestion?.id,
+            currentQuestionIndex = state.value.currentQuestionIndex,
+        ) ?: return
+        session = applied.session
+        save()
+        if (applied.focusFollowUp) {
+            publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+            beginVoiceForCurrentQuestion()
+        } else {
+            // Other roots may complete out of order. Preserve the question the user is viewing by
+            // ID instead of keeping a stale index after inserting a follow-up above it.
+            publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+        }
+    }
+
+    private fun onFollowUpFailure(request: MockInterviewFollowUpRequest, failure: Throwable) {
+        if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) return
+        publish(notice = "追问生成失败：" + (failure.message ?: "请继续下一题。"))
+        if (request.autoAdvance && state.value.currentQuestion?.id == request.parentQuestionId) {
+            advanceFullVoice()
         }
     }
 
