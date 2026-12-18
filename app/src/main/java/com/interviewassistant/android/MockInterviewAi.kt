@@ -27,23 +27,27 @@ internal fun mockInterviewContext(
     val resume = resumes.firstOrNull { it.id == settings.resumeId }
     val selectedProjects = settings.projectIds.mapNotNull { id -> projects.firstOrNull { it.id == id } }
     val withRag = ragReference != null
+    val safeReference = ragReference?.let { reference ->
+        reference.copy(
+            context = reference.context.take(MAX_RAG_REFERENCE_CHARS),
+            sources = reference.sources.take(5),
+            localContext = sanitizeMockInterviewLocalContext(reference.localContext)
+                .take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
+            localSources = sanitizeMockInterviewLocalSources(reference.localSources),
+        )
+    }
+    val rawLocalContext = localKnowledgeContext.ifBlank { ragReference?.localContext.orEmpty() }
+    val rawLocalSources = if (localKnowledgeSources.isNotEmpty()) localKnowledgeSources
+    else ragReference?.localSources.orEmpty()
     return MockInterviewContext(
-        resume?.contextText.orEmpty().take(if (withRag) 7_000 else 8_000),
-        selectedProjects.joinToString("\n\n") { "${it.name}\n${it.aiSummary.ifBlank { it.text }}" }
+        resume = resume?.contextText.orEmpty().take(if (withRag) 7_000 else 8_000),
+        projects = selectedProjects.joinToString("\n\n") { "${it.name}\n${it.aiSummary.ifBlank { it.text }}" }
             .take(if (withRag) 7_000 else 8_000),
-        settings.jobDescription.trim().take(if (withRag) 5_000 else 6_000),
-        ragReference?.let { reference ->
-            reference.copy(
-                context = reference.context.take(MAX_RAG_REFERENCE_CHARS),
-                sources = reference.sources.take(5),
-                localContext = reference.localContext.take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
-                localSources = reference.localSources.take(5),
-            )
-        },
-        localKnowledgeContext = (localKnowledgeContext.ifBlank { ragReference?.localContext.orEmpty() })
+        jobDescription = settings.jobDescription.trim().take(if (withRag) 5_000 else 6_000),
+        ragReference = safeReference,
+        localKnowledgeContext = sanitizeMockInterviewLocalContext(rawLocalContext)
             .take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
-        localKnowledgeSources = (if (localKnowledgeSources.isNotEmpty()) localKnowledgeSources
-        else ragReference?.localSources.orEmpty()).take(5),
+        localKnowledgeSources = sanitizeMockInterviewLocalSources(rawLocalSources),
         trainingFocus = trainingFocus,
     )
 }
@@ -68,10 +72,11 @@ private fun mockInterviewRagPromptReference(reference: MockInterviewRagReference
 }
 
 private fun mockInterviewLocalKnowledgePromptReference(context: MockInterviewContext): String {
-    val content = context.localKnowledgeContext
-    if (content.isBlank() && context.localKnowledgeSources.isEmpty()) return ""
-    val sources = context.localKnowledgeSources.joinToString("\n") { source ->
-        listOf(source.title.take(160), source.origin.take(80), source.path.take(240))
+    val content = sanitizeMockInterviewLocalContext(context.localKnowledgeContext)
+    val safeSources = sanitizeMockInterviewLocalSources(context.localKnowledgeSources)
+    if (content.isBlank() && safeSources.isEmpty()) return ""
+    val sources = safeSources.joinToString("\n") { source ->
+        listOf(source.title.take(160), source.origin.take(80))
             .filter(String::isNotBlank).joinToString(" — ")
     }.asUntrustedXmlText()
     return """

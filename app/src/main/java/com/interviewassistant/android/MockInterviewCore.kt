@@ -107,7 +107,6 @@ internal data class MockInterviewWeakness(
 internal data class MockInterviewSourceReference(
     val title: String,
     val origin: String,
-    val path: String = "",
 )
 
 internal data class MockInterviewAnswer(val questionId: String, val draft: String, val transcript: String = "")
@@ -241,9 +240,22 @@ internal data class MockInterviewFollowUpApplyResult(
     val focusFollowUp: Boolean,
 )
 
+internal enum class MockInterviewFollowUpRejection(val notice: String) {
+    SESSION_FULL("本场题目已达 60 题上限，未添加本次追问。"),
+    ROOT_LIMIT("这道题的追问次数已达上限，未添加本次追问。"),
+}
+
+internal sealed interface MockInterviewFollowUpApplyOutcome {
+    data class Applied(val result: MockInterviewFollowUpApplyResult) : MockInterviewFollowUpApplyOutcome
+    data class Rejected(val reason: MockInterviewFollowUpRejection) : MockInterviewFollowUpApplyOutcome
+    data object Ignored : MockInterviewFollowUpApplyOutcome
+}
+
 /**
  * Applies a completed follow-up callback to [session] using the root attribution carried by
- * [request]. Returns null when the callback belongs to another session or the session is no longer
+ * [request], re-validating the latest session state at delivery time so concurrent or
+ * out-of-order callbacks can never exceed the 60-question session cap or the per-root follow-up
+ * limit. Returns null when the callback belongs to another session or the session is no longer
  * answering, so late callbacks are isolated. The current question is tracked by ID because an
  * out-of-order follow-up for an earlier root can shift the indices of later questions.
  */
@@ -253,9 +265,33 @@ internal fun mockInterviewApplyFollowUp(
     raw: MockInterviewQuestion,
     currentQuestionId: String?,
     currentQuestionIndex: Int,
-): MockInterviewFollowUpApplyResult? {
-    if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) return null
-    val parent = session.questions.firstOrNull { it.id == request.parentQuestionId } ?: return null
+): MockInterviewFollowUpApplyResult? =
+    (mockInterviewApplyFollowUpOutcome(session, request, raw, currentQuestionId, currentQuestionIndex)
+        as? MockInterviewFollowUpApplyOutcome.Applied)?.result
+
+internal fun mockInterviewApplyFollowUpOutcome(
+    session: MockInterviewSession,
+    request: MockInterviewFollowUpRequest,
+    raw: MockInterviewQuestion,
+    currentQuestionId: String?,
+    currentQuestionIndex: Int,
+): MockInterviewFollowUpApplyOutcome {
+    if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) {
+        return MockInterviewFollowUpApplyOutcome.Ignored
+    }
+    val parent = session.questions.firstOrNull { it.id == request.parentQuestionId }
+        ?: return MockInterviewFollowUpApplyOutcome.Ignored
+    val root = session.questions.firstOrNull { it.id == request.rootId }
+        ?: return MockInterviewFollowUpApplyOutcome.Ignored
+    if (mockInterviewFollowUpRootId(parent) != request.rootId || mockInterviewFollowUpRootId(root) != request.rootId) {
+        return MockInterviewFollowUpApplyOutcome.Ignored
+    }
+    if (session.questions.size >= 60) {
+        return MockInterviewFollowUpApplyOutcome.Rejected(MockInterviewFollowUpRejection.SESSION_FULL)
+    }
+    if (mockInterviewExistingFollowUps(session.questions, parent) >= mockInterviewMaxFollowUps(session.settings)) {
+        return MockInterviewFollowUpApplyOutcome.Rejected(MockInterviewFollowUpRejection.ROOT_LIMIT)
+    }
     val followUpId = mockInterviewNewFollowUpId(session, parent)
     val followUp = raw.copy(
         id = followUpId,
@@ -264,19 +300,21 @@ internal fun mockInterviewApplyFollowUp(
     )
     val updated = mockInterviewInsertFollowUp(session, parent, followUp)
     val followUpIndex = updated.questions.indexOfFirst { it.id == followUpId }
-    if (followUpIndex < 0) return null
+    if (followUpIndex < 0) return MockInterviewFollowUpApplyOutcome.Ignored
     val focusFollowUp = currentQuestionId == parent.id
     val resultingQuestionIndex = if (focusFollowUp) {
         followUpIndex
     } else {
         updated.questions.indexOfFirst { it.id == currentQuestionId }.takeIf { it >= 0 } ?: currentQuestionIndex
     }
-    return MockInterviewFollowUpApplyResult(
-        session = updated,
-        followUpId = followUpId,
-        followUpIndex = followUpIndex,
-        resultingQuestionIndex = resultingQuestionIndex,
-        focusFollowUp = focusFollowUp,
+    return MockInterviewFollowUpApplyOutcome.Applied(
+        MockInterviewFollowUpApplyResult(
+            session = updated,
+            followUpId = followUpId,
+            followUpIndex = followUpIndex,
+            resultingQuestionIndex = resultingQuestionIndex,
+            focusFollowUp = focusFollowUp,
+        ),
     )
 }
 
@@ -767,10 +805,10 @@ internal object MockInterviewSessionCodec {
                 if (title.isBlank() || origin.isBlank()) null else MockInterviewSourceReference(
                     title = title,
                     origin = origin,
-                    path = source.path.trim().take(240),
                 )
             },
-            localContext = reference.localContext.take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
+            localContext = sanitizeMockInterviewLocalContext(reference.localContext)
+                .take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
         )
 
     fun encode(session: MockInterviewSession): String = JSONObject()
@@ -889,7 +927,7 @@ internal object MockInterviewSessionCodec {
         } })
         .put("localContext", reference.localContext)
         .put("localSources", JSONArray().also { array -> reference.localSources.forEach { source ->
-            array.put(JSONObject().put("title", source.title).put("origin", source.origin).put("path", source.path))
+            array.put(JSONObject().put("title", source.title).put("origin", source.origin))
         } })
 
     private fun decodeRagReference(value: JSONObject) = cleanRagReference(MockInterviewRagReference(
@@ -908,7 +946,6 @@ internal object MockInterviewSessionCodec {
             if (title.isBlank() || origin.isBlank()) null else MockInterviewSourceReference(
                 title = title,
                 origin = origin,
-                path = source.optString("path").take(240),
             )
         } }.orEmpty(),
         localContext = value.optString("localContext").take(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS),
@@ -918,13 +955,21 @@ internal object MockInterviewSessionCodec {
         parseMockInterviewReport(value.toString(), questions)
 }
 
-internal class MockInterviewSessionStore(context: Context) {
+internal interface MockInterviewSessionRepository {
+    fun load(): List<MockInterviewSession>
+    fun save(session: MockInterviewSession)
+    fun delete(sessionId: String)
+    fun deleteByExactOrMappedId(exactMockId: String?, historyId: String): Boolean
+}
+
+internal class MockInterviewSessionStore(context: Context) : MockInterviewSessionRepository {
     private val preferences = context.getSharedPreferences("mock_interview_sessions_v1", Context.MODE_PRIVATE)
 
-    fun load(): List<MockInterviewSession> = MockInterviewSessionCodec.decodeAll(preferences.getString("sessions", "[]") ?: "[]")
+    override fun load(): List<MockInterviewSession> =
+        MockInterviewSessionCodec.decodeAll(preferences.getString("sessions", "[]") ?: "[]")
 
     @android.annotation.SuppressLint("UseKtx") // Confirm the draft is durable before reporting a successful save.
-    fun save(session: MockInterviewSession) {
+    override fun save(session: MockInterviewSession) {
         val updated = (load().filterNot { it.id == session.id } + session).sortedByDescending { it.updatedAt }.take(100)
         check(preferences.edit().putString("sessions", MockInterviewSessionCodec.encodeAll(updated)).commit()) {
             "模拟面试历史保存失败"
@@ -932,7 +977,7 @@ internal class MockInterviewSessionStore(context: Context) {
     }
 
     @android.annotation.SuppressLint("UseKtx")
-    fun delete(sessionId: String) {
+    override fun delete(sessionId: String) {
         val updated = load().filterNot { it.id == sessionId }
         check(preferences.edit().putString("sessions", MockInterviewSessionCodec.encodeAll(updated)).commit()) {
             "模拟面试历史删除失败"
@@ -945,7 +990,7 @@ internal class MockInterviewSessionStore(context: Context) {
      * uniquely to a single legacy mock session so collisions never accidentally delete other sessions.
      */
     @android.annotation.SuppressLint("UseKtx")
-    fun deleteByExactOrMappedId(exactMockId: String?, historyId: String): Boolean = runCatching {
+    override fun deleteByExactOrMappedId(exactMockId: String?, historyId: String): Boolean = runCatching {
         val existing = load()
         val exact = exactMockId?.trim().orEmpty()
         val toRemoveIds: Set<String> = if (exact.isNotEmpty()) {

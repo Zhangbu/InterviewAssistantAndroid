@@ -83,18 +83,18 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 **Privacy notes**
 
 - Mock settings (role/JD), answer drafts, reports, selected resume/project IDs, and retrieved excerpts and source labels are stored in app-private mock-interview storage and are not written into formal meeting history. The app does not additionally encrypt this text. API credentials remain protected by Android Keystore.
-- When you tap generate, follow-up, evaluate, or weakness training, the app sends the role, job description, selected resume/project text, selected local-knowledge excerpts (if any), questions, and answers to the configured text model. When the remote question bank is enabled, preparation/retrieval sends only the role and allowlisted technical keywords extracted from the JD. Process only materials you are authorized to use.
+- When you tap generate, follow-up, evaluate, or weakness training, the app sends the role, job description, selected resume/project text, selected local-knowledge excerpts and safe source labels (document title, library name, source type, if any), questions, and answers to the configured text model. Local source locations such as file paths, `path`/`sourcePath`, `sourceUri`, `locator`, and `attribution` are never sent; legacy location fields in cached history are also stripped before saving and sending. When the remote question bank is enabled, preparation/retrieval sends only the role and allowlisted technical keywords extracted from the JD. Process only materials you are authorized to use.
 - Local knowledge retrieval and offline speech recognition run on-device; the app does not persist mock-interview recordings. Whether system TTS uses the network is determined by the device's TTS engine. See [PRIVACY.md](PRIVACY.md).
 
 ## 📥 Download the APK
 
 Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). Formal releases and prereleases both ship a Debug-signed APK (same stable signing key); an in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
-> **Release status:** GitHub Releases is the only source of published versions. The formal release previously recorded in this README is `v0.0.8` (`versionCode` 37); the `v0.0.11` mock-interview changes in this branch remain local-development and verification work and have not gone through the release process. Check the Releases page for what is actually published. Local development builds are for testing only and are not a formal release or user acceptance.
+> **Release status:** GitHub Releases is the only source of published versions. The current formal release is [`v0.0.9`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.9) (`versionCode` 38), with release assets `InterviewAssistantAndroid-0.0.9.apk`, `InterviewAssistantAndroid-0.0.9-offline.apk`, `build-info.txt`, `SHA256SUMS.txt`, `third-party-licenses.zip`, and `THIRD_PARTY_NOTICES.md`; after downloading, verify the APK against `SHA256SUMS.txt` or the digest shown on the Release page. The `v0.0.11` mock-interview changes in this branch remain local-development and verification work and have not gone through the release process. Check the Releases page for what is actually published. Local development builds are for testing only and are not a formal release or user acceptance.
 
 An upgrade also requires a higher `versionCode` than the installed build. Changing display-version numbering must not reset this counter. Check the version code and certificate before proceeding; do not uninstall or clear data to work around a lower version code.
 
-`v0.0.8` is the display version for this formal release, with `versionCode` 37, supporting in-place upgrades over `v0.0.7` (code 36) and earlier builds with the same signing certificate. Android determines in-place upgrades by strictly increasing `versionCode` and matching signing certificate.
+`v0.0.9` is the current formal release display version, with `versionCode` 38, supporting in-place upgrades over `v0.0.8` (code 37) and earlier builds with the same signing certificate. Android determines in-place upgrades by strictly increasing `versionCode` and matching signing certificate; actual release assets, digests, and build metadata are authoritative on GitHub Releases.
 
 ## ⚙️ Configure a real interview session
 
@@ -192,11 +192,11 @@ The SHA-256 fingerprint must match the one above; if it does not, that keystore 
 
 ### Known limitations
 
-- All current releases are **Debug-signed prereleases**, not Google Play release signing. Switching to a new release key later would require uninstalling and reinstalling (losing app data), so do not change the signing key lightly.
+- All current releases use a **Debug signature** (the long-lived stable test signing key), not Google Play release signing. Switching to a new release key later would require uninstalling and reinstalling (losing app data), so do not change the signing key lightly.
 - Without signing secrets, the release workflow fails outright and **never** publishes a temporarily signed APK.
 - Pull requests from external forks receive no signing or release secrets; their builds use a temporary debug signature.
 - The release pipeline can only be fully verified with a real tag; do not create version tags or republish just for testing.
-- **Mock interview (v0.0.11, local development)** is currently verified only by offline JVM unit tests and a local Debug build. Real-device microphone/TTS/local ASR, paid text providers, the remote question bank, and user acceptance are still pending; see the **Mock interview** section above.
+- **Mock interview (v0.0.11, local development)** is currently verified only by the full offline JVM unit-test run (812/812, including production ViewModel action dispatch and `AndroidMockInterviewSpeaker` TTS callback paths) and a local Debug build. Real-device microphone/TTS/local ASR, paid text providers, the remote question bank, and user acceptance are still pending; see the **Mock interview** section above.
 
 ## ✅ Verification scope
 
@@ -204,7 +204,7 @@ The latest built-in Wireless ADB beta was exercised on a Redmi K50 Ultra running
 
 Other phones, Android versions, meeting apps, device reboot, Wi-Fi address changes, extended English transcription, and the end-to-end paid AI flow do not have broad verification results. Wireless debugging must be enabled and confirmed by the user in Android settings; vendor background restrictions may interrupt services. Try **Capture only** on your device first.
 
-The v0.0.8 wrap-up changes (bounded answer retry and partial-answer retention, overlay live-transcript/mic-status rows, JUC and self-introduction recognition, local-mic foreground restriction and input-route safe stop) were verified only by offline compilation, full JVM unit tests, and a local build. Real-device wired/Bluetooth/USB input-route switching, vendor-specific foreground/background behavior, real paid-provider retry/Retry-After behavior, and on-device recording or privacy data-upload tests were not verified.
+The v0.0.8 wrap-up changes (bounded answer retry and partial-answer retention, overlay live-transcript/mic-status rows, JUC and self-introduction recognition, local-mic foreground restriction and input-route safe stop) were verified only by offline compilation, full JVM unit tests, and a local build. Real-device wired/Bluetooth/USB input-route switching, vendor-specific foreground/background behavior, real paid-provider retry/Retry-After behavior, and on-device recording or privacy data-upload tests were not verified. `v0.0.9` (`versionCode` 38) has been formally published through GitHub Releases; its release assets, digests, and build metadata are authoritative on the Release page. This branch contains only local `v0.0.11` mock-interview development on top of `v0.0.9` and has not been released. This rework paired the Chinese and English READMEs for the `v0.0.9` version and asset links, the upgrade path from `v0.0.8` (code 37), the local-only `v0.0.11` boundary, privacy flow, and verification scope.
 
 ## 🔒 Privacy and costs
 

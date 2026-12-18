@@ -57,7 +57,7 @@ class MockInterviewIncrementTest {
                 bindingKey = "binding",
                 context = "remote",
                 sources = listOf(RemoteQuestionSource("Remote", "remote.md")),
-                localSources = listOf(MockInterviewSourceReference("Local Doc", "Local Library", "doc#1")),
+                localSources = listOf(MockInterviewSourceReference("Local Doc", "Local Library")),
                 localContext = "local context",
             ),
             trainingFocus = MockInterviewWeakness("w1", "communication", "Tighter structure", "Buried the lead."),
@@ -419,7 +419,7 @@ class MockInterviewIncrementTest {
 
         val longText = "x".repeat(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS + 500)
         val sources = listOf(
-            MockInterviewSourceReference("  Doc A  ", "  Library 1 ", " path "),
+            MockInterviewSourceReference("  Doc A  ", "  Library 1 "),
             MockInterviewSourceReference("", "Library"),
         )
         val context = mockInterviewContext(
@@ -430,13 +430,14 @@ class MockInterviewIncrementTest {
             localKnowledgeSources = sources,
         )
         assertEquals(MAX_LOCAL_KNOWLEDGE_REFERENCE_CHARS, context.localKnowledgeContext.length)
-        assertEquals(2, context.localKnowledgeSources.size) // cleaned later by codec; context carries raw refs
+        assertEquals(1, context.localKnowledgeSources.size) // blank titles are dropped before prompting
+        assertEquals("Doc A", context.localKnowledgeSources.single().title)
 
         val reference = MockInterviewSessionCodec.cleanRagReference(MockInterviewRagReference(
             bindingKey = "k".repeat(80),
             context = "c".repeat(MAX_RAG_REFERENCE_CHARS + 10),
             sources = emptyList(),
-            localSources = listOf(MockInterviewSourceReference("  Doc A  ", "  Library 1 ", " path ")) +
+            localSources = listOf(MockInterviewSourceReference("  Doc A  ", "  Library 1 ")) +
                 List(7) { MockInterviewSourceReference("T$it", "Lib") },
             localContext = longText,
         ))

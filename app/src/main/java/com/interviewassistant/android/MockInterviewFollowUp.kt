@@ -2,6 +2,33 @@ package com.interviewassistant.android
 
 import okhttp3.Call
 
+/** Injectable network boundary for production follow-up requests; defaults to [MockInterviewAi]. */
+internal fun interface MockInterviewFollowUpClient {
+    fun generateFollowUp(
+        credentials: Credentials,
+        settings: MockInterviewSettings,
+        parentQuestion: MockInterviewQuestion,
+        candidateAnswer: String,
+        context: MockInterviewContext,
+        followUpId: String,
+        onResult: (Result<MockInterviewQuestion>) -> Unit,
+    ): Call
+}
+
+internal object MockInterviewAiFollowUpClient : MockInterviewFollowUpClient {
+    override fun generateFollowUp(
+        credentials: Credentials,
+        settings: MockInterviewSettings,
+        parentQuestion: MockInterviewQuestion,
+        candidateAnswer: String,
+        context: MockInterviewContext,
+        followUpId: String,
+        onResult: (Result<MockInterviewQuestion>) -> Unit,
+    ): Call = MockInterviewAi.generateFollowUp(
+        credentials, settings, parentQuestion, candidateAnswer, context, followUpId, onResult,
+    )
+}
+
 /**
  * Identifies one adaptive follow-up request. [sessionId] and [rootId] form the de-duplication key;
  * [parentQuestionId] and [autoAdvance] are returned unchanged with the callback so late or

@@ -157,7 +157,10 @@ internal data class KnowledgeRetrievalOutcome(
      * rendered context. UI/history sources must be derived from this list so they can never list a
      * source that was dropped by the 6,000-character prompt budget.
      */
-    fun renderedContext(maxChars: Int = 6_000): Pair<String, List<KnowledgeSearchHit>> {
+    fun renderedContext(
+        maxChars: Int = 6_000,
+        includeSourceLocation: Boolean = true,
+    ): Pair<String, List<KnowledgeSearchHit>> {
         if (hits.isEmpty() || maxChars <= 0) return "" to emptyList()
         val builder = StringBuilder()
         val included = ArrayList<KnowledgeSearchHit>()
@@ -167,10 +170,12 @@ internal data class KnowledgeRetrievalOutcome(
                 append(hit.source.documentTitle.take(160)).append(" | ")
                 append("library=").append(hit.source.libraryName.take(80)).append(" | ")
                 append("source=").append(hit.source.sourceType.wire)
-                val uri = hit.source.sourceUri.ifBlank { hit.source.sourcePath }
-                if (uri.isNotBlank()) append(":").append(uri.take(240))
-                if (hit.source.locator.isNotBlank()) append(" | locator=").append(hit.source.locator.take(160))
-                if (hit.source.attribution.isNotBlank()) append(" | attribution=").append(hit.source.attribution.take(240))
+                if (includeSourceLocation) {
+                    val uri = hit.source.sourceUri.ifBlank { hit.source.sourcePath }
+                    if (uri.isNotBlank()) append(":").append(uri.take(240))
+                    if (hit.source.locator.isNotBlank()) append(" | locator=").append(hit.source.locator.take(160))
+                    if (hit.source.attribution.isNotBlank()) append(" | attribution=").append(hit.source.attribution.take(240))
+                }
                 append('\n')
                 append(hit.chunk.text.trim())
             }

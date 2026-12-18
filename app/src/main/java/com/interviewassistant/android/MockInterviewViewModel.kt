@@ -17,10 +17,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 
-internal class MockInterviewViewModel(application: Application) : AndroidViewModel(application) {
-    private val store = MockInterviewSessionStore(application)
+internal class MockInterviewViewModel(
+    application: Application,
+    storeOverride: MockInterviewSessionRepository? = null,
+    private val postMainOverride: ((() -> Unit) -> Unit)? = null,
+) : AndroidViewModel(application) {
+    private val store: MockInterviewSessionRepository = storeOverride ?: MockInterviewSessionStore(application)
     internal var historyControllerOverride: InterviewHistoryController? = null
     internal var persistLegacyMockSession: (MockInterviewSession) -> Unit = store::save
+    internal var followUpClient: MockInterviewFollowUpClient = MockInterviewAiFollowUpClient
+    internal var credentialsOverride: Credentials? = null
+    internal var interviewConfigOverride: InterviewState? = null
     private fun historyController(): InterviewHistoryController? =
         historyControllerOverride ?: (getApplication<Application>() as? InterviewApplication)?.historyController
     private fun localKnowledgeController(): LocalKnowledgeController? =
@@ -29,8 +36,9 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     private var session = saved.firstOrNull() ?: MockInterviewSession()
     private val mutable = MutableStateFlow(MockInterviewUiState())
     val state = mutable.asStateFlow()
-    private val main = Handler(Looper.getMainLooper())
-    private val followUpRequests = MockInterviewFollowUpCoordinator(post = { block -> main.post(block) })
+    private val main = if (postMainOverride == null) Handler(Looper.getMainLooper()) else null
+    private val postMain: (() -> Unit) -> Unit = postMainOverride ?: { block -> main!!.post(block) }
+    private val followUpRequests = MockInterviewFollowUpCoordinator(post = postMain)
     private var request: Call? = null
     private var ragJob: Job? = null
     private var preparationJob: Job? = null
@@ -140,7 +148,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         publish()
     }
 
-    fun dispatch(action: MockInterviewAction, interview: InterviewViewModel, onExternal: (MockInterviewAction) -> Unit = {}) {
+    fun dispatch(action: MockInterviewAction, interview: InterviewViewModel?, onExternal: (MockInterviewAction) -> Unit = {}) {
         latestInterview = interview
         when (action) {
             MockInterviewAction.NavigateBack -> {
@@ -270,7 +278,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         }
     }
 
-    private fun startWeaknessTraining(weaknessId: String, interview: InterviewViewModel) {
+    private fun startWeaknessTraining(weaknessId: String, interview: InterviewViewModel?) {
         val weakness = session.report?.weaknesses?.firstOrNull { it.id == weaknessId } ?: return
         if (session.stage != MockInterviewStage.REPORT && session.stage != MockInterviewStage.ANSWERING) return
         cancelRequest()
@@ -394,8 +402,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     }
 
     private fun onTranscript(generation: Long, transcript: TranscriptState) {
-        main.post {
-            if (generation != microphoneGeneration) return@post
+        postMain {
+            if (generation != microphoneGeneration) return@postMain
             if (transcript.stage == AssistPipelineStage.ASR_ERROR &&
                 session.settings.fullVoiceMode &&
                 voicePhase == MockInterviewVoicePhase.LISTENING
@@ -407,7 +415,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                     statusMessage = transcript.status,
                 ))
                 stopRecordingInternal(autoAdvance = true)
-                return@post
+                return@postMain
             }
             publish(recording = MockInterviewRecordingState(
                 status = when {
@@ -423,7 +431,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     }
 
     private fun onAudioLevel(generation: Long, level: Float, durationSeconds: Int) {
-        main.post {
+        postMain {
             if (generation == microphoneGeneration) {
                 publish(recording = state.value.recording.copy(audioLevel = level, durationSeconds = durationSeconds))
             }
@@ -460,7 +468,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         publish()
         val result = runCatching {
             speaker().speak(text, session.settings.language) { success ->
-                main.post { onSpeechDone(token, questionId, success) }
+                postMain { onSpeechDone(token, questionId, success) }
             }
         }
         if (result.isFailure && token == speakingToken) onSpeechDone(token, questionId, false)
@@ -487,9 +495,9 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         stopSpeakingInternal()
         publish(confirmed = state.value.confirmedQuestionIds + questionId)
         val question = session.questions.firstOrNull { it.id == questionId }
-        val credentials = interview?.credentials()
+        val credentials = credentialsOverride ?: interview?.credentials() ?: Credentials()
         val rootId = question?.let(::mockInterviewFollowUpRootId)
-        if (question == null || credentials == null || rootId == null) {
+        if (question == null || rootId == null) {
             if (autoAdvance) advanceFullVoice()
             return
         }
@@ -519,7 +527,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         followUpRequests.start(
             request = request,
             submit = { onResult ->
-                MockInterviewAi.generateFollowUp(
+                followUpClient.generateFollowUp(
                     credentials, settings, parent, answer, context,
                     mockInterviewNewFollowUpId(parentSession, parent),
                     onResult,
@@ -531,46 +539,67 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
     }
 
     private fun onFollowUpSuccess(request: MockInterviewFollowUpRequest, raw: MockInterviewQuestion) {
-        val applied = mockInterviewApplyFollowUp(
+        when (val outcome = mockInterviewApplyFollowUpOutcome(
             session = session,
             request = request,
             raw = raw,
             currentQuestionId = state.value.currentQuestion?.id,
             currentQuestionIndex = state.value.currentQuestionIndex,
-        ) ?: return
-        session = applied.session
-        save()
-        if (applied.focusFollowUp) {
-            publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
-            beginVoiceForCurrentQuestion()
-        } else {
-            // Other roots may complete out of order. Preserve the question the user is viewing by
-            // ID instead of keeping a stale index after inserting a follow-up above it.
-            publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+        )) {
+            is MockInterviewFollowUpApplyOutcome.Applied -> {
+                val applied = outcome.result
+                session = applied.session
+                save()
+                if (applied.focusFollowUp) {
+                    publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+                    beginVoiceForCurrentQuestion()
+                } else {
+                    // Other roots may complete out of order. Preserve the question the user is viewing by
+                    // ID instead of keeping a stale index after inserting a follow-up above it.
+                    publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+                }
+            }
+            is MockInterviewFollowUpApplyOutcome.Rejected -> {
+                val notice = outcome.reason.notice
+                if (request.autoAdvance && state.value.currentQuestion?.id == request.parentQuestionId) {
+                    advanceFullVoice(preservedNotice = notice)
+                } else {
+                    publish(notice = notice)
+                }
+            }
+            MockInterviewFollowUpApplyOutcome.Ignored -> Unit
         }
     }
 
     private fun onFollowUpFailure(request: MockInterviewFollowUpRequest, failure: Throwable) {
         if (session.id != request.sessionId || session.stage != MockInterviewStage.ANSWERING) return
-        publish(notice = "追问生成失败：" + (failure.message ?: "请继续下一题。"))
+        val notice = "追问生成失败：" + (failure.message ?: "请继续下一题。")
         if (request.autoAdvance && state.value.currentQuestion?.id == request.parentQuestionId) {
-            advanceFullVoice()
+            advanceFullVoice(preservedNotice = notice)
+        } else {
+            publish(notice = notice)
         }
     }
 
-    private fun advanceFullVoice() {
+    private fun advanceFullVoice(preservedNotice: String? = null) {
         if (session.stage != MockInterviewStage.ANSWERING) return
         val next = mockInterviewNextUnansweredIndex(session, state.value.safeQuestionIndex)
         if (next != null) {
-            publish(questionIndex = next)
+            publish(questionIndex = next, notice = preservedNotice ?: state.value.notice)
             beginVoiceForCurrentQuestion()
         } else {
             voicePhase = MockInterviewVoicePhase.IDLE
-            publish(notice = "已完成全部题目，可点击完成评估。")
+            publish(notice = preservedNotice ?: "已完成全部题目，可点击完成评估。")
         }
     }
 
-    private fun generate(interview: InterviewViewModel) {
+    private fun interviewConfig(interview: InterviewViewModel?): InterviewState =
+        interviewConfigOverride ?: interview?.state?.value ?: InterviewState()
+
+    private fun interviewCredentials(interview: InterviewViewModel?): Credentials =
+        credentialsOverride ?: interview?.credentials() ?: Credentials()
+
+    private fun generate(interview: InterviewViewModel?) {
         cancelRequest()
         followUpCancelled()
         stopSpeakingInternal()
@@ -583,8 +612,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         val sourceWriteToken = historyController()?.captureMockWriteToken(sourceSession.id)
         generationSourceSession = sourceSession.takeIf { previous.id != it.id }
         val settings = previous.settings
-        val interviewConfig = interview.state.value
-        val credentials = interview.credentials()
+        val interviewConfig = interviewConfig(interview)
+        val credentials = interviewCredentials(interview)
         val bindingKey = ragBindingKey(previous.id, settings, interviewConfig, credentials)
         session = previous
         publish(submitting = true, notice = mockInterviewRagProgressNotice(settings,
@@ -623,8 +652,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
                 MockInterviewAi.generate(credentials, settings,
                     mockInterviewContext(settings, resumes, projects, reference,
                         trainingFocus = previous.trainingFocus)) { result ->
-                    main.post {
-                        if (!requestGate.isCurrent(operationId) || session.id != previous.id) return@post
+                    postMain {
+                        if (!requestGate.isCurrent(operationId) || session.id != previous.id) return@postMain
                         result.onSuccess { questions ->
                             generationSourceSession?.let { saveSessionDetailed(it, sourceWriteToken, requireWriteToken = true) }
                             session = previous.copy(stage = MockInterviewStage.ANSWERING, questions = questions,
@@ -670,7 +699,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         }
     }
 
-    private fun evaluate(interview: InterviewViewModel) {
+    private fun evaluate(interview: InterviewViewModel?) {
         if (session.questions.isEmpty()) return
         cancelRequest()
         stopSpeakingInternal()
@@ -680,8 +709,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         val previous = session
         val writeToken = historyController()?.captureMockWriteToken(previous.id)
         val settings = previous.settings
-        val interviewConfig = interview.state.value
-        val credentials = interview.credentials()
+        val interviewConfig = interviewConfig(interview)
+        val credentials = interviewCredentials(interview)
         val bindingKey = ragBindingKey(previous.id, settings, interviewConfig, credentials)
         val cachedReference = previous.matchingRagReference(bindingKey)
         session = session.copy(stage = MockInterviewStage.EVALUATING)
@@ -695,8 +724,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             MockInterviewAi.evaluate(credentials, settings, previous.questions, previous.answers,
                 mockInterviewContext(settings, resumes, projects, cachedReference,
                     trainingFocus = previous.trainingFocus)) { result ->
-                main.post {
-                    if (!requestGate.isCurrent(operationId) || session.id != previous.id) return@post
+                postMain {
+                    if (!requestGate.isCurrent(operationId) || session.id != previous.id) return@postMain
                     result.onSuccess { report ->
                         session = session.copy(stage = MockInterviewStage.REPORT, report = report,
                             ragReference = cachedReference)
@@ -755,9 +784,9 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
         save(); publish()
     }
 
-    private fun prepareQuestionBank(interview: InterviewViewModel) {
+    private fun prepareQuestionBank(interview: InterviewViewModel?) {
         if (preparationJob?.isActive == true || session.stage != MockInterviewStage.SETUP) return
-        val config = interview.state.value
+        val config = interviewConfig(interview)
         val settings = session.settings
         val query = mockInterviewRagQuery(settings)
         if (!config.remoteQuestionEnabled || !RemoteQuestionLibrary.isValidBaseUrl(config.remoteQuestionBaseUrl) || query.isBlank()) {
@@ -769,7 +798,7 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             publish(notice = outcome.notice())
             return
         }
-        val credentials = interview.credentials()
+        val credentials = interviewCredentials(interview)
         val expectedSessionId = session.id
         val bindingKey = ragBindingKey(expectedSessionId, settings, config, credentials)
         val cached = session.matchingRagReference(bindingKey)?.let {
@@ -788,7 +817,8 @@ internal class MockInterviewViewModel(application: Application) : AndroidViewMod
             val outcome = retrieveMockInterviewRag(settings, true, config.remoteQuestionBaseUrl,
                 timeoutMillis = RemoteQuestionLibrary.PREPARATION_TIMEOUT_MILLIS, preparation = true)
             currentCoroutineContext().ensureActive()
-            val latestBinding = ragBindingKey(session.id, session.settings, interview.state.value, interview.credentials())
+            val latestBinding = ragBindingKey(session.id, session.settings,
+                interviewConfig(interview), interviewCredentials(interview))
             if (generation != preparationGeneration || session.id != expectedSessionId || latestBinding != bindingKey) return@launch
             preparationJob = null
             preparationBindingKey = null
