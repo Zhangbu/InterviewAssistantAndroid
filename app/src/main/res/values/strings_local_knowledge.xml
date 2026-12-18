@@ -74,4 +74,5 @@
     <string name="local_kb_recommended_source_short">Repository source (MIT)</string>
     <string name="local_kb_recommended_action_import">Import built-in recommended bank</string>
     <string name="local_kb_recommended_action_reimport">Re-import built-in recommended bank</string>
+    <string name="local_kb_recommended_action_reimport_manual">Re-import built-in question bank</string>
 </resources>

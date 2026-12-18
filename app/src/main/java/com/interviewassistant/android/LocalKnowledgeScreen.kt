@@ -89,6 +89,20 @@ internal fun LocalKnowledgeScreen(
             )
         }
     }
+    val startRecommendedReimport: () -> Unit = {
+        if (!reimportingRecommended) {
+            reimportingRecommended = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        controller.reimportRecommendedBank()
+                    }
+                } finally {
+                    reimportingRecommended = false
+                }
+            }
+        }
+    }
 
     // Any authorization/revision change (session selection, enable/disable, delete, import) must
     // immediately invalidate previously displayed hits so stale local material is never shown.
@@ -247,58 +261,49 @@ internal fun LocalKnowledgeScreen(
                 KnowledgeNotice(state.lastNotice, isError = false)
             }
 
-            SchemeBCard(
-                title = stringResource(R.string.local_kb_recommended_title),
-                subtitle = stringResource(R.string.local_kb_recommended_subtitle),
-            ) {
-                Text(
-                    text = stringResource(
-                        R.string.local_kb_recommended_description,
-                        RecommendedKnowledgeBank.REPOSITORY_URL,
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.local_kb_recommended_meta,
-                        RecommendedKnowledgeBank.SNAPSHOT_COMMIT.take(12),
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.inkMuted,
-                )
-                TextButton(
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    onClick = { openRepositorySource() },
+            if (state.recommendedBankPromotionVisible) {
+                SchemeBCard(
+                    title = stringResource(R.string.local_kb_recommended_title),
+                    subtitle = stringResource(R.string.local_kb_recommended_subtitle),
                 ) {
                     Text(
                         text = stringResource(
-                            R.string.local_kb_recommended_source,
-                            RecommendedKnowledgeBank.REPOSITORY_URL.removePrefix("https://"),
+                            R.string.local_kb_recommended_description,
+                            RecommendedKnowledgeBank.REPOSITORY_URL,
                         ),
-                        color = palette.accentIris,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.local_kb_recommended_meta,
+                            RecommendedKnowledgeBank.SNAPSHOT_COMMIT.take(12),
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                    )
+                    TextButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = { openRepositorySource() },
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.local_kb_recommended_source,
+                                RecommendedKnowledgeBank.REPOSITORY_URL.removePrefix("https://"),
+                            ),
+                            color = palette.accentIris,
+                        )
+                    }
+                    SchemeBSecondaryButton(
+                        text = stringResource(
+                            if (recommendedLibrary == null) R.string.local_kb_recommended_action_import
+                            else R.string.local_kb_recommended_action_reimport,
+                        ),
+                        enabled = !state.recoveryBlocked && !state.importing && !reimportingRecommended,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = startRecommendedReimport,
                     )
                 }
-                SchemeBSecondaryButton(
-                    text = stringResource(
-                        if (recommendedLibrary == null) R.string.local_kb_recommended_action_import
-                        else R.string.local_kb_recommended_action_reimport,
-                    ),
-                    enabled = !state.recoveryBlocked && !state.importing && !reimportingRecommended,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        reimportingRecommended = true
-                        scope.launch {
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    controller.reimportRecommendedBank()
-                                }
-                            } finally {
-                                reimportingRecommended = false
-                            }
-                        }
-                    },
-                )
             }
 
             SchemeBCard(
@@ -504,6 +509,18 @@ internal fun LocalKnowledgeScreen(
                                 HorizontalDivider(color = palette.borderHairline)
                             }
                         }
+                    }
+                }
+                if (state.recommendedBankManualReimportVisible) {
+                    TextButton(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        enabled = !state.recoveryBlocked && !state.importing && !reimportingRecommended,
+                        onClick = startRecommendedReimport,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.local_kb_recommended_action_reimport_manual),
+                            color = palette.accentIris,
+                        )
                     }
                 }
             }

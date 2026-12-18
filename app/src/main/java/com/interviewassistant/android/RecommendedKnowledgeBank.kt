@@ -170,9 +170,11 @@ internal object RecommendedKnowledgeSnapshotParser {
             val expectedSha = item.optString("sha256").trim().lowercase(Locale.ROOT)
             require(sha256Pattern.matches(expectedSha)) { "推荐题库文件哈希无效：$path" }
             val rawAsset = readAsset("$root/$path")
-            val actualSha = sha256Hex(rawAsset.toByteArray(Charsets.UTF_8))
+            // Hash over LF-normalized UTF-8 text without BOM so verification is independent of
+            // git core.autocrlf / checkout line endings on Windows, Linux and CI.
+            val raw = rawAsset.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
+            val actualSha = sha256Hex(raw.toByteArray(Charsets.UTF_8))
             require(actualSha == expectedSha) { "推荐题库文件校验失败：$path" }
-            val raw = rawAsset.removePrefix("\uFEFF")
             val parsed = try {
                 KnowledgeDocumentParser.parseJson("$bankId.json", raw)
             } catch (error: KnowledgeImportException) {

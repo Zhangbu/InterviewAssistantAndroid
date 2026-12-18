@@ -74,4 +74,5 @@
     <string name="local_kb_recommended_source_short">查看仓库来源（MIT）</string>
     <string name="local_kb_recommended_action_import">导入内置推荐题库</string>
     <string name="local_kb_recommended_action_reimport">重新导入内置推荐题库</string>
+    <string name="local_kb_recommended_action_reimport_manual">重新导入内置题库</string>
 </resources>

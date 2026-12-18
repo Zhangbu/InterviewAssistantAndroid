@@ -34,11 +34,19 @@ internal data class LocalKnowledgeUiState(
     val remoteSyncStatus: RemoteKnowledgeSyncResult = RemoteKnowledgeSyncResult(),
     val accessRevision: Long = 0L,
     val recoveryBlocked: Boolean = false,
+    val recommendedBankDecision: RecommendedBankDecision? = null,
+    val recommendedBankAvailable: Boolean = false,
 ) {
     val selectedActiveLibraryCount: Int
         get() = libraries.count { it.enabled && selectedLibraryIds.contains(it.id) }
     val totalDocumentCount: Int get() = libraries.sumOf { it.documentCount }
     val totalChunkCount: Int get() = libraries.sumOf { it.chunkCount }
+    /** Promotional repository card is never shown again after the user deletes the bank. */
+    val recommendedBankPromotionVisible: Boolean
+        get() = recommendedBankAvailable && recommendedBankDecision != RecommendedBankDecision.DELETED
+    /** Keeps an explicit, neutral re-import action available after deletion. */
+    val recommendedBankManualReimportVisible: Boolean
+        get() = recommendedBankAvailable && recommendedBankDecision == RecommendedBankDecision.DELETED
     val semanticStatusLabel: String
         get() = when {
             !semanticAvailable -> "不可用：${semanticUnavailableReason.ifBlank { "本地语义编码器不可用" }}"
@@ -124,6 +132,8 @@ internal class LocalKnowledgeController(
                 lastError = seeded.error,
                 loadWarning = if (loaded.isFailure) recoveryWarning else "",
                 recoveryBlocked = recoveryBlocked,
+                recommendedBankDecision = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
+                recommendedBankAvailable = recommendedBankProvider != null && !recoveryBlocked,
             ),
         )
     }
@@ -669,6 +679,7 @@ internal class LocalKnowledgeController(
                 selectedLibraryIds = sessionSelectedLibraryIds,
                 semanticSearchEnabled = updated.semanticSearchEnabled,
                 accessRevision = accessRevision,
+                recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
                 lastNotice = if (merged.addedCount > 0) {
                     "已重新导入推荐题库，补充 ${merged.addedCount} 个分类；已有内容与编辑保持不变。"
                 } else {
@@ -703,6 +714,7 @@ internal class LocalKnowledgeController(
                 current = updated
             }
             _state.value = _state.value.copy(
+                recommendedBankDecision = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
                 lastNotice = "已存在相同来源的题库「${sameSource.name}」，未重复导入。",
                 lastError = "",
                 lastImportOutcome = null,
@@ -745,6 +757,7 @@ internal class LocalKnowledgeController(
             selectedLibraryIds = sessionSelectedLibraryIds,
             semanticSearchEnabled = updated.semanticSearchEnabled,
             accessRevision = accessRevision,
+            recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
             lastNotice = "已重新导入内置推荐题库「${library.name}」（${library.documentCount} 个分类 · ${snapshot.questionCount} 道题），默认不加入本场检索。",
             lastError = "",
             lastImportOutcome = null,
@@ -1273,6 +1286,7 @@ internal class LocalKnowledgeController(
             selectedLibraryIds = sessionSelectedLibraryIds,
             semanticSearchEnabled = updated.semanticSearchEnabled,
             accessRevision = accessRevision,
+            recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
             lastNotice = notice,
             lastError = "",
         )

@@ -4583,6 +4583,13 @@ class LocalKnowledgeTest {
         assertEquals(1, parsed.documents.size)
         assertEquals(1, parsed.questionCount)
         assertEquals("MIT", parsed.documents.single().license)
+        // Hash verification normalizes CRLF and BOM so checkouts on Windows/Linux agree.
+        val crlfParsed = RecommendedKnowledgeSnapshotParser.parse(
+            assets(bankText = bankJson.replace("\n", "\r\n")),
+        )
+        assertEquals(1, crlfParsed.documents.size)
+        val bomParsed = RecommendedKnowledgeSnapshotParser.parse(assets(bankText = "\uFEFF$bankJson"))
+        assertEquals(1, bomParsed.documents.size)
         assertThrows(IllegalArgumentException::class.java) {
             RecommendedKnowledgeSnapshotParser.parse(assets(manifest(fileSha = "0".repeat(64))))
         }
@@ -4674,6 +4681,10 @@ class LocalKnowledgeTest {
             storage.persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
         )
         assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, storage.persisted.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.libraryId)
+        assertTrue(controller.state.value.recommendedBankAvailable)
+        assertEquals(RecommendedBankDecision.SEEDED, controller.state.value.recommendedBankDecision)
+        assertTrue(controller.state.value.recommendedBankPromotionVisible)
+        assertFalse(controller.state.value.recommendedBankManualReimportVisible)
         assertTrue(http.calls.isEmpty())
         assertTrue(controller.search("缓存穿透").hits.isEmpty())
 
@@ -4781,6 +4792,8 @@ class LocalKnowledgeTest {
         val record = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
         assertEquals(RecommendedBankDecision.ALREADY_PRESENT, record.decision)
         assertEquals(userLibrary.id, record.libraryId)
+        assertEquals(RecommendedBankDecision.ALREADY_PRESENT, controller.state.value.recommendedBankDecision)
+        assertTrue(controller.state.value.recommendedBankPromotionVisible)
         assertTrue(controller.state.value.lastNotice.contains("已有相同来源"))
 
         // Snapshot version changes and restarts never seed a duplicate.
@@ -4879,6 +4892,9 @@ class LocalKnowledgeTest {
         val deletedRecord = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
         assertEquals(RecommendedBankDecision.DELETED, deletedRecord.decision)
         assertEquals("", deletedRecord.libraryId)
+        assertEquals(RecommendedBankDecision.DELETED, first.state.value.recommendedBankDecision)
+        assertFalse(first.state.value.recommendedBankPromotionVisible)
+        assertTrue(first.state.value.recommendedBankManualReimportVisible)
 
         // New snapshot version + restart must not restore or consult the provider.
         val v2 = recommendedSnapshot(
@@ -4898,6 +4914,10 @@ class LocalKnowledgeTest {
             assertTrue(restarted.state.value.libraries.isEmpty())
             assertTrue(restarted.state.value.lastNotice.isBlank())
             assertTrue(restarted.state.value.lastError.isBlank())
+            assertTrue(restarted.state.value.recommendedBankAvailable)
+            assertEquals(RecommendedBankDecision.DELETED, restarted.state.value.recommendedBankDecision)
+            assertFalse(restarted.state.value.recommendedBankPromotionVisible)
+            assertTrue(restarted.state.value.recommendedBankManualReimportVisible)
             assertEquals(
                 RecommendedBankDecision.DELETED,
                 storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID).decision,
@@ -4914,6 +4934,9 @@ class LocalKnowledgeTest {
         assertEquals(RecommendedKnowledgeBank.LIBRARY_ID, restored.id)
         assertEquals(3, restored.documents.size)
         assertTrue(reimported.state.value.selectedLibraryIds.isEmpty())
+        assertEquals(RecommendedBankDecision.SEEDED, reimported.state.value.recommendedBankDecision)
+        assertTrue(reimported.state.value.recommendedBankPromotionVisible)
+        assertFalse(reimported.state.value.recommendedBankManualReimportVisible)
         val record = storage.persisted.recommendedBanks.getValue(RecommendedKnowledgeBank.REPOSITORY_ID)
         assertEquals(RecommendedBankDecision.SEEDED, record.decision)
         assertEquals(v2.commitSha, record.snapshotCommit)
@@ -4992,6 +5015,9 @@ class LocalKnowledgeTest {
             assertTrue(controller.state.value.recoveryBlocked)
             assertTrue(controller.state.value.loadWarning.isNotBlank())
             assertTrue(controller.state.value.libraries.isEmpty())
+            assertFalse(controller.state.value.recommendedBankAvailable)
+            assertFalse(controller.state.value.recommendedBankPromotionVisible)
+            assertFalse(controller.state.value.recommendedBankManualReimportVisible)
             assertEquals(0, loadCalls.get())
             assertTrue(controller.reimportRecommendedBank().isFailure)
             assertTrue(controller.deleteLibrary(RecommendedKnowledgeBank.LIBRARY_ID).isFailure)
@@ -5124,8 +5150,11 @@ class LocalKnowledgeTest {
         ).firstOrNull { it.isFile } ?: error("LocalKnowledgeScreen.kt not found")
         val screenSource = screenFile.readText()
         assertTrue(screenSource.contains("Intent(Intent.ACTION_VIEW, RecommendedKnowledgeBank.REPOSITORY_URL.toUri())"))
+        assertTrue(screenSource.contains("if (state.recommendedBankPromotionVisible)"))
+        assertTrue(screenSource.contains("if (state.recommendedBankManualReimportVisible)"))
         assertTrue(screenSource.contains("R.string.local_kb_recommended_source"))
         assertTrue(screenSource.contains("R.string.local_kb_recommended_action_reimport"))
+        assertTrue(screenSource.contains("R.string.local_kb_recommended_action_reimport_manual"))
         assertTrue(screenSource.contains("controller.reimportRecommendedBank()"))
     }
 }
