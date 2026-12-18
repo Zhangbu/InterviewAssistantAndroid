@@ -642,6 +642,108 @@ internal class InterviewHistoryController(
     }
 
     /**
+     * Archives the active live session under its stable session id with an explicit end timestamp.
+     * The existing auto-saved record is updated in place (never duplicated). Sessions without any
+     * recorded Q&A or transcript content are not turned into empty history records. On storage
+     * failure the active session stays untouched so callers can preserve content and retry.
+     */
+    fun endActiveLiveSession(
+        sessionId: String? = null,
+        endedAtEpochMs: Long? = null,
+    ): LiveSessionArchiveResult = synchronized(lock) {
+        if (isRestoreBlockedLocked()) {
+            val msg = _state.value.lastError ?: "存在未完成的备份恢复回滚，已禁止归档本场记录，请先完成恢复重试"
+            publish(lastError = msg)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.RESTORE_BLOCKED,
+                sessionId = sessionId ?: settings.activeLiveSessionId ?: pendingLiveSessionId,
+                errorMessage = msg,
+            )
+        }
+        val activeId = settings.activeLiveSessionId
+        val pendingId = pendingLiveSessionId
+        val targetId = sessionId ?: activeId ?: pendingId
+        val existing = targetId?.let { id -> sessions.firstOrNull { it.id == id } }
+
+        fun rotateAwayFromLiveSession(): String? {
+            recordingGeneration++
+            liveSessionEpoch++
+            pendingLiveSessionId = null
+            val ptrRes = persistActiveLivePointerLocked(null)
+            return ptrRes.exceptionOrNull()?.message
+        }
+
+        if (existing == null) {
+            if (targetId != null && (targetId == activeId || targetId == pendingId)) {
+                val ptrErr = rotateAwayFromLiveSession()
+                publish(lastError = ptrErr)
+                return LiveSessionArchiveResult(
+                    status = LiveSessionArchiveStatus.NO_CONTENT,
+                    sessionId = targetId,
+                    errorMessage = ptrErr,
+                )
+            }
+            publish(lastError = null)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.NO_CONTENT,
+                sessionId = targetId,
+            )
+        }
+
+        if (existing.endedAtEpochMs != null) {
+            if (existing.id == activeId || existing.id == pendingId) {
+                rotateAwayFromLiveSession()
+            }
+            publish(lastError = null)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.ALREADY_ARCHIVED,
+                sessionId = existing.id,
+                session = existing,
+            )
+        }
+
+        if (!existing.hasArchiveableContent) {
+            val ptrErr = if (existing.id == activeId || existing.id == pendingId) rotateAwayFromLiveSession() else null
+            publish(lastError = ptrErr)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.NO_CONTENT,
+                sessionId = existing.id,
+                errorMessage = ptrErr,
+            )
+        }
+
+        val now = nowProvider()
+        val endedAt = maxOf(endedAtEpochMs ?: now, existing.startedAtEpochMs)
+        val archived = existing.copy(
+            endedAtEpochMs = endedAt,
+            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, endedAt),
+        )
+        val saveResult = store.saveSession(archived)
+        if (saveResult.isFailure) {
+            val msg = saveResult.exceptionOrNull()?.message ?: "停止辅助时历史归档保存失败"
+            publish(lastError = msg)
+            return LiveSessionArchiveResult(
+                status = LiveSessionArchiveStatus.STORAGE_FAILED,
+                sessionId = existing.id,
+                errorMessage = msg,
+            )
+        }
+        upsertInMemory(archived)
+        storeStateVersion++
+        recordingGeneration++
+        liveSessionEpoch++
+        pendingLiveSessionId = null
+        val ptrErr = persistActiveLivePointerLocked(null).exceptionOrNull()?.message
+        publish(lastError = ptrErr)
+        LiveSessionArchiveResult(
+            status = LiveSessionArchiveStatus.ARCHIVED,
+            sessionId = archived.id,
+            errorMessage = ptrErr,
+            session = archived,
+        )
+    }
+
+    /**
      * Persists a completed live Q&A turn using a pre-captured [HistoryWriteToken].
      * Strips any `<spoken_background>` wrapper so unauthorized ambient speech never leaks into history (P2-2).
      * Discards silently if recording was disabled or the session was deleted while in-flight (HIS-10).

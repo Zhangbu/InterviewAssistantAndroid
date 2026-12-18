@@ -27,6 +27,7 @@ internal data class OverlayActionCallbacks(
     val hide: () -> Unit = {},
     val stop: () -> Unit = {},
     val stopGeneration: () -> Unit = {},
+    val stopAssist: () -> Unit = {},
     val immediateAnswer: () -> Unit = {},
     val toggleLocalMic: () -> Unit = {},
     val refreshLocale: () -> Unit = {},
@@ -39,6 +40,7 @@ internal object OverlayActionRouter {
         OverlayService.ACTION_HIDE -> { callbacks.hide(); true }
         OverlayService.ACTION_STOP -> { callbacks.stop(); true }
         OverlayService.ACTION_STOP_GENERATION -> { callbacks.stopGeneration(); true }
+        OverlayService.ACTION_STOP_ASSIST -> { callbacks.stopAssist(); true }
         OverlayService.ACTION_IMMEDIATE_ANSWER -> { callbacks.immediateAnswer(); true }
         OverlayService.ACTION_TOGGLE_LOCAL_MIC -> { callbacks.toggleLocalMic(); true }
         OverlayService.ACTION_REFRESH_LOCALE -> { callbacks.refreshLocale(); true }
@@ -131,6 +133,7 @@ class OverlayService : Service() {
                 hide = ::hideOverlay,
                 stop = { stopOverlay() },
                 stopGeneration = ::stopAnswerGeneration,
+                stopAssist = ::stopAssist,
                 immediateAnswer = ::triggerImmediateAnswer,
                 toggleLocalMic = ::toggleLocalMic,
                 refreshLocale = ::refreshLocale,
@@ -161,6 +164,7 @@ class OverlayService : Service() {
                 onCloseCallback = { stopOverlay() }
                 onPauseCallback = ::toggleAnswerUpdates
                 onStopGenerationCallback = ::stopAnswerGeneration
+                onStopAssistCallback = ::stopAssist
                 onImmediateAnswerCallback = ::triggerImmediateAnswer
                 onToggleLocalMicCallback = ::toggleLocalMic
                 onRetryTranslationCallback = ::retryTranslation
@@ -327,6 +331,12 @@ class OverlayService : Service() {
         interviewSession.stopAnswerGeneration()
     }
 
+    /** Independent stop-assist entry from the overlay; hides the overlay after ending the session. */
+    private fun stopAssist() {
+        interviewSession.stopAssist()
+        stopOverlay()
+    }
+
     private fun triggerImmediateAnswer() {
         interviewSession.triggerImmediateAnswer()
     }
@@ -422,6 +432,7 @@ class OverlayService : Service() {
         const val ACTION_STOP = "stop_overlay"
         const val ACTION_UPDATE = "update_overlay"
         const val ACTION_STOP_GENERATION = "stop_generation"
+        const val ACTION_STOP_ASSIST = "stop_assist"
         const val ACTION_IMMEDIATE_ANSWER = "immediate_answer"
         const val ACTION_TOGGLE_LOCAL_MIC = "toggle_local_mic"
         const val ACTION_REFRESH_LOCALE = "refresh_overlay_locale"

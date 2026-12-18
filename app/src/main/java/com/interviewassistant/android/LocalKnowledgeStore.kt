@@ -29,6 +29,9 @@ internal object KnowledgeJsonCodec {
                 put(repositoryId, encodeRecommendedBank(record))
             }
         })
+        root.put("defaultLibraryIds", JSONArray().apply {
+            state.defaultSelectedLibraryIds.forEach { put(it) }
+        })
         return root.toString()
     }
 
@@ -50,10 +53,22 @@ internal object KnowledgeJsonCodec {
             (0 until array.length()).map { index -> decodeLibrary(arrayObject(array, index, "libraries")) }
         }
         val recommendedBanks = optionalObject(root, "recommendedBanks")?.let(::decodeRecommendedBanks) ?: emptyMap()
+        val defaultLibraryIds = optionalArray(root, "defaultLibraryIds")?.let { array ->
+            val result = LinkedHashSet<String>()
+            for (index in 0 until array.length()) {
+                val value = array.opt(index)
+                require(value is String && value.isNotBlank() && value.length <= 120) {
+                    "Invalid local knowledge defaultLibraryIds[$index]"
+                }
+                result.add(value)
+            }
+            result
+        } ?: emptySet()
         return KnowledgePersistedState(
             libraries = libraries,
             semanticSearchEnabled = root.optBoolean("semanticSearchEnabled", false),
             recommendedBanks = recommendedBanks,
+            defaultSelectedLibraryIds = defaultLibraryIds,
         )
     }
 
@@ -64,6 +79,9 @@ internal object KnowledgeJsonCodec {
         put("snapshotCommit", record.snapshotCommit)
         put("snapshotVersion", record.snapshotVersion)
         put("decidedAtEpochMs", record.decidedAtEpochMs)
+        if (record.lastCheckedAtEpochMs > 0L) put("lastCheckedAtEpochMs", record.lastCheckedAtEpochMs)
+        if (record.lastSuccessAtEpochMs > 0L) put("lastSuccessAtEpochMs", record.lastSuccessAtEpochMs)
+        if (record.lastError.isNotBlank()) put("lastError", record.lastError.take(300))
     }
 
     private fun decodeRecommendedBanks(json: JSONObject): Map<String, RecommendedBankRecord> {
@@ -87,6 +105,8 @@ internal object KnowledgeJsonCodec {
             } else {
                 0L
             }
+            val lastCheckedAt = optionalEpochMs(value, "lastCheckedAtEpochMs", key)
+            val lastSuccessAt = optionalEpochMs(value, "lastSuccessAtEpochMs", key)
             result[key] = RecommendedBankRecord(
                 repositoryId = repositoryId,
                 decision = decision,
@@ -94,15 +114,32 @@ internal object KnowledgeJsonCodec {
                 snapshotCommit = optionalString(value, "snapshotCommit").take(64),
                 snapshotVersion = optionalString(value, "snapshotVersion").take(80),
                 decidedAtEpochMs = decidedAt,
+                lastCheckedAtEpochMs = lastCheckedAt,
+                lastSuccessAtEpochMs = lastSuccessAt,
+                lastError = optionalString(value, "lastError").take(300),
             )
         }
         return result
+    }
+
+    private fun optionalEpochMs(json: JSONObject, key: String, parentKey: String): Long {
+        if (!json.has(key) || json.isNull(key)) return 0L
+        val raw = json.opt(key)
+        require(raw is Number) { "Invalid local knowledge recommendedBanks[$parentKey].$key" }
+        return raw.toLong().coerceAtLeast(0L)
     }
 
     private fun optionalString(json: JSONObject, key: String): String {
         if (!json.has(key) || json.isNull(key)) return ""
         val value = json.opt(key)
         require(value is String) { "Invalid local knowledge $key field: expected string" }
+        return value
+    }
+
+    private fun optionalArray(json: JSONObject, key: String): JSONArray? {
+        if (!json.has(key) || json.isNull(key)) return null
+        val value = json.opt(key)
+        require(value is JSONArray) { "Invalid local knowledge $key field: expected JSON array" }
         return value
     }
 

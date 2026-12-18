@@ -49,7 +49,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+
+private fun formatRecommendedUpdateTime(epochMs: Long): String {
+    val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    return format.format(Date(epochMs))
+}
 
 /**
  * Local knowledge base management: multiple libraries, local/remote imports, session-scoped
@@ -81,6 +88,7 @@ internal fun LocalKnowledgeScreen(
     var showWebInput by rememberSaveable { mutableStateOf(false) }
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
     var reimportingRecommended by remember { mutableStateOf(false) }
+    var refreshingRecommended by remember { mutableStateOf(false) }
     val recommendedLibrary = state.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
     val openRepositorySource: () -> Unit = {
         runCatching {
@@ -277,11 +285,42 @@ internal fun LocalKnowledgeScreen(
                     Text(
                         text = stringResource(
                             R.string.local_kb_recommended_meta,
-                            RecommendedKnowledgeBank.SNAPSHOT_COMMIT.take(12),
+                            state.recommendedBankSnapshotCommit
+                                .ifBlank { RecommendedKnowledgeBank.SNAPSHOT_COMMIT }
+                                .take(12),
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.inkMuted,
                     )
+                    Text(
+                        text = if (state.recommendedBankLastSuccessAtEpochMs > 0L) {
+                            stringResource(
+                                R.string.local_kb_recommended_last_success,
+                                formatRecommendedUpdateTime(state.recommendedBankLastSuccessAtEpochMs),
+                            )
+                        } else {
+                            stringResource(R.string.local_kb_recommended_never_updated)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                    )
+                    if (state.recommendedBankUpdating) {
+                        Text(
+                            text = stringResource(R.string.local_kb_recommended_updating),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accentIris,
+                        )
+                    }
+                    if (state.recommendedBankUpdateError.isNotBlank()) {
+                        Text(
+                            text = stringResource(
+                                R.string.local_kb_recommended_update_failed,
+                                state.recommendedBankUpdateError,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.semanticDangerInk,
+                        )
+                    }
                     TextButton(
                         modifier = Modifier.heightIn(min = 48.dp),
                         onClick = { openRepositorySource() },
@@ -292,6 +331,34 @@ internal fun LocalKnowledgeScreen(
                                 RecommendedKnowledgeBank.REPOSITORY_URL.removePrefix("https://"),
                             ),
                             color = palette.accentIris,
+                        )
+                    }
+                    if (state.recommendedBankDecision == RecommendedBankDecision.SEEDED && recommendedLibrary != null) {
+                        SchemeBSecondaryButton(
+                            text = stringResource(
+                                if (state.recommendedBankUpdating || refreshingRecommended) {
+                                    R.string.local_kb_recommended_action_refreshing
+                                } else {
+                                    R.string.local_kb_recommended_action_refresh
+                                },
+                            ),
+                            enabled = !state.recoveryBlocked && !state.importing &&
+                                !state.recommendedBankUpdating && !refreshingRecommended,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                if (!refreshingRecommended && !state.recommendedBankUpdating) {
+                                    refreshingRecommended = true
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                controller.refreshRecommendedBank()
+                                            }
+                                        } finally {
+                                            refreshingRecommended = false
+                                        }
+                                    }
+                                }
+                            },
                         )
                     }
                     SchemeBSecondaryButton(
@@ -404,6 +471,23 @@ internal fun LocalKnowledgeScreen(
                                 )
                                 Text(
                                     text = stringResource(R.string.local_kb_action_select_session),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = state.defaultLibraryIds.contains(library.id),
+                                    enabled = !state.recoveryBlocked,
+                                    onCheckedChange = { checked ->
+                                        controller.setLibraryDefaultSelected(library.id, checked)
+                                    },
+                                )
+                                Text(
+                                    text = stringResource(R.string.local_kb_action_select_default),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )

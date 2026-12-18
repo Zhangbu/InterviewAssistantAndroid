@@ -100,6 +100,12 @@ internal object InterviewHistoryExporter {
         appendLine("- **${if (useChinese) "轮次" else "Round"}**: ${session.round.ifBlank { if (useChinese) "未填写" else "Not set" }}")
         appendLine("- **${if (useChinese) "开始时间" else "Started"}**: ${formatTimestamp(session.startedAtEpochMs, "yyyy-MM-dd HH:mm:ss", timeZone)}")
         appendLine("- **${if (useChinese) "更新时间" else "Updated"}**: ${formatTimestamp(session.updatedAtEpochMs, "yyyy-MM-dd HH:mm:ss", timeZone)}")
+        session.endedAtEpochMs?.let { endedAt ->
+            appendLine("- **${if (useChinese) "结束时间" else "Ended"}**: ${formatTimestamp(endedAt, "yyyy-MM-dd HH:mm:ss", timeZone)}")
+        }
+        session.durationMs?.let { duration ->
+            appendLine("- **${if (useChinese) "时长" else "Duration"}**: ${formatDuration(duration)}")
+        }
         appendLine("- **${if (useChinese) "题目数量" else "Questions"}**: ${session.turns.size}")
         appendLine("- **${if (useChinese) "已记录本人回答" else "Recorded Candidate Answers"}**: ${session.recordedCandidateAnswerCount}/${session.turns.size}")
         if (session.resumeName.isNotBlank()) {
@@ -253,6 +259,9 @@ internal object InterviewHistoryExporter {
                 buildString {
                     append("${if (useChinese) "类型" else "Type"}: ${kindLabel(session.kind, useChinese)}  |  ")
                     append("${if (useChinese) "时间" else "Date"}: ${formatTimestamp(session.startedAtEpochMs, "yyyy-MM-dd HH:mm", timeZone)}  |  ")
+                    session.durationMs?.let { duration ->
+                        append("${if (useChinese) "时长" else "Duration"}: ${formatDuration(duration)}  |  ")
+                    }
                     append("${if (useChinese) "题目" else "Questions"}: ${session.turns.size}  |  ")
                     append("${if (useChinese) "本人回答" else "Candidate Answers"}: ${session.recordedCandidateAnswerCount}/${session.turns.size}")
                     if (session.company.isNotBlank() || session.position.isNotBlank() || session.round.isNotBlank()) {
@@ -447,6 +456,19 @@ internal object InterviewHistoryExporter {
     internal fun formatTimestamp(epochMs: Long, pattern: String, timeZone: TimeZone = TimeZone.getDefault()): String {
         val formatter = SimpleDateFormat(pattern, Locale.US).apply { this.timeZone = timeZone }
         return formatter.format(Date(epochMs.coerceAtLeast(0L)))
+    }
+
+    /** Neutral clock-style duration (mm:ss or h:mm:ss) shared by history list/detail/export. */
+    internal fun formatDuration(durationMs: Long): String {
+        val totalSeconds = (durationMs.coerceAtLeast(0L) / 1000L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            "%d:%02d:%02d".format(Locale.US, hours, minutes, seconds)
+        } else {
+            "%02d:%02d".format(Locale.US, minutes, seconds)
+        }
     }
 
     internal fun kindLabel(kind: InterviewSessionKind, useChinese: Boolean): String = when (kind) {

@@ -86,6 +86,7 @@ class PlaybackCaptureService : Service() {
     @Volatile private var collaboration: SpeechCollaborationCoordinator? = null
     @Volatile private var reviewSegmenter: SpeechSegmenter? = null
     @Volatile private var reviewCredentials: Credentials? = null
+    @Volatile private var assistStopGeneration = 0L
     private val reviewSegmentCounter = java.util.concurrent.atomic.AtomicLong(0)
     private val reviewHandler = Handler(Looper.getMainLooper())
     private val liveDiagnostics: LiveDiagnosticsRecorder?
@@ -155,6 +156,7 @@ class PlaybackCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopCapture("已停止采集", "user_stop")
+            ACTION_STOP_ASSIST -> stopAssistSession()
             ACTION_BRIDGE -> if (!ownsCapture) startBridge()
             ACTION_PHONE_BRIDGE -> if (!ownsCapture) startPhoneBridge()
             ACTION_EMBEDDED_ADB_BRIDGE -> if (!ownsCapture) startEmbeddedAdbBridge()
@@ -544,7 +546,7 @@ class PlaybackCaptureService : Service() {
                 "收音或转写已经结束，请重新开始辅助"
             else -> {
                 interviewSession.setAutoAssist(true)
-                if (interviewSession.state.value.autoAssist) null else interviewSession.state.value.notice
+                if (interviewSession.state.value.autoAssist) null else "自动辅助未能开启，请检查模型与凭证配置"
             }
         }
         if (error == null && startupError != null) stopTranscription(startupError)
@@ -666,15 +668,16 @@ class PlaybackCaptureService : Service() {
             // before its delayed local/online review can return.
             coordinator.beginQuestion(questionId, 1, "", segmentId = segmentId)
             // Wait briefly for the local realtime decoder; only suspicious/blank fragments are reviewed.
+            val stopGeneration = assistStopGeneration
             reviewHandler.postDelayed({
-                if (collaboration !== coordinator || !ownsCapture) return@postDelayed
+                if (stopGeneration != assistStopGeneration || collaboration !== coordinator || !ownsCapture) return@postDelayed
                 val current = TranscriptStore.state.value
                 val localText = if (current.finalizedCount > baseline) {
                     current.finalized.takeLast((current.finalizedCount - baseline).toInt().coerceAtLeast(1)).joinToString(" ")
                 } else current.partial.trim()
                 val creds = reviewCredentials ?: return@postDelayed
                 coordinator.submitReview(binding, pcm, localText, creds) { decision ->
-                    if (!ownsCapture) return@submitReview
+                    if (stopGeneration != assistStopGeneration || !ownsCapture) return@submitReview
                     val source = if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
                     else TranscriptEntrySource.DEEPSEEK_ASR
                     if (decision.selection == SpeechReviewSelection.ONLINE && decision.selectedText.isNotBlank()) {
@@ -705,6 +708,20 @@ class PlaybackCaptureService : Service() {
                     }
                 }
             }, 700L)
+        }
+    }
+
+    private fun stopAssistSession() {
+        assistStopGeneration++
+        cancelAssistStartup("已停止辅助")
+        interviewSession.setAutoAssist(false, keepNotice = true)
+        stopTranscription("已停止辅助")
+        if (ownsCapture) {
+            stopCapture("已停止辅助", "user_stop_assist")
+        } else {
+            captureState.value = captureState.value.copy(running = false, level = 0)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
     }
 
@@ -741,7 +758,7 @@ class PlaybackCaptureService : Service() {
         ownsCapture = false
         cancelAssistStartup(transcriptStatus)
         if (TranscriptStore.state.value.active) interviewSession.notice(transcriptStatus)
-        interviewSession.setAutoAssist(false)
+        interviewSession.setAutoAssist(false, keepNotice = true)
         stopTranscription(transcriptStatus)
         runCatching { liveDiagnostics?.requestStop("capture_released") }
         recording.set(false)
@@ -836,6 +853,7 @@ class PlaybackCaptureService : Service() {
         const val ACTION_PHONE_BRIDGE = "phone_bridge"
         const val ACTION_EMBEDDED_ADB_BRIDGE = "embedded_adb_phone_bridge"
         const val ACTION_STOP = "stop"
+        const val ACTION_STOP_ASSIST = "stop_assist"
         const val ACTION_TRANSCRIBE = "transcribe"
         const val ACTION_PAUSE_TRANSCRIPTION = "pause_transcription"
         const val EXTRA_LANGUAGE = "language"

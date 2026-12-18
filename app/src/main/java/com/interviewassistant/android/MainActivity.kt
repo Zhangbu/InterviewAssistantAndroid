@@ -624,6 +624,16 @@ class MainActivity : ComponentActivity() {
                          stopAnswer = {
                              interview.stopAnswerGeneration()
                          },
+                         stopAssist = {
+                             if (phoneCapturePending && pendingPhoneSource == "EMBEDDED_ADB") EmbeddedAdbControls.disconnect(applicationContext)
+                             assistStartup.cancel()
+                             phoneCaptureTimeout.removeCallbacksAndMessages(null)
+                             phoneCapturePending = false
+                             phoneCaptureToken = null
+                             assistStartReply = null
+                             assistStartError = ""
+                             interview.stopAssist()
+                         },
                         changeLanguage = {
                             if (assistStartReply == null) {
                                 interview.setLanguage(it)
@@ -1213,6 +1223,7 @@ class MainActivity : ComponentActivity() {
                 val transcript = TranscriptStore.state.value
                 if (resultCode == 0) {
                     assistStartError = ""
+                    interview.notice(interview.startAssistKnowledgeNotice())
                 } else {
                     val notice = resultData?.getString(PlaybackCaptureService.EXTRA_ERROR)
                         ?: if (!capture.running && capture.source == source) capture.message

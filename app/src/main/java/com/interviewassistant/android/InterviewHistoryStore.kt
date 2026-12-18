@@ -28,6 +28,7 @@ internal object InterviewHistoryCodec {
         put("language", session.language)
         put("startedAtEpochMs", session.startedAtEpochMs)
         put("updatedAtEpochMs", session.updatedAtEpochMs)
+        session.endedAtEpochMs?.let { put("endedAtEpochMs", it) }
         put("transcriptAuthorized", session.transcriptAuthorized)
         put("resumeName", session.resumeName)
         put("jdExcerpt", session.jdExcerpt)
@@ -56,7 +57,15 @@ internal object InterviewHistoryCodec {
         require(HistoryLimits.isSafeId(id)) { "Invalid session id" }
 
         val startedAt = root.optLong("startedAtEpochMs", 0L).coerceAtLeast(0L)
-        val updatedAt = root.optLong("updatedAtEpochMs", startedAt).coerceAtLeast(startedAt)
+        val endedAt = if (root.has("endedAtEpochMs") && !root.isNull("endedAtEpochMs")) {
+            root.optLong("endedAtEpochMs", 0L).takeIf { it >= startedAt }
+        } else {
+            null
+        }
+        val updatedAt = maxOf(
+            root.optLong("updatedAtEpochMs", startedAt).coerceAtLeast(startedAt),
+            endedAt ?: startedAt,
+        )
 
         val turnsArray = root.optJSONArray("turns") ?: JSONArray()
         require(turnsArray.length() <= HistoryLimits.MAX_TURNS_PER_SESSION) {
@@ -101,6 +110,7 @@ internal object InterviewHistoryCodec {
             language = language,
             startedAtEpochMs = startedAt,
             updatedAtEpochMs = updatedAt,
+            endedAtEpochMs = endedAt,
             transcriptAuthorized = root.optBoolean("transcriptAuthorized", false),
             resumeName = HistoryLimits.sanitizeMeta(root.optString("resumeName", "")),
             jdExcerpt = HistoryLimits.sanitizeBody(root.optString("jdExcerpt", ""), HistoryLimits.MAX_JD_EXCERPT_LENGTH),
@@ -1440,13 +1450,21 @@ internal object InterviewHistoryBackupCodec {
 
         val mergedLanguage = if (preferIncomingMeta && incoming.language.isNotBlank()) incoming.language else existing.language
         val mergedTranscriptAuthorized = existing.transcriptAuthorized || incoming.transcriptAuthorized
+        val mergedStartedAt = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs)
+        val mergedEndedAt = listOfNotNull(existing.endedAtEpochMs, incoming.endedAtEpochMs)
+            .maxOrNull()
+            ?.coerceAtLeast(mergedStartedAt)
         val candidateMerged = existing.copy(
             company = company,
             position = position,
             round = round,
             language = mergedLanguage,
-            startedAtEpochMs = minOf(existing.startedAtEpochMs, incoming.startedAtEpochMs),
-            updatedAtEpochMs = maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+            startedAtEpochMs = mergedStartedAt,
+            updatedAtEpochMs = maxOf(
+                maxOf(existing.updatedAtEpochMs, incoming.updatedAtEpochMs),
+                mergedEndedAt ?: 0L,
+            ),
+            endedAtEpochMs = mergedEndedAt,
             transcriptAuthorized = mergedTranscriptAuthorized,
             resumeName = resumeName,
             jdExcerpt = jdExcerpt,

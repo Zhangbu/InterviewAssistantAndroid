@@ -242,6 +242,8 @@ internal data class InterviewHistorySession(
     val language: String = "zh-CN",
     val startedAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = startedAtEpochMs,
+    /** Set when the live session was explicitly stopped and archived. Optional for legacy records. */
+    val endedAtEpochMs: Long? = null,
     val transcriptAuthorized: Boolean = false,
     val resumeName: String = "",
     val jdExcerpt: String = "",
@@ -252,6 +254,15 @@ internal data class InterviewHistorySession(
 ) {
     val recordedCandidateAnswerCount: Int
         get() = turns.count { it.hasCandidateAnswerEvidence }
+
+    val isEnded: Boolean
+        get() = endedAtEpochMs != null
+
+    val durationMs: Long?
+        get() = endedAtEpochMs?.let { (it - startedAtEpochMs).coerceAtLeast(0L) }
+
+    val hasArchiveableContent: Boolean
+        get() = turns.isNotEmpty() || transcriptTimeline.isNotEmpty()
 
     fun displayTitle(defaultLiveTitle: String, defaultMockTitle: String): String {
         val parts = listOf(company, position, round).map(String::trim).filter(String::isNotBlank)
@@ -403,6 +414,24 @@ internal data class LiveTurnRecordResult(
     val sessionId: String? = null,
 ) {
     val isSaved: Boolean get() = status == LiveTurnRecordStatus.SAVED
+}
+
+internal enum class LiveSessionArchiveStatus {
+    ARCHIVED,
+    ALREADY_ARCHIVED,
+    NO_CONTENT,
+    STORAGE_FAILED,
+    RESTORE_BLOCKED,
+}
+
+internal data class LiveSessionArchiveResult(
+    val status: LiveSessionArchiveStatus,
+    val sessionId: String? = null,
+    val errorMessage: String? = null,
+    val session: InterviewHistorySession? = null,
+) {
+    val isArchived: Boolean
+        get() = status == LiveSessionArchiveStatus.ARCHIVED || status == LiveSessionArchiveStatus.ALREADY_ARCHIVED
 }
 
 internal enum class LiveHistorySaveStatus {

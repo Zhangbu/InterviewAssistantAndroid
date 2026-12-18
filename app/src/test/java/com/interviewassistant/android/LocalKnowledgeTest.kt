@@ -69,6 +69,27 @@ class LocalKnowledgeTest {
         }
     }
 
+    private class FakeRecommendedFetcher(
+        var commitSha: String,
+        var snapshot: RecommendedKnowledgeSnapshot? = null,
+    ) : RecommendedKnowledgeRemoteFetcher {
+        var failure: Exception? = null
+        var gate: CompletableDeferred<Unit>? = null
+        var commitCalls = 0
+        var snapshotCalls = 0
+        override suspend fun fetchLatestCommitSha(): String {
+            commitCalls++
+            gate?.await()
+            failure?.let { throw it }
+            return commitSha
+        }
+        override suspend fun fetchSnapshot(commitSha: String): RecommendedKnowledgeSnapshot {
+            snapshotCalls++
+            failure?.let { throw it }
+            return snapshot ?: error("no snapshot configured")
+        }
+    }
+
     private class UnavailableEncoder : KnowledgeSemanticEncoder {
         override val id: String = "unavailable-test-encoder"
         override val available: Boolean = false
@@ -196,6 +217,8 @@ class LocalKnowledgeTest {
         encoder: KnowledgeSemanticEncoder = HashedKnowledgeSemanticEncoder(),
         now: () -> Long = { 1_700_000_000_000L },
         recommendedBankProvider: RecommendedKnowledgeSeedProvider? = null,
+        recommendedBankFetcher: RecommendedKnowledgeRemoteFetcher? = null,
+        timeZoneProvider: () -> java.util.TimeZone = { java.util.TimeZone.getDefault() },
     ): LocalKnowledgeController = LocalKnowledgeController(
         storage = storage,
         remoteImporter = KnowledgeRemoteImporter(http, now = now),
@@ -204,6 +227,8 @@ class LocalKnowledgeTest {
         now = now,
         ioDispatcher = Dispatchers.Unconfined,
         recommendedBankProvider = recommendedBankProvider,
+        recommendedBankFetcher = recommendedBankFetcher,
+        timeZoneProvider = timeZoneProvider,
     )
 
     private fun recommendedDraft(
@@ -4489,10 +4514,10 @@ class LocalKnowledgeTest {
         assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, manifest.getString("repositoryId"))
         assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, manifest.getString("commitSha"))
         assertEquals("MIT", manifest.getString("license"))
-        val snapshot = RecommendedKnowledgeSnapshotParser.parse { path ->
+        val snapshot = RecommendedKnowledgeSnapshotParser.parse(readAsset = { path ->
             val relative = path.removePrefix("${RecommendedKnowledgeBank.ASSET_ROOT}/")
             File(root, relative).readText(Charsets.UTF_8)
-        }
+        })
         assertEquals(21, snapshot.documents.size)
         assertEquals(544, snapshot.questionCount)
         assertEquals("MIT", snapshot.licenseName)
@@ -5156,5 +5181,300 @@ class LocalKnowledgeTest {
         assertTrue(screenSource.contains("R.string.local_kb_recommended_action_reimport"))
         assertTrue(screenSource.contains("R.string.local_kb_recommended_action_reimport_manual"))
         assertTrue(screenSource.contains("controller.reimportRecommendedBank()"))
+    }
+
+    @Test
+    fun bankDefaults_dailyBackgroundCheckSkipsSameDayAndIncrementallyUpdatesOnNewCommit() = runBlocking {
+        val storage = InMemoryKnowledgeStorage()
+        var now = 1_700_000_000_000L
+        val fetcher = FakeRecommendedFetcher(commitSha = RecommendedKnowledgeBank.SNAPSHOT_COMMIT)
+        val controller = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        val seededLibrary = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        val custom = controller.createLibrary("自建库").getOrThrow()
+        assertTrue(controller.updateLibrary(RecommendedKnowledgeBank.LIBRARY_ID, "我的推荐库").isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(RecommendedKnowledgeBank.LIBRARY_ID, true).isSuccess)
+
+        val first = controller.checkRecommendedBankIfDue()
+        assertEquals(RecommendedBankUpdateStatus.UP_TO_DATE, first.status)
+        assertEquals(1, fetcher.commitCalls)
+        assertEquals(0, fetcher.snapshotCalls)
+        assertEquals(now, controller.state.value.recommendedBankLastCheckedAtEpochMs)
+        assertEquals(now, controller.state.value.recommendedBankLastSuccessAtEpochMs)
+        assertEquals("", controller.state.value.recommendedBankUpdateError)
+
+        // Same local day: no additional network call, even if the app is foregrounded again.
+        val sameDay = controller.checkRecommendedBankIfDue()
+        assertEquals(RecommendedBankUpdateStatus.SKIPPED, sameDay.status)
+        assertEquals(1, fetcher.commitCalls)
+
+        // Next local day with a new fixed commit: download and merge incrementally.
+        now += 24L * 60L * 60L * 1000L
+        val newCommit = "c".repeat(40)
+        val newVersion = "2026.12.2"
+        fetcher.commitSha = newCommit
+        fetcher.snapshot = recommendedSnapshot(
+            commitSha = newCommit,
+            snapshotVersion = newVersion,
+            drafts = listOf(
+                recommendedDraft("redis-zh-cn", "Redis 面试题库", "什么是缓存穿透与雪崩？", newCommit, newVersion),
+                recommendedDraft("go-zh-cn", "Go 面试题库", "slice 如何扩容？", newCommit, newVersion),
+            ),
+        )
+        val updated = controller.checkRecommendedBankIfDue()
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, updated.status)
+        assertEquals(1, updated.updatedCount)
+        assertEquals(1, updated.addedCount)
+        assertEquals(2, fetcher.commitCalls)
+        assertEquals(1, fetcher.snapshotCalls)
+
+        val library = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
+        assertEquals("我的推荐库", library.name)
+        // Redis replaced in place (id reused), Java kept even though absent from the new snapshot, Go added.
+        assertEquals(3, library.documents.size)
+        val oldRedis = seededLibrary.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+        val newRedis = library.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+        assertEquals(oldRedis.id, newRedis.id)
+        assertTrue(newRedis.chunks.any { it.text.contains("雪崩") })
+        val oldJava = seededLibrary.documents.first { it.sourcePath == "data/java-zh-cn.json" }
+        assertTrue(library.documents.any { it.id == oldJava.id })
+        assertTrue(library.documents.any { it.sourcePath == "data/go-zh-cn.json" })
+        assertTrue(controller.state.value.libraries.any { it.id == custom.id })
+        assertEquals(newCommit, controller.state.value.recommendedBankSnapshotCommit)
+        assertEquals(newVersion, controller.state.value.recommendedBankSnapshotVersion)
+        assertEquals(now, controller.state.value.recommendedBankLastSuccessAtEpochMs)
+        assertTrue(controller.state.value.selectedLibraryIds.contains(RecommendedKnowledgeBank.LIBRARY_ID))
+
+        // Restart: updated snapshot + last success time persist, same-day check stays skipped.
+        val restarted = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        assertEquals(newCommit, restarted.state.value.recommendedBankSnapshotCommit)
+        assertEquals(now, restarted.state.value.recommendedBankLastSuccessAtEpochMs)
+        assertEquals("我的推荐库", restarted.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }.name)
+        assertEquals(RecommendedBankUpdateStatus.SKIPPED, restarted.checkRecommendedBankIfDue().status)
+        assertEquals(2, fetcher.commitCalls)
+    }
+
+    @Test
+    fun bankDefaults_updateFailurePreservesSnapshotBusyPreventsOverlapAndDeleteBlocksResurrection() = runBlocking {
+        val storage = InMemoryKnowledgeStorage()
+        var now = 1_700_000_000_000L
+        val fetcher = FakeRecommendedFetcher(commitSha = "b".repeat(40))
+        val controller = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        val seededDocuments = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }.documents
+
+        fetcher.failure = KnowledgeImportException(KnowledgeImportFailure.NETWORK, "模拟离线：推荐题库更新失败")
+        val failed = controller.refreshRecommendedBank()
+        assertEquals(RecommendedBankUpdateStatus.FAILED, failed.status)
+        assertEquals(RecommendedKnowledgeBank.SNAPSHOT_COMMIT, controller.state.value.recommendedBankSnapshotCommit)
+        assertEquals(seededDocuments, controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }.documents)
+        assertEquals(now, controller.state.value.recommendedBankLastCheckedAtEpochMs)
+        assertEquals(0L, controller.state.value.recommendedBankLastSuccessAtEpochMs)
+        assertTrue(controller.state.value.recommendedBankUpdateError.contains("模拟离线"))
+        // Failure counts as today's check and keeps the usable bundled snapshot.
+        assertEquals(RecommendedBankUpdateStatus.SKIPPED, controller.checkRecommendedBankIfDue().status)
+        assertEquals(1, fetcher.commitCalls)
+
+        // Concurrent refresh must return BUSY and never overlap downloads.
+        fetcher.failure = null
+        fetcher.gate = CompletableDeferred()
+        fetcher.commitSha = "b".repeat(40)
+        fetcher.snapshot = recommendedSnapshot(commitSha = "b".repeat(40), snapshotVersion = "2026.12.2")
+        now += 1_000L
+        val firstResult = CompletableDeferred<RecommendedBankUpdateResult>()
+        launch(Dispatchers.Unconfined) { firstResult.complete(controller.refreshRecommendedBank()) }
+        assertEquals(2, fetcher.commitCalls)
+        assertEquals(RecommendedBankUpdateStatus.BUSY, controller.refreshRecommendedBank().status)
+        fetcher.gate?.complete(Unit)
+        assertEquals(RecommendedBankUpdateStatus.UPDATED, firstResult.await().status)
+        val updatedCommit = controller.state.value.recommendedBankSnapshotCommit
+        assertEquals("b".repeat(40), updatedCommit)
+
+        // Delete the recommended bank while another update is in flight: it can never resurrect it.
+        fetcher.gate = CompletableDeferred()
+        fetcher.commitSha = "d".repeat(40)
+        fetcher.snapshot = recommendedSnapshot(commitSha = "d".repeat(40), snapshotVersion = "2026.12.3")
+        val inFlightResult = CompletableDeferred<RecommendedBankUpdateResult>()
+        launch(Dispatchers.Unconfined) { inFlightResult.complete(controller.refreshRecommendedBank()) }
+        assertTrue(controller.deleteLibrary(RecommendedKnowledgeBank.LIBRARY_ID).isSuccess)
+        fetcher.gate?.complete(Unit)
+        assertEquals(RecommendedBankUpdateStatus.SKIPPED, inFlightResult.await().status)
+        assertTrue(controller.state.value.libraries.none { it.id == RecommendedKnowledgeBank.LIBRARY_ID })
+        assertEquals(RecommendedBankDecision.DELETED, controller.state.value.recommendedBankDecision)
+        assertFalse(controller.state.value.recommendedBankPromotionVisible)
+
+        // Restart and upgrade never restore or check the deleted bank automatically.
+        val restarted = testController(
+            storage = storage,
+            now = { now },
+            recommendedBankProvider = recommendedProvider(),
+            recommendedBankFetcher = fetcher,
+            timeZoneProvider = { java.util.TimeZone.getTimeZone("UTC") },
+        )
+        assertTrue(restarted.state.value.libraries.none { it.id == RecommendedKnowledgeBank.LIBRARY_ID })
+        assertEquals(RecommendedBankDecision.DELETED, restarted.state.value.recommendedBankDecision)
+        val callsBeforeCheck = fetcher.commitCalls
+        assertEquals(RecommendedBankUpdateStatus.SKIPPED, restarted.checkRecommendedBankIfDue().status)
+        assertEquals(callsBeforeCheck, fetcher.commitCalls)
+
+        // Explicit re-import creates a fresh usable library but never inherits old authorization/default.
+        val reimported = restarted.reimportRecommendedBank().getOrThrow()
+        assertTrue(restarted.state.value.selectedLibraryIds.isEmpty())
+        assertFalse(restarted.state.value.defaultLibraryIds.contains(reimported.id))
+        assertTrue(restarted.activeSelectedLibraryNames().isEmpty())
+        restarted.resetForNewSession()
+        assertTrue(restarted.state.value.selectedLibraryIds.isEmpty())
+    }
+
+    @Test
+    fun bankDefaults_persistPerLibraryApplyOnlyEnabledDefaultsAndKeepSessionTemporary() {
+        val storage = InMemoryKnowledgeStorage()
+        val controller = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        val alpha = controller.createLibrary("Java").getOrThrow()
+        val beta = controller.createLibrary("Redis").getOrThrow()
+        val gamma = controller.createLibrary("Go").getOrThrow()
+        assertTrue(controller.state.value.selectedLibraryIds.isEmpty())
+        assertTrue(controller.state.value.defaultLibraryIds.isEmpty())
+
+        // A session-only selection must never become a durable default.
+        assertTrue(controller.setLibrarySelectedForSession(beta.id, true).isSuccess)
+        val restartedBeforeDefault = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        assertTrue(restartedBeforeDefault.state.value.defaultLibraryIds.isEmpty())
+        assertTrue(restartedBeforeDefault.state.value.selectedLibraryIds.isEmpty())
+
+        assertTrue(controller.setLibraryDefaultSelected(alpha.id, true).isSuccess)
+        assertTrue(controller.setLibraryDefaultSelected(beta.id, true).isSuccess)
+        assertTrue(controller.setLibraryDefaultSelected(gamma.id, true).isSuccess)
+        // Setting defaults does not change the current session selection.
+        assertEquals(setOf(beta.id), controller.state.value.selectedLibraryIds)
+        assertEquals(listOf("Redis"), controller.activeSelectedLibraryNames())
+
+        // Disabling a library immediately revokes active retrieval and is skipped for new sessions.
+        assertTrue(controller.setLibraryEnabled(alpha.id, false).isSuccess)
+        controller.resetForNewSession()
+        assertEquals(setOf(beta.id, gamma.id), controller.state.value.selectedLibraryIds)
+        assertEquals(listOf("Redis", "Go"), controller.activeSelectedLibraryNames())
+
+        // Temporary additions/removals stay session-only and don't leak into persisted defaults.
+        assertTrue(controller.setLibrarySelectedForSession(beta.id, false).isSuccess)
+        assertTrue(controller.setLibrarySelectedForSession(alpha.id, true).isSuccess) // disabled -> not active
+        assertEquals(setOf(alpha.id, gamma.id), controller.state.value.selectedLibraryIds)
+        assertEquals(listOf("Go"), controller.activeSelectedLibraryNames())
+
+        // Restart keeps durable defaults, clears temporary selection, and applies enabled defaults only.
+        val restarted = testController(storage = storage, recommendedBankProvider = recommendedProvider())
+        assertEquals(setOf(alpha.id, beta.id, gamma.id), restarted.state.value.defaultLibraryIds)
+        assertEquals(setOf(beta.id, gamma.id), restarted.state.value.selectedLibraryIds)
+        assertTrue(restarted.setLibraryEnabled(alpha.id, true).isSuccess)
+        restarted.resetForNewSession()
+        assertEquals(setOf(alpha.id, beta.id, gamma.id), restarted.state.value.selectedLibraryIds)
+
+        // Deleting a library removes it from defaults and current selection.
+        assertTrue(restarted.deleteLibrary(beta.id).isSuccess)
+        assertFalse(restarted.state.value.defaultLibraryIds.contains(beta.id))
+        assertFalse(restarted.state.value.selectedLibraryIds.contains(beta.id))
+        restarted.resetForNewSession()
+        assertEquals(setOf(alpha.id, gamma.id), restarted.state.value.selectedLibraryIds)
+
+        // Legacy JSON without defaultLibraryIds remains readable and grants no defaults.
+        val legacy = JSONObject(KnowledgeJsonCodec.encode(KnowledgePersistedState(libraries = listOf(alpha))))
+            .apply { remove("defaultLibraryIds") }
+        assertTrue(KnowledgeJsonCodec.decode(legacy.toString()).defaultSelectedLibraryIds.isEmpty())
+    }
+
+    @Test
+    fun bankDefaults_startNoticeAndIndependentStopAssistWiringCoverAllEntryPoints() {
+        val zhNone = formatStartAssistKnowledgeNotice(emptyList(), useEnglish = false)
+        assertTrue(zhNone.contains("未选"))
+        assertTrue(zhNone.contains("命中片段可能发送给所选模型"))
+        val zhNames = formatStartAssistKnowledgeNotice(listOf("Redis 题库", "Java 题库"), useEnglish = false)
+        assertTrue(zhNames.contains("Redis 题库、Java 题库"))
+        assertTrue(zhNames.contains("命中片段可能发送给所选模型"))
+        val enNone = formatStartAssistKnowledgeNotice(emptyList(), useEnglish = true)
+        assertTrue(enNone.contains("none selected"))
+        assertTrue(enNone.contains("Matching snippets may be sent to the selected model"))
+        val enNames = formatStartAssistKnowledgeNotice(listOf("Redis"), useEnglish = true)
+        assertTrue(enNames.contains("Redis"))
+
+        fun source(name: String): String = listOf(
+            File("src/main/java/com/interviewassistant/android/$name"),
+            File("app/src/main/java/com/interviewassistant/android/$name"),
+        ).firstOrNull { it.isFile }?.readText() ?: error("$name not found")
+        fun res(path: String): String = listOf(
+            File("src/main/res/$path"),
+            File("app/src/main/res/$path"),
+        ).firstOrNull { it.isFile }?.readText() ?: error("$path not found")
+
+        val viewModel = source("InterviewViewModel.kt")
+        assertTrue(viewModel.contains("fun checkRecommendedBankIfDue()") || source("LocalKnowledgeController.kt").contains("suspend fun checkRecommendedBankIfDue()"))
+        assertTrue(viewModel.contains("triggerRecommendedBankDailyCheck()"))
+        assertTrue(viewModel.contains("controller.checkRecommendedBankIfDue()"))
+        assertTrue(viewModel.contains("internal fun startAssistKnowledgeNotice(): String"))
+        assertTrue(viewModel.contains("internal fun stopAssist(): Boolean"))
+        assertTrue(viewModel.contains("PlaybackCaptureService.ACTION_STOP_ASSIST"))
+        assertTrue(viewModel.contains("OverlayService.ACTION_STOP"))
+        assertTrue(viewModel.contains("endActiveLiveSession("))
+        assertTrue(viewModel.contains("stopAssistArchivePending"))
+        assertTrue(viewModel.contains("retryUnsavedHistorySaves()"))
+        assertTrue(viewModel.contains("resetForNewSession()"))
+
+        val main = source("MainActivity.kt")
+        assertTrue(main.contains("interview.onAppForegrounded()"))
+        assertTrue(main.contains("interview.notice(interview.startAssistKnowledgeNotice())"))
+        assertTrue(main.contains("interview.stopAssist()"))
+        assertTrue(main.contains("stopAssist = {"))
+
+        val scheme = source("SchemeBInterviewScreen.kt")
+        assertTrue(scheme.contains("R.string.ui_b_live_action_stop_assist"))
+        assertTrue(scheme.contains("val onStopAssistClick = {"))
+        assertTrue(scheme.contains("if (stopAssist()) onStoppedToHome()"))
+        assertTrue(scheme.contains("NoticeSurface(runtimeMessage(session.notice))"))
+        assertTrue(Regex("R\\.string\\.ui_b_live_action_stop_generating").findAll(scheme).count() >= 1)
+
+        val capture = source("PlaybackCaptureService.kt")
+        assertTrue(capture.contains("const val ACTION_STOP_ASSIST = \"stop_assist\""))
+        assertTrue(capture.contains("ACTION_STOP_ASSIST -> stopAssistSession()"))
+        assertTrue(capture.contains("assistStopGeneration++"))
+        assertTrue(capture.contains("stopGeneration != assistStopGeneration"))
+        assertTrue(capture.contains("stopTranscription(\"已停止辅助\")"))
+
+        val overlay = source("OverlayService.kt")
+        assertTrue(overlay.contains("const val ACTION_STOP_ASSIST = \"stop_assist\""))
+        assertTrue(overlay.contains("OverlayService.ACTION_STOP_ASSIST -> { callbacks.stopAssist(); true }"))
+        assertTrue(overlay.contains("stopAssist = ::stopAssist"))
+        val overlayWindow = source("OverlayWindowManager.kt")
+        assertTrue(overlayWindow.contains("R.string.overlay_action_stop_assist"))
+        assertTrue(overlayWindow.contains("onStopAssistCallback"))
+        assertTrue(res("values/strings.xml").contains("ui_b_live_action_stop_assist"))
+        assertTrue(res("values-zh-rCN/strings.xml").contains("<string name=\"ui_b_live_action_stop_assist\">停止辅助</string>"))
+        assertTrue(res("values/strings.xml").contains("overlay_action_stop_assist"))
+        assertTrue(res("values-zh-rCN/strings.xml").contains("<string name=\"overlay_action_stop_assist\">停止辅助</string>"))
+
+        val historyController = source("InterviewHistoryController.kt")
+        assertTrue(historyController.contains("fun endActiveLiveSession("))
+        assertTrue(historyController.contains("LiveSessionArchiveStatus.ALREADY_ARCHIVED"))
+        assertTrue(historyController.contains("LiveSessionArchiveStatus.NO_CONTENT"))
+        assertTrue(historyController.contains("if (saveResult.isFailure)"))
+        val historyScreen = source("InterviewHistoryScreen.kt")
+        assertTrue(historyScreen.contains("R.string.history_detail_ended_at"))
+        assertTrue(historyScreen.contains("R.string.history_duration_value"))
+        assertTrue(res("values-zh-rCN/strings_history.xml").contains("history_detail_ended_at"))
+        assertTrue(res("values/strings_history.xml").contains("history_detail_ended_at"))
     }
 }

@@ -37,6 +37,9 @@
     <string name="history_kind_live">Live</string>
     <string name="history_kind_mock">Mock</string>
     <string name="history_session_counts">%1$d Qs · %2$d/%1$d my answers</string>
+    <string name="history_duration_value">Duration %1$s</string>
+    <string name="history_detail_started_at">Started %1$s</string>
+    <string name="history_detail_ended_at">Ended %1$s</string>
     <string name="history_badge_reviewed">AI Reviewed</string>
     <string name="history_badge_timeline_count">%1$d timeline lines</string>
 

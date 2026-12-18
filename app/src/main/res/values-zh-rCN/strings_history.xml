@@ -37,6 +37,9 @@
     <string name="history_kind_live">实战</string>
     <string name="history_kind_mock">模拟</string>
     <string name="history_session_counts">%1$d 题 · 已补录本人回答 %2$d/%1$d</string>
+    <string name="history_duration_value">时长 %1$s</string>
+    <string name="history_detail_started_at">开始 %1$s</string>
+    <string name="history_detail_ended_at">结束 %1$s</string>
     <string name="history_badge_reviewed">已 AI 复盘</string>
     <string name="history_badge_timeline_count">时间线 %1$d 条</string>
 

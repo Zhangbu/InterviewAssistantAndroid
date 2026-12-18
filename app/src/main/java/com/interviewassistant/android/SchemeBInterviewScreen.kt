@@ -105,6 +105,7 @@ internal fun InterviewScreen(
     openShizukuGuide: () -> Unit,
     requestShizukuPermission: () -> Unit,
     stopCapture: () -> Unit,
+    stopAssist: () -> Boolean,
     assistStarting: Boolean,
     assistStartError: String,
     startAssist: (String) -> List<String>?,
@@ -756,9 +757,11 @@ internal fun InterviewScreen(
                     pauseAssist = pauseAssist,
                     stopAnswer = stopAnswer,
                     stopCapture = stopCapture,
+                    stopAssist = stopAssist,
                     changeLanguage = changeLanguage,
                     toggleOverlay = toggleOverlay,
                     showOverlay = showOverlay,
+                    onStoppedToHome = { page = "home" },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -822,9 +825,11 @@ internal fun SchemeBLiveTabContent(
     pauseAssist: () -> Unit,
     stopAnswer: () -> Unit,
     stopCapture: () -> Unit,
+    stopAssist: () -> Boolean,
     changeLanguage: (String) -> Unit,
     toggleOverlay: () -> Unit,
     showOverlay: () -> Unit,
+    onStoppedToHome: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
@@ -1045,6 +1050,10 @@ internal fun SchemeBLiveTabContent(
                 session = session,
                 onRetry = { interview.retryUnsavedHistorySaves() },
             )
+        }
+
+        if (session.notice.isNotBlank()) {
+            NoticeSurface(runtimeMessage(session.notice))
         }
 
         if (session.droppedTranscriptEntryCount > 0) {
@@ -1800,6 +1809,10 @@ internal fun SchemeBLiveTabContent(
             else R.string.ui_b_live_action_open_overlay,
         )
 
+        val onStopAssistClick = {
+            if (stopAssist()) onStoppedToHome()
+        }
+
         if (shouldStackCompactActions()) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -1818,6 +1831,12 @@ internal fun SchemeBLiveTabContent(
                     leadingIcon = { c -> SchemeBStopSquareIcon(c, 13.dp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                SchemeBDangerButton(
+                    text = stringResource(R.string.ui_b_live_action_stop_assist),
+                    onClick = onStopAssistClick,
+                    leadingIcon = { c -> SchemeBStopSquareIcon(c, 13.dp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 SchemeBSecondaryButton(
                     text = overlayLabel,
                     irisTint = overlayEnabled,
@@ -1826,28 +1845,39 @@ internal fun SchemeBLiveTabContent(
                 )
             }
         } else {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SchemeBSecondaryButton(
-                    text = pauseOrStartLabel,
-                    irisTint = !session.autoAssist,
-                    onClick = { if (session.autoAssist || assistStarting) pauseAssist() else beginAssist() },
-                    modifier = Modifier.weight(1f),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SchemeBSecondaryButton(
+                        text = pauseOrStartLabel,
+                        irisTint = !session.autoAssist,
+                        onClick = { if (session.autoAssist || assistStarting) pauseAssist() else beginAssist() },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SchemeBDangerButton(
+                        text = stringResource(R.string.ui_b_live_action_stop_generating),
+                        enabled = session.generating,
+                        onClick = stopAnswer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SchemeBSecondaryButton(
+                        text = overlayLabel,
+                        irisTint = overlayEnabled,
+                        onClick = toggleOverlay,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 SchemeBDangerButton(
-                    text = stringResource(R.string.ui_b_live_action_stop_generating),
-                    enabled = session.generating,
-                    onClick = stopAnswer,
-                    modifier = Modifier.weight(1f),
-                )
-                SchemeBSecondaryButton(
-                    text = overlayLabel,
-                    irisTint = overlayEnabled,
-                    onClick = toggleOverlay,
-                    modifier = Modifier.weight(1f),
+                    text = stringResource(R.string.ui_b_live_action_stop_assist),
+                    onClick = onStopAssistClick,
+                    leadingIcon = { c -> SchemeBStopSquareIcon(c, 13.dp) },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

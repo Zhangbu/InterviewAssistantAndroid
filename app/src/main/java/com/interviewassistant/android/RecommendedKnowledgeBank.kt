@@ -67,6 +67,9 @@ internal data class RecommendedBankRecord(
     val snapshotCommit: String = "",
     val snapshotVersion: String = "",
     val decidedAtEpochMs: Long = 0L,
+    val lastCheckedAtEpochMs: Long = 0L,
+    val lastSuccessAtEpochMs: Long = 0L,
+    val lastError: String = "",
 )
 
 internal data class RecommendedKnowledgeSnapshot(
@@ -111,7 +114,11 @@ internal object RecommendedKnowledgeSnapshotParser {
     private val commitPattern = Regex("[0-9a-f]{40}")
     private val bankIdPattern = Regex("[a-z0-9][a-z0-9-]{0,63}")
 
-    fun parse(readAsset: (String) -> String): RecommendedKnowledgeSnapshot {
+    fun parse(
+        readAsset: (String) -> String,
+        expectedCommitSha: String? = null,
+        bundled: Boolean = true,
+    ): RecommendedKnowledgeSnapshot {
         val root = RecommendedKnowledgeBank.ASSET_ROOT
         val manifestRaw = readAsset("$root/SOURCE.json").removePrefix("\uFEFF").trim()
         require(manifestRaw.isNotBlank()) { "推荐题库清单为空" }
@@ -128,7 +135,10 @@ internal object RecommendedKnowledgeSnapshotParser {
         }
         val commitSha = manifest.optString("commitSha").trim().lowercase(Locale.ROOT)
         require(commitPattern.matches(commitSha)) { "推荐题库来源提交无效" }
-        require(commitSha == RecommendedKnowledgeBank.SNAPSHOT_COMMIT) { "推荐题库来源提交与版本不一致" }
+        val expectedCommit = (expectedCommitSha ?: RecommendedKnowledgeBank.SNAPSHOT_COMMIT)
+            .trim().lowercase(Locale.ROOT)
+        require(commitPattern.matches(expectedCommit)) { "推荐题库来源提交无效" }
+        require(commitSha == expectedCommit) { "推荐题库来源提交与版本不一致" }
         require(manifest.optString("license").trim().equals(RecommendedKnowledgeBank.LICENSE_NAME, ignoreCase = true)) {
             "推荐题库必须为 MIT 许可"
         }
@@ -205,7 +215,7 @@ internal object RecommendedKnowledgeSnapshotParser {
                 put("licenseUrl", "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/blob/$commitSha/LICENSE")
                 put("recommendedRepositoryId", RecommendedKnowledgeBank.REPOSITORY_ID)
                 put("snapshotVersion", snapshotVersion)
-                put("bundled", "true")
+                put("bundled", if (bundled) "true" else "false")
             }
             drafts.add(
                 KnowledgeDocumentDraft(

@@ -4648,4 +4648,124 @@ class InterviewHistoryTest {
                 enState.transcriptOverflowWarning.contains("non-recoverable"),
         )
     }
+
+    @Test
+    fun bankDefaults_endActiveLiveSessionArchivesInPlaceIdempotentlyAndSurvivesRestart() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val store = InterviewHistoryStore(dir)
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+        val session = controller.startNewLiveSessionDetailed(company = "停止归档场", persistImmediately = true).getOrThrow()
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(
+            controller.recordLiveTurn(
+                token,
+                HistoryTurnRecord(
+                    id = "stop-turn-1",
+                    timestampEpochMs = now,
+                    question = "请介绍缓存穿透",
+                    aiSuggestedAnswer = "使用布隆过滤器。",
+                ),
+            ),
+        )
+        now += 65_000L
+        val archived = controller.endActiveLiveSession(session.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.ARCHIVED, archived.status)
+        assertTrue(archived.isArchived)
+        assertEquals(session.id, archived.sessionId)
+        assertEquals(now, archived.session!!.endedAtEpochMs)
+        assertEquals(65_000L, archived.session!!.durationMs)
+        assertNull(controller.activeLiveSession())
+        assertEquals(1, controller.state.value.sessions.count { it.id == session.id })
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+
+        // Late writes bound to the ended session token must be rejected after archiving.
+        assertFalse(
+            controller.recordLiveTurn(
+                token,
+                HistoryTurnRecord(id = "stop-late", timestampEpochMs = now, question = "迟到写入", aiSuggestedAnswer = "不应写入"),
+            ),
+        )
+        assertEquals(1, controller.sessionById(session.id)!!.turns.size)
+
+        // Repeated stop never duplicates the record or overwrites the original end time.
+        val repeated = controller.endActiveLiveSession(session.id, endedAtEpochMs = now + 10_000L)
+        assertEquals(LiveSessionArchiveStatus.ALREADY_ARCHIVED, repeated.status)
+        assertEquals(now, repeated.session!!.endedAtEpochMs)
+        assertEquals(1, controller.state.value.sessions.count { it.id == session.id })
+
+        // Restart keeps the ended record visible with time, duration and Q&A.
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 20_000L })
+        val restored = restarted.sessionById(session.id)!!
+        assertEquals(now, restored.endedAtEpochMs)
+        assertEquals(65_000L, restored.durationMs)
+        assertEquals("停止归档场", restored.company)
+        assertEquals("请介绍缓存穿透", restored.turns.single().question)
+        assertNull(restarted.activeLiveSession())
+
+        // Codec: endedAt round-trips, legacy records without endedAt stay readable; invalid earlier value is rejected.
+        val encoded = InterviewHistoryCodec.encodeSession(restored)
+        assertEquals(now, InterviewHistoryCodec.decodeSession(encoded).endedAtEpochMs)
+        val legacy = JSONObject(encoded.toString()).apply { remove("endedAtEpochMs") }
+        assertNull(InterviewHistoryCodec.decodeSession(legacy).endedAtEpochMs)
+        val invalid = JSONObject(encoded.toString()).put("endedAtEpochMs", restored.startedAtEpochMs - 1L)
+        assertNull(InterviewHistoryCodec.decodeSession(invalid).endedAtEpochMs)
+
+        assertEquals("01:05", InterviewHistoryExporter.formatDuration(65_000L))
+        assertEquals("1:01:05", InterviewHistoryExporter.formatDuration(3_665_000L))
+        val markdown = InterviewHistoryExporter.exportMarkdown(restored, useChinese = true)
+        assertTrue(markdown.contains("01:05"))
+        assertTrue(markdown.contains("时长"))
+    }
+
+    @Test
+    fun bankDefaults_endActiveLiveSessionNoContentAndStorageFailureRetry() = withTempDir { dir ->
+        var now = 1_700_000_000_000L
+        val failWrite = AtomicBoolean(false)
+        val store = InterviewHistoryStore(
+            storageDir = dir,
+            atomicFileWriter = { file, bytes ->
+                if (failWrite.get() && file.parentFile?.name == InterviewHistoryStore.SESSIONS_SUBDIR) {
+                    throw IOException("Injected stop archive disk failure")
+                }
+                InterviewHistoryStore.defaultAtomicWrite(file, bytes)
+            },
+        )
+        val controller = InterviewHistoryController(store, nowProvider = { now })
+
+        // Empty active session: no turns/transcript, so stop must not fabricate content and releases the live pointer.
+        val empty = controller.startNewLiveSessionDetailed(company = "空场", persistImmediately = true).getOrThrow()
+        val emptyResult = controller.endActiveLiveSession(empty.id, endedAtEpochMs = now + 1_000L)
+        assertEquals(LiveSessionArchiveStatus.NO_CONTENT, emptyResult.status)
+        assertFalse(emptyResult.isArchived)
+        assertNull(controller.activeLiveSession())
+        assertEquals(1, controller.state.value.sessions.count { it.id == empty.id })
+        assertNull(controller.sessionById(empty.id)!!.endedAtEpochMs)
+
+        // Session with content: storage failure keeps active pointer/content intact for retry.
+        val content = controller.startNewLiveSessionDetailed(company = "重试场", persistImmediately = true).getOrThrow()
+        val token = controller.captureLiveWriteToken()!!
+        assertTrue(controller.recordLiveTurn(token, HistoryTurnRecord(id = "retry-1", question = "重试题", aiSuggestedAnswer = "重试答")))
+        now += 5_000L
+        val startOfContent = content.startedAtEpochMs
+        failWrite.set(true)
+        val failed = controller.endActiveLiveSession(content.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.STORAGE_FAILED, failed.status)
+        assertNotNull(failed.errorMessage)
+        assertEquals(content.id, controller.activeLiveSession()?.id)
+        assertNull(controller.sessionById(content.id)!!.endedAtEpochMs)
+        assertEquals(1, controller.sessionById(content.id)!!.turns.size)
+
+        failWrite.set(false)
+        val retried = controller.endActiveLiveSession(content.id, endedAtEpochMs = now)
+        assertEquals(LiveSessionArchiveStatus.ARCHIVED, retried.status)
+        assertEquals(now, retried.session!!.endedAtEpochMs)
+        assertEquals(now - startOfContent, retried.session!!.durationMs)
+        assertEquals(1, controller.state.value.sessions.count { it.id == content.id })
+        assertEquals(1, controller.sessionById(content.id)!!.turns.size)
+        assertNull(controller.activeLiveSession())
+
+        val restarted = InterviewHistoryController(InterviewHistoryStore(dir), nowProvider = { now + 1_000L })
+        assertEquals(now, restarted.sessionById(content.id)!!.endedAtEpochMs)
+        assertTrue(restarted.state.value.sessions.any { it.id == content.id && it.turns.size == 1 })
+    }
 }

@@ -2,6 +2,7 @@ package com.interviewassistant.android
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -93,6 +94,7 @@ internal data class InterviewState(
     val droppedRetryQueueTranscriptCount: Int = 0,
     val transcriptOverflowWarning: String = "",
     val unsavedHistoryCanRetrySave: Boolean = false,
+    val stopAssistArchivePending: Boolean = false,
 ) {
     val resume get() = resumes.firstOrNull { it.id == selectedResumeId }?.contextText.orEmpty()
     val answerStatus get() = when {
@@ -183,6 +185,7 @@ internal fun InterviewState.copyHistorySaveFieldsFrom(other: InterviewState): In
     droppedRetryQueueTranscriptCount = other.droppedRetryQueueTranscriptCount,
     transcriptOverflowWarning = other.transcriptOverflowWarning,
     unsavedHistoryCanRetrySave = other.unsavedHistoryCanRetrySave,
+    stopAssistArchivePending = other.stopAssistArchivePending,
 )
 
 internal class LiveHistorySaveCoordinator(
@@ -1441,6 +1444,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     private var boundLiveSessionId: String? = null
     @Volatile
     private var boundLiveSessionEpoch: Long = 0L
+    @Volatile
+    private var stopPartialTurn: HistoryTurnRecord? = null
+    private var recommendedBankCheckJob: kotlinx.coroutines.Job? = null
 
     private fun cancelTranslationRetryCalls() {
         val calls = synchronized(translationRetryLock) {
@@ -1651,6 +1657,19 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }.onFailure { notice("模型已安装，但无法保存本地转写选择。请在服务设置重试。") }.isSuccess
 
     fun notice(text: String) { mutable.value = mutable.value.copy(notice = text) }
+
+    /** Non-blocking start-assist reminder naming the libraries actually selected for this session. */
+    internal fun startAssistKnowledgeNotice(): String {
+        val names = runCatching { localKnowledgeControllerOrNull()?.activeSelectedLibraryNames() }
+            .getOrNull()
+            .orEmpty()
+        val useEnglish = when (runCatching { AppLocale.load(getApplication()) }.getOrDefault(AppLanguage.SYSTEM)) {
+            AppLanguage.EN -> true
+            AppLanguage.ZH_CN -> false
+            AppLanguage.SYSTEM -> java.util.Locale.getDefault().language.equals("en", ignoreCase = true)
+        }
+        return formatStartAssistKnowledgeNotice(names, useEnglish)
+    }
     fun setLanguage(value: String) {
         val normalized = InterviewLanguageMode.fromWire(value).wireValue
         mutable.value = mutable.value.copy(language = normalized)
@@ -1942,6 +1961,9 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun retryUnsavedHistorySaves(): Boolean {
         val controller = runCatching { historyController() }.getOrNull() ?: return false
+        if (mutable.value.stopAssistArchivePending) {
+            return completeStopAssistArchive(controller)
+        }
         val (succeeded, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
         mutable.update { current ->
             current.copy(
@@ -2667,7 +2689,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setAutoAssist(enabled: Boolean) {
+    fun setAutoAssist(enabled: Boolean, keepNotice: Boolean = false) {
         if (enabled == mutable.value.autoAssist) return
         if (enabled && !configured()) return
         fragmentFlushJob?.cancel()
@@ -2687,7 +2709,11 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             localMicTriggerStatus = if (enabled) mutable.value.localMicTriggerStatus else "本地麦克风触发已关闭",
             skippedSelfCandidates = emptyList(),
             skippedSelfOverflowCount = 0,
-            notice = if (enabled) "自动辅助已开启，等待新的转写定稿" else "自动辅助已暂停",
+            notice = when {
+                keepNotice -> mutable.value.notice
+                enabled -> "自动辅助已开启，等待新的转写定稿"
+                else -> "自动辅助已暂停"
+            },
         )
         if (enabled && mutable.value.localMicTriggerConsent &&
             mutable.value.spokenTriggerMode != SpokenTriggerMode.AUTO) {
@@ -2759,6 +2785,15 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             mutable.value.spokenTriggerMode != SpokenTriggerMode.AUTO
         ) {
             startLocalMicTriggerIfReady()
+        }
+        triggerRecommendedBankDailyCheck()
+    }
+
+    private fun triggerRecommendedBankDailyCheck() {
+        if (recommendedBankCheckJob?.isActive == true) return
+        val controller = localKnowledgeControllerOrNull() ?: return
+        recommendedBankCheckJob = viewModelScope.launch {
+            runCatching { controller.checkRecommendedBankIfDue() }
         }
     }
 
@@ -4705,6 +4740,305 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
             translationRetryMessage = "",
             translationRetryBlocked = false,
         ))
+    }
+
+    /**
+     * Independent "停止辅助" action: ends the current capture/transcription/generation/translation
+     * and background resources, preserves completed Q&A and saveable partial content, archives the
+     * session under its stable session id with endedAt/duration, and returns to a startable state for
+     * the next new session (re-applying default knowledge libraries). Pause/resume is NOT this path.
+     * Returns true when the stop completed (record archived or explicitly no content); false when
+     * content is preserved and archive save must be retried via [retryUnsavedHistorySaves].
+     */
+    internal fun stopAssist(): Boolean {
+        liveDiagnostics?.record(
+            LiveDiagnosticEventKind.ANSWER_CANCELLED,
+            source = "SESSION",
+            questionId = mutable.value.activeQuestionId,
+            revision = mutable.value.activeQuestionRevision,
+            outcome = "assist_stopped",
+        )
+        // 1. Immediately stop current generation, translations, retrieval, queued questions and mic.
+        cancelActiveTranslations()
+        answerRequests.invalidate()
+        oralAnswers.cancelActiveRequest()
+        oralAnswers.clearDedupKey()
+        transcriptQuestionDispatcher.resetOralSession()
+        stopLocalMicTrigger()
+        localMicStartPending = false
+        recordLocalMicDiagnostic("assist_stopped")
+        retrievalJob?.cancel()
+        retrievalJob = null
+        request?.cancel()
+        request = null
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        fragmentFlushJob?.cancel()
+        fragmentFlushJob = null
+        questions.baseline(TranscriptStore.state.value.finalizedCount)
+        observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+        setAutoAssist(false, keepNotice = true)
+        mutable.value = mutable.value.copy(
+            generating = false,
+            queuedQuestions = 0,
+            pendingTriggerQuestion = "",
+            answerRetryAttempt = 0,
+            answerRetryMax = 0,
+            answerRetryReason = "",
+            translationRetryMessage = "",
+            translationRetryBlocked = false,
+            pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
+        )
+        // 2. Stop capture, transcription, overlay and other background resources.
+        runCatching {
+            val app = getApplication<Application>()
+            app.startService(
+                Intent(app, PlaybackCaptureService::class.java)
+                    .setAction(PlaybackCaptureService.ACTION_STOP_ASSIST),
+            )
+        }
+        runCatching {
+            val app = getApplication<Application>()
+            if (OverlayService.state.value.enabled) {
+                app.startService(Intent(app, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
+            }
+        }
+        // Persist any finalized transcript events already queued for this session before archiving.
+        runCatching { processTranscriptTimelineDelta(TranscriptStore.state.value) }
+
+        val controller = runCatching { historyController() }.getOrNull()
+        if (controller == null) {
+            return finishStopAssistWithoutHistory("已停止辅助，本场没有可保存的问答内容，未生成历史记录。")
+        }
+        return completeStopAssistArchive(controller)
+    }
+
+    private fun completeStopAssistArchive(controller: InterviewHistoryController): Boolean {
+        // 3. Flush any pending auto-save retries for the active session first.
+        val (_, updatedState) = liveHistorySaveCoordinator.retryPendingSaves(controller, mutable.value)
+        mutable.value = mutable.value.copyHistorySaveFieldsFrom(updatedState)
+        if (liveHistorySaveCoordinator.pendingCount() > 0) {
+            return failStopAssistArchive(
+                status = if (updatedState.liveHistorySaveStatus == LiveHistorySaveStatus.RESTORE_BLOCKED) {
+                    LiveTurnRecordStatus.RESTORE_BLOCKED
+                } else {
+                    LiveTurnRecordStatus.STORAGE_FAILED
+                },
+                message = updatedState.liveHistorySaveError.ifBlank { "停止辅助时仍有问答尚未保存，请点击重试保存。" },
+            )
+        }
+        // 4. Save the currently visible partial answer if valid and not already persisted.
+        val partialFailure = persistPartialAnswerForStop(controller)
+        if (partialFailure != null) {
+            return failStopAssistArchive(
+                status = partialFailure.status,
+                message = partialFailure.errorMessage ?: "停止辅助时当前问答保存失败，内容已保留，请点击重试保存。",
+            )
+        }
+        // 5. Archive the active session in place under its stable id with explicit endedAt.
+        val archive = controller.endActiveLiveSession(
+            sessionId = controller.state.value.activeLiveSessionId ?: boundLiveSessionId,
+            endedAtEpochMs = System.currentTimeMillis(),
+        )
+        return when (archive.status) {
+            LiveSessionArchiveStatus.ARCHIVED,
+            LiveSessionArchiveStatus.ALREADY_ARCHIVED ->
+                finishStopAssistSuccess("已停止辅助，本场记录已保存到历史。")
+            LiveSessionArchiveStatus.NO_CONTENT -> finishStopAssistWithoutHistory(
+                if (controller.isRecordingEnabled()) {
+                    "已停止辅助，本场没有可保存的问答内容，未生成历史记录。"
+                } else {
+                    "已停止辅助，历史记录已关闭，本场未保存历史记录。"
+                },
+            )
+            LiveSessionArchiveStatus.STORAGE_FAILED -> failStopAssistArchive(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                message = archive.errorMessage ?: "停止辅助时历史归档保存失败，内容已保留，请点击重试保存。",
+            )
+            LiveSessionArchiveStatus.RESTORE_BLOCKED -> failStopAssistArchive(
+                status = LiveTurnRecordStatus.RESTORE_BLOCKED,
+                message = archive.errorMessage ?: "存在未完成的备份恢复，本场内容已保留，请先完成恢复重试。",
+            )
+        }
+    }
+
+    private fun persistPartialAnswerForStop(controller: InterviewHistoryController): LiveTurnRecordResult? {
+        val current = mutable.value
+        val displayQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(current.activeQuestion)
+        val partialAnswer = current.answer.trim()
+        if (displayQuestion.isBlank() || partialAnswer.isBlank()) return null
+        val alreadyInUiHistory = current.history.any { turn ->
+            HistoryLimits.stripSpokenBackgroundFromQuestion(turn.question) == displayQuestion &&
+                turn.answer.trim() == partialAnswer
+        }
+        val alreadyPersisted = controller.activeLiveSession()?.turns?.any { turn ->
+            HistoryLimits.stripSpokenBackgroundFromQuestion(turn.question) == displayQuestion &&
+                turn.aiSuggestedAnswer.trim() == partialAnswer
+        } == true
+        if (alreadyInUiHistory || alreadyPersisted) {
+            stopPartialTurn = null
+            return null
+        }
+        val answerLanguage = current.activeAnswerEffectiveLanguage.ifBlank { current.language }
+        val turn = stopPartialTurn ?: HistoryTurnRecord(
+            id = "turn-${java.util.UUID.randomUUID()}",
+            timestampEpochMs = System.currentTimeMillis(),
+            question = displayQuestion,
+            rawQuestion = HistoryLimits.stripSpokenBackgroundFromQuestion(current.activeQuestionRaw),
+            questionTranslation = current.activeQuestionTranslation.trim(),
+            aiSuggestedAnswer = partialAnswer,
+            aiSuggestedAnswerChinese = current.answerChinese.trim(),
+            answerLanguage = answerLanguage,
+            englishSpokenStyle = if (answerLanguage == "en-US") current.englishSpokenStyle.wireValue else "",
+            candidateActualAnswer = "",
+            candidateAnswerSource = CandidateAnswerSource.NONE,
+            localKnowledgeSources = current.localKnowledgeSources,
+        ).also { stopPartialTurn = it }
+        val token = controller.captureLiveWriteToken() ?: return null
+        val resumeName = current.resumes.firstOrNull { it.id == current.selectedResumeId }?.name.orEmpty()
+        val result = runCatching {
+            controller.recordLiveTurnDetailed(
+                token = token,
+                turn = turn,
+                language = current.language,
+                resumeName = resumeName,
+                jdExcerpt = current.jd,
+            )
+        }.getOrElse { error ->
+            LiveTurnRecordResult(
+                status = LiveTurnRecordStatus.STORAGE_FAILED,
+                errorMessage = error.message?.takeIf(String::isNotBlank) ?: "当前问答保存失败",
+                sessionId = token.sessionId,
+            )
+        }
+        return when (result.status) {
+            LiveTurnRecordStatus.SAVED -> {
+                stopPartialTurn = null
+                null
+            }
+            LiveTurnRecordStatus.PRIVACY_REJECTED -> {
+                stopPartialTurn = null
+                null
+            }
+            LiveTurnRecordStatus.STORAGE_FAILED,
+            LiveTurnRecordStatus.RESTORE_BLOCKED -> result
+        }
+    }
+
+    private fun failStopAssistArchive(status: LiveTurnRecordStatus, message: String): Boolean {
+        val isRestoreBlocked = status == LiveTurnRecordStatus.RESTORE_BLOCKED
+        mutable.value = mutable.value.copy(
+            stopAssistArchivePending = true,
+            liveHistorySaveStatus = if (isRestoreBlocked) {
+                LiveHistorySaveStatus.RESTORE_BLOCKED
+            } else {
+                LiveHistorySaveStatus.STORAGE_FAILED
+            },
+            liveHistorySaveError = message,
+            unsavedHistoryTurnCount = maxOf(mutable.value.unsavedHistoryTurnCount, 1),
+            unsavedHistoryCanRetrySave = true,
+            notice = if (isRestoreBlocked) {
+                "停止辅助时历史保存受阻，内容已保留，请完成恢复后重试。"
+            } else {
+                "停止辅助时历史保存失败，内容已保留，请点击重试保存。"
+            },
+        )
+        return false
+    }
+
+    private fun finishStopAssistSuccess(notice: String): Boolean {
+        val controller = runCatching { historyController() }.getOrNull()
+        boundLiveSessionId = null
+        boundLiveSessionEpoch = controller?.currentLiveSessionEpoch() ?: boundLiveSessionEpoch
+        stopPartialTurn = null
+        resetUiAfterStoppedAssist(notice)
+        localKnowledgeControllerOrNull()?.resetForNewSession()
+        return true
+    }
+
+    private fun finishStopAssistWithoutHistory(notice: String): Boolean {
+        val controller = runCatching { historyController() }.getOrNull()
+        boundLiveSessionId = null
+        boundLiveSessionEpoch = controller?.currentLiveSessionEpoch() ?: boundLiveSessionEpoch
+        stopPartialTurn = null
+        val effectiveNotice = if (mutable.value.notice.contains("已停止辅助")) mutable.value.notice else notice
+        resetUiAfterStoppedAssist(effectiveNotice)
+        localKnowledgeControllerOrNull()?.resetForNewSession()
+        return true
+    }
+
+    private fun resetUiAfterStoppedAssist(notice: String) {
+        cancelActiveTranslations()
+        answerRequests.invalidate()
+        oralAnswers.cancelActiveRequest()
+        oralAnswers.clearDedupKey()
+        oralAnswers.reset()
+        transcriptQuestionDispatcher.resetOralSession()
+        questions.baseline(TranscriptStore.state.value.finalizedCount)
+        observedTranscriptCount = TranscriptStore.state.value.finalizedCount
+        synchronized(timelineProcessLock) {
+            val seq = TranscriptStore.latestTimelineSequence()
+            lastProcessedTimelineSeq = maxOf(lastProcessedTimelineSeq, seq)
+            recordedTimelineCount = maxOf(recordedTimelineCount, seq)
+            TranscriptStore.resetTimelineConsumer(timelineConsumerId, lastProcessedTimelineSeq)
+        }
+        mutable.value = liveHistorySaveCoordinator.clearAll(
+            mutable.value.copy(
+                question = "",
+                answer = "",
+                answerShort = "",
+                answerShortChinese = "",
+                showFullAnswer = false,
+                answerChinese = "",
+                answerError = "",
+                answerTranslationStatus = BilingualTranslationStatus.IDLE,
+                answerTranslationError = "",
+                answerRetryAttempt = 0,
+                answerRetryMax = 0,
+                answerRetryReason = "",
+                activeQuestion = "",
+                activeQuestionRaw = "",
+                activeQuestionCorrections = emptyList(),
+                activeQuestionIsFollowUp = false,
+                activeQuestionTranslation = "",
+                activeQuestionTranslationStatus = BilingualTranslationStatus.IDLE,
+                activeQuestionTranslationError = "",
+                activeQuestionId = null,
+                activeQuestionRevision = 1,
+                oralStatus = OralQuestionStatus.LISTENING,
+                activeQuestionNeedsDetail = "",
+                oralHistory = emptyList(),
+                viewedQuestionId = null,
+                showingOfflinePreview = false,
+                history = emptyList(),
+                remoteQuestionSources = emptyList(),
+                remoteQuestionStatus = "",
+                localKnowledgeStatus = "",
+                localKnowledgeSources = emptyList(),
+                skippedSelfCandidates = emptyList(),
+                skippedSelfOverflowCount = 0,
+                pendingTriggerQuestion = "",
+                latestTranscriptLine = "",
+                latestTranscriptFinal = false,
+                queuedQuestions = 0,
+                generating = false,
+                autoAssist = false,
+                pipelineStage = AssistPipelineStage.WAITING_FOR_SPEECH,
+                translationRetryMessage = "",
+                translationRetryBlocked = false,
+                liveHistorySaveStatus = LiveHistorySaveStatus.IDLE,
+                liveHistorySaveError = "",
+                unsavedHistoryTurnCount = 0,
+                unsavedTranscriptEntryCount = 0,
+                droppedTranscriptEntryCount = 0,
+                droppedUpstreamTranscriptCount = 0,
+                droppedRetryQueueTranscriptCount = 0,
+                transcriptOverflowWarning = "",
+                unsavedHistoryCanRetrySave = false,
+                stopAssistArchivePending = false,
+                notice = notice,
+            ),
+        )
     }
 
     private fun estimateOralUsage(prompt: String, answer: String): OralUsage {

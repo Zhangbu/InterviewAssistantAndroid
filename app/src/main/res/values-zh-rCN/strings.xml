@@ -492,6 +492,7 @@
     <string name="overlay_action_pause_answer_updates">暂停答案更新</string>
     <string name="overlay_action_resume_answer_updates">恢复答案更新</string>
     <string name="overlay_action_stop_generation">停止生成</string>
+    <string name="overlay_action_stop_assist">停止辅助</string>
     <string name="overlay_action_latest">有新内容 · 回到最新</string>
 <string name="overlay_action_new_question">有新题 · 回到最新</string>
 <string name="overlay_action_raw">原文</string>
@@ -613,6 +614,7 @@
     <string name="ui_b_live_jump_to_latest">有新内容 · 回到最新</string>
     <string name="ui_b_live_action_pause_capture">暂停收音</string>
     <string name="ui_b_live_action_stop_generating">停止生成</string>
+    <string name="ui_b_live_action_stop_assist">停止辅助</string>
     <string name="ui_b_live_action_close_overlay">关闭浮窗</string>
     <string name="ui_b_live_action_open_overlay">开启浮窗</string>
     <string name="ui_b_live_action_semantics_hint">暂停收音保留当前回答；停止生成中止流式输出；关闭浮窗不中止底层会话。</string>

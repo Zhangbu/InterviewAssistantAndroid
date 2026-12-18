@@ -68,6 +68,12 @@ internal data class KnowledgePersistedState(
      * silently reversed by restarts, upgrades, snapshot changes or an empty library list.
      */
     val recommendedBanks: Map<String, RecommendedBankRecord> = emptyMap(),
+    /**
+     * Durable per-library opt-in for automatic participation in every new interview session.
+     * Session-scoped selection is still kept separately and is never persisted. Defaults only
+     * apply to libraries that still exist and are enabled; deleting a library removes it here.
+     */
+    val defaultSelectedLibraryIds: Set<String> = emptySet(),
 )
 
 internal data class KnowledgeSection(

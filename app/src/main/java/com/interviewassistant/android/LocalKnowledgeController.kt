@@ -15,9 +15,34 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Non-blocking start-assist notice naming the libraries that will actually participate in this
+ * session (or explicitly "未选"/"None selected"), plus the model-snippet reminder.
+ */
+internal fun formatStartAssistKnowledgeNotice(names: List<String>, useEnglish: Boolean): String {
+    val cleaned = names.map(String::trim).filter(String::isNotBlank)
+    return if (useEnglish) {
+        if (cleaned.isEmpty()) {
+            "Knowledge bases for this session: none selected (local knowledge retrieval is off). Matching snippets may be sent to the selected model."
+        } else {
+            "Knowledge bases for this session: ${cleaned.joinToString("、")}. Matching snippets may be sent to the selected model."
+        }
+    } else {
+        if (cleaned.isEmpty()) {
+            "本场检索知识库：未选（本场不检索本地知识库）。命中片段可能发送给所选模型。"
+        } else {
+            "本场检索知识库：${cleaned.joinToString("、")}。命中片段可能发送给所选模型。"
+        }
+    }
+}
 
 internal data class LocalKnowledgeUiState(
     val libraries: List<KnowledgeLibrary> = emptyList(),
@@ -36,6 +61,13 @@ internal data class LocalKnowledgeUiState(
     val recoveryBlocked: Boolean = false,
     val recommendedBankDecision: RecommendedBankDecision? = null,
     val recommendedBankAvailable: Boolean = false,
+    val defaultLibraryIds: Set<String> = emptySet(),
+    val recommendedBankLastCheckedAtEpochMs: Long = 0L,
+    val recommendedBankLastSuccessAtEpochMs: Long = 0L,
+    val recommendedBankUpdateError: String = "",
+    val recommendedBankUpdating: Boolean = false,
+    val recommendedBankSnapshotCommit: String = "",
+    val recommendedBankSnapshotVersion: String = "",
 ) {
     val selectedActiveLibraryCount: Int
         get() = libraries.count { it.enabled && selectedLibraryIds.contains(it.id) }
@@ -55,6 +87,15 @@ internal data class LocalKnowledgeUiState(
         }
 }
 
+internal enum class RecommendedBankUpdateStatus { UPDATED, UP_TO_DATE, SKIPPED, BUSY, FAILED }
+
+internal data class RecommendedBankUpdateResult(
+    val status: RecommendedBankUpdateStatus,
+    val message: String = "",
+    val addedCount: Int = 0,
+    val updatedCount: Int = 0,
+)
+
 internal class LocalKnowledgeController(
     private val storage: LocalKnowledgeStorage,
     private val remoteImporter: KnowledgeRemoteImporter,
@@ -63,6 +104,8 @@ internal class LocalKnowledgeController(
     private val now: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val recommendedBankProvider: RecommendedKnowledgeSeedProvider? = null,
+    private val recommendedBankFetcher: RecommendedKnowledgeRemoteFetcher? = null,
+    private val timeZoneProvider: () -> TimeZone = { TimeZone.getDefault() },
 ) {
     private data class ImportBatch(
         val libraryId: String,
@@ -83,6 +126,18 @@ internal class LocalKnowledgeController(
         val addedChunks: Int,
     )
 
+    private data class UpdatedRecommendedLibrary(
+        val library: KnowledgeLibrary,
+        val addedCount: Int,
+        val updatedCount: Int,
+        val unchangedCount: Int,
+    )
+
+    private sealed class RecommendedUpdateFetchOutcome {
+        data class UpToDate(val commitSha: String) : RecommendedUpdateFetchOutcome()
+        data class Changed(val snapshot: RecommendedKnowledgeSnapshot) : RecommendedUpdateFetchOutcome()
+    }
+
     private val lock = Any()
 
     /** Shared authorization lock for the history guard and answer-send boundary. */
@@ -95,6 +150,8 @@ internal class LocalKnowledgeController(
     private var accessRevision = 0L
     private var recoveryBlocked = false
     private var recoveryMessage = ""
+    private var recommendedUpdateInProgress = false
+    private var activeRecommendedUpdateToken = 0L
     private val recoveryWarning =
         "本地知识库数据读取失败或版本不受支持，已进入只读保护状态；原文件已保留，空状态不会覆盖原文件。请修复或清除原数据文件后重试。"
 
@@ -120,11 +177,14 @@ internal class LocalKnowledgeController(
             InitialSeedResult(loadedState)
         }
         current = seeded.state
-        sessionSelectedLibraryIds = emptySet()
+        val validDefaults = current.defaultSelectedLibraryIds
+            .filterTo(LinkedHashSet()) { id -> current.libraries.any { it.id == id } }
+        sessionSelectedLibraryIds = defaultSelectionForNewSessionLocked()
+        val initialRecord = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]
         _state = MutableStateFlow(
             LocalKnowledgeUiState(
                 libraries = current.libraries,
-                selectedLibraryIds = emptySet(),
+                selectedLibraryIds = sessionSelectedLibraryIds,
                 semanticSearchEnabled = current.semanticSearchEnabled,
                 semanticAvailable = semanticEncoder.available,
                 semanticUnavailableReason = semanticEncoder.unavailableReason,
@@ -132,9 +192,37 @@ internal class LocalKnowledgeController(
                 lastError = seeded.error,
                 loadWarning = if (loaded.isFailure) recoveryWarning else "",
                 recoveryBlocked = recoveryBlocked,
-                recommendedBankDecision = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
+                recommendedBankDecision = initialRecord?.decision,
                 recommendedBankAvailable = recommendedBankProvider != null && !recoveryBlocked,
+                defaultLibraryIds = validDefaults,
+                recommendedBankLastCheckedAtEpochMs = initialRecord?.lastCheckedAtEpochMs ?: 0L,
+                recommendedBankLastSuccessAtEpochMs = initialRecord?.lastSuccessAtEpochMs ?: 0L,
+                recommendedBankUpdateError = initialRecord?.lastError.orEmpty(),
+                recommendedBankSnapshotCommit = initialRecord?.snapshotCommit.orEmpty(),
+                recommendedBankSnapshotVersion = initialRecord?.snapshotVersion.orEmpty(),
             ),
+        )
+    }
+
+    private fun defaultSelectionForNewSessionLocked(): Set<String> {
+        val defaults = current.defaultSelectedLibraryIds
+        if (defaults.isEmpty()) return emptySet()
+        return current.libraries
+            .filter { it.enabled && defaults.contains(it.id) }
+            .mapTo(LinkedHashSet()) { it.id }
+    }
+
+    private fun applyPersistedFields(ui: LocalKnowledgeUiState): LocalKnowledgeUiState {
+        val record = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]
+        val existingIds = current.libraries.mapTo(HashSet()) { it.id }
+        return ui.copy(
+            defaultLibraryIds = current.defaultSelectedLibraryIds.filterTo(LinkedHashSet()) { it in existingIds },
+            recommendedBankDecision = record?.decision,
+            recommendedBankLastCheckedAtEpochMs = record?.lastCheckedAtEpochMs ?: 0L,
+            recommendedBankLastSuccessAtEpochMs = record?.lastSuccessAtEpochMs ?: 0L,
+            recommendedBankUpdateError = record?.lastError.orEmpty(),
+            recommendedBankSnapshotCommit = record?.snapshotCommit.orEmpty(),
+            recommendedBankSnapshotVersion = record?.snapshotVersion.orEmpty(),
         )
     }
 
@@ -455,12 +543,28 @@ internal class LocalKnowledgeController(
         } else {
             current.recommendedBanks
         }
+        val updatedDefaults = current.defaultSelectedLibraryIds - libraryId
         val updated = current.copy(
             libraries = updatedLibraries,
             recommendedBanks = updatedRecords,
+            defaultSelectedLibraryIds = updatedDefaults,
         )
         val nextSelection = sessionSelectedLibraryIds - libraryId
-        val result = commit(updated, "已删除知识库「${existing.name}」。", nextSelection)
+        if (deletingRecommended) {
+            // Invalidate any in-flight update/download so it can never resurrect the deleted bank.
+            activeRecommendedUpdateToken += 1
+            recommendedUpdateInProgress = false
+            _state.value = _state.value.copy(recommendedBankUpdating = false)
+        }
+        val result = commit(
+            updated,
+            if (deletingRecommended) {
+                "已删除推荐题库「${existing.name}」，已停止每日检查；不会自动恢复，可按需手动重新导入。"
+            } else {
+                "已删除知识库「${existing.name}」。"
+            },
+            nextSelection,
+        )
         if (result.isSuccess) clearSemanticCacheForLibrary(libraryId)
         result
     }
@@ -473,10 +577,50 @@ internal class LocalKnowledgeController(
         val updated = current.copy(
             libraries = current.libraries.map { if (it.id == libraryId) updatedLibrary else it },
         )
+        // Disabling immediately revokes the current-session retrieval because search and validation
+        // require both selection and enabled=true. Keep the session selection so re-enabling in the
+        // same session restores it; new sessions only apply durable defaults for enabled libraries.
         commit(
             updated,
-            if (enabled) "已启用知识库「${existing.name}」。" else "已停用知识库「${existing.name}」，检索不会召回其中内容。",
+            if (enabled) "已启用知识库「${existing.name}」。" else "已停用知识库「${existing.name}」，本场检索即时停止，新场不会自动选择停用库。",
         )
+    }
+
+    fun setLibraryDefaultSelected(libraryId: String, selected: Boolean): Result<Unit> = synchronized(lock) {
+        if (recoveryBlocked) return failResult(recoveryMessage)
+        val library = current.libraries.firstOrNull { it.id == libraryId }
+            ?: return failResult("目标知识库不存在。")
+        val defaults = current.defaultSelectedLibraryIds.toMutableSet()
+        if (selected) defaults.add(libraryId) else defaults.remove(libraryId)
+        if (defaults == current.defaultSelectedLibraryIds) return Result.success(Unit)
+        val updated = current.copy(defaultSelectedLibraryIds = defaults)
+        if (storage.save(updated).isFailure) {
+            return failResult("本地知识库保存失败，默认检索设置未生效。")
+        }
+        current = updated
+        val notice = if (selected) {
+            if (library.enabled) {
+                "已将「${library.name}」设为默认参加每场检索（新场自动套用，本场现有选择不变）。"
+            } else {
+                "已将「${library.name}」设为默认参加每场检索，但该库当前已停用，启用后新场才会自动套用。"
+            }
+        } else {
+            "已取消「${library.name}」的默认检索（本场现有选择不变）。"
+        }
+        _state.value = applyPersistedFields(
+            _state.value.copy(
+                libraries = current.libraries,
+                lastNotice = notice,
+                lastError = "",
+            ),
+        )
+        Result.success(Unit)
+    }
+
+    /** Active (enabled + selected) library names in stable library order for start-assist notices. */
+    fun activeSelectedLibraryNames(): List<String> = synchronized(lock) {
+        val active = activeSelectedLibraryIdsLocked()
+        current.libraries.filter { it.id in active }.map { it.name }
     }
 
     fun setLibrarySelectedForSession(libraryId: String, selected: Boolean): Result<Unit> = synchronized(lock) {
@@ -502,12 +646,19 @@ internal class LocalKnowledgeController(
      */
     fun resetForNewSession(): Result<Unit> = synchronized(lock) {
         if (recoveryBlocked) return failResult(recoveryMessage)
-        sessionSelectedLibraryIds = emptySet()
+        val applied = defaultSelectionForNewSessionLocked()
+        sessionSelectedLibraryIds = applied
         accessRevision += 1
+        val notice = when {
+            applied.isNotEmpty() -> "已开始新会话：已自动套用 ${applied.size} 个默认检索知识库。"
+            current.defaultSelectedLibraryIds.isNotEmpty() ->
+                "已开始新会话：默认检索知识库当前均已停用或不可用，本场未自动选择任何知识库。"
+            else -> "已开始新会话：本场知识库授权已重置，请按需重新选择知识库。"
+        }
         _state.value = _state.value.copy(
-            selectedLibraryIds = emptySet(),
+            selectedLibraryIds = applied,
             accessRevision = accessRevision,
-            lastNotice = "已开始新会话：本场知识库授权已重置，请按需重新选择知识库。",
+            lastNotice = notice,
             lastError = "",
         )
         Result.success(Unit)
@@ -616,6 +767,249 @@ internal class LocalKnowledgeController(
     }
 
     /**
+     * Daily background check for the built-in recommended bank. Only the first app foreground of
+     * each local calendar day performs network I/O; unchanged commits skip downloading content.
+     */
+    suspend fun checkRecommendedBankIfDue(): RecommendedBankUpdateResult = updateRecommendedBank(force = false)
+
+    /** Explicit user refresh. Always checks the public repository regardless of the daily marker. */
+    suspend fun refreshRecommendedBank(): RecommendedBankUpdateResult = updateRecommendedBank(force = true)
+
+    private suspend fun updateRecommendedBank(force: Boolean): RecommendedBankUpdateResult {
+        val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+        var fetcher: RecommendedKnowledgeRemoteFetcher? = null
+        var token = 0L
+        var previousCommit = ""
+        var startedAt = 0L
+        synchronized(lock) {
+            if (recoveryBlocked) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, recoveryMessage)
+            }
+            val record = current.recommendedBanks[repositoryId]
+            if (record == null || record.decision != RecommendedBankDecision.SEEDED) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "当前未启用推荐题库自动更新。")
+            }
+            if (current.libraries.none { it.id == record.libraryId }) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库不存在，已跳过检查。")
+            }
+            startedAt = now()
+            if (!force && record.lastCheckedAtEpochMs > 0L &&
+                sameLocalDay(record.lastCheckedAtEpochMs, startedAt)
+            ) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "今日已检查过推荐题库。")
+            }
+            if (recommendedUpdateInProgress) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.BUSY, "推荐题库正在检查或更新，请稍候。")
+            }
+            val configuredFetcher = recommendedBankFetcher
+            if (configuredFetcher == null) {
+                return if (force) {
+                    RecommendedBankUpdateResult(RecommendedBankUpdateStatus.FAILED, "当前版本未配置推荐题库在线更新。")
+                } else {
+                    RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "当前版本未配置推荐题库在线更新。")
+                }
+            }
+            fetcher = configuredFetcher
+            previousCommit = record.snapshotCommit
+            token = ++activeRecommendedUpdateToken
+            recommendedUpdateInProgress = true
+            _state.value = _state.value.copy(
+                recommendedBankUpdating = true,
+                lastNotice = if (force) "正在检查推荐题库更新…" else _state.value.lastNotice,
+                lastError = "",
+            )
+        }
+        val activeFetcher = fetcher ?: return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED)
+        return try {
+            val outcome = withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                val latestCommit = activeFetcher.fetchLatestCommitSha()
+                if (latestCommit == previousCommit) {
+                    RecommendedUpdateFetchOutcome.UpToDate(latestCommit)
+                } else {
+                    currentCoroutineContext().ensureActive()
+                    val snapshot = activeFetcher.fetchSnapshot(latestCommit)
+                    RecommendedUpdateFetchOutcome.Changed(snapshot)
+                }
+            }
+            when (outcome) {
+                is RecommendedUpdateFetchOutcome.UpToDate -> applyRecommendedUpToDate(token, outcome.commitSha)
+                is RecommendedUpdateFetchOutcome.Changed -> applyRecommendedSnapshotUpdate(token, outcome.snapshot)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val message = when (error) {
+                is KnowledgeImportException -> error.message ?: "推荐题库更新失败，请检查网络后重试。"
+                else -> "推荐题库更新失败：${error.message?.takeIf(String::isNotBlank) ?: "请检查网络后重试。"}"
+            }
+            recordRecommendedUpdateFailure(token, message)
+        } finally {
+            synchronized(lock) {
+                if (token == activeRecommendedUpdateToken) {
+                    recommendedUpdateInProgress = false
+                    _state.value = _state.value.copy(recommendedBankUpdating = false)
+                }
+            }
+        }
+    }
+
+    private fun sameLocalDay(firstMs: Long, secondMs: Long): Boolean {
+        if (firstMs <= 0L || secondMs <= 0L) return false
+        val format = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
+        format.timeZone = timeZoneProvider()
+        return format.format(Date(firstMs)) == format.format(Date(secondMs))
+    }
+
+    private fun applyRecommendedUpToDate(token: Long, commitSha: String): RecommendedBankUpdateResult =
+        synchronized(lock) {
+            val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+            if (token != activeRecommendedUpdateToken) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库更新任务已取消。")
+            }
+            val record = current.recommendedBanks[repositoryId]
+                ?: return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "当前未启用推荐题库自动更新。")
+            if (record.decision != RecommendedBankDecision.SEEDED ||
+                current.libraries.none { it.id == record.libraryId }
+            ) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库已删除，已跳过检查。")
+            }
+            val checkedAt = now()
+            val updatedRecord = record.copy(
+                lastCheckedAtEpochMs = checkedAt,
+                lastSuccessAtEpochMs = checkedAt,
+                lastError = "",
+            )
+            val updated = current.copy(recommendedBanks = current.recommendedBanks + (repositoryId to updatedRecord))
+            if (storage.save(updated).isFailure) {
+                val message = "本地知识库保存失败，推荐题库检查结果未写入。"
+                _state.value = _state.value.copy(lastError = message, lastNotice = "")
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.FAILED, message)
+            }
+            current = updated
+            val notice = "推荐题库已是最新（${commitSha.take(12)}）。"
+            _state.value = applyPersistedFields(
+                _state.value.copy(lastNotice = notice, lastError = ""),
+            )
+            RecommendedBankUpdateResult(RecommendedBankUpdateStatus.UP_TO_DATE, notice)
+        }
+
+    private fun applyRecommendedSnapshotUpdate(
+        token: Long,
+        snapshot: RecommendedKnowledgeSnapshot,
+    ): RecommendedBankUpdateResult = synchronized(lock) {
+        val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+        if (token != activeRecommendedUpdateToken) {
+            return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库更新任务已取消。")
+        }
+        val record = current.recommendedBanks[repositoryId]
+            ?: return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "当前未启用推荐题库自动更新。")
+        if (record.decision != RecommendedBankDecision.SEEDED) {
+            return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库已删除，已跳过更新。")
+        }
+        val library = current.libraries.firstOrNull { it.id == record.libraryId }
+            ?: return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库不存在，已跳过更新。")
+        if (!snapshot.commitSha.matches(Regex("[0-9a-f]{40}"))) {
+            return recordRecommendedUpdateFailure(token, "推荐题库来源提交无效，已保留原题库。")
+        }
+        val merged = try {
+            mergeRecommendedUpdate(library, snapshot)
+        } catch (_: Exception) {
+            return recordRecommendedUpdateFailure(token, "推荐题库更新内容解析失败，已保留原题库。")
+        }
+        if (merged.library.documents.size > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
+            return recordRecommendedUpdateFailure(
+                token,
+                "知识库文档数量已达上限（${KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY}），推荐题库更新未生效，已保留原题库。",
+            )
+        }
+        val newTotalChunks = current.libraries.sumOf { it.chunkCount } - library.chunkCount + merged.library.chunkCount
+        if (newTotalChunks > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
+            return recordRecommendedUpdateFailure(
+                token,
+                "本地知识库片段数量已达上限（${KnowledgeTextLimits.MAX_TOTAL_CHUNKS}），推荐题库更新未生效，已保留原题库。",
+            )
+        }
+        val timestamp = now()
+        val updatedRecord = record.copy(
+            lastCheckedAtEpochMs = timestamp,
+            lastSuccessAtEpochMs = timestamp,
+            lastError = "",
+            snapshotCommit = snapshot.commitSha,
+            snapshotVersion = snapshot.snapshotVersion,
+        )
+        val updated = current.copy(
+            libraries = current.libraries.map { if (it.id == library.id) merged.library else it },
+            recommendedBanks = current.recommendedBanks + (repositoryId to updatedRecord),
+        )
+        preSaveHookForTest?.invoke()
+        if (storage.save(updated).isFailure) {
+            val message = "本地知识库保存失败，推荐题库更新未生效，已保留原内容。"
+            _state.value = _state.value.copy(lastError = message, lastNotice = "")
+            return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.FAILED, message)
+        }
+        postSaveHookForTest?.invoke()
+        current = updated
+        val changed = merged.addedCount > 0 || merged.updatedCount > 0
+        if (changed) {
+            accessRevision += 1
+            semanticCache.clear()
+        }
+        val notice = if (changed) {
+            val parts = buildList {
+                if (merged.addedCount > 0) add("新增 ${merged.addedCount} 个分类")
+                if (merged.updatedCount > 0) add("更新 ${merged.updatedCount} 个分类")
+            }.joinToString("、")
+            "推荐题库已更新：$parts（来源提交 ${snapshot.commitSha.take(12)}）。"
+        } else {
+            "推荐题库来源提交已更新为 ${snapshot.commitSha.take(12)}，题目内容无变化。"
+        }
+        _state.value = applyPersistedFields(
+            _state.value.copy(
+                libraries = updated.libraries,
+                selectedLibraryIds = sessionSelectedLibraryIds,
+                semanticSearchEnabled = updated.semanticSearchEnabled,
+                accessRevision = accessRevision,
+                lastNotice = notice,
+                lastError = "",
+            ),
+        )
+        RecommendedBankUpdateResult(
+            status = RecommendedBankUpdateStatus.UPDATED,
+            message = notice,
+            addedCount = merged.addedCount,
+            updatedCount = merged.updatedCount,
+        )
+    }
+
+    private fun recordRecommendedUpdateFailure(token: Long, message: String): RecommendedBankUpdateResult =
+        synchronized(lock) {
+            val repositoryId = RecommendedKnowledgeBank.REPOSITORY_ID
+            if (token != activeRecommendedUpdateToken) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库更新任务已取消。")
+            }
+            val record = current.recommendedBanks[repositoryId]
+            if (record == null || record.decision != RecommendedBankDecision.SEEDED) {
+                return RecommendedBankUpdateResult(RecommendedBankUpdateStatus.SKIPPED, "推荐题库已删除，已跳过更新。")
+            }
+            val checkedAt = now()
+            val failedRecord = record.copy(
+                lastCheckedAtEpochMs = checkedAt,
+                lastError = message.take(300),
+            )
+            val updated = current.copy(recommendedBanks = current.recommendedBanks + (repositoryId to failedRecord))
+            if (storage.save(updated).isSuccess) {
+                current = updated
+            }
+            _state.value = applyPersistedFields(
+                _state.value.copy(lastError = message, lastNotice = ""),
+            ).copy(
+                recommendedBankUpdateError = message.take(300),
+            )
+            RecommendedBankUpdateResult(RecommendedBankUpdateStatus.FAILED, message)
+        }
+
+    /**
      * Explicit user-initiated re-import of the bundled recommended question bank. Automatic
      * migration never restores a deleted recommended library; only this explicit action may
      * recreate or complete it. Existing user edits, custom documents and same-source libraries
@@ -641,10 +1035,12 @@ internal class LocalKnowledgeController(
                 existingRecord.snapshotCommit != snapshot.commitSha ||
                 existingRecord.snapshotVersion != snapshot.snapshotVersion
             if (!needsSave) {
-                _state.value = _state.value.copy(
-                    lastNotice = "推荐题库已在知识库中，未重复导入。",
-                    lastError = "",
-                    lastImportOutcome = null,
+                _state.value = applyPersistedFields(
+                    _state.value.copy(
+                        lastNotice = "推荐题库已在知识库中，未重复导入。",
+                        lastError = "",
+                        lastImportOutcome = null,
+                    ),
                 )
                 return Result.success(existingRecommended)
             }
@@ -674,19 +1070,20 @@ internal class LocalKnowledgeController(
             }
             current = updated
             accessRevision += 1
-            _state.value = _state.value.copy(
-                libraries = updated.libraries,
-                selectedLibraryIds = sessionSelectedLibraryIds,
-                semanticSearchEnabled = updated.semanticSearchEnabled,
-                accessRevision = accessRevision,
-                recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
-                lastNotice = if (merged.addedCount > 0) {
-                    "已重新导入推荐题库，补充 ${merged.addedCount} 个分类；已有内容与编辑保持不变。"
-                } else {
-                    "推荐题库已在知识库中，未重复导入。"
-                },
-                lastError = "",
-                lastImportOutcome = null,
+            _state.value = applyPersistedFields(
+                _state.value.copy(
+                    libraries = updated.libraries,
+                    selectedLibraryIds = sessionSelectedLibraryIds,
+                    semanticSearchEnabled = updated.semanticSearchEnabled,
+                    accessRevision = accessRevision,
+                    lastNotice = if (merged.addedCount > 0) {
+                        "已重新导入推荐题库，补充 ${merged.addedCount} 个分类；已有内容与编辑保持不变。"
+                    } else {
+                        "推荐题库已在知识库中，未重复导入。"
+                    },
+                    lastError = "",
+                    lastImportOutcome = null,
+                ),
             )
             return Result.success(merged.library)
         }
@@ -713,11 +1110,12 @@ internal class LocalKnowledgeController(
                 }
                 current = updated
             }
-            _state.value = _state.value.copy(
-                recommendedBankDecision = current.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
-                lastNotice = "已存在相同来源的题库「${sameSource.name}」，未重复导入。",
-                lastError = "",
-                lastImportOutcome = null,
+            _state.value = applyPersistedFields(
+                _state.value.copy(
+                    lastNotice = "已存在相同来源的题库「${sameSource.name}」，未重复导入。",
+                    lastError = "",
+                    lastImportOutcome = null,
+                ),
             )
             return Result.success(sameSource)
         }
@@ -752,15 +1150,16 @@ internal class LocalKnowledgeController(
         }
         current = updated
         accessRevision += 1
-        _state.value = _state.value.copy(
-            libraries = updated.libraries,
-            selectedLibraryIds = sessionSelectedLibraryIds,
-            semanticSearchEnabled = updated.semanticSearchEnabled,
-            accessRevision = accessRevision,
-            recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
-            lastNotice = "已重新导入内置推荐题库「${library.name}」（${library.documentCount} 个分类 · ${snapshot.questionCount} 道题），默认不加入本场检索。",
-            lastError = "",
-            lastImportOutcome = null,
+        _state.value = applyPersistedFields(
+            _state.value.copy(
+                libraries = updated.libraries,
+                selectedLibraryIds = sessionSelectedLibraryIds,
+                semanticSearchEnabled = updated.semanticSearchEnabled,
+                accessRevision = accessRevision,
+                lastNotice = "已重新导入内置推荐题库「${library.name}」（${library.documentCount} 个分类 · ${snapshot.questionCount} 道题），默认不加入本场检索。",
+                lastError = "",
+                lastImportOutcome = null,
+            ),
         )
         Result.success(library)
     }
@@ -812,6 +1211,96 @@ internal class LocalKnowledgeController(
             )
         }
         return MergedRecommendedLibrary(library, added.size, addedChunks)
+    }
+
+    private fun mergeRecommendedUpdate(
+        existing: KnowledgeLibrary,
+        snapshot: RecommendedKnowledgeSnapshot,
+    ): UpdatedRecommendedLibrary {
+        val existingBySourceKey = existing.documents.associateBy { documentSourceIdentityKey(it) }
+        val existingHashes = HashSet<String>()
+        existing.documents.forEach { document ->
+            document.contentHash.takeIf(String::isNotBlank)?.let(existingHashes::add)
+        }
+        val usedIds = existing.documents.mapTo(HashSet()) { it.id }
+        val replacedById = HashMap<String, KnowledgeDocument>()
+        val added = ArrayList<KnowledgeDocument>()
+        var addedCount = 0
+        var updatedCount = 0
+        var unchangedCount = 0
+        val timestamp = now()
+        snapshot.documents.forEachIndexed { index, draft ->
+            val sourceKey = draftSourceIdentityKey(draft)
+            val hash = draft.contentHash.ifBlank { contentHashForSections(draft.sections) }
+            val existingDocument = existingBySourceKey[sourceKey]
+            if (existingDocument != null) {
+                if (existingDocument.contentHash == hash) {
+                    unchangedCount += 1
+                    return@forEachIndexed
+                }
+                if (hash in existingHashes && hash != existingDocument.contentHash) {
+                    unchangedCount += 1
+                    return@forEachIndexed
+                }
+                val chunks = KnowledgeChunker.chunk(existingDocument.id, draft.sections)
+                if (chunks.isEmpty()) {
+                    unchangedCount += 1
+                    return@forEachIndexed
+                }
+                existingHashes.remove(existingDocument.contentHash)
+                existingHashes.add(hash)
+                replacedById[existingDocument.id] = KnowledgeDocument(
+                    id = existingDocument.id,
+                    title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                    sourceType = draft.sourceType,
+                    sourceUri = draft.sourceUri.take(1_000),
+                    sourcePath = draft.sourcePath.take(500),
+                    importedAtEpochMs = existingDocument.importedAtEpochMs,
+                    contentHash = hash,
+                    chunks = chunks,
+                    metadata = draft.metadata,
+                    license = draft.license.take(200),
+                    originalChars = draft.originalChars.coerceAtLeast(0),
+                )
+                updatedCount += 1
+                return@forEachIndexed
+            }
+            if (hash in existingHashes) {
+                unchangedCount += 1
+                return@forEachIndexed
+            }
+            val documentId = uniqueRecommendedDocumentId(recommendedDocumentId(draft, index), usedIds)
+            val chunks = KnowledgeChunker.chunk(documentId, draft.sections)
+            if (chunks.isEmpty()) {
+                unchangedCount += 1
+                return@forEachIndexed
+            }
+            usedIds.add(documentId)
+            existingHashes.add(hash)
+            added.add(
+                KnowledgeDocument(
+                    id = documentId,
+                    title = draft.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS).ifBlank { "未命名文档" },
+                    sourceType = draft.sourceType,
+                    sourceUri = draft.sourceUri.take(1_000),
+                    sourcePath = draft.sourcePath.take(500),
+                    importedAtEpochMs = timestamp,
+                    contentHash = hash,
+                    chunks = chunks,
+                    metadata = draft.metadata,
+                    license = draft.license.take(200),
+                    originalChars = draft.originalChars.coerceAtLeast(0),
+                ),
+            )
+            addedCount += 1
+        }
+        val documents = existing.documents.map { document -> replacedById[document.id] ?: document } + added
+        val library = if (replacedById.isEmpty() && added.isEmpty()) {
+            existing
+        } else {
+            existing.copy(documents = documents, updatedAtEpochMs = timestamp)
+        }
+        return UpdatedRecommendedLibrary(library, addedCount, updatedCount, unchangedCount)
     }
 
     private suspend fun runImport(
@@ -1281,14 +1770,15 @@ internal class LocalKnowledgeController(
         current = updated
         sessionSelectedLibraryIds = nextSelection
         accessRevision += 1
-        _state.value = _state.value.copy(
-            libraries = updated.libraries,
-            selectedLibraryIds = sessionSelectedLibraryIds,
-            semanticSearchEnabled = updated.semanticSearchEnabled,
-            accessRevision = accessRevision,
-            recommendedBankDecision = updated.recommendedBanks[RecommendedKnowledgeBank.REPOSITORY_ID]?.decision,
-            lastNotice = notice,
-            lastError = "",
+        _state.value = applyPersistedFields(
+            _state.value.copy(
+                libraries = updated.libraries,
+                selectedLibraryIds = sessionSelectedLibraryIds,
+                semanticSearchEnabled = updated.semanticSearchEnabled,
+                accessRevision = accessRevision,
+                lastNotice = notice,
+                lastError = "",
+            ),
         )
         return Result.success(Unit)
     }
@@ -1308,13 +1798,17 @@ internal class LocalKnowledgeController(
     }
 
     companion object {
-        fun create(context: Context): LocalKnowledgeController = LocalKnowledgeController(
-            storage = JsonKnowledgeStorage(File(defaultStorageDirectory(context), "knowledge.json")),
-            remoteImporter = KnowledgeRemoteImporter(OkHttpKnowledgeHttpClient()),
-            pdfExtractor = AndroidKnowledgePdfExtractor(context),
-            semanticEncoder = HashedKnowledgeSemanticEncoder(),
-            recommendedBankProvider = AssetRecommendedKnowledgeSeedProvider.fromContext(context),
-        )
+        fun create(context: Context): LocalKnowledgeController {
+            val http = OkHttpKnowledgeHttpClient()
+            return LocalKnowledgeController(
+                storage = JsonKnowledgeStorage(File(defaultStorageDirectory(context), "knowledge.json")),
+                remoteImporter = KnowledgeRemoteImporter(http),
+                pdfExtractor = AndroidKnowledgePdfExtractor(context),
+                semanticEncoder = HashedKnowledgeSemanticEncoder(),
+                recommendedBankProvider = AssetRecommendedKnowledgeSeedProvider.fromContext(context),
+                recommendedBankFetcher = GitHubRecommendedKnowledgeRemoteFetcher(http),
+            )
+        }
 
         internal fun defaultStorageDirectory(context: Context): File = File(context.filesDir, "local_knowledge")
     }

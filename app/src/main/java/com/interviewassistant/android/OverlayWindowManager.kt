@@ -295,6 +295,9 @@ class OverlayWindowManager(
                         onStopGenerationCallback?.invoke()
                     }, LinearLayout.LayoutParams(0, -2, 1f))
                 })
+                addView(control(context.getString(R.string.overlay_action_stop_assist), 0) {
+                    onStopAssistCallback?.invoke()
+                }, LinearLayout.LayoutParams(-1, -2))
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     reviewControl = control(context.getString(R.string.overlay_action_review_previous), 0) {
@@ -1652,6 +1655,7 @@ class OverlayWindowManager(
     var onCloseCallback: (() -> Unit)? = null
     var onPauseCallback: (() -> Unit)? = null
     var onStopGenerationCallback: (() -> Unit)? = null
+    var onStopAssistCallback: (() -> Unit)? = null
     var onImmediateAnswerCallback: (() -> Unit)? = null
     var onToggleLocalMicCallback: (() -> Unit)? = null
     var onRetryTranslationCallback: (() -> Unit)? = null

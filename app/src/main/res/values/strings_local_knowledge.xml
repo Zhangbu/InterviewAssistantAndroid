@@ -15,6 +15,7 @@
     <string name="local_kb_status_enabled">Enabled</string>
     <string name="local_kb_status_disabled">Disabled</string>
     <string name="local_kb_action_select_session">Use in current session</string>
+    <string name="local_kb_action_select_default">Use by default in new sessions</string>
     <string name="local_kb_target_current">Import target</string>
     <string name="local_kb_action_use_for_import">Set as import target</string>
     <string name="local_kb_action_disable">Disable</string>
@@ -75,4 +76,10 @@
     <string name="local_kb_recommended_action_import">Import built-in recommended bank</string>
     <string name="local_kb_recommended_action_reimport">Re-import built-in recommended bank</string>
     <string name="local_kb_recommended_action_reimport_manual">Re-import built-in question bank</string>
+    <string name="local_kb_recommended_last_success">Last successful update: %1$s</string>
+    <string name="local_kb_recommended_never_updated">No successful online update yet</string>
+    <string name="local_kb_recommended_updating">Checking recommended question bank update…</string>
+    <string name="local_kb_recommended_update_failed">Last update failed: %1$s</string>
+    <string name="local_kb_recommended_action_refresh">Check for updates</string>
+    <string name="local_kb_recommended_action_refreshing">Checking…</string>
 </resources>

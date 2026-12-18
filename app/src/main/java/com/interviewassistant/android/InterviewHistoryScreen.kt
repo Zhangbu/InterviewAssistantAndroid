@@ -405,8 +405,17 @@ private fun HistorySessionListCard(
                 }
             }
 
+            val dateLine = buildString {
+                append(dateText)
+                session.durationMs?.let { duration ->
+                    append(" · ")
+                    append(stringResource(R.string.history_duration_value, InterviewHistoryExporter.formatDuration(duration)))
+                }
+                append(" · ")
+                append(stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount))
+            }
             Text(
-                text = "$dateText · ${stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount)}",
+                text = dateLine,
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkSecondary,
             )
@@ -648,6 +657,31 @@ internal fun HistorySessionDetailScreen(
                     }
                 }
             },
+        )
+
+        val detailDateLine = buildString {
+            append(stringResource(
+                R.string.history_detail_started_at,
+                InterviewHistoryExporter.formatTimestamp(session.startedAtEpochMs, "yyyy-MM-dd HH:mm"),
+            ))
+            session.endedAtEpochMs?.let { endedAt ->
+                append(" · ")
+                append(stringResource(
+                    R.string.history_detail_ended_at,
+                    InterviewHistoryExporter.formatTimestamp(endedAt, "yyyy-MM-dd HH:mm"),
+                ))
+            }
+            session.durationMs?.let { duration ->
+                append(" · ")
+                append(stringResource(R.string.history_duration_value, InterviewHistoryExporter.formatDuration(duration)))
+            }
+            append(" · ")
+            append(stringResource(R.string.history_session_counts, session.turns.size, session.recordedCandidateAnswerCount))
+        }
+        Text(
+            text = detailDateLine,
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
         )
 
         SchemeBSegmentedControl(

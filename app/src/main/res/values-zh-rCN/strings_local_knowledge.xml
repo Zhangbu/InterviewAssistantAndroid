@@ -15,6 +15,7 @@
     <string name="local_kb_status_enabled">已启用</string>
     <string name="local_kb_status_disabled">已停用</string>
     <string name="local_kb_action_select_session">加入本场检索范围</string>
+    <string name="local_kb_action_select_default">设为每场默认检索</string>
     <string name="local_kb_target_current">当前导入目标</string>
     <string name="local_kb_action_use_for_import">设为导入目标</string>
     <string name="local_kb_action_disable">停用</string>
@@ -75,4 +76,10 @@
     <string name="local_kb_recommended_action_import">导入内置推荐题库</string>
     <string name="local_kb_recommended_action_reimport">重新导入内置推荐题库</string>
     <string name="local_kb_recommended_action_reimport_manual">重新导入内置题库</string>
+    <string name="local_kb_recommended_last_success">最后成功更新：%1$s</string>
+    <string name="local_kb_recommended_never_updated">尚未完成在线更新</string>
+    <string name="local_kb_recommended_updating">正在检查推荐题库更新…</string>
+    <string name="local_kb_recommended_update_failed">最近更新失败：%1$s</string>
+    <string name="local_kb_recommended_action_refresh">检查更新</string>
+    <string name="local_kb_recommended_action_refreshing">正在检查…</string>
 </resources>
