@@ -173,8 +173,10 @@ internal data class Credentials(
     val visionSupportsImages: Boolean = false,
     /** LIVE-13 explicit route mode; blank preserves the legacy single-provider selection. */
     val speechRouteMode: String = "",
+    /** AI-15: independent DashScope Fun-ASR Inference endpoint; reuses dashScopeAsrKey. */
+    val dashScopeFunAsrEndpoint: String = DEFAULT_DASHSCOPE_FUN_ASR_URL,
 ) {
-    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, dashScopeAsrKey=[REDACTED], dashScopeAsrEndpoint=[REDACTED], providers=${providers.size}, activeProviderId=$activeProviderId)"
+    override fun toString() = "Credentials(deepSeekKey=[REDACTED], model=$model, doubaoAppId=[REDACTED], doubaoToken=[REDACTED], doubaoResource=$doubaoResource, dashScopeAsrKey=[REDACTED], dashScopeAsrEndpoint=[REDACTED], dashScopeFunAsrEndpoint=[REDACTED], providers=${providers.size}, activeProviderId=$activeProviderId)"
 }
 
 internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
@@ -209,6 +211,7 @@ internal fun credentialsFromJson(json: JSONObject): Credentials = Credentials(
     json.optString("visionModel"),
     json.optBoolean("visionSupportsImages", false),
     SpeechRouteMode.parse(json.optString("speechRouteMode"))?.wire.orEmpty(),
+    json.optString("dashScopeFunAsrEndpoint").trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL },
 )
 
 internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
@@ -235,6 +238,7 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
     .put("visionSupportsImages", value.visionSupportsImages &&
         (value.visionProviderId != DEEPSEEK_PROVIDER_ID || supportsDeepSeekVision(value.visionModel)))
     .put("speechRouteMode", SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty())
+    .put("dashScopeFunAsrEndpoint", value.dashScopeFunAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL })
 
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)

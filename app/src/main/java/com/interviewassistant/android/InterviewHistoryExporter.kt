@@ -478,6 +478,7 @@ internal object InterviewHistoryExporter {
         TranscriptEntrySource.DOUBAO_ASR -> if (useChinese) "豆包转写" else "Doubao ASR"
         TranscriptEntrySource.DEEPSEEK_ASR -> if (useChinese) "DeepSeek 转写" else "DeepSeek ASR"
         TranscriptEntrySource.QWEN_ASR -> if (useChinese) "千问转写" else "Qwen ASR"
+        TranscriptEntrySource.FUN_ASR -> if (useChinese) "Fun-ASR 转写" else "Fun-ASR ASR"
         TranscriptEntrySource.MANUAL_INPUT -> if (useChinese) "手动输入" else "Manual Input"
         TranscriptEntrySource.MOCK_MIC -> if (useChinese) "模拟面试麦克风" else "Mock Mic"
     }
