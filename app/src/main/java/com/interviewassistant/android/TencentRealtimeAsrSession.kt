@@ -174,6 +174,8 @@ internal class TencentRealtimeAsrSession(
     private val clockSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
     private val nonceGenerator: () -> Long = { defaultTencentNonce() },
     private val voiceIdGenerator: () -> String = { defaultTencentVoiceId() },
+    private val metricsTracker: AsrProviderMetricsTracker? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : WebSocketListener(), RealtimeAsrSession {
     constructor(
         credentials: Credentials,
@@ -186,6 +188,8 @@ internal class TencentRealtimeAsrSession(
         clockSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
         nonceGenerator: () -> Long = { defaultTencentNonce() },
         voiceIdGenerator: () -> String = { defaultTencentVoiceId() },
+        metricsTracker: AsrProviderMetricsTracker? = null,
+        clockMs: () -> Long = System::currentTimeMillis,
     ) : this(
         credentials = credentials,
         language = language,
@@ -197,6 +201,8 @@ internal class TencentRealtimeAsrSession(
         clockSeconds = clockSeconds,
         nonceGenerator = nonceGenerator,
         voiceIdGenerator = voiceIdGenerator,
+        metricsTracker = metricsTracker,
+        clockMs = clockMs,
     )
 
     private val generation = TranscriptStore.begin("正在连接腾讯云语音识别")
@@ -209,6 +215,28 @@ internal class TencentRealtimeAsrSession(
     private var currentPartial = ""
     private val finalizedIndices = LinkedHashSet<Int>()
     private val pendingAudio = ArrayDeque<ByteArray>()
+    private var utteranceStartedAtMs: Long? = null
+    private var firstCharRecorded = false
+
+    private fun markUtteranceActivityLocked() {
+        if (utteranceStartedAtMs == null) {
+            utteranceStartedAtMs = clockMs()
+            firstCharRecorded = false
+        }
+    }
+
+    private fun recordFirstCharLocked(text: String) {
+        val tracker = metricsTracker ?: return
+        if (text.isEmpty() || firstCharRecorded) return
+        val started = utteranceStartedAtMs ?: clockMs().also { utteranceStartedAtMs = it }
+        firstCharRecorded = true
+        tracker.recordFirstCharLatency(TENCENT_ASR_ID, (clockMs() - started).coerceAtLeast(0L))
+    }
+
+    private fun resetUtteranceLocked() {
+        utteranceStartedAtMs = null
+        firstCharRecorded = false
+    }
 
     @Synchronized fun connect() {
         if (stopped || socket != null) return
@@ -276,6 +304,7 @@ internal class TencentRealtimeAsrSession(
         if (stopped || count <= 0) return
         val safeCount = count.coerceAtMost(samples.size)
         if (safeCount <= 0) return
+        markUtteranceActivityLocked()
         val bytes = pcm16Bytes(samples, safeCount)
         val current = socket
         if (ready && current != null) {
@@ -385,6 +414,7 @@ internal class TencentRealtimeAsrSession(
     private fun handlePartialLocked(text: String) {
         currentPartial = text
         if (text.isEmpty()) return
+        recordFirstCharLocked(text)
         TranscriptStore.update(generation) {
             it.copy(
                 status = "腾讯云实时转写中",
@@ -404,6 +434,7 @@ internal class TencentRealtimeAsrSession(
             return
         }
         if (index >= 0 && !recordFinalizedIndexLocked(index)) return
+        recordFirstCharLocked(text)
         TranscriptStore.appendFinalized(
             id = generation,
             confirmed = listOf(text),
@@ -415,6 +446,7 @@ internal class TencentRealtimeAsrSession(
             timestampEpochMs = System.currentTimeMillis(),
             maxUiItems = 60,
         )
+        resetUtteranceLocked()
     }
 
     private fun recordFinalizedIndexLocked(index: Int): Boolean {
@@ -519,6 +551,7 @@ internal class TencentRealtimeAsrSession(
         pendingAudio.clear()
         currentPartial = ""
         finalizedIndices.clear()
+        resetUtteranceLocked()
         val current = socket
         socket = null
         if (current != null) {

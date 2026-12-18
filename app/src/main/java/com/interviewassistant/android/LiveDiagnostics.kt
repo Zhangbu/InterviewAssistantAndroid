@@ -711,6 +711,7 @@ internal data class LiveDiagnosticsSnapshot(
     val finalizing: Boolean = false,
     val recoveryFailed: Boolean = false,
     val partiallyDeleted: Boolean = false,
+    val providerUsageDurationMs: Map<String, Long> = emptyMap(),
 )
 
 /**
@@ -755,6 +756,7 @@ internal class LiveDiagnosticsRecorder(
     private val maxEvents: Int = 2000,
     private val deleteTree: (File) -> Boolean = { it.deleteRecursively() },
     private val writeAtomic: (File, String) -> Unit = { target, content -> atomicWriteTextFile(target, content) },
+    private val metricsTracker: AsrProviderMetricsTracker? = null,
 ) {
     private class PendingFrame(val samples: ShortArray, val source: String)
 
@@ -1136,8 +1138,13 @@ internal class LiveDiagnosticsRecorder(
             finalizing = finalizing,
             recoveryFailed = recoveryFailed,
             partiallyDeleted = partiallyDeleted,
+            providerUsageDurationMs = runCatching { metricsTracker?.usageDurationsMs() }.getOrNull().orEmpty(),
         )
     }
+
+    /** AI-17: local per-provider metrics snapshots; never included in the v1 export manifest. */
+    fun providerMetricsSnapshots(): List<AsrProviderMetricsSnapshot> =
+        runCatching { metricsTracker?.snapshots() }.getOrNull().orEmpty()
 
     private fun lastElapsed(): Long = synchronized(bufferLock) { events.lastOrNull()?.offsetMs ?: 0L }
 
