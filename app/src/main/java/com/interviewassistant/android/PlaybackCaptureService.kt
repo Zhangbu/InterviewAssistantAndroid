@@ -79,7 +79,7 @@ class PlaybackCaptureService : Service() {
     private var recording = AtomicBoolean(false)
     private var ownsCapture = false
     private var transcriptionStarts = 0
-    private var transcription: DoubaoSession? = null
+    private var transcription: RealtimeAsrSession? = null
     @Volatile private var deepSeekTranscription: DeepSeekTranscription? = null
     @Volatile private var offlineAsrTranscription: OfflineAsrTranscription? = null
     @Volatile private var activeSpeechProviderId: String = DEEPSEEK_ASR_ID
@@ -511,14 +511,14 @@ class PlaybackCaptureService : Service() {
         }
     }
 
-    @Volatile private var activeTranscription: DoubaoSession? = null
+    @Volatile private var activeTranscription: RealtimeAsrSession? = null
 
     private fun sendToSelectedAsr(samples: ShortArray, count: Int) {
         // LIVE-11: same PCM stream, non-blocking bounded queue; never opens another microphone.
         runCatching { liveDiagnostics?.offerPcm(samples, count, captureState.value.source.ifBlank { "MEDIA" }) }
         when (activeSpeechProviderId) {
             LOCAL_ASR_ID -> offlineAsrTranscription?.sendAudio(samples, count)
-            DOUBAO_ASR_ID -> activeTranscription?.sendAudio(samples, count)
+            DOUBAO_ASR_ID, QWEN_ASR_ID -> activeTranscription?.sendAudio(samples, count)
             DEEPSEEK_ASR_ID -> deepSeekTranscription?.sendAudio(samples, count)
         }
         // LIVE-13 hybrid/dual: same segment PCM feeds the bounded online reviewer.
@@ -618,6 +618,15 @@ class PlaybackCaptureService : Service() {
                 activeTranscription = session
                 session.connect()
             }
+            QWEN_ASR_ID -> {
+                if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
+                    setupCollaboration(secrets, routeMode, language, localPrimary = false)
+                }
+                val session = QwenRealtimeAsrSession(secrets, language, complete)
+                transcription = session
+                activeTranscription = session
+                session.connect()
+            }
             DEEPSEEK_ASR_ID -> {
                 if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
@@ -688,8 +697,7 @@ class PlaybackCaptureService : Service() {
                 val creds = reviewCredentials ?: return@postDelayed
                 coordinator.submitReview(binding, pcm, localText, creds) { decision ->
                     if (stopGeneration != assistStopGeneration || !ownsCapture) return@submitReview
-                    val source = if (onlineSpeechProviderId(creds) == DOUBAO_ASR_ID) TranscriptEntrySource.DOUBAO_ASR
-                    else TranscriptEntrySource.DEEPSEEK_ASR
+                    val source = TranscriptEntrySource.fromSpeechProviderId(onlineSpeechProviderId(creds))
                     if (decision.selection == SpeechReviewSelection.ONLINE && decision.selectedText.isNotBlank()) {
                         if (localText.isBlank()) {
                             TranscriptStore.appendRescuedFinalized(decision.selectedText, source)
@@ -775,13 +783,16 @@ class PlaybackCaptureService : Service() {
         collaboration?.cancelAll("asr_released")
         collaboration = null
         reviewCredentials = null
+        val realtime = transcription
+        val active = activeTranscription
+        transcription = null
         activeTranscription = null
         deepSeekTranscription?.stop()
         deepSeekTranscription = null
         offlineAsrTranscription?.stop()
         offlineAsrTranscription = null
-        transcription?.stop()
-        transcription = null
+        if (realtime != null) realtime.stop()
+        if (active != null && active !== realtime) active.stop()
     }
 
     private fun stopCapture(message: String, reason: String = "capture_failed") {

@@ -455,6 +455,7 @@ private fun formatMigrationTime(epochMs: Long): String =
 private fun speechPreviewLabel(providerId: String): String = when (providerId) {
     LOCAL_ASR_ID -> stringResource(R.string.asr_option_local)
     DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
+    QWEN_ASR_ID -> stringResource(R.string.asr_option_qwen)
     else -> stringResource(R.string.config_migration_speech_deepseek)
 }
 

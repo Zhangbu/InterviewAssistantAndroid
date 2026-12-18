@@ -285,9 +285,9 @@ internal object TranscriptStore {
         timelineQueue.addLast(event)
     }
 
-    @Synchronized fun begin(): Long {
+    @Synchronized fun begin(initialStatus: String = "正在连接豆包"): Long {
         generation++
-        transcript.value = transcript.value.copy(status = "正在连接豆包", active = true, partial = "",
+        transcript.value = transcript.value.copy(status = initialStatus, active = true, partial = "",
             stage = AssistPipelineStage.WAITING_FOR_SPEECH)
         return generation
     }
@@ -513,7 +513,7 @@ internal class DoubaoSession(
     private val language: String,
     private var onStartup: ((String?) -> Unit)?,
     private val classifySpeaker: (ShortArray) -> SpeakerIdentity = { SpeakerIdentity.UNCERTAIN },
-) : WebSocketListener() {
+) : WebSocketListener(), RealtimeAsrSession {
     private val generation = TranscriptStore.begin()
     private val handler = Handler(Looper.getMainLooper())
     private val startupTimeout = Runnable {
@@ -570,7 +570,7 @@ internal class DoubaoSession(
         }
     }
 
-    @Synchronized fun sendAudio(samples: ShortArray, count: Int) {
+    @Synchronized override fun sendAudio(samples: ShortArray, count: Int) {
         val current = socket ?: return
         if (!ready || stopped) return
         if (current.queueSize() > 64_000) {
@@ -711,7 +711,7 @@ internal class DoubaoSession(
         callback(error)
     }
 
-    @Synchronized fun stop() {
+    @Synchronized override fun stop() {
         finishStartup("转写启动已取消，请重试")
         stopped = true
         ready = false

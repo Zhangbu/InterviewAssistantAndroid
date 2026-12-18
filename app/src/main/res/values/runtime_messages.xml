@@ -33,6 +33,8 @@
     <string name="runtime_asr_unsupported">Unsupported transcription service</string>
     <string name="runtime_asr_doubao_config">Configure the Doubao ASR App ID, token, and resource ID.</string>
     <string name="runtime_asr_deepseek_config">Configure the separate DeepSeek ASR key.</string>
+    <string name="runtime_asr_qwen_config">Configure the separate Bailian Qwen ASR API key.</string>
+    <string name="runtime_asr_qwen_endpoint_invalid">The Qwen ASR endpoint is invalid. Use a valid WSS or HTTPS address.</string>
     <string name="runtime_asr_offline_backlog">Offline transcription reached its backlog limit. Queued segments were processed. Start assist again.</string>
     <string name="runtime_asr_offline_failed">Offline transcription failed. Check the model and start assist again.</string>
     <string name="runtime_asr_native_failed">Could not load the offline speech recognition library</string>
@@ -52,6 +54,13 @@
     <string name="runtime_asr_connection_closed">Transcription connection closed. Retry.</string>
     <string name="runtime_asr_doubao_unreachable">Could not connect to Doubao. Check your network.</string>
     <string name="runtime_asr_doubao_failed">Doubao transcription failed</string>
+    <string name="runtime_asr_qwen_credentials">Invalid Qwen ASR configuration. Check the credentials in Settings.</string>
+    <string name="runtime_asr_qwen_unreachable">Could not connect to Qwen ASR. Check your network and retry.</string>
+    <string name="runtime_asr_qwen_failed">Qwen ASR failed. Check the configuration and retry.</string>
+    <string name="runtime_asr_qwen_failed_generic">Qwen ASR failed. Retry.</string>
+    <string name="runtime_asr_qwen_backlog">The Qwen ASR connection is backed up. Retry.</string>
+    <string name="runtime_asr_qwen_invalid">Invalid Qwen ASR response. Retry.</string>
+    <string name="runtime_asr_qwen_rate_limited">Qwen ASR is rate limited (HTTP 429). Try again later.</string>
     <string name="runtime_asr_start_cancelled">Transcription startup was cancelled. Retry.</string>
     <string name="runtime_pipeline_waiting">Waiting for the other person to speak</string>
     <string name="runtime_pipeline_segment">Speech segment ready</string>
@@ -284,6 +293,9 @@
     <string name="runtime_asr_doubao_http_auth">Doubao rejected the credentials (HTTP %1$s). Check them in Settings.</string>
     <string name="runtime_asr_doubao_http">Doubao connection failed (HTTP %1$s)</string>
     <string name="runtime_asr_doubao_error_code">Doubao transcription failed (%1$s)</string>
+    <string name="runtime_asr_qwen_http_auth">Qwen rejected the credentials (HTTP %1$s). Check them in Settings.</string>
+    <string name="runtime_asr_qwen_http">Qwen connection failed (HTTP %1$s)</string>
+    <string name="runtime_asr_qwen_failed_code">Qwen ASR failed (%1$s)</string>
     <string name="runtime_interview_resume_imported">Imported and selected %1$s for this session</string>
     <string name="runtime_interview_remote_sources">Question bank sources: %1$s</string>
     <string name="runtime_ocr_image_name">Image %1$s</string>

@@ -57,13 +57,16 @@ internal fun selectedSpeechProvider(credentials: Credentials): String = when (se
 }
 
 internal fun onlineSpeechProviderId(credentials: Credentials): String =
-    credentials.speechProviderId.takeIf { it == DEEPSEEK_ASR_ID || it == DOUBAO_ASR_ID } ?: DEEPSEEK_ASR_ID
+    credentials.speechProviderId.takeIf {
+        it == DEEPSEEK_ASR_ID || it == DOUBAO_ASR_ID || it == QWEN_ASR_ID
+    } ?: DEEPSEEK_ASR_ID
 
 internal fun onlineAsrConfigurationError(credentials: Credentials): String? {
     val unknownLegacyProvider = credentials.speechProviderId.isNotBlank() &&
         credentials.speechProviderId != LOCAL_ASR_ID &&
         credentials.speechProviderId != DEEPSEEK_ASR_ID &&
-        credentials.speechProviderId != DOUBAO_ASR_ID
+        credentials.speechProviderId != DOUBAO_ASR_ID &&
+        credentials.speechProviderId != QWEN_ASR_ID
     if (unknownLegacyProvider && SpeechRouteMode.parse(credentials.speechRouteMode) == null) {
         return "不支持的语音转写服务"
     }
@@ -71,6 +74,11 @@ internal fun onlineAsrConfigurationError(credentials: Credentials): String? {
         DOUBAO_ASR_ID -> if (credentials.doubaoAppId.isNotBlank() && credentials.doubaoToken.isNotBlank() &&
             credentials.doubaoResource.isNotBlank()) null else "请配置豆包语音识别 App ID、Token 和资源 ID"
         DEEPSEEK_ASR_ID -> if (credentials.deepSeekAsrKey.isNotBlank()) null else "请配置单独的 DeepSeek ASR Key"
+        QWEN_ASR_ID -> when {
+            credentials.dashScopeAsrKey.isBlank() -> "请配置单独的百炼 Qwen 语音识别 API Key"
+            else -> runCatching { normalizeDashScopeRealtimeEndpoint(credentials.dashScopeAsrEndpoint) }
+                .exceptionOrNull()?.message ?: null
+        }
         else -> "不支持的语音转写服务"
     }
 }
@@ -536,6 +544,7 @@ internal class SpeechCollaborationCoordinator(
  * Real online ASR reviewer:
  * - DeepSeek reuses the existing `/v1/tools/asr` multipart WAV endpoint;
  * - Doubao reuses the existing `bigmodel_async` WebSocket protocol/frames from DoubaoSession;
+ * - Qwen realtime reports UNSUPPORTED so hybrid/dual falls back to local without switching providers;
  * - never sends audio to a plain-text chat endpoint; missing explicit online/route configuration or
  *   credentials returns NO_CONFIG/NOT_AUTHORIZED without opening any connection;
  * - every call completes at most once, cancellation suppresses late callbacks, and all failures are
@@ -568,6 +577,12 @@ internal class OnlineAsrReviewEngine(
         }
         return when (onlineSpeechProviderId(credentials)) {
             DOUBAO_ASR_ID -> reviewWithDoubao(credentials, pcm, language, callback)
+            QWEN_ASR_ID -> {
+                // Qwen realtime is only used as the primary session; never switch review traffic to
+                // another paid provider. Local realtime results remain authoritative with a notice.
+                callback(SpeechReviewOutcome(errorClass = "UNSUPPORTED"))
+                NoopReviewCancellation
+            }
             else -> reviewWithDeepSeek(credentials, pcm, callback)
         }
     }
