@@ -1660,16 +1660,21 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         if (value.speechProviderId == QWEN_ASR_ID || value.dashScopeAsrKey.isNotBlank()) {
             normalizeDashScopeRealtimeEndpoint(dashScopeEndpoint)
         }
+        val funAsrEndpoint = value.dashScopeFunAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL }
+        if (value.speechProviderId == FUN_ASR_ID || value.dashScopeFunAsrEndpoint.isNotBlank()) {
+            normalizeDashScopeFunAsrEndpoint(funAsrEndpoint)
+        }
         settings.save(value.copy(deepSeekKey = value.deepSeekKey.trim(),
             deepSeekAsrKey = value.deepSeekAsrKey.trim(),
             dashScopeAsrKey = value.dashScopeAsrKey.trim(),
             dashScopeAsrEndpoint = dashScopeEndpoint,
+            dashScopeFunAsrEndpoint = funAsrEndpoint,
             model = value.model.trim().ifBlank { DEFAULT_DEEPSEEK_MODEL }, doubaoAppId = value.doubaoAppId.trim(),
             doubaoToken = value.doubaoToken.trim(), doubaoResource = value.doubaoResource.trim(), providers = profiles,
             speechProviderId = when (SpeechRouteMode.parse(value.speechRouteMode)) {
                 SpeechRouteMode.LOCAL_ONLY -> LOCAL_ASR_ID
                 SpeechRouteMode.ONLINE_ONLY, SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE -> onlineSpeechProviderId(value)
-                null -> value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
+                null -> value.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
             },
             speechRouteMode = SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty(),
             offlineAsrLanguage = value.offlineAsrLanguage.takeIf { it in setOf("auto", "zh", "en", "ko", "ja", "yue") } ?: "auto"))

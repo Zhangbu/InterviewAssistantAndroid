@@ -32,9 +32,13 @@ internal const val DEEPSEEK_ASR_ID = "deepseek"
 internal const val DOUBAO_ASR_ID = "doubao"
 internal const val LOCAL_ASR_ID = "local"
 internal const val QWEN_ASR_ID = "qwen_realtime"
+internal const val FUN_ASR_ID = "fun_asr_realtime"
 internal const val QWEN_REALTIME_MODEL = "qwen3-asr-flash-realtime"
+internal const val FUN_ASR_REALTIME_MODEL = "fun-asr-realtime"
 internal const val DEFAULT_DASHSCOPE_REALTIME_URL =
     "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=$QWEN_REALTIME_MODEL"
+internal const val DEFAULT_DASHSCOPE_FUN_ASR_URL =
+    "wss://dashscope.aliyuncs.com/api-ws/v1/inference/"
 internal const val DOUBAO_PRESET_ID = "doubao-ark"
 internal const val QWEN_PRESET_ID = "qwen"
 internal const val OPENAI_PRESET_ID = "openai"

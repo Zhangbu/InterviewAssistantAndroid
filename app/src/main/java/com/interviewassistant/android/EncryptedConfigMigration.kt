@@ -516,6 +516,7 @@ internal fun normalizeImportedCredentials(value: Credentials): Credentials {
         doubaoResource = value.doubaoResource.trim(),
         dashScopeAsrKey = value.dashScopeAsrKey.trim(),
         dashScopeAsrEndpoint = value.dashScopeAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_REALTIME_URL },
+        dashScopeFunAsrEndpoint = value.dashScopeFunAsrEndpoint.trim().ifBlank { DEFAULT_DASHSCOPE_FUN_ASR_URL },
         providers = providers,
         activeCustomProviderId = value.activeCustomProviderId.trim(),
         deepSeekAsrKey = value.deepSeekAsrKey.trim(),
@@ -530,7 +531,7 @@ internal fun normalizeImportedCredentials(value: Credentials): Credentials {
         SpeechRouteMode.LOCAL_ONLY -> LOCAL_ASR_ID
         SpeechRouteMode.ONLINE_ONLY, SpeechRouteMode.SMART_HYBRID, SpeechRouteMode.DUAL_COMPARE ->
             onlineSpeechProviderId(normalized)
-        null -> normalized.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
+        null -> normalized.speechProviderId.takeIf { it in setOf(DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID, LOCAL_ASR_ID) } ?: DEEPSEEK_ASR_ID
     }
     return normalized.copy(speechProviderId = speechProviderId)
 }
@@ -550,7 +551,7 @@ internal fun validateImportedCredentials(value: Credentials) {
     }
 
     if (value.activeProviderId !in setOf(DEEPSEEK_PROVIDER_ID, CUSTOM_PROVIDER_ID)) invalid()
-    if (value.speechProviderId !in setOf(DEEPSEEK_ASR_ID, DOUBAO_ASR_ID, QWEN_ASR_ID, LOCAL_ASR_ID)) invalid()
+    if (value.speechProviderId !in setOf(DEEPSEEK_ASR_ID, DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID, LOCAL_ASR_ID)) invalid()
     if (value.speechRouteMode.isNotBlank() && SpeechRouteMode.parse(value.speechRouteMode) == null) invalid()
     if (value.offlineAsrLanguage !in CONFIG_MIGRATION_ASR_LANGUAGES) invalid()
     if (value.visionProviderId.isNotBlank() && value.visionProviderId !in setOf(DEEPSEEK_PROVIDER_ID, CUSTOM_PROVIDER_ID)) invalid()
@@ -562,6 +563,7 @@ internal fun validateImportedCredentials(value: Credentials) {
     checkText(value.doubaoResource, 512, allowBlank = true)
     checkText(value.dashScopeAsrKey, CONFIG_MIGRATION_MAX_SECRET_CHARS, allowBlank = true)
     checkText(value.dashScopeAsrEndpoint, 2048, allowBlank = true)
+    checkText(value.dashScopeFunAsrEndpoint, 2048, allowBlank = true)
     checkModels(value.deepSeekDiscoveredModels, CONFIG_MIGRATION_MAX_DISCOVERED_MODELS, allowEmpty = true)
     checkText(value.deepSeekDiscoveryCacheKey, 512, allowBlank = true)
     if (value.providers.size > CONFIG_MIGRATION_MAX_PROVIDERS) invalid()

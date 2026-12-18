@@ -101,4 +101,42 @@ class ProviderCatalogTest {
         assertNotNull(asrConfigurationError(Credentials(speechProviderId = DOUBAO_ASR_ID)))
         assertEquals(LOCAL_ASR_ID, selectedSpeechProvider(selectSpeechRoute(qwen, SpeechRouteMode.SMART_HYBRID)))
     }
+
+    @Test fun funAsrRealtimeOptionReusesBailianKeyAndSeparateEndpoint() {
+        val funAsr = Credentials(
+            deepSeekKey = "fake-text-secret",
+            model = "fake-text-model",
+            dashScopeAsrKey = "fake-bailian-fun",
+            dashScopeFunAsrEndpoint = "https://dashscope-intl.aliyuncs.com/api-ws/v1/inference/",
+            speechProviderId = FUN_ASR_ID,
+        )
+        assertEquals(FUN_ASR_ID, selectedSpeechProvider(funAsr))
+        assertEquals(FUN_ASR_ID, onlineSpeechProviderId(funAsr))
+        assertNull(asrConfigurationError(funAsr))
+        assertNotNull(asrConfigurationError(funAsr.copy(dashScopeAsrKey = "")))
+        assertNotNull(asrConfigurationError(funAsr.copy(dashScopeFunAsrEndpoint = "http://dashscope.aliyuncs.com/api-ws/v1/inference/")))
+        assertEquals(
+            "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference/",
+            normalizeDashScopeFunAsrEndpoint(funAsr.dashScopeFunAsrEndpoint),
+        )
+        assertEquals(
+            DEFAULT_DASHSCOPE_FUN_ASR_URL,
+            Credentials(dashScopeAsrKey = "fake-bailian-fun", speechProviderId = FUN_ASR_ID).dashScopeFunAsrEndpoint,
+        )
+
+        val restored = credentialsFromJson(credentialsToJson(funAsr))
+        assertEquals("fake-bailian-fun", restored.dashScopeAsrKey)
+        assertEquals(funAsr.dashScopeFunAsrEndpoint, restored.dashScopeFunAsrEndpoint)
+        assertEquals(FUN_ASR_ID, restored.speechProviderId)
+        assertEquals("fake-text-secret", restored.deepSeekKey)
+        assertEquals("fake-text-model", restored.model)
+        assertFalse(funAsr.toString().contains("fake-bailian-fun"))
+        assertFalse(funAsr.toString().contains("fake-text-secret"))
+
+        // Selecting Fun-ASR never changes the text model provider selection.
+        assertEquals("fake-text-model", selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).model)
+        assertEquals(DEEPSEEK_PROVIDER_ID, selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).activeProviderId)
+        assertEquals("", selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).activeCustomProviderId)
+        assertTrue(selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).providers.isEmpty())
+    }
 }

@@ -866,6 +866,59 @@ internal fun SchemeBModelConfigScreen(
                             }
                         }
 
+                        // Fun-ASR-Realtime (Bailian/DashScope Inference) Online ASR card
+                        val isFunAsr = credentials.speechProviderId == FUN_ASR_ID
+                        val funAsrReady = credentials.dashScopeAsrKey.isNotBlank() &&
+                            runCatching { normalizeDashScopeFunAsrEndpoint(credentials.dashScopeFunAsrEndpoint) }.isSuccess
+                        SchemeBCard(
+                            containerColor = if (isFunAsr) palette.surfaceCard else palette.surfaceSubtle,
+                            borderColor = if (isFunAsr) palette.accentIrisBorder else palette.borderHairline,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .selectable(
+                                        selected = isFunAsr,
+                                        role = Role.RadioButton,
+                                        onClick = {
+                                            credentials = selectSpeechRoute(credentials, SpeechRouteMode.ONLINE_ONLY)
+                                                .copy(speechProviderId = FUN_ASR_ID)
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                RadioButton(selected = isFunAsr, onClick = null)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_fun_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.inkPrimary,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.ui_b_model_asr_fun_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = stringResource(if (funAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (funAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                            )
+                            if (isFunAsr) {
+                                SchemeBSecondaryButton(
+                                    text = stringResource(if (funAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
+                                    onClick = { editSpeechProvider = true },
+                                    irisTint = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
                         // Bilingual English Question Translation card (ASR-08)
                         SchemeBCard(
                             title = stringResource(R.string.asr_bilingual_card_title),
@@ -1648,6 +1701,7 @@ private fun SchemeBSpeechEditorDialog(
     val title = when (providerId) {
         DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
         QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
+        FUN_ASR_ID -> R.string.editor_configure_fun_asr_title
         else -> R.string.editor_configure_deepseek_asr_title
     }
     AlertDialog(
@@ -1667,6 +1721,14 @@ private fun SchemeBSpeechEditorDialog(
                         }
                         SchemeBEditorField(stringResource(R.string.settings_qwen_asr_endpoint_label), draft.dashScopeAsrEndpoint) {
                             draft = draft.copy(dashScopeAsrEndpoint = it)
+                        }
+                    }
+                    FUN_ASR_ID -> {
+                        SchemeBEditorField(stringResource(R.string.settings_qwen_asr_key_label), draft.dashScopeAsrKey, secret = true) {
+                            draft = draft.copy(dashScopeAsrKey = it)
+                        }
+                        SchemeBEditorField(stringResource(R.string.settings_fun_asr_endpoint_label), draft.dashScopeFunAsrEndpoint) {
+                            draft = draft.copy(dashScopeFunAsrEndpoint = it)
                         }
                     }
                     else -> {

@@ -58,7 +58,7 @@ internal fun selectedSpeechProvider(credentials: Credentials): String = when (se
 
 internal fun onlineSpeechProviderId(credentials: Credentials): String =
     credentials.speechProviderId.takeIf {
-        it == DEEPSEEK_ASR_ID || it == DOUBAO_ASR_ID || it == QWEN_ASR_ID
+        it == DEEPSEEK_ASR_ID || it == DOUBAO_ASR_ID || it == QWEN_ASR_ID || it == FUN_ASR_ID
     } ?: DEEPSEEK_ASR_ID
 
 internal fun onlineAsrConfigurationError(credentials: Credentials): String? {
@@ -66,7 +66,8 @@ internal fun onlineAsrConfigurationError(credentials: Credentials): String? {
         credentials.speechProviderId != LOCAL_ASR_ID &&
         credentials.speechProviderId != DEEPSEEK_ASR_ID &&
         credentials.speechProviderId != DOUBAO_ASR_ID &&
-        credentials.speechProviderId != QWEN_ASR_ID
+        credentials.speechProviderId != QWEN_ASR_ID &&
+        credentials.speechProviderId != FUN_ASR_ID
     if (unknownLegacyProvider && SpeechRouteMode.parse(credentials.speechRouteMode) == null) {
         return "不支持的语音转写服务"
     }
@@ -77,6 +78,11 @@ internal fun onlineAsrConfigurationError(credentials: Credentials): String? {
         QWEN_ASR_ID -> when {
             credentials.dashScopeAsrKey.isBlank() -> "请配置单独的百炼 Qwen 语音识别 API Key"
             else -> runCatching { normalizeDashScopeRealtimeEndpoint(credentials.dashScopeAsrEndpoint) }
+                .exceptionOrNull()?.message ?: null
+        }
+        FUN_ASR_ID -> when {
+            credentials.dashScopeAsrKey.isBlank() -> "请配置单独的百炼 Fun-ASR 语音识别 API Key"
+            else -> runCatching { normalizeDashScopeFunAsrEndpoint(credentials.dashScopeFunAsrEndpoint) }
                 .exceptionOrNull()?.message ?: null
         }
         else -> "不支持的语音转写服务"
@@ -577,9 +583,9 @@ internal class OnlineAsrReviewEngine(
         }
         return when (onlineSpeechProviderId(credentials)) {
             DOUBAO_ASR_ID -> reviewWithDoubao(credentials, pcm, language, callback)
-            QWEN_ASR_ID -> {
-                // Qwen realtime is only used as the primary session; never switch review traffic to
-                // another paid provider. Local realtime results remain authoritative with a notice.
+            QWEN_ASR_ID, FUN_ASR_ID -> {
+                // DashScope realtime providers are only used as the primary session; never switch
+                // review traffic to another paid provider. Local realtime results remain authoritative.
                 callback(SpeechReviewOutcome(errorClass = "UNSUPPORTED"))
                 NoopReviewCancellation
             }

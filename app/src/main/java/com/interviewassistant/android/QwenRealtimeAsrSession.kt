@@ -49,18 +49,24 @@ internal object DefaultRealtimeTaskScheduler : RealtimeTaskScheduler {
  * transports are accepted so the Bearer key can never be sent over plaintext. HTTPS is normalized
  * to WSS for the WebSocket handshake while preserving path and query parameters.
  */
-internal fun normalizeDashScopeRealtimeEndpoint(endpoint: String): String {
+internal fun normalizeDashScopeRealtimeEndpoint(endpoint: String): String =
+    normalizeDashScopeAsrEndpoint(endpoint, "Qwen")
+
+internal fun normalizeDashScopeFunAsrEndpoint(endpoint: String): String =
+    normalizeDashScopeAsrEndpoint(endpoint, "Fun-ASR")
+
+private fun normalizeDashScopeAsrEndpoint(endpoint: String, providerLabel: String): String {
     val trimmed = endpoint.trim()
-    require(trimmed.isNotEmpty()) { "百炼 Qwen 语音识别地址不能为空" }
+    require(trimmed.isNotEmpty()) { "百炼 $providerLabel 语音识别地址不能为空" }
     val uri = runCatching { URI(trimmed) }.getOrElse {
-        throw IllegalArgumentException("百炼 Qwen 语音识别地址格式无效")
+        throw IllegalArgumentException("百炼 $providerLabel 语音识别地址格式无效")
     }
     val scheme = uri.scheme?.lowercase()
-    require(scheme == "wss" || scheme == "https") { "百炼 Qwen 语音识别地址必须使用 WSS 或 HTTPS" }
-    require(!uri.host.isNullOrBlank()) { "百炼 Qwen 语音识别地址主机名无效" }
-    require(uri.rawUserInfo == null) { "百炼 Qwen 语音识别地址不能包含账号信息" }
-    require(uri.rawFragment == null) { "百炼 Qwen 语音识别地址不能包含片段" }
-    require(uri.port == -1 || uri.port == 443) { "百炼 Qwen 语音识别地址必须使用标准端口" }
+    require(scheme == "wss" || scheme == "https") { "百炼 $providerLabel 语音识别地址必须使用 WSS 或 HTTPS" }
+    require(!uri.host.isNullOrBlank()) { "百炼 $providerLabel 语音识别地址主机名无效" }
+    require(uri.rawUserInfo == null) { "百炼 $providerLabel 语音识别地址不能包含账号信息" }
+    require(uri.rawFragment == null) { "百炼 $providerLabel 语音识别地址不能包含片段" }
+    require(uri.port == -1 || uri.port == 443) { "百炼 $providerLabel 语音识别地址必须使用标准端口" }
     if (scheme == "https") {
         val colon = trimmed.indexOf(':')
         return "wss" + trimmed.substring(colon)

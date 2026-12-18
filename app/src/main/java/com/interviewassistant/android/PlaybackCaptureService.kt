@@ -518,7 +518,7 @@ class PlaybackCaptureService : Service() {
         runCatching { liveDiagnostics?.offerPcm(samples, count, captureState.value.source.ifBlank { "MEDIA" }) }
         when (activeSpeechProviderId) {
             LOCAL_ASR_ID -> offlineAsrTranscription?.sendAudio(samples, count)
-            DOUBAO_ASR_ID, QWEN_ASR_ID -> activeTranscription?.sendAudio(samples, count)
+            DOUBAO_ASR_ID, QWEN_ASR_ID, FUN_ASR_ID -> activeTranscription?.sendAudio(samples, count)
             DEEPSEEK_ASR_ID -> deepSeekTranscription?.sendAudio(samples, count)
         }
         // LIVE-13 hybrid/dual: same segment PCM feeds the bounded online reviewer.
@@ -623,6 +623,15 @@ class PlaybackCaptureService : Service() {
                     setupCollaboration(secrets, routeMode, language, localPrimary = false)
                 }
                 val session = QwenRealtimeAsrSession(secrets, language, complete)
+                transcription = session
+                activeTranscription = session
+                session.connect()
+            }
+            FUN_ASR_ID -> {
+                if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE)) {
+                    setupCollaboration(secrets, routeMode, language, localPrimary = false)
+                }
+                val session = FunAsrRealtimeSession(secrets, language, complete)
                 transcription = session
                 activeTranscription = session
                 session.connect()
@@ -779,6 +788,8 @@ class PlaybackCaptureService : Service() {
     }
 
     private fun releaseAsr() {
+        // Switching providers (Doubao / Qwen / Fun-ASR / Local) or stopping immediately closes the
+        // previous realtime session; its stale callbacks are blocked by stop state and generation.
         reviewSegmenter = null
         collaboration?.cancelAll("asr_released")
         collaboration = null
