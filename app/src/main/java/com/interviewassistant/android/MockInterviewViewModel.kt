@@ -492,7 +492,7 @@ internal class MockInterviewViewModel(
             val failedSession = microphone
             microphone = null
             ++microphoneGeneration
-            failedSession?.recordingFile?.let { file -> runCatching { file.delete() } }
+            failedSession?.recordingFile?.let { file -> MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
             if (recordingAudioQuestionId == questionId) {
                 recordingAudioFile = null
                 recordingAudioQuestionId = null
@@ -574,7 +574,7 @@ internal class MockInterviewViewModel(
                     recordingAudioFile = file
                     recordingAudioQuestionId = boundQuestionId
                 } else {
-                    runCatching { file.delete() }
+                    MockInterviewVoiceAudioFiles.releaseAndDelete(file)
                 }
             }
             microphone = null
@@ -700,7 +700,7 @@ internal class MockInterviewViewModel(
     /** Deletes only this session's temporary original-answer WAV; never touches persistent storage. */
     private fun cleanupRecordingAudio() {
         stopPlaybackInternal(publishState = false)
-        recordingAudioFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        recordingAudioFile?.let { file -> MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
         recordingAudioFile = null
         recordingAudioQuestionId = null
     }
@@ -709,11 +709,11 @@ internal class MockInterviewViewModel(
         stopPlaybackInternal(publishState = false)
         runCatching { playback?.release() }
         playback = null
-        recordingAudioFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        recordingAudioFile?.let { file -> MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
         recordingAudioFile = null
         recordingAudioQuestionId = null
         recordingQuestionId = null
-        microphone?.recordingFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        microphone?.recordingFile?.let { file -> MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
         ttsFailure = null
     }
 

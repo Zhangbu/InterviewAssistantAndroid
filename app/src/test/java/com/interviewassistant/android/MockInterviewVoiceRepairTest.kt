@@ -1127,4 +1127,119 @@ class MockInterviewVoiceRepairTest {
         playback.stop()
         playback.release()
     }
+
+    @Test
+    fun startupCleanupRemovesStaleAnswerWavsLeftByCrashOrForceStop() {
+        val cache = File(System.getProperty("java.io.tmpdir") ?: ".", "voice-repair-restart-${System.nanoTime()}")
+            .apply { mkdirs() }
+        try {
+            val voiceDir = File(cache, MockInterviewVoiceAudioFiles.DIRECTORY_NAME).apply { mkdirs() }
+            val currentName = File(voiceDir, "answer-1730000000000-123456.wav")
+            val legacyNegativeNonce = File(voiceDir, "answer-1730000000001--98765.wav")
+            for (file in listOf(currentName, legacyNegativeNonce)) {
+                val recorder = WavFileRecorder(file)
+                recorder.write(shortArrayOf(100, -100, 200), 3)
+                recorder.closeAndFinalize()
+                assertTrue(file.isFile)
+            }
+
+            assertEquals(
+                "a fresh process has no protected takes and removes only stale app-private WAVs",
+                2,
+                MockInterviewVoiceAudioFiles.cleanupStale(cache),
+            )
+            assertFalse(currentName.exists())
+            assertFalse(legacyNegativeNonce.exists())
+            assertEquals(0, MockInterviewVoiceAudioFiles.cleanupStale(cache))
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupCleanupProtectsActiveRecordingDuringConcurrentCleanupUntilReleased() {
+        val cache = File(System.getProperty("java.io.tmpdir") ?: ".", "voice-repair-active-${System.nanoTime()}")
+            .apply { mkdirs() }
+        var activeFile: File? = null
+        try {
+            val voiceDir = File(cache, MockInterviewVoiceAudioFiles.DIRECTORY_NAME)
+            val active = MockInterviewVoiceAudioFiles.createRecordingFile(cache)
+            activeFile = active
+            assertEquals(voiceDir.canonicalFile, active.parentFile?.canonicalFile)
+            val recorder = WavFileRecorder(active)
+            recorder.write(shortArrayOf(300, -300), 2)
+            recorder.closeAndFinalize()
+            val stale = File(voiceDir, "answer-1-2.wav").apply { writeBytes(ByteArray(80) { 1 }) }
+
+            val start = CountDownLatch(1)
+            val cleaners = List(4) {
+                Thread {
+                    start.await()
+                    repeat(50) { MockInterviewVoiceAudioFiles.cleanupStale(cache) }
+                }
+            }
+            cleaners.forEach { it.start() }
+            start.countDown()
+            cleaners.forEach { it.join(5_000) }
+
+            assertFalse("stale take is removed by concurrent startup cleanup", stale.exists())
+            assertTrue("active recording must survive concurrent cleanup", active.isFile)
+            assertTrue(active.length() > WavFileRecorder.WAV_HEADER_BYTES)
+
+            assertTrue(MockInterviewVoiceAudioFiles.releaseAndDelete(active))
+            assertFalse(active.exists())
+            activeFile = null
+            active.writeBytes(ByteArray(80) { 2 })
+            assertEquals("released path is eligible for later crash-residue cleanup", 1,
+                MockInterviewVoiceAudioFiles.cleanupStale(cache))
+            assertFalse(active.exists())
+        } finally {
+            activeFile?.let { MockInterviewVoiceAudioFiles.releaseAndDelete(it) }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupCleanupNeverDeletesUnrelatedFilesOrTraversesOtherPrivateDirectories() {
+        val cache = File(System.getProperty("java.io.tmpdir") ?: ".", "voice-repair-unrelated-${System.nanoTime()}")
+            .apply { mkdirs() }
+        try {
+            val voiceDir = File(cache, MockInterviewVoiceAudioFiles.DIRECTORY_NAME).apply { mkdirs() }
+            val stale = File(voiceDir, "answer-10-20.wav").apply { writeBytes(ByteArray(80) { 1 }) }
+            val unrelated = listOf(
+                "answer-notes.wav",
+                "answer-10.wav",
+                "answer-10-20.wav.bak",
+                "answer-999-888.WAV",
+                "answer--10-20.wav",
+                "meeting-10-20.wav",
+            ).map { name -> File(voiceDir, name).apply { writeBytes(ByteArray(32) { 2 }) } }
+            val matchingDirectory = File(voiceDir, "answer-30-40.wav").apply { mkdirs() }
+            val nestedInMatchingDirectory = File(matchingDirectory, "answer-50-60.wav")
+                .apply { writeBytes(ByteArray(32) { 3 }) }
+            val unrelatedSubdir = File(voiceDir, "archive").apply { mkdirs() }
+            val nestedInUnrelatedSubdir = File(unrelatedSubdir, "answer-70-80.wav")
+                .apply { writeBytes(ByteArray(32) { 4 }) }
+            val outsideVoiceDir = File(cache, "answer-90-100.wav").apply { writeBytes(ByteArray(32) { 5 }) }
+            val otherPrivateDir = File(cache, "other_private_cache").apply { mkdirs() }
+            val otherPrivateAnswer = File(otherPrivateDir, "answer-110-120.wav")
+                .apply { writeBytes(ByteArray(32) { 6 }) }
+
+            assertEquals(1, MockInterviewVoiceAudioFiles.cleanupStale(cache))
+            assertFalse(stale.exists())
+            unrelated.forEach { assertTrue("unrelated file must remain: ${it.name}", it.isFile) }
+            assertTrue(matchingDirectory.isDirectory)
+            assertTrue(nestedInMatchingDirectory.isFile)
+            assertTrue(nestedInUnrelatedSubdir.isFile)
+            assertTrue(outsideVoiceDir.isFile)
+            assertTrue(otherPrivateAnswer.isFile)
+
+            val absentCache = File(cache, "absent")
+            assertEquals("cleanup must not create or scan a missing cache directory", 0,
+                MockInterviewVoiceAudioFiles.cleanupStale(absentCache))
+            assertFalse(File(absentCache, MockInterviewVoiceAudioFiles.DIRECTORY_NAME).exists())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
 }

@@ -84,6 +84,72 @@ private class AudioRecordPcmCapture(private val record: AudioRecord) : MockInter
 }
 
 /**
+ * Owns only the mock interview temporary-answer directory inside app-private cache.
+ * Active takes are protected under one lock; startup cleanup scans direct children of that single
+ * directory only, refuses symlinked/escaped directories and deletes only our exact WAV naming shape.
+ */
+internal object MockInterviewVoiceAudioFiles {
+    internal const val DIRECTORY_NAME = "mock_interview_voice"
+    private val ANSWER_FILE_NAME = Regex("""answer-\d+--?\d+\.wav""")
+    private val lock = Any()
+    private val protectedFiles = mutableSetOf<String>()
+
+    /** Reserves and protects a new unique file name before any component opens it for writing. */
+    fun createRecordingFile(baseDir: File): File = synchronized(lock) {
+        val dir = File(baseDir, DIRECTORY_NAME)
+        check(dir.isDirectory || dir.mkdirs() || dir.isDirectory) { "无法创建临时录音目录" }
+        var file: File
+        var offset = 0L
+        do {
+            val nonce = (System.nanoTime() and Long.MAX_VALUE) + offset
+            file = File(dir, "answer-${System.currentTimeMillis()}-$nonce.wav")
+            offset++
+        } while (file.exists() && offset < 1_000L)
+        check(!file.exists()) { "无法创建临时录音文件" }
+        protectedFiles += key(file)
+        file
+    }
+
+    /** Protects an injected/test recording file from startup cleanup while this process owns it. */
+    fun protect(file: File): File = synchronized(lock) {
+        protectedFiles += key(file)
+        file
+    }
+
+    /** Releases ownership and deletes only the given temporary file. */
+    fun releaseAndDelete(file: File): Boolean = synchronized(lock) {
+        protectedFiles -= key(file)
+        runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+    }
+
+    /**
+     * Deletes stale answer WAVs left by a crash or force-stop. Never recurses, never scans other
+     * cache/project locations, and skips files currently protected by an active recording.
+     */
+    fun cleanupStale(cacheDir: File?): Int {
+        if (cacheDir == null) return 0
+        val base = runCatching { cacheDir.canonicalFile }.getOrNull() ?: return 0
+        val dir = File(base, DIRECTORY_NAME)
+        return synchronized(lock) {
+            val dirCanonical = runCatching { dir.canonicalFile }.getOrNull() ?: return@synchronized 0
+            if (dirCanonical.parentFile != base || !dirCanonical.isDirectory) return@synchronized 0
+            val entries = runCatching { dirCanonical.listFiles() }.getOrNull() ?: return@synchronized 0
+            var deleted = 0
+            for (entry in entries) {
+                if (!ANSWER_FILE_NAME.matches(entry.name)) continue
+                val canonical = runCatching { entry.canonicalFile }.getOrNull() ?: continue
+                if (canonical.parentFile != dirCanonical || !canonical.isFile) continue
+                if (key(canonical) in protectedFiles) continue
+                if (runCatching { entry.delete() }.getOrDefault(false)) deleted++
+            }
+            deleted
+        }
+    }
+
+    private fun key(file: File): String = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+}
+
+/**
  * Streams raw 16 kHz mono PCM into a temporary local WAV file for same-question playback.
  * The file is owned by the ViewModel lifetime and deleted on re-record, finish, background or exit.
  */
@@ -197,11 +263,12 @@ internal class MockInterviewMicrophone(
             capture.release()
             throw failure
         }
-        val file = recordingFileFactory?.invoke() ?: defaultRecordingFile()
+        val file = recordingFileFactory?.invoke()?.let(MockInterviewVoiceAudioFiles::protect)
+            ?: defaultRecordingFile()
         val wav = try {
             WavFileRecorder(file)
         } catch (failure: Exception) {
-            runCatching { file.delete() }
+            MockInterviewVoiceAudioFiles.releaseAndDelete(file)
             asr.stop()
             capture.stop()
             capture.release()
@@ -237,7 +304,7 @@ internal class MockInterviewMicrophone(
 
     private fun defaultRecordingFile(): File {
         val base = appContext.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: ".")
-        return File(File(base, "mock_interview_voice"), "answer-${System.currentTimeMillis()}-${System.nanoTime()}.wav")
+        return MockInterviewVoiceAudioFiles.createRecordingFile(base)
     }
 
     @Synchronized override fun stop(): Boolean {

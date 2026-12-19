@@ -9,6 +9,12 @@ import androidx.lifecycle.ViewModelStoreOwner
 class InterviewApplication : Application(), ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
 
+    override fun onCreate() {
+        super.onCreate()
+        // Crash/force-stop can bypass ViewModel cleanup; remove only stale app-private temp WAVs.
+        runCatching { MockInterviewVoiceAudioFiles.cleanupStale(cacheDir) }
+    }
+
     internal val interviewSession by lazy {
         ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(this))
             .get(InterviewViewModel::class.java)
