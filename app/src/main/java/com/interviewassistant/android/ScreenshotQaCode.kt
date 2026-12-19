@@ -61,12 +61,29 @@ internal fun parseScreenshotQaAnswer(raw: String): List<ScreenshotQaAnswerSegmen
 private val SCREENSHOT_QA_MARKDOWN_HEADING = Regex("^#{1,6}\\s+")
 private val SCREENSHOT_QA_MARKDOWN_BOLD = Regex("\\*\\*([^*\\n]+)\\*\\*")
 private val SCREENSHOT_QA_MARKDOWN_RULE = Regex("^([-*_])(\\s*\\1){2,}$")
+private val SCREENSHOT_QA_MARKDOWN_QUOTE = Regex("^>[ \\t]+(.*)$")
 private val SCREENSHOT_QA_BLANK_RUN = Regex("\\n{3,}")
 
 /**
- * Cleans lightweight Markdown decorations (headings, bold, blockquotes, horizontal rules) from
- * prose so the interview answer reads as plain speakable text. It never truncates wording and is
- * never applied to fenced code blocks, which stay byte-for-byte intact.
+ * Strips a leading Markdown blockquote marker only when it is unambiguous: a single `>` plus
+ * whitespace followed by text that starts with a letter (after heading/bold cleanup). Comparison
+ * and shift expressions such as `>= 10`, `> 0`, `>x`, or `>>` are preserved verbatim.
+ */
+private fun stripScreenshotQaMarkdownQuote(line: String): String {
+    val match = SCREENSHOT_QA_MARKDOWN_QUOTE.matchEntire(line) ?: return line
+    val content = match.groupValues[1].trimStart()
+        .replace(SCREENSHOT_QA_MARKDOWN_HEADING, "")
+        .replace(SCREENSHOT_QA_MARKDOWN_BOLD, "$1")
+        .trimStart()
+    if (content.isEmpty() || !content.first().isLetter()) return line
+    return content
+}
+
+/**
+ * Cleans lightweight Markdown decorations (headings, bold, unambiguous blockquotes, horizontal
+ * rules) from prose so the interview answer reads as plain speakable text. It never truncates
+ * wording, preserves ambiguous `>` expressions, and is never applied to fenced code blocks, which
+ * stay byte-for-byte intact.
  */
 internal fun normalizeScreenshotQaProse(raw: String): String {
     if (raw.isBlank()) return ""
@@ -77,7 +94,7 @@ internal fun normalizeScreenshotQaProse(raw: String): String {
             when {
                 SCREENSHOT_QA_MARKDOWN_RULE.matches(trimmedStart.trimEnd()) -> ""
                 else -> {
-                    val withoutQuote = if (trimmedStart.startsWith(">")) trimmedStart.removePrefix(">").trimStart() else trimmedStart
+                    val withoutQuote = stripScreenshotQaMarkdownQuote(trimmedStart)
                     withoutQuote
                         .replace(SCREENSHOT_QA_MARKDOWN_HEADING, "")
                         .replace(SCREENSHOT_QA_MARKDOWN_BOLD, "$1")

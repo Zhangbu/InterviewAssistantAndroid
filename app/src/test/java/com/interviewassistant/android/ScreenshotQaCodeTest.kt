@@ -45,14 +45,47 @@ class ScreenshotQaCodeTest {
 
     @Test
     fun displayStripsMarkdownDecorationFromProseButKeepsCodeAndQuestionNumbers() {
-        val raw = "## 1. 消息队列\n**核心结论**：解耦、削峰。\n---\n> 2. 复杂度 O(log n)\n```python\n# comment **not bold**\nprint(1)\n```"
+        val raw = "## 1. 消息队列\n**核心结论**：解耦、削峰。\n---\n> 引用：2. 复杂度 O(log n)\n```python\n# comment **not bold**\nprint(1)\n```"
         val segments = parseScreenshotQaAnswer(raw)
         assertEquals(2, segments.size)
         val prose = (segments[0] as ScreenshotQaAnswerSegment.Prose).text
-        assertEquals("1. 消息队列\n核心结论：解耦、削峰。\n\n2. 复杂度 O(log n)", prose)
+        assertEquals("1. 消息队列\n核心结论：解耦、削峰。\n\n引用：2. 复杂度 O(log n)", prose)
         val code = segments[1] as ScreenshotQaAnswerSegment.Code
         assertEquals("python", code.language)
         assertEquals("# comment **not bold**\nprint(1)", code.code)
+    }
+
+    @Test
+    fun displayPreservesAmbiguousComparisonShiftOperatorsAndMultiQuestionNumbers() {
+        val raw = "x >= 10 且 y > 0 时继续。\n" +
+            "a >> 2 表示右移；mask >>= 1；\n" +
+            "1. 第一题：n > m 时取 n\n" +
+            "2. 第二题：a >>> 3 无符号右移\n" +
+            "> 0 与 >= 10 均保留\n" +
+            "> 明确引用内容\n" +
+            ">> 保留双大于号\n" +
+            "> **引用加粗**\n" +
+            "```kotlin\n" +
+            "val ok = x >= 10 && y > 0\n" +
+            "val shifted = a shr 2 // >> 保持原样\n" +
+            "```"
+        val segments = parseScreenshotQaAnswer(raw)
+        assertEquals(2, segments.size)
+        val prose = (segments[0] as ScreenshotQaAnswerSegment.Prose).text
+        assertTrue(prose.contains("x >= 10 且 y > 0 时继续。"))
+        assertFalse(prose.contains("x = 10"))
+        assertTrue(prose.contains("a >> 2 表示右移；mask >>= 1；"))
+        assertTrue(prose.contains("1. 第一题：n > m 时取 n"))
+        assertTrue(prose.contains("2. 第二题：a >>> 3 无符号右移"))
+        assertTrue(prose.contains("> 0 与 >= 10 均保留"))
+        assertTrue(prose.contains("明确引用内容"))
+        assertFalse(prose.contains("> 明确引用内容"))
+        assertTrue(prose.contains(">> 保留双大于号"))
+        assertTrue(prose.contains("引用加粗"))
+        assertFalse(prose.contains("> **引用加粗**"))
+        val code = segments[1] as ScreenshotQaAnswerSegment.Code
+        assertEquals("kotlin", code.language)
+        assertEquals("val ok = x >= 10 && y > 0\nval shifted = a shr 2 // >> 保持原样", code.code)
     }
 
     @Test
