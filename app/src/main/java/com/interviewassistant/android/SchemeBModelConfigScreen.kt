@@ -862,6 +862,15 @@ internal fun SchemeBModelConfigScreen(
                     }
                 }
 
+                ConfigMigrationCard(
+                    interview = interview,
+                    onImported = { imported ->
+                        credentials = imported
+                        error = ""
+                        savedNotice = context.getString(R.string.ui_b_settings_saved_notice)
+                    },
+                )
+
                 // General App Settings card (App Language, Remote Question Library, App Updates)
                 SchemeBCard(title = stringResource(R.string.ui_b_settings_general_title)) {
                     Text(
