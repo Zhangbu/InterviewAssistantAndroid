@@ -77,7 +77,7 @@
     <string name="mock_interview_setup_provider_section">在线出题与本地语音说明</string>
     <string name="mock_interview_provider_active">当前文字模型：%1$s</string>
     <string name="mock_interview_provider_missing">尚未配置文字模型供应商。请先前往服务设置完成配置后再生成题目。</string>
-    <string name="mock_interview_online_generate_disclosure">点击「生成题目」后将向当前所选文字模型发起线上请求，一次性生成完整题单（首版为先出题后逐题作答，非实时自适应追问）。</string>
+    <string name="mock_interview_online_generate_disclosure">点击「生成题目」后将向当前所选文字模型发起线上请求生成题单；作答确认后可按回答动态追问，并支持全语音轮转与文本回退。</string>
     <string name="mock_interview_local_asr_ready">本地麦克风转写：设备端已就绪（仅用于离线语音输入答案；出题与评分仍使用上方线上文字模型）。</string>
     <string name="mock_interview_local_asr_missing">尚未安装本地语音模型。你仍可直接打字作答，或前往设置引导安装离线语音模型。</string>
     <string name="mock_interview_action_generate">生成 %1$d 道面试题</string>
@@ -124,8 +124,12 @@
     <string name="mock_interview_voice_status_model_missing">本地离线语音模型未安装。请前往设置安装，或直接打字输入。</string>
     <string name="mock_interview_voice_status_meeting_busy">正式会议收音正在运行。模拟面试麦克风与其互斥，请先停止会议收音。</string>
     <string name="mock_interview_voice_status_error">麦克风转写暂不可用。可重试或继续使用键盘编辑。</string>
+    <string name="mock_interview_voice_retry_hint">可重试录音、重新录音补录，或直接在回答草稿中手动编辑；已有文字不会被覆盖。</string>
     <string name="mock_interview_action_start_recording">开始语音作答</string>
     <string name="mock_interview_action_stop_recording">停止录音</string>
+    <string name="mock_interview_action_retry_recording">重新录音</string>
+    <string name="mock_interview_action_play_recording">回听本题原声（仅本机临时）</string>
+    <string name="mock_interview_action_stop_playback">停止回听</string>
     <string name="mock_interview_partial_transcript_label">本地实时转写预览</string>
     <string name="mock_interview_action_insert_transcript">填入回答草稿</string>
     <string name="mock_interview_action_clear_transcript">清空预览</string>
@@ -140,12 +144,19 @@
     <string name="mock_interview_online_evaluate_disclosure">点击「结束并评估」将把本场题目与回答草稿发送至「%1$s」进行线上评分与复盘。</string>
     <string name="mock_interview_online_evaluate_provider_fallback">当前文字模型</string>
     <string name="mock_interview_action_finish_evaluate">结束并生成报告</string>
-    <string name="mock_interview_evaluate_stop_mic_hint">请先停止麦克风录音，再提交评估。</string>
-    <string name="mock_interview_evaluate_empty_hint">请至少填写或录入一道题的回答后再提交评估。</string>
+    <string name="mock_interview_action_finish_session">结束本次面试</string>
+    <string name="mock_interview_evaluate_stop_mic_hint">录音中也可直接结束：会先停止录音并保留已识别内容。</string>
+    <string name="mock_interview_evaluate_empty_hint">当前暂无答案：结束时仍保留草稿，不调用 AI 评分，也不会伪造报告。</string>
     <string name="mock_interview_dialog_evaluate_title">确认提交线上评估？</string>
     <string name="mock_interview_dialog_evaluate_partial_body">当前已作答 %1$d / %2$d 题（还有 %3$d 题未填写）。提交后将向当前文字模型发起线上评估请求，本地草稿均会保留。</string>
     <string name="mock_interview_dialog_evaluate_all_body">全部 %1$d 题均已有回答草稿。提交后将向当前文字模型发起线上评估请求并生成总评与逐题反馈。</string>
     <string name="mock_interview_action_confirm_evaluate">确认评估</string>
+    <string name="mock_interview_dialog_finish_title">确认结束本次模拟面试？</string>
+    <string name="mock_interview_dialog_finish_recording_body">将先停止录音并保留已识别内容，全部草稿保存在本机；若已有答案且已配置文字模型则继续请求评估，否则安全结束且不伪造评分报告。</string>
+    <string name="mock_interview_dialog_finish_provider_body">当前未配置文字模型。结束将把全部回答草稿保留在本机，不调用 AI 评分，也不会伪造评分报告。</string>
+    <string name="mock_interview_dialog_finish_empty_body">当前暂无作答记录。结束将安全停止本次面试并保留草稿，不会伪造评分报告。</string>
+    <string name="mock_interview_dialog_finish_partial_body">当前已作答 %1$d 题（还有 %2$d 题未填写）。结束仅作用于当前场次；已保存草稿保留在本机，不会伪造报告。</string>
+    <string name="mock_interview_action_confirm_finish">确认结束</string>
 
     <!-- 复盘报告阶段 -->
     <string name="mock_interview_report_score_label">综合评分</string>
@@ -187,4 +198,62 @@
     <!-- 无障碍描述 -->
     <string name="mock_interview_cd_audio_level">麦克风输入音量百分之 %1$d</string>
     <string name="mock_interview_cd_progress">面试作答进度：已答 %1$d 题，共 %2$d 题</string>
+
+    <!-- 面试官角色 / 难度 / 压力模式 / 语音设置 -->
+    <string name="mock_interview_setup_style_section">面试官与难度</string>
+    <string name="mock_interview_setup_style_subtitle">选择面试官视角、题目难度、压力模式和朗读方式。</string>
+    <string name="mock_interview_label_interviewer_role">面试官角色</string>
+    <string name="mock_interview_role_technical">技术面试官</string>
+    <string name="mock_interview_role_hr">HR 面试官</string>
+    <string name="mock_interview_role_hiring_manager">招聘经理</string>
+    <string name="mock_interview_role_peer">同级工程师</string>
+    <string name="mock_interview_label_difficulty">题目难度</string>
+    <string name="mock_interview_difficulty_junior">初级</string>
+    <string name="mock_interview_difficulty_intermediate">中级</string>
+    <string name="mock_interview_difficulty_senior">高级</string>
+    <string name="mock_interview_label_pressure_mode">面试风格</string>
+    <string name="mock_interview_pressure_normal">常规面试</string>
+    <string name="mock_interview_pressure_pressure">压力面试</string>
+    <string name="mock_interview_pressure_hint">压力面试会连续追问、质疑假设并加快节奏，但始终保持专业。</string>
+    <string name="mock_interview_label_tts">面试官语音朗读</string>
+    <string name="mock_interview_label_full_voice">全语音模式</string>
+    <string name="mock_interview_voice_auto_hint">朗读题目后自动开始录音作答；不可用时自动回退文字模式。</string>
+    <string name="mock_interview_full_voice_hint">全语音模式会依次朗读题目、自动录音并轮转下一题；失败或无权限时回退文字模式。</string>
+    <string name="mock_interview_local_knowledge_ready">本地知识库：已选 %1$d 个库，可作为出题参考。</string>
+    <string name="mock_interview_local_knowledge_none">本地知识库：未选择知识库，本场仅使用简历、项目、JD 与题库参考。</string>
+
+    <!-- 语音控制 -->
+    <string name="mock_interview_action_speak_question">朗读题目</string>
+    <string name="mock_interview_action_stop_speaking">停止朗读</string>
+    <string name="mock_interview_action_interrupt_listen">打断并开始作答</string>
+    <string name="mock_interview_voice_speaking">正在朗读题目…</string>
+    <string name="mock_interview_voice_listening">正在聆听你的回答…</string>
+    <string name="mock_interview_voice_fallback">语音不可用，已回退文字模式。</string>
+    <string name="mock_interview_action_retry_speak">重试朗读</string>
+    <string name="mock_interview_action_open_tts_settings">朗读设置</string>
+    <string name="mock_interview_tts_failure_engine_unavailable">未找到可用的系统 TTS 引擎。请在朗读设置中安装或启用引擎后重试；未自动打开麦克风。</string>
+    <string name="mock_interview_tts_failure_language_unavailable">当前 TTS 引擎缺少本题语言的语音数据。请在朗读设置中下载语音数据或重试；未自动打开麦克风。</string>
+    <string name="mock_interview_tts_failure_playback_error">朗读本题时播放失败。可重试朗读或打开朗读设置；未自动打开麦克风。</string>
+    <string name="mock_interview_tts_failure_interrupted">朗读被中断，未正常播完。可重试朗读；不会自动开始录音。</string>
+    <string name="mock_interview_badge_follow_up">动态追问</string>
+    <string name="mock_interview_badge_source">%1$s</string>
+    <string name="mock_interview_source_ai">AI 出题</string>
+    <string name="mock_interview_source_resume">简历深挖</string>
+    <string name="mock_interview_source_project">项目深挖</string>
+    <string name="mock_interview_source_jd">JD 匹配</string>
+    <string name="mock_interview_source_knowledge">本地知识库</string>
+    <string name="mock_interview_source_question_bank">题库参考</string>
+    <string name="mock_interview_source_follow_up">动态追问</string>
+
+    <!-- 多维评分 / 表达反馈 / 弱项训练 -->
+    <string name="mock_interview_report_dimensions_title">多维评分</string>
+    <string name="mock_interview_dimension_technical">技术准确性</string>
+    <string name="mock_interview_dimension_logic">逻辑与结构</string>
+    <string name="mock_interview_dimension_communication">表达与沟通</string>
+    <string name="mock_interview_dimension_job_fit">岗位匹配度</string>
+    <string name="mock_interview_report_answer_dimensions">本题维度评分</string>
+    <string name="mock_interview_report_expression_title">表达反馈</string>
+    <string name="mock_interview_report_weaknesses_title">弱项与专项训练</string>
+    <string name="mock_interview_report_weakness_item">%1$s（%2$d 分）</string>
+    <string name="mock_interview_action_weakness_training">针对此弱项专项训练</string>
 </resources>

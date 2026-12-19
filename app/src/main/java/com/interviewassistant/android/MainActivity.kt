@@ -540,6 +540,10 @@ class MainActivity : ComponentActivity() {
                              when (action) {
                                  MockInterviewAction.NavigateBack -> showMockInterview = false
                                  MockInterviewAction.OpenProviderSettings -> { showMockInterview = false; openMockProviderSettings = true }
+                                MockInterviewAction.OpenTtsSettings -> {
+                                    val opened = runCatching { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }.isSuccess
+                                    if (!opened) runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                                }
                                  MockInterviewAction.RequestImportResume -> resumePicker.launch(arrayOf("application/pdf",
                                      "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/*", "application/octet-stream"))
                                  MockInterviewAction.RequestImportProject -> projectPicker.launch(arrayOf("application/pdf",
@@ -549,6 +553,12 @@ class MainActivity : ComponentActivity() {
                                       showMockInterview = false
                                       jdImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                                   }
+                                 MockInterviewAction.InterruptSpeakingAndListen -> {
+                                     mockInterview.dispatch(MockInterviewAction.StopSpeaking, interview)
+                                     if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                         mockInterview.startRecording { PlaybackCaptureService.state.value.running }
+                                     } else mockMicrophonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                 }
                                  MockInterviewAction.StartRecording -> if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                      mockInterview.startRecording { PlaybackCaptureService.state.value.running }
                                  } else mockMicrophonePermission.launch(Manifest.permission.RECORD_AUDIO)
@@ -753,7 +763,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         interview.onAppBackgrounded()
         interview.cancelJdOcr(preserveDraft = true)
-        mockInterview.stopRecording()
+        mockInterview.onHostBackgrounded()
         super.onStop()
     }
 

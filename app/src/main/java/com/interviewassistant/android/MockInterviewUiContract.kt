@@ -55,6 +55,13 @@ internal data class MockInterviewMaterialOption(
  * UI-layer settings compatible with [MockInterviewSettings].
  * Interview language (`"zh-CN"` / `"en"`), UI language, and model ID remain independent.
  */
+internal enum class MockInterviewVoicePhase {
+    IDLE,
+    SPEAKING,
+    LISTENING,
+    TEXT_FALLBACK,
+}
+
 @Immutable
 internal data class MockInterviewUiSettings(
     val role: String = "",
@@ -68,6 +75,12 @@ internal data class MockInterviewUiSettings(
     val textProviderLabel: String? = null,
     val textProviderReady: Boolean = false,
     val localAsrModelReady: Boolean = false,
+    val interviewerRole: MockInterviewInterviewerRole = MockInterviewInterviewerRole.TECHNICAL,
+    val difficulty: MockInterviewDifficulty = MockInterviewDifficulty.INTERMEDIATE,
+    val pressureMode: MockInterviewPressureMode = MockInterviewPressureMode.NORMAL,
+    val fullVoiceMode: Boolean = false,
+    val ttsEnabled: Boolean = true,
+    val localKnowledgeLibraryCount: Int = 0,
 ) {
     val normalizedLanguage: String
         get() = if (language == MOCK_INTERVIEW_LANG_EN) MOCK_INTERVIEW_LANG_EN else MOCK_INTERVIEW_LANG_ZH
@@ -87,7 +100,12 @@ internal data class MockInterviewUiQuestion(
     val id: String,
     val text: String,
     val category: MockInterviewQuestionCategory = MockInterviewQuestionCategory.GENERAL,
-)
+    val source: String = MOCK_INTERVIEW_SOURCE_AI,
+    val parentQuestionId: String? = null,
+) {
+    val isFollowUp: Boolean
+        get() = !parentQuestionId.isNullOrBlank()
+}
 
 internal enum class MockInterviewRecordingStatus {
     IDLE,
@@ -108,6 +126,12 @@ internal data class MockInterviewRecordingState(
     val audioLevel: Float = 0f,
     val durationSeconds: Int = 0,
     val statusMessage: String? = null,
+    /** True when the just-recorded original WAV is temporarily available for same-question playback. */
+    val recordingAudioAvailable: Boolean = false,
+    val isPlayingRecording: Boolean = false,
+    val playbackStatusMessage: String? = null,
+    /** Question this recording/preview/audio belongs to; prevents attaching results to another question. */
+    val questionId: String? = null,
 ) {
     val isActive: Boolean
         get() = status == MockInterviewRecordingStatus.STARTING ||
@@ -151,6 +175,8 @@ internal data class MockInterviewUiAnswerReport(
     val score: Int,
     val feedback: String,
     val suggestedAnswer: String,
+    val dimensions: MockInterviewScoreDimensions? = null,
+    val expressionFeedback: String = "",
 )
 
 @Immutable
@@ -161,6 +187,8 @@ internal data class MockInterviewUiReport(
     val improvements: List<String>,
     val answers: List<MockInterviewUiAnswerReport>,
     val isValidated: Boolean = true,
+    val dimensions: MockInterviewScoreDimensions? = null,
+    val weaknesses: List<MockInterviewWeakness> = emptyList(),
 ) {
     fun answerFor(questionId: String): MockInterviewUiAnswerReport? =
         answers.firstOrNull { it.questionId == questionId }
@@ -204,8 +232,32 @@ internal data class MockInterviewUiState(
     val isPreparingQuestionBank: Boolean = false,
     val isMeetingCaptureActive: Boolean = false,
     val progressStatusText: String? = null,
+    val voicePhase: MockInterviewVoicePhase = MockInterviewVoicePhase.IDLE,
     val isOfflineSyntheticPreview: Boolean = false,
+    val ttsFailure: MockInterviewTtsFailure? = null,
 ) {
+    val isSpeaking: Boolean
+        get() = voicePhase == MockInterviewVoicePhase.SPEAKING
+
+    val isListening: Boolean
+        get() = voicePhase == MockInterviewVoicePhase.LISTENING
+
+    val isVoiceFallback: Boolean
+        get() = voicePhase == MockInterviewVoicePhase.TEXT_FALLBACK
+
+    val canSpeakQuestion: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING &&
+            !isSubmitting &&
+            !recording.isActive &&
+            !isSpeaking &&
+            !recording.isPlayingRecording &&
+            currentQuestion != null
+
+    val canInterruptSpeaking: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING &&
+            !isSubmitting &&
+            isSpeaking
+
     val safeQuestionIndex: Int
         get() = if (questions.isEmpty()) 0 else currentQuestionIndex.coerceIn(0, questions.lastIndex)
 
@@ -239,12 +291,30 @@ internal data class MockInterviewUiState(
             answeredCount > 0 &&
             settings.textProviderReady
 
+    /**
+     * Finishing the session is decoupled from AI evaluation. Recording can be stopped and its
+     * tail preserved, zero answers or a missing provider end safely with preserved drafts and no
+     * fabricated report.
+     */
+    val canFinishSession: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING && !isSubmitting
+
     val canStartRecording: Boolean
         get() = stage == MockInterviewUiStage.ANSWERING &&
             !isSubmitting &&
             !isMeetingCaptureActive &&
             settings.localAsrModelReady &&
-            !recording.isActive
+            !recording.isActive &&
+            !recording.isPlayingRecording
+
+    val canPlayRecording: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING &&
+            !isSubmitting &&
+            !recording.isActive &&
+            !isSpeaking &&
+            recording.recordingAudioAvailable &&
+            !recording.isPlayingRecording &&
+            (recording.questionId == null || recording.questionId == currentQuestion?.id)
 }
 
 /**
@@ -257,6 +327,7 @@ internal sealed interface MockInterviewAction {
     data object NavigateBack : MockInterviewAction
     data class SelectTab(val tab: MockInterviewTab) : MockInterviewAction
     data object OpenProviderSettings : MockInterviewAction
+    data object OpenTtsSettings : MockInterviewAction
     data object StartNewSession : MockInterviewAction
 
     // Setup stage
@@ -272,6 +343,11 @@ internal sealed interface MockInterviewAction {
     data object RequestGenerateQuestions : MockInterviewAction
     data object PrepareQuestionBank : MockInterviewAction
     data object CancelQuestionBankPreparation : MockInterviewAction
+    data class SelectInterviewerRole(val role: MockInterviewInterviewerRole) : MockInterviewAction
+    data class SelectDifficulty(val difficulty: MockInterviewDifficulty) : MockInterviewAction
+    data class TogglePressureMode(val enabled: Boolean) : MockInterviewAction
+    data class ToggleFullVoiceMode(val enabled: Boolean) : MockInterviewAction
+    data class ToggleTts(val enabled: Boolean) : MockInterviewAction
 
     // Generating / Evaluating cancellation
     data object CancelActiveRequest : MockInterviewAction
@@ -286,6 +362,11 @@ internal sealed interface MockInterviewAction {
     data object ClearTranscriptPreview : MockInterviewAction
     data object StartRecording : MockInterviewAction
     data object StopRecording : MockInterviewAction
+    data object PlayRecording : MockInterviewAction
+    data object StopPlayback : MockInterviewAction
+    data object SpeakCurrentQuestion : MockInterviewAction
+    data object StopSpeaking : MockInterviewAction
+    data object InterruptSpeakingAndListen : MockInterviewAction
     data object RequestEvaluateAnswers : MockInterviewAction
     data object ReturnToSetup : MockInterviewAction
 
@@ -293,6 +374,7 @@ internal sealed interface MockInterviewAction {
     data object ReturnToAnswering : MockInterviewAction
     data object RequestReEvaluate : MockInterviewAction
     data class CopySuggestedAnswer(val questionId: String, val text: String) : MockInterviewAction
+    data class StartWeaknessTraining(val weaknessId: String) : MockInterviewAction
 
     // History stage
     data class ResumeHistorySession(val sessionId: String) : MockInterviewAction
