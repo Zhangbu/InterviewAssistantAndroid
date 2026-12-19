@@ -33,6 +33,7 @@ internal class ScreenshotQaController(
     ) -> ScreenshotQaCall,
     private val visionCall: (
         credentials: Credentials,
+        target: ScreenshotQaVisionTarget,
         system: String,
         prompt: String,
         images: List<JdAiImage>,
@@ -55,10 +56,26 @@ internal class ScreenshotQaController(
     fun refreshProviders() {
         val secrets = credentials()
         val current = mutable.value
+        val pending = current.pendingConsent
+        val target = runCatching { screenshotQaVisionTarget(secrets) }.getOrNull()
+        val consentStillValid = pending == null || (target != null && target.matches(pending))
         mutable.value = current.copy(
             textProviderLabel = selectedTextModelLabel(secrets).orEmpty(),
             visionProviderLabel = selectedVisionModelLabel(secrets).orEmpty(),
             visionUnavailableReason = jdImageVisionUnavailableReason(secrets),
+            phase = if (!consentStillValid && current.phase == ScreenshotQaPhase.AWAITING_CONSENT) {
+                if (current.ocrText.isNotBlank()) ScreenshotQaPhase.OCR_READY else ScreenshotQaPhase.IDLE
+            } else {
+                current.phase
+            },
+            pendingConsent = if (consentStillValid) current.pendingConsent else null,
+            approvedConsentFingerprint = if (consentStillValid) current.approvedConsentFingerprint else null,
+            error = if (!consentStillValid) {
+                "视觉模型或目标服务地址已变更，请重新点击识题并确认上传。"
+            } else {
+                current.error
+            },
+            notice = if (!consentStillValid) "" else current.notice,
         )
     }
 
@@ -172,11 +189,16 @@ internal class ScreenshotQaController(
         val current = mutable.value
         if (current.isBusy) return
         val changed = text != current.ocrText
+        val charCount = text.trim().length
         mutable.value = current.copy(
             ocrText = text,
             phase = if (text.isBlank()) ScreenshotQaPhase.IDLE else ScreenshotQaPhase.OCR_READY,
             answer = if (changed) "" else current.answer,
-            error = "",
+            error = if (charCount > SCREENSHOT_QA_MAX_TEXT_CHARS) {
+                screenshotQaTextTooLongMessage(charCount)
+            } else {
+                ""
+            },
             pendingConsent = null,
             approvedConsentFingerprint = null,
         )
@@ -221,10 +243,16 @@ internal class ScreenshotQaController(
                                 error = "没有识别到文字，请重新选择清晰、完整的截图。",
                             )
                         } else {
+                            val charCount = text.trim().length
                             mutable.value = mutable.value.copy(
                                 phase = ScreenshotQaPhase.OCR_READY,
                                 ocrText = text,
                                 notice = "本机 OCR 识题完成，图片未上传。可校对文字后开始分析。",
+                                error = if (charCount > SCREENSHOT_QA_MAX_TEXT_CHARS) {
+                                    screenshotQaTextTooLongMessage(charCount)
+                                } else {
+                                    ""
+                                },
                             )
                         }
                     }
@@ -250,6 +278,15 @@ internal class ScreenshotQaController(
         if (current.isBusy) return
         if (current.ocrText.isBlank()) {
             mutable.value = current.copy(error = "请先完成本机 OCR 识题，或输入题目文字。", notice = "")
+            return
+        }
+        val charCount = current.ocrText.trim().length
+        if (charCount > SCREENSHOT_QA_MAX_TEXT_CHARS) {
+            mutable.value = current.copy(
+                phase = ScreenshotQaPhase.OCR_READY,
+                error = screenshotQaTextTooLongMessage(charCount),
+                notice = "",
+            )
             return
         }
         val secrets = credentials()
@@ -349,9 +386,19 @@ internal class ScreenshotQaController(
             )
             return
         }
-        val provider = selectedVisionProvider(secrets)
-        val label = selectedVisionModelLabel(secrets)
-        if (provider == null || label == null) {
+        val target = try {
+            screenshotQaVisionTarget(secrets)
+        } catch (error: Exception) {
+            mutable.value = current.copy(
+                phase = if (current.answer.isNotBlank()) current.phase else ScreenshotQaPhase.IDLE,
+                error = "视觉服务地址配置无效：${screenshotQaSafeErrorMessage(error)}",
+                notice = "",
+                pendingConsent = null,
+                approvedConsentFingerprint = null,
+            )
+            return
+        }
+        if (target == null) {
             mutable.value = current.copy(
                 phase = if (current.answer.isNotBlank()) current.phase else ScreenshotQaPhase.IDLE,
                 error = "请先在模型配置中配置并选择视觉 AI 服务商和模型，或改用本机 OCR 识题。",
@@ -362,19 +409,19 @@ internal class ScreenshotQaController(
             return
         }
         val consent = screenshotQaUploadConsent(
-            providerLabel = label,
+            target = target,
             focus = current.focus,
             images = current.images,
             token = "consent-${++consentTokenCounter}",
         )
         // Every vision upload requires a fresh explicit confirmation for this exact
-        // provider/model/focus/image-order fingerprint. Nothing is encoded before confirm.
+        // provider/model/endpoint/focus/image-order fingerprint. Nothing is encoded before confirm.
         mutable.value = current.copy(
             mode = ScreenshotQaMode.VISION_MODEL,
             phase = ScreenshotQaPhase.AWAITING_CONSENT,
             error = "",
             notice = "",
-            providerLabel = label,
+            providerLabel = target.label,
             pendingConsent = consent,
             approvedConsentFingerprint = null,
         )
@@ -407,13 +454,23 @@ internal class ScreenshotQaController(
             )
             return
         }
-        val currentLabel = selectedVisionModelLabel(secrets)
-        if (currentLabel != pending.providerLabel) {
+        val target = try {
+            screenshotQaVisionTarget(secrets)
+        } catch (error: Exception) {
             mutable.value = current.copy(
                 phase = ScreenshotQaPhase.IDLE,
                 pendingConsent = null,
                 approvedConsentFingerprint = null,
-                error = "视觉模型已变更，请重新点击识题并确认上传。",
+                error = "视觉服务地址配置无效：${screenshotQaSafeErrorMessage(error)}",
+            )
+            return
+        }
+        if (target == null || !target.matches(pending)) {
+            mutable.value = current.copy(
+                phase = ScreenshotQaPhase.IDLE,
+                pendingConsent = null,
+                approvedConsentFingerprint = null,
+                error = "视觉模型或目标服务地址已变更，请重新点击识题并确认上传。",
             )
             return
         }
@@ -423,7 +480,7 @@ internal class ScreenshotQaController(
             error = "",
             notice = "",
         )
-        startVisionAnalysis(secrets, pending)
+        startVisionAnalysis(secrets, target, pending)
     }
 
     fun cancelUploadConsent() {
@@ -438,7 +495,11 @@ internal class ScreenshotQaController(
         )
     }
 
-    private fun startVisionAnalysis(secrets: Credentials, consent: ScreenshotQaUploadConsent) {
+    private fun startVisionAnalysis(
+        secrets: Credentials,
+        target: ScreenshotQaVisionTarget,
+        consent: ScreenshotQaUploadConsent,
+    ) {
         val current = mutable.value
         if (current.approvedConsentFingerprint != consent.fingerprint) return
         if (current.mode != ScreenshotQaMode.VISION_MODEL ||
@@ -453,13 +514,20 @@ internal class ScreenshotQaController(
             )
             return
         }
+        val currentTarget = try {
+            screenshotQaVisionTarget(secrets)
+        } catch (_: Exception) {
+            null
+        }
         if (jdImageVisionUnavailableReason(secrets) != null ||
-            selectedVisionModelLabel(secrets) != consent.providerLabel) {
+            currentTarget == null ||
+            currentTarget != target ||
+            !currentTarget.matches(consent)) {
             mutable.value = current.copy(
                 phase = ScreenshotQaPhase.IDLE,
                 pendingConsent = null,
                 approvedConsentFingerprint = null,
-                error = "视觉模型或凭证已变更，请重新点击识题并确认上传。",
+                error = "视觉模型或目标服务地址已变更，请重新点击识题并确认上传。",
             )
             return
         }
@@ -476,6 +544,7 @@ internal class ScreenshotQaController(
             progressDone = 0,
             progressTotal = 0,
             pendingConsent = null,
+            approvedConsentFingerprint = null,
         )
         activeJob = scope.launch {
             try {
@@ -492,6 +561,7 @@ internal class ScreenshotQaController(
                 val prompt = screenshotQaVisionPrompt(focus, images.size)
                 val call = visionCall(
                     secrets,
+                    target,
                     system,
                     prompt,
                     payload,
@@ -512,7 +582,7 @@ internal class ScreenshotQaController(
                                     mutable.value = mutable.value.copy(
                                         phase = ScreenshotQaPhase.DONE,
                                         answer = text,
-                                        notice = "视觉模型分析完成。截图已按确认发送至 ${consent.providerLabel}。",
+                                        notice = "视觉模型分析完成。截图已按确认发送至 ${consent.providerLabel}（${consent.endpoint}）。",
                                     )
                                 } else {
                                     mutable.value = mutable.value.copy(
@@ -548,24 +618,56 @@ internal class ScreenshotQaController(
 
     fun cancelActive() {
         val current = mutable.value
-        if (!current.isBusy && current.pendingConsent == null) return
+        if (!current.isBusy && current.pendingConsent == null && current.approvedConsentFingerprint == null) return
+        cancelWorkAndInvalidateConsent()
+    }
+
+    /**
+     * Leaving the screenshot Q&A page or navigating to model settings cancels active OCR/network
+     * work, invalidates pending and already-approved upload consent, and bumps the request id so
+     * late callbacks can never restore a result. Images and editable OCR drafts are preserved.
+     */
+    fun onPageLeft() {
+        cancelWorkAndInvalidateConsent()
+    }
+
+    /**
+     * Host background/stop (including launching the system photo picker) cancels active OCR or
+     * network work and invalidates upload consent while keeping images and OCR drafts intact.
+     */
+    fun onHostStopped() {
+        cancelWorkAndInvalidateConsent()
+    }
+
+    private fun cancelWorkAndInvalidateConsent() {
+        val current = mutable.value
+        val wasBusy = current.isBusy
+        val hadPendingConsent = current.pendingConsent != null
+        val hadApprovedConsent = current.approvedConsentFingerprint != null
+        val hadConsent = hadPendingConsent || hadApprovedConsent
         requestId += 1
         activeJob?.cancel()
         activeJob = null
         activeCall?.cancel()
         activeCall = null
-        val hadConsent = current.pendingConsent != null
+        val nextPhase = when {
+            wasBusy || current.phase == ScreenshotQaPhase.AWAITING_CONSENT ->
+                if (current.ocrText.isNotBlank()) ScreenshotQaPhase.OCR_READY else ScreenshotQaPhase.IDLE
+            else -> current.phase
+        }
+        val nextNotice = when {
+            wasBusy && hadConsent -> "已取消当前请求并作废上传授权，已保留图片与已生成内容。"
+            wasBusy -> "已取消当前请求，已保留图片与已生成内容。"
+            hadPendingConsent -> "已取消上传，截图未发送。"
+            hadApprovedConsent -> "已作废上传授权，截图未发送。"
+            else -> current.notice
+        }
         mutable.value = current.copy(
-            phase = when {
-                current.phase == ScreenshotQaPhase.AWAITING_CONSENT ->
-                    if (current.ocrText.isNotBlank()) ScreenshotQaPhase.OCR_READY else ScreenshotQaPhase.IDLE
-                current.ocrText.isNotBlank() -> ScreenshotQaPhase.OCR_READY
-                else -> ScreenshotQaPhase.IDLE
-            },
+            phase = nextPhase,
             pendingConsent = null,
             approvedConsentFingerprint = null,
-            notice = if (hadConsent) "已取消上传，截图未发送。" else "已取消当前请求，已保留图片与已生成内容。",
-            error = "",
+            notice = nextNotice,
+            error = if (wasBusy || hadConsent) "" else current.error,
         )
     }
 
@@ -594,5 +696,7 @@ internal class ScreenshotQaController(
         activeJob = null
         activeCall?.cancel()
         activeCall = null
+        val current = mutable.value
+        mutable.value = current.copy(pendingConsent = null, approvedConsentFingerprint = null)
     }
 }

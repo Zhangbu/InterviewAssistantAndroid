@@ -120,10 +120,20 @@ class ScreenshotQaCodeTest {
         assertTrue(userPrompt.contains("2 张"))
         assertTrue(userPrompt.contains("SQL"))
 
+        val atLimit = "a".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS)
+        val fullPrompt = screenshotQaTextUserPrompt(ScreenshotQaFocus.AUTO, atLimit, 1)
+        assertTrue(fullPrompt.contains(atLimit))
+
         val oversized = "a".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS + 500)
-        val truncatedPrompt = screenshotQaTextUserPrompt(ScreenshotQaFocus.AUTO, oversized, 1)
-        assertTrue(truncatedPrompt.contains("a".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS)))
-        assertFalse(truncatedPrompt.contains("a".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS + 1)))
+        val failure = kotlin.runCatching {
+            screenshotQaTextUserPrompt(ScreenshotQaFocus.AUTO, oversized, 1)
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException)
+        assertTrue(failure!!.message!!.contains("超过 $SCREENSHOT_QA_MAX_TEXT_CHARS"))
+        val tooLongMessage = screenshotQaTextTooLongMessage(oversized.length)
+        assertTrue(tooLongMessage.contains("${oversized.length}"))
+        assertTrue(tooLongMessage.contains("超过 $SCREENSHOT_QA_MAX_TEXT_CHARS"))
+        assertTrue(tooLongMessage.contains("不会发送截断内容"))
 
         val visionPrompt = screenshotQaVisionPrompt(ScreenshotQaFocus.CODE_REVIEW, 3)
         assertTrue(visionPrompt.contains("共 3 张"))
@@ -145,6 +155,25 @@ class ScreenshotQaCodeTest {
         val long = "x".repeat(500)
         assertEquals(240, screenshotQaSafeErrorText(long).length)
         assertEquals("请检查图片或服务设置后重试。", screenshotQaSafeErrorMessage(IllegalStateException()))
+    }
+
+    @Test
+    fun screenshotQaHostWiringCancelsOnBackSettingsAndStop() {
+        val sourceRoot = listOf(
+            File("src/main/java/com/interviewassistant/android"),
+            File("app/src/main/java/com/interviewassistant/android"),
+        ).firstOrNull { it.isDirectory }
+        assertTrue("source directory must exist", sourceRoot != null)
+        val main = File(sourceRoot, "MainActivity.kt").readText()
+        val backBlock = Regex("onBack\\s*=\\s*\\{([^}]*)}").find(main)?.groupValues?.get(1)
+        assertTrue(backBlock != null && backBlock.contains("screenshotQa.onPageLeft()"))
+        assertTrue(backBlock!!.contains("showScreenshotQa = false"))
+        val settingsBlock = Regex("onOpenProviderSettings\\s*=\\s*\\{([^}]*)}").find(main)?.groupValues?.get(1)
+        assertTrue(settingsBlock != null && settingsBlock.contains("screenshotQa.onPageLeft()"))
+        assertTrue(settingsBlock!!.contains("openMockProviderSettings = true"))
+        val stopBlock = Regex("override fun onStop\\(\\)\\s*\\{([^}]*)}").find(main)?.groupValues?.get(1)
+        assertTrue(stopBlock != null && stopBlock.contains("screenshotQa.onHostStopped()"))
+        assertFalse(stopBlock!!.contains("screenshotQa.cancelUploadConsent()"))
     }
 
     @Test

@@ -33,6 +33,7 @@ class ScreenshotQaControllerTest {
 
     private data class VisionInvocation(
         val credentials: Credentials,
+        val target: ScreenshotQaVisionTarget,
         val system: String,
         val prompt: String,
         val images: List<JdAiImage>,
@@ -75,10 +76,10 @@ class ScreenshotQaControllerTest {
                     textInvocations += TextInvocation(credentials, system, question, onToken, onDone, call)
                 }
             },
-            visionCall = { credentials, system, prompt, images, onToken, onDone ->
+            visionCall = { credentials, target, system, prompt, images, onToken, onDone ->
                 FakeCall().also { call ->
                     visionInvocations += VisionInvocation(
-                        credentials, system, prompt, images, onToken, onDone, call,
+                        credentials, target, system, prompt, images, onToken, onDone, call,
                     )
                 }
             },
@@ -90,6 +91,35 @@ class ScreenshotQaControllerTest {
             deepSeekKey = "text-secret-key",
             model = DEFAULT_DEEPSEEK_MODEL,
             deepSeekSupportsImages = true,
+        )
+
+        fun visionProfile(
+            id: String,
+            name: String = "Acme Vision",
+            baseUrl: String = "https://a.example/v1",
+            model: String = "vision-1",
+        ) = ProviderProfile(
+            id = id,
+            name = name,
+            baseUrl = baseUrl,
+            apiKey = "vision-secret-key",
+            models = listOf(model),
+            selectedModel = model,
+            protocol = ProviderProtocol.OPENAI_COMPATIBLE,
+            supportsImages = true,
+        )
+
+        fun customVisionCredentials(
+            profile: ProviderProfile,
+            vararg extraProfiles: ProviderProfile,
+        ) = Credentials(
+            providers = listOf(profile) + extraProfiles,
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = profile.id,
+            visionProviderId = CUSTOM_PROVIDER_ID,
+            visionCustomProviderId = profile.id,
+            visionModel = profile.selectedModel,
+            visionSupportsImages = true,
         )
     }
 
@@ -320,10 +350,16 @@ class ScreenshotQaControllerTest {
         assertNotNull(consent)
         consent!!
         assertEquals("DeepSeek · $DEFAULT_DEEPSEEK_MODEL", consent.providerLabel)
+        assertEquals(DEEPSEEK_PROVIDER_ID, consent.providerId)
+        assertEquals("DeepSeek", consent.providerName)
+        assertEquals(DEFAULT_DEEPSEEK_MODEL, consent.model)
+        assertEquals("https://api.deepseek.com/chat/completions", consent.endpoint)
+        assertEquals(ProviderProtocol.OPENAI_COMPATIBLE, consent.protocol)
         assertEquals(2, consent.imageCount)
         assertEquals(listOf("first", "second"), consent.imageIds)
         assertEquals(ScreenshotQaFocus.SQL, consent.focus)
         assertTrue(consent.token.isNotBlank())
+        assertTrue(consent.fingerprint.contains(consent.endpoint))
         assertFalse(consent.providerLabel.contains("text-secret-key"))
         assertTrue(harness.encoderCalls.isEmpty())
         assertTrue(harness.visionInvocations.isEmpty())
@@ -440,8 +476,14 @@ class ScreenshotQaControllerTest {
         controller.requestVisionAnalysis()
         val first = controller.state.value.pendingConsent!!
         controller.confirmUploadConsent(first.token)
+        assertNull(controller.state.value.approvedConsentFingerprint)
         harness.visionInvocations.single().onDone(null)
-        assertEquals(ScreenshotQaPhase.DONE, controller.state.value.phase)
+        var state = controller.state.value
+        assertEquals(ScreenshotQaPhase.DONE, state.phase)
+        assertEquals(1, harness.visionInvocations.size)
+        assertNull(state.pendingConsent)
+        assertNull(state.approvedConsentFingerprint)
+        controller.confirmUploadConsent(first.token)
         assertEquals(1, harness.visionInvocations.size)
 
         controller.requestVisionAnalysis()
@@ -451,6 +493,8 @@ class ScreenshotQaControllerTest {
         assertEquals(1, harness.visionInvocations.size)
         controller.confirmUploadConsent(second.token)
         assertEquals(2, harness.visionInvocations.size)
+        state = controller.state.value
+        assertNull(state.approvedConsentFingerprint)
     }
 
     @Test
@@ -607,5 +651,301 @@ class ScreenshotQaControllerTest {
         assertEquals(ScreenshotQaPhase.IDLE, state.phase)
         invocation.onToken("迟到")
         assertEquals("", controller.state.value.answer)
+    }
+
+    @Test
+    fun sameNamedProviderWithDifferentBaseUrlRejectsOldConsentAndSendsOnlyToNewEndpoint() {
+        val firstProfile = visionProfile(id = "a", baseUrl = "https://a.example/v1")
+        val secondProfile = visionProfile(id = "b", baseUrl = "https://b.example/v1")
+        val harness = Harness(customVisionCredentials(firstProfile, secondProfile))
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("first", "second")))
+        controller.requestVisionAnalysis()
+
+        val firstConsent = controller.state.value.pendingConsent!!
+        assertEquals("Acme Vision · vision-1", firstConsent.providerLabel)
+        assertEquals("custom:a", firstConsent.providerId)
+        assertEquals("https://a.example/v1/chat/completions", firstConsent.endpoint)
+        assertEquals("Acme Vision", firstConsent.providerName)
+
+        // Same display name and model, but a different provider/base URL: the old prompt must not
+        // authorize a send to the new address.
+        harness.credentials = customVisionCredentials(secondProfile, firstProfile)
+        controller.confirmUploadConsent(firstConsent.token)
+        assertTrue(controller.state.value.error.contains("目标服务地址已变更"))
+        assertNull(controller.state.value.pendingConsent)
+        assertNull(controller.state.value.approvedConsentFingerprint)
+        assertTrue(harness.encoderCalls.isEmpty())
+        assertTrue(harness.visionInvocations.isEmpty())
+
+        controller.requestVisionAnalysis()
+        val secondConsent = controller.state.value.pendingConsent!!
+        assertEquals("custom:b", secondConsent.providerId)
+        assertEquals("https://b.example/v1/chat/completions", secondConsent.endpoint)
+        assertNotEquals(firstConsent.token, secondConsent.token)
+        assertNotEquals(firstConsent.fingerprint, secondConsent.fingerprint)
+
+        // Old token is still refused after a new prompt appears.
+        controller.confirmUploadConsent(firstConsent.token)
+        assertTrue(harness.encoderCalls.isEmpty())
+        controller.confirmUploadConsent(secondConsent.token)
+        val invocation = harness.visionInvocations.single()
+        assertEquals("https://b.example/v1/chat/completions", invocation.target.endpoint)
+        assertEquals("custom:b", invocation.target.providerId)
+        assertEquals("b", invocation.credentials.visionCustomProviderId)
+    }
+
+    @Test
+    fun editingBaseUrlOfSameProviderInvalidatesPendingConsentAndRequiresReconfirm() {
+        val original = visionProfile(id = "a", baseUrl = "https://a.example/v1")
+        val harness = Harness(customVisionCredentials(original))
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("img-1")))
+        controller.requestVisionAnalysis()
+        val oldConsent = controller.state.value.pendingConsent!!
+
+        val edited = original.copy(baseUrl = "https://a.example/v2/v1")
+        harness.credentials = customVisionCredentials(edited)
+        controller.refreshProviders()
+        assertNull(controller.state.value.pendingConsent)
+        assertEquals(ScreenshotQaPhase.IDLE, controller.state.value.phase)
+        assertTrue(controller.state.value.error.contains("目标服务地址已变更"))
+
+        controller.confirmUploadConsent(oldConsent.token)
+        assertTrue(harness.encoderCalls.isEmpty())
+        assertTrue(harness.visionInvocations.isEmpty())
+
+        controller.requestVisionAnalysis()
+        val newConsent = controller.state.value.pendingConsent!!
+        assertEquals("custom:a", newConsent.providerId)
+        assertEquals("https://a.example/v2/v1/chat/completions", newConsent.endpoint)
+        assertNotEquals(oldConsent.fingerprint, newConsent.fingerprint)
+        controller.confirmUploadConsent(newConsent.token)
+        val invocation = harness.visionInvocations.single()
+        assertEquals("https://a.example/v2/v1/chat/completions", invocation.target.endpoint)
+    }
+
+    @Test
+    fun confirmedConsentIsNotRetainedAfterSuccessFailureOrCancel() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("a")))
+        controller.requestVisionAnalysis()
+        val consent = controller.state.value.pendingConsent!!
+        controller.confirmUploadConsent(consent.token)
+        val invocation = harness.visionInvocations.single()
+        assertEquals(consent.fingerprint, invocation.target.let { target ->
+            screenshotQaUploadConsent(target, ScreenshotQaFocus.AUTO, listOf(ScreenshotQaImage("a"))).fingerprint
+        })
+        assertNull(controller.state.value.approvedConsentFingerprint)
+
+        invocation.onDone("failed")
+        assertEquals(ScreenshotQaPhase.ERROR, controller.state.value.phase)
+        assertNull(controller.state.value.pendingConsent)
+        assertNull(controller.state.value.approvedConsentFingerprint)
+        controller.confirmUploadConsent(consent.token)
+        assertEquals(1, harness.visionInvocations.size)
+
+        controller.requestVisionAnalysis()
+        val retry = controller.state.value.pendingConsent!!
+        controller.confirmUploadConsent(retry.token)
+        assertEquals(2, harness.visionInvocations.size)
+        controller.onPageLeft()
+        assertNull(controller.state.value.pendingConsent)
+        assertNull(controller.state.value.approvedConsentFingerprint)
+        controller.confirmUploadConsent(retry.token)
+        assertEquals(2, harness.visionInvocations.size)
+    }
+
+    @Test
+    fun onPageLeftCancelsActiveVisionInvalidatesConsentAndPreservesDraft() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("a", "b")))
+        controller.updateOcrText("保留的 OCR 草稿")
+        controller.requestVisionAnalysis()
+        assertEquals(ScreenshotQaPhase.AWAITING_CONSENT, controller.state.value.phase)
+        val pendingToken = controller.state.value.pendingConsent!!.token
+
+        controller.onPageLeft()
+        var state = controller.state.value
+        assertNull(state.pendingConsent)
+        assertNull(state.approvedConsentFingerprint)
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals("保留的 OCR 草稿", state.ocrText)
+        assertEquals(listOf("a", "b"), state.images.map { it.id })
+        controller.confirmUploadConsent(pendingToken)
+        assertTrue(harness.encoderCalls.isEmpty())
+        assertTrue(harness.visionInvocations.isEmpty())
+
+        controller.requestVisionAnalysis()
+        controller.confirmUploadConsent()
+        val invocation = harness.visionInvocations.single()
+        invocation.onToken("部分答案")
+        controller.onPageLeft()
+        state = controller.state.value
+        assertTrue(invocation.call.canceled)
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertNull(state.pendingConsent)
+        assertNull(state.approvedConsentFingerprint)
+        assertEquals("保留的 OCR 草稿", state.ocrText)
+        assertEquals("部分答案", state.answer)
+        assertEquals(listOf("a", "b"), state.images.map { it.id })
+
+        invocation.onToken("迟到 token")
+        invocation.onDone(null)
+        state = controller.state.value
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals("部分答案", state.answer)
+        assertEquals("保留的 OCR 草稿", state.ocrText)
+    }
+
+    @Test
+    fun onHostStoppedCancelsOcrTextAndVisionWorkAndIgnoresLateCallbacks() {
+        val harness = Harness()
+        val controller = harness.controller
+
+        // Active local OCR: late result after onStop must not restore text.
+        val ocrGate = CompletableDeferred<String>()
+        harness.localOcrHandler = { _, _ -> ocrGate.await() }
+        assertTrue(controller.setImages(listOf("a", "b")))
+        controller.recognizeWithLocalOcr()
+        assertEquals(ScreenshotQaPhase.OCR_RUNNING, controller.state.value.phase)
+        controller.onHostStopped()
+        var state = controller.state.value
+        assertFalse(state.isBusy)
+        assertEquals(ScreenshotQaPhase.IDLE, state.phase)
+        assertEquals(listOf("a", "b"), state.images.map { it.id })
+        ocrGate.complete("迟到 OCR")
+        state = controller.state.value
+        assertEquals(ScreenshotQaPhase.IDLE, state.phase)
+        assertEquals("", state.ocrText)
+
+        // Active text analysis: call canceled, draft and partial answer preserved, late ignored.
+        controller.updateOcrText("保留草稿")
+        controller.analyzeRecognizedText()
+        val textInvocation = harness.textInvocations.single()
+        textInvocation.onToken("部分")
+        controller.onHostStopped()
+        state = controller.state.value
+        assertTrue(textInvocation.call.canceled)
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals("保留草稿", state.ocrText)
+        assertEquals("部分", state.answer)
+        textInvocation.onToken("迟到")
+        textInvocation.onDone(null)
+        state = controller.state.value
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals("部分", state.answer)
+
+        // Active vision encoding: canceled before network call.
+        val encodeGate = CompletableDeferred<String>()
+        harness.encoderHandler = { _, _ ->
+            encodeGate.await()
+            listOf(JdAiImage(byteArrayOf(1), "image/jpeg"))
+        }
+        controller.requestVisionAnalysis()
+        controller.confirmUploadConsent()
+        assertEquals(ScreenshotQaPhase.VISION_RUNNING, controller.state.value.phase)
+        controller.onHostStopped()
+        assertFalse(controller.state.value.isBusy)
+        assertNull(controller.state.value.pendingConsent)
+        assertNull(controller.state.value.approvedConsentFingerprint)
+        encodeGate.complete("late")
+        assertTrue(harness.visionInvocations.isEmpty())
+        assertEquals(ScreenshotQaPhase.OCR_READY, controller.state.value.phase)
+        assertEquals("保留草稿", controller.state.value.ocrText)
+    }
+
+    @Test
+    fun onHostStoppedForPhotoPickerKeepsSelectionAndDraftAndAllowsReselect() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("a", "b")))
+        controller.updateOcrText("草稿内容")
+        controller.onHostStopped()
+        var state = controller.state.value
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals("草稿内容", state.ocrText)
+        assertEquals(listOf("a", "b"), state.images.map { it.id })
+        assertFalse(state.isBusy)
+
+        controller.onSelectionCancelled()
+        state = controller.state.value
+        assertEquals("草稿内容", state.ocrText)
+        assertEquals(listOf("a", "b"), state.images.map { it.id })
+        assertTrue(state.notice.contains("保留当前内容"))
+
+        assertTrue(controller.setImages(listOf("c")))
+        assertEquals(listOf("c"), controller.state.value.images.map { it.id })
+    }
+
+    @Test
+    fun overLimitOcrOrEditedTextShowsExplicitErrorAndNeverSendsTruncatedContent() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("a")))
+
+        val atLimit = "a".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS)
+        controller.updateOcrText(atLimit)
+        var state = controller.state.value
+        assertEquals("", state.error)
+        assertTrue(state.canAnalyzeText)
+        controller.analyzeRecognizedText()
+        var invocation = harness.textInvocations.single()
+        assertTrue(invocation.question.contains(atLimit))
+        invocation.onDone(null)
+
+        val overLimit = "b".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS + 1)
+        controller.updateOcrText(overLimit)
+        state = controller.state.value
+        assertEquals(overLimit, state.ocrText)
+        assertFalse(state.canAnalyzeText)
+        assertTrue(state.error.contains("${SCREENSHOT_QA_MAX_TEXT_CHARS + 1}"))
+        assertTrue(state.error.contains("超过 $SCREENSHOT_QA_MAX_TEXT_CHARS"))
+        assertTrue(state.error.contains("不会发送截断内容"))
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        controller.analyzeRecognizedText()
+        assertEquals(1, harness.textInvocations.size)
+        assertTrue(controller.state.value.error.contains("不会发送截断内容"))
+        assertEquals("", controller.state.value.answer)
+
+        // Editing down to exactly the limit restores analysis and sends the full text.
+        controller.updateOcrText(atLimit)
+        assertTrue(controller.state.value.canAnalyzeText)
+        assertEquals("", controller.state.value.error)
+        controller.analyzeRecognizedText()
+        invocation = harness.textInvocations[1]
+        assertTrue(invocation.question.contains(atLimit))
+        invocation.onDone(null)
+
+        // OCR result over the limit keeps full editable text and refuses to send.
+        harness.localOcrHandler = { _, _ -> "c".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS + 1) }
+        controller.recognizeWithLocalOcr()
+        state = controller.state.value
+        assertEquals(ScreenshotQaPhase.OCR_READY, state.phase)
+        assertEquals(SCREENSHOT_QA_MAX_TEXT_CHARS + 1, state.ocrText.length)
+        assertFalse(state.canAnalyzeText)
+        assertTrue(state.error.contains("不会发送截断内容"))
+        controller.analyzeRecognizedText()
+        assertEquals(2, harness.textInvocations.size)
+        assertEquals(SCREENSHOT_QA_MAX_TEXT_CHARS + 1, controller.state.value.ocrText.length)
+    }
+
+    @Test
+    fun trimmedTextAtLimitIsAllowedAndWhitespaceDoesNotTruncate() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("a")))
+        val padded = "  \n" + "z".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS) + "\t "
+        controller.updateOcrText(padded)
+        val state = controller.state.value
+        assertEquals("", state.error)
+        assertEquals(padded, state.ocrText)
+        assertTrue(state.canAnalyzeText)
+        controller.analyzeRecognizedText()
+        val question = harness.textInvocations.single().question
+        assertTrue(question.contains("z".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS)))
+        assertFalse(question.contains("z".repeat(SCREENSHOT_QA_MAX_TEXT_CHARS + 1)))
     }
 }

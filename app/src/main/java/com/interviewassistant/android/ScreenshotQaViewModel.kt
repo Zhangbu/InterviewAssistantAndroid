@@ -23,7 +23,15 @@ internal class ScreenshotQaViewModel(
         (Credentials, String, String, (String) -> Unit, (String?) -> Unit) -> ScreenshotQaCall
     )? = null
     internal var visionCallOverride: (
-        (Credentials, String, String, List<JdAiImage>, (String) -> Unit, (String?) -> Unit) -> ScreenshotQaCall
+        (
+            Credentials,
+            ScreenshotQaVisionTarget,
+            String,
+            String,
+            List<JdAiImage>,
+            (String) -> Unit,
+            (String?) -> Unit,
+        ) -> ScreenshotQaCall
     )? = null
 
     private val main by lazy { Handler(Looper.getMainLooper()) }
@@ -66,8 +74,8 @@ internal class ScreenshotQaViewModel(
                 ScreenshotQaCall { call.cancel() }
             }
         },
-        visionCall = { credentials, system, prompt, images, onToken, onDone ->
-            visionCallOverride?.invoke(credentials, system, prompt, images, onToken, onDone) ?: run {
+        visionCall = { credentials, target, system, prompt, images, onToken, onDone ->
+            visionCallOverride?.invoke(credentials, target, system, prompt, images, onToken, onDone) ?: run {
                 val provider = selectedVisionProvider(credentials)
                     ?: throw IllegalArgumentException("请先配置并选择视觉 AI 服务商和模型")
                 val request = JdAiNetwork.buildVisionRequest(
@@ -77,6 +85,12 @@ internal class ScreenshotQaViewModel(
                     systemPrompt = system,
                     maxTokens = SCREENSHOT_QA_VISION_MAX_TOKENS,
                 )
+                if (request.url.toString() != target.endpoint ||
+                    provider.model != target.model ||
+                    provider.name != target.providerName ||
+                    provider.protocol != target.protocol) {
+                    throw IllegalStateException("视觉目标服务地址或模型与确认时不一致，已拒绝发送，请重新确认上传。")
+                }
                 val call = InterviewNetwork.requestJdVision(
                     request = request,
                     provider = provider,
@@ -119,6 +133,8 @@ internal class ScreenshotQaViewModel(
     fun confirmUploadConsent() = controller.confirmUploadConsent()
     fun cancelUploadConsent() = controller.cancelUploadConsent()
     fun cancelActive() = controller.cancelActive()
+    fun onPageLeft() = controller.onPageLeft()
+    fun onHostStopped() = controller.onHostStopped()
 
     fun clearAll() {
         controller.clearAll()

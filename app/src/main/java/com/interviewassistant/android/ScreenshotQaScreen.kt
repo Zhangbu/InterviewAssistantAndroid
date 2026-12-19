@@ -475,6 +475,11 @@ internal fun ScreenshotQaScreen(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
+                        text = stringResource(R.string.screenshot_qa_consent_endpoint, consent.endpoint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    Text(
                         text = imageLabels,
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,

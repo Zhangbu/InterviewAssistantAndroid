@@ -543,7 +543,7 @@ class MainActivity : ComponentActivity() {
                         ScreenshotQaScreen(
                             state = screenshotQaState,
                             onBack = {
-                                screenshotQa.cancelActive()
+                                screenshotQa.onPageLeft()
                                 showScreenshotQa = false
                             },
                             onPickImages = {
@@ -569,6 +569,7 @@ class MainActivity : ComponentActivity() {
                                 Toast.makeText(this, getString(R.string.screenshot_qa_copied), Toast.LENGTH_SHORT).show()
                             },
                             onOpenProviderSettings = {
+                                screenshotQa.onPageLeft()
                                 showScreenshotQa = false
                                 openMockProviderSettings = true
                             },
@@ -766,7 +767,8 @@ class MainActivity : ComponentActivity() {
                 session.autoAssist || session.generating || assistStartReply != null || phoneCapturePending ||
                 mock.recording.isActive || mock.isSubmitting ||
                 showMockInterview && mock.stage == MockInterviewUiStage.ANSWERING ||
-                screenshotQa.state.value.isBusy || screenshotQa.state.value.pendingConsent != null ->
+                screenshotQa.state.value.isBusy || screenshotQa.state.value.pendingConsent != null ||
+                screenshotQa.state.value.approvedConsentFingerprint != null ->
                 getString(R.string.update_blocker_active_session)
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || isDestroyed ->
                 getString(R.string.update_blocker_return_to_dialog)
@@ -811,7 +813,7 @@ class MainActivity : ComponentActivity() {
         interview.onAppBackgrounded()
         interview.cancelJdOcr(preserveDraft = true)
         mockInterview.onHostBackgrounded()
-        screenshotQa.cancelUploadConsent()
+        screenshotQa.onHostStopped()
         super.onStop()
     }
 

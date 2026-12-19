@@ -30,14 +30,72 @@ internal enum class ScreenshotQaFocus {
     ARCHITECTURE,
 }
 
+internal data class ScreenshotQaVisionTarget(
+    val providerId: String,
+    val providerName: String,
+    val model: String,
+    val endpoint: String,
+    val protocol: ProviderProtocol,
+) {
+    val label: String get() = "$providerName · $model"
+
+    fun matches(consent: ScreenshotQaUploadConsent): Boolean =
+        providerId == consent.providerId &&
+            providerName == consent.providerName &&
+            model == consent.model &&
+            endpoint == consent.endpoint &&
+            protocol == consent.protocol
+}
+
+/**
+ * Resolves the exact provider identity, model and concrete request endpoint that will receive
+ * uploaded screenshots. Consent is bound to this target, not only to a display name, so editing
+ * a provider's base URL or switching to a same-named provider with another address cannot reuse
+ * an earlier confirmation.
+ */
+internal fun screenshotQaVisionTarget(credentials: Credentials): ScreenshotQaVisionTarget? {
+    val provider = selectedVisionProvider(credentials) ?: return null
+    if (!provider.supportsImages || provider.protocol == ProviderProtocol.UNKNOWN) return null
+    val providerId = when {
+        credentials.visionProviderId == DEEPSEEK_PROVIDER_ID -> DEEPSEEK_PROVIDER_ID
+        credentials.visionProviderId == CUSTOM_PROVIDER_ID -> "$CUSTOM_PROVIDER_ID:${credentials.visionCustomProviderId}"
+        credentials.visionProviderId.isNotBlank() -> "vision:${credentials.visionProviderId}"
+        credentials.activeProviderId == DEEPSEEK_PROVIDER_ID -> DEEPSEEK_PROVIDER_ID
+        credentials.activeProviderId == CUSTOM_PROVIDER_ID -> "$CUSTOM_PROVIDER_ID:${credentials.activeCustomProviderId}"
+        else -> "active:${credentials.activeProviderId}"
+    }
+    val endpoint = when (provider.protocol) {
+        ProviderProtocol.OPENAI_COMPATIBLE -> normalizeChatCompletionsUrl(provider.baseUrl)
+        ProviderProtocol.ANTHROPIC_MESSAGES -> normalizeAnthropicMessagesUrl(provider.baseUrl)
+        ProviderProtocol.GEMINI_GENERATE_CONTENT ->
+            normalizeGeminiGenerateContentUrl(provider.baseUrl, provider.model, streaming = true)
+        ProviderProtocol.UNKNOWN -> return null
+    }
+    return ScreenshotQaVisionTarget(
+        providerId = providerId,
+        providerName = provider.name,
+        model = provider.model,
+        endpoint = endpoint,
+        protocol = provider.protocol,
+    )
+}
+
 internal data class ScreenshotQaUploadConsent(
     val providerLabel: String,
+    val providerId: String,
+    val providerName: String,
+    val model: String,
+    val endpoint: String,
+    val protocol: ProviderProtocol,
     val imageCount: Int,
     val imageIds: List<String>,
     val focus: ScreenshotQaFocus,
     val fingerprint: String,
     val token: String,
 )
+
+internal fun screenshotQaTextTooLongMessage(charCount: Int): String =
+    "识别文字共 $charCount 字，超过 $SCREENSHOT_QA_MAX_TEXT_CHARS 字上限；已保留全文可编辑，请删减至 $SCREENSHOT_QA_MAX_TEXT_CHARS 字以内再分析（不会发送截断内容）。"
 
 internal data class ScreenshotQaUiState(
     val images: List<ScreenshotQaImage> = emptyList(),
@@ -63,7 +121,8 @@ internal data class ScreenshotQaUiState(
             phase == ScreenshotQaPhase.TEXT_RUNNING
     val canEditImages: Boolean get() = !isBusy
     val canStartLocalOcr: Boolean get() = images.isNotEmpty() && !isBusy
-    val canAnalyzeText: Boolean get() = ocrText.isNotBlank() && !isBusy
+    val canAnalyzeText: Boolean
+        get() = ocrText.isNotBlank() && ocrText.trim().length <= SCREENSHOT_QA_MAX_TEXT_CHARS && !isBusy
     val canStartVision: Boolean get() = images.isNotEmpty() && !isBusy
     val effectiveFocus: ScreenshotQaFocus
         get() = if (focus == ScreenshotQaFocus.AUTO) detectScreenshotQaFocus(ocrText) else focus
@@ -99,15 +158,28 @@ internal fun effectiveScreenshotQaFocus(selected: ScreenshotQaFocus, text: Strin
     if (selected == ScreenshotQaFocus.AUTO) detectScreenshotQaFocus(text) else selected
 
 internal fun screenshotQaUploadConsent(
-    providerLabel: String,
+    target: ScreenshotQaVisionTarget,
     focus: ScreenshotQaFocus,
     images: List<ScreenshotQaImage>,
     token: String = "",
 ): ScreenshotQaUploadConsent {
     val ids = images.map { it.id }
-    val fingerprint = listOf(providerLabel, focus.name, ids.joinToString(",")).joinToString("|")
+    val fingerprint = listOf(
+        target.providerId,
+        target.providerName,
+        target.model,
+        target.endpoint,
+        target.protocol.name,
+        focus.name,
+        ids.joinToString(","),
+    ).joinToString("|")
     return ScreenshotQaUploadConsent(
-        providerLabel = providerLabel,
+        providerLabel = target.label,
+        providerId = target.providerId,
+        providerName = target.providerName,
+        model = target.model,
+        endpoint = target.endpoint,
+        protocol = target.protocol,
         imageCount = images.size,
         imageIds = ids,
         focus = focus,
@@ -145,11 +217,14 @@ internal fun screenshotQaTextUserPrompt(
     recognizedText: String,
     imageCount: Int,
 ): String {
-    val safeText = recognizedText.trim().take(SCREENSHOT_QA_MAX_TEXT_CHARS)
+    val trimmedText = recognizedText.trim()
+    require(trimmedText.length <= SCREENSHOT_QA_MAX_TEXT_CHARS) {
+        "识别文字超过 $SCREENSHOT_QA_MAX_TEXT_CHARS 字上限，请删减后再分析"
+    }
     return """
         以下是通过本机 OCR 从 $imageCount 张截图中识别出的题目文字（按图片顺序拼接，可能包含识别错误）：
         <recognized_text>
-        $safeText
+        $trimmedText
         </recognized_text>
         请先校对 OCR 文本中的明显错误（无法确认时保留原文并标注），然后按系统要求作答。当前题型侧重：${focus.name}。
     """.trimIndent()

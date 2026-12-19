@@ -115,6 +115,62 @@ class ScreenshotQaRequestTest {
     }
 
     @Test
+    fun visionTargetEndpointMatchesActualRequestUrlForAllProtocols() {
+        val image = JdAiImage(byteArrayOf(1), "image/jpeg")
+        val cases = listOf(
+            Pair(
+                ProviderProfile(
+                    id = "openai", name = "OpenAI compatible", baseUrl = "https://api.example/v1",
+                    apiKey = "key", models = listOf("vision-model"), selectedModel = "vision-model",
+                    protocol = ProviderProtocol.OPENAI_COMPATIBLE, supportsImages = true,
+                ),
+                "https://api.example/v1/chat/completions",
+            ),
+            Pair(
+                ProviderProfile(
+                    id = "anthropic", name = "Anthropic", baseUrl = "https://api.anthropic.com/v1",
+                    apiKey = "key", models = listOf("claude-vision"), selectedModel = "claude-vision",
+                    protocol = ProviderProtocol.ANTHROPIC_MESSAGES, supportsImages = true,
+                ),
+                "https://api.anthropic.com/v1/messages",
+            ),
+            Pair(
+                ProviderProfile(
+                    id = "gemini", name = "Gemini",
+                    baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+                    apiKey = "key", models = listOf("gemini-vision"), selectedModel = "gemini-vision",
+                    protocol = ProviderProtocol.GEMINI_GENERATE_CONTENT, supportsImages = true,
+                ),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-vision:streamGenerateContent?alt=sse",
+            ),
+        )
+        cases.forEach { (profile, expectedEndpoint) ->
+            val credentials = Credentials(
+                providers = listOf(profile),
+                activeProviderId = CUSTOM_PROVIDER_ID,
+                activeCustomProviderId = profile.id,
+                visionProviderId = CUSTOM_PROVIDER_ID,
+                visionCustomProviderId = profile.id,
+                visionModel = profile.selectedModel,
+                visionSupportsImages = true,
+            )
+            val target = screenshotQaVisionTarget(credentials)!!
+            assertEquals(expectedEndpoint, target.endpoint)
+            assertEquals(profile.protocol, target.protocol)
+            assertEquals("custom:${profile.id}", target.providerId)
+            assertEquals(profile.selectedModel, target.model)
+            val request = JdAiNetwork.buildVisionRequest(
+                credentials = credentials,
+                prompt = "prompt",
+                images = listOf(image),
+                systemPrompt = "system",
+                maxTokens = SCREENSHOT_QA_VISION_MAX_TOKENS,
+            )
+            assertEquals(target.endpoint, request.url.toString())
+        }
+    }
+
+    @Test
     fun visionRequestRejectsBlankOrOversizedCustomSystemPrompt() {
         val image = JdAiImage(byteArrayOf(1), "image/jpeg")
         val credentials = Credentials(
