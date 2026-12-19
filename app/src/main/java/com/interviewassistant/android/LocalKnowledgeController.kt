@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +58,7 @@ internal data class LocalKnowledgeUiState(
     val lastImportOutcome: KnowledgeImportOutcome? = null,
     val loadWarning: String = "",
     val remoteSyncStatus: RemoteKnowledgeSyncResult = RemoteKnowledgeSyncResult(),
+    val remoteSyncInProgress: Boolean = false,
     val accessRevision: Long = 0L,
     val recoveryBlocked: Boolean = false,
     val recommendedBankDecision: RecommendedBankDecision? = null,
@@ -106,6 +108,7 @@ internal class LocalKnowledgeController(
     private val recommendedBankProvider: RecommendedKnowledgeSeedProvider? = null,
     private val recommendedBankFetcher: RecommendedKnowledgeRemoteFetcher? = null,
     private val timeZoneProvider: () -> TimeZone = { TimeZone.getDefault() },
+    private val remoteSyncTransport: RemoteExportTransport = OkHttpRemoteExportTransport(),
 ) {
     private data class ImportBatch(
         val libraryId: String,
@@ -152,6 +155,7 @@ internal class LocalKnowledgeController(
     private var recoveryMessage = ""
     private var recommendedUpdateInProgress = false
     private var activeRecommendedUpdateToken = 0L
+    private var remoteSyncInProgress = false
     private val recoveryWarning =
         "本地知识库数据读取失败或版本不受支持，已进入只读保护状态；原文件已保留，空状态不会覆盖原文件。请修复或清除原数据文件后重试。"
 
@@ -467,12 +471,331 @@ internal class LocalKnowledgeController(
             .map { it.id }
             .toSet()
 
+    /**
+     * Legacy availability check kept for backwards compatibility: without a configured remote base
+     * URL this reports the missing export interface and never touches the network or uploads data.
+     */
     fun requestRemoteContentSync(): RemoteKnowledgeSyncResult {
         val result = RemoteKnowledgeSyncResult()
         synchronized(lock) {
-            _state.value = _state.value.copy(lastNotice = result.message, lastError = "")
+            _state.value = _state.value.copy(
+                lastNotice = result.message,
+                lastError = "",
+                remoteSyncStatus = result,
+            )
         }
         return result
+    }
+
+    /**
+     * Explicit user-initiated remote content sync from `GET <baseUrl>/api/export` into a dedicated
+     * remote-sync library. Never uploads local documents and never touches other libraries or the
+     * recommended bank. Any failure leaves previously synced local content untouched.
+     */
+    suspend fun syncRemoteContent(baseUrl: String?): RemoteKnowledgeSyncResult {
+        synchronized(lock) {
+            if (recoveryBlocked) {
+                return remoteSyncFailure(RemoteExportFailure.STORAGE_FAILURE, null)
+            }
+            if (remoteSyncInProgress) {
+                val busy = remoteSyncFailureResult(RemoteExportFailure.BUSY, null)
+                _state.value = _state.value.copy(lastError = busy.message, lastNotice = "")
+                return busy
+            }
+            remoteSyncInProgress = true
+            _state.value = _state.value.copy(
+                remoteSyncInProgress = true,
+                lastNotice = "",
+                lastError = "",
+            )
+        }
+        val startedAt = System.nanoTime()
+        try {
+            val normalized = RemoteQuestionLibrary.normalizeBaseUrl(baseUrl.orEmpty())
+                ?: return remoteSyncFailure(RemoteExportFailure.INVALID_URL, null)
+            val endpoints = requireNotNull(RemoteQuestionLibrary.endpoints(normalized))
+            val fetched = withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                remoteSyncTransport.fetch(endpoints.export, RemoteKnowledgeSync.MAX_RESPONSE_BYTES)
+            }
+            val elapsedMillis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            val parsed = when (fetched) {
+                is RemoteExportHttpResult.Failure -> RemoteExportResult(
+                    failure = fetched.failure,
+                    httpStatus = fetched.httpStatus,
+                    message = RemoteKnowledgeSync.userMessage(fetched.failure, fetched.httpStatus),
+                    elapsedMillis = elapsedMillis,
+                )
+                is RemoteExportHttpResult.Success -> RemoteKnowledgeSync.parseExport(
+                    fetched.statusCode,
+                    fetched.body,
+                ).copy(elapsedMillis = elapsedMillis)
+            }
+            val payload = parsed.payload
+            if (parsed.failure != null || payload == null) {
+                val failure = parsed.failure ?: RemoteExportFailure.MALFORMED_RESPONSE
+                return remoteSyncFailure(failure, parsed.httpStatus, elapsedMillis)
+            }
+            return applyRemoteSync(normalized, endpoints.export.toString(), payload, elapsedMillis)
+        } catch (cancelled: CancellationException) {
+            synchronized(lock) {
+                remoteSyncInProgress = false
+                _state.value = _state.value.copy(remoteSyncInProgress = false)
+            }
+            throw cancelled
+        } catch (error: IOException) {
+            val failure = when (RemoteQuestionLibrary.classifyTransportFailure(error)) {
+                RemoteQuestionFailure.TIMEOUT -> RemoteExportFailure.TIMEOUT
+                else -> RemoteExportFailure.CONNECTIVITY
+            }
+            return remoteSyncFailure(failure, null)
+        } catch (_: Exception) {
+            return remoteSyncFailure(RemoteExportFailure.CONNECTIVITY, null)
+        }
+    }
+
+    private fun remoteSyncFailureResult(
+        failure: RemoteExportFailure,
+        httpStatus: Int?,
+        elapsedMillis: Long = 0L,
+    ): RemoteKnowledgeSyncResult = RemoteKnowledgeSyncResult(
+        successful = false,
+        statusCode = failure.name,
+        dependency = "/${RemoteKnowledgeSync.EXPORT_PATH}",
+        uploadedDocumentCount = 0,
+        lastError = RemoteKnowledgeSync.userMessage(failure, httpStatus),
+        httpStatus = httpStatus,
+        messageOverride = RemoteKnowledgeSync.userMessage(failure, httpStatus),
+    )
+
+    private fun remoteSyncFailure(
+        failure: RemoteExportFailure,
+        httpStatus: Int?,
+        elapsedMillis: Long = 0L,
+    ): RemoteKnowledgeSyncResult {
+        val result = remoteSyncFailureResult(failure, httpStatus, elapsedMillis)
+        return synchronized(lock) {
+            remoteSyncInProgress = false
+            val previous = _state.value.remoteSyncStatus
+            val updatedStatus = RemoteKnowledgeSyncResult(
+                successful = false,
+                statusCode = result.statusCode,
+                dependency = result.dependency,
+                uploadedDocumentCount = 0,
+                addedCount = previous.addedCount,
+                updatedCount = previous.updatedCount,
+                unchangedCount = previous.unchangedCount,
+                removedCount = previous.removedCount,
+                documentCount = previous.documentCount,
+                lastSyncedAtEpochMs = previous.lastSyncedAtEpochMs,
+                lastError = result.lastError,
+                httpStatus = httpStatus,
+                libraryId = previous.libraryId,
+                messageOverride = result.message,
+            )
+            _state.value = _state.value.copy(
+                remoteSyncInProgress = false,
+                remoteSyncStatus = updatedStatus,
+                lastError = result.message,
+                lastNotice = "",
+            )
+            updatedStatus
+        }
+    }
+
+    private fun applyRemoteSync(
+        baseUrl: String,
+        exportEndpoint: String,
+        payload: RemoteExportPayload,
+        elapsedMillis: Long,
+    ): RemoteKnowledgeSyncResult = synchronized(lock) {
+        if (recoveryBlocked) return remoteSyncFailure(RemoteExportFailure.STORAGE_FAILURE, null)
+        val timestamp = now()
+        val existingLibrary = current.libraries.firstOrNull { it.id == REMOTE_SYNC_LIBRARY_ID }
+        val existingDocuments = existingLibrary?.documents.orEmpty()
+        val existingByKey = existingDocuments.associateBy { remoteDocumentKey(it) }
+        val usedIds = existingDocuments.mapTo(HashSet()) { it.id }
+        val incomingKeys = HashSet<String>()
+        val newDocuments = ArrayList<KnowledgeDocument>(payload.documents.size)
+        var addedCount = 0
+        var updatedCount = 0
+        var unchangedCount = 0
+        for (remote in payload.documents) {
+            incomingKeys.add(remote.key)
+            val sourceType: KnowledgeSourceType
+            val sections: List<KnowledgeSection>
+            try {
+                val lowerPath = remote.path.lowercase(Locale.ROOT)
+                val parsed = if (lowerPath.endsWith(".md") || lowerPath.endsWith(".markdown")) {
+                    sourceType = KnowledgeSourceType.MARKDOWN
+                    KnowledgeDocumentParser.parseMarkdown(remote.title, remote.content, "remote-markdown")
+                } else {
+                    sourceType = KnowledgeSourceType.TEXT
+                    KnowledgeDocumentParser.parsePlainText(remote.title, remote.content, "remote-text")
+                }
+                val attribution = buildString {
+                    append("远程同步 · ").append(baseUrl)
+                    if (remote.path.isNotBlank()) append(" · ").append(remote.path.take(200))
+                }.take(400)
+                sections = parsed.sections.map { section ->
+                    section.copy(attribution = attribution)
+                }
+            } catch (_: Exception) {
+                return remoteSyncFailure(RemoteExportFailure.MALFORMED_RESPONSE, null)
+            }
+            val hash = contentHashForSections(sections)
+            val title = remote.title.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS)
+                .ifBlank { "远程文档" }
+            val sourcePath = remote.path.take(500)
+            val existing = existingByKey[remote.key]
+            if (existing != null && existing.contentHash == hash &&
+                existing.title == title && existing.sourcePath == sourcePath
+            ) {
+                unchangedCount += 1
+                newDocuments.add(existing)
+                continue
+            }
+            val documentId = existing?.id ?: stableRemoteDocumentId(remote.key, usedIds)
+            val chunks = KnowledgeChunker.chunk(documentId, sections)
+            if (chunks.isEmpty()) {
+                return remoteSyncFailure(RemoteExportFailure.MALFORMED_RESPONSE, null)
+            }
+            val metadata = buildMap {
+                put("remoteSyncBaseUrl", baseUrl.take(500))
+                put("remoteDocumentKey", remote.key.take(300))
+                if (remote.id.isNotBlank()) put("remoteDocumentId", remote.id.take(200))
+                if (remote.path.isNotBlank()) put("remotePath", remote.path.take(500))
+                if (remote.updatedAt.isNotBlank()) put("remoteUpdatedAt", remote.updatedAt.take(120))
+                if (remote.sha256.isNotBlank()) put("remoteSha256", remote.sha256.take(128))
+                put("format", "remote-export")
+            }
+            val document = KnowledgeDocument(
+                id = documentId,
+                title = title,
+                sourceType = sourceType,
+                sourceUri = exportEndpoint.take(1_000),
+                sourcePath = sourcePath,
+                importedAtEpochMs = existing?.importedAtEpochMs ?: timestamp,
+                contentHash = hash,
+                chunks = chunks,
+                metadata = metadata,
+                license = "",
+                originalChars = sections.sumOf { it.text.length },
+            )
+            if (existing != null) updatedCount += 1 else addedCount += 1
+            newDocuments.add(document)
+        }
+        val removedCount = existingDocuments.count { remoteDocumentKey(it) !in incomingKeys }
+        if (newDocuments.size > KnowledgeTextLimits.MAX_DOCUMENTS_PER_LIBRARY) {
+            return remoteSyncFailure(RemoteExportFailure.TOO_LARGE, null)
+        }
+        val newChunkCount = newDocuments.sumOf { it.chunkCount }
+        val otherChunks = current.libraries.sumOf { it.chunkCount } - (existingLibrary?.chunkCount ?: 0)
+        if (otherChunks + newChunkCount > KnowledgeTextLimits.MAX_TOTAL_CHUNKS) {
+            return remoteSyncFailure(RemoteExportFailure.TOO_LARGE, null)
+        }
+        val description = "远程正文同步 · $baseUrl"
+            .take(KnowledgeTextLimits.MAX_LIBRARY_DESCRIPTION_CHARS)
+        val library = existingLibrary?.copy(
+            description = description,
+            documents = newDocuments,
+            updatedAtEpochMs = timestamp,
+        ) ?: KnowledgeLibrary(
+            id = REMOTE_SYNC_LIBRARY_ID,
+            name = uniqueRemoteSyncLibraryName(current.libraries),
+            description = description,
+            enabled = true,
+            createdAtEpochMs = timestamp,
+            updatedAtEpochMs = timestamp,
+            documents = newDocuments,
+        )
+        val changed = addedCount > 0 || updatedCount > 0 || removedCount > 0
+        val libraryChanged = existingLibrary == null || changed ||
+            existingLibrary.description != description
+        val updated = if (libraryChanged) {
+            val libraries = if (existingLibrary == null) {
+                current.libraries + library
+            } else {
+                current.libraries.map { if (it.id == library.id) library else it }
+            }
+            current.copy(libraries = libraries)
+        } else {
+            current
+        }
+        if (libraryChanged) {
+            preSaveHookForTest?.invoke()
+            if (storage.save(updated).isFailure) {
+                return remoteSyncFailure(RemoteExportFailure.STORAGE_FAILURE, null)
+            }
+            postSaveHookForTest?.invoke()
+            current = updated
+            accessRevision += 1
+            semanticCache.clear()
+        }
+        val message = buildString {
+            append("已同步远程正文：新增 ").append(addedCount)
+            append("，更新 ").append(updatedCount)
+            append("，未变化 ").append(unchangedCount)
+            append("，移除 ").append(removedCount)
+            append("（共 ").append(newDocuments.size).append(" 份文档）。")
+        }
+        val result = RemoteKnowledgeSyncResult(
+            successful = true,
+            statusCode = "SYNCED",
+            dependency = "/${RemoteKnowledgeSync.EXPORT_PATH}",
+            uploadedDocumentCount = 0,
+            addedCount = addedCount,
+            updatedCount = updatedCount,
+            unchangedCount = unchangedCount,
+            removedCount = removedCount,
+            documentCount = newDocuments.size,
+            lastSyncedAtEpochMs = timestamp,
+            lastError = "",
+            libraryId = REMOTE_SYNC_LIBRARY_ID,
+            messageOverride = message,
+        )
+        remoteSyncInProgress = false
+        _state.value = applyPersistedFields(
+            _state.value.copy(
+                libraries = current.libraries,
+                selectedLibraryIds = sessionSelectedLibraryIds,
+                semanticSearchEnabled = current.semanticSearchEnabled,
+                accessRevision = accessRevision,
+                remoteSyncStatus = result,
+                remoteSyncInProgress = false,
+                lastNotice = message,
+                lastError = "",
+            ),
+        )
+        result
+    }
+
+    private fun remoteDocumentKey(document: KnowledgeDocument): String =
+        document.metadata["remoteDocumentKey"].orEmpty().trim()
+            .ifBlank { document.sourcePath.trim() }
+            .ifBlank { document.id }
+
+    private fun stableRemoteDocumentId(key: String, usedIds: MutableSet<String>): String {
+        val base = "doc-remote-${KnowledgeHashing.sha256(key).take(24)}"
+        if (usedIds.add(base)) return base
+        var suffix = 2
+        while (true) {
+            val candidate = "${base.take(110)}-$suffix"
+            if (usedIds.add(candidate)) return candidate
+            suffix += 1
+        }
+    }
+
+    private fun uniqueRemoteSyncLibraryName(existingLibraries: List<KnowledgeLibrary>): String {
+        val base = REMOTE_SYNC_LIBRARY_NAME.take(KnowledgeTextLimits.MAX_LIBRARY_NAME_CHARS)
+        if (existingLibraries.none { it.name.equals(base, ignoreCase = true) }) return base
+        var suffix = 2
+        while (true) {
+            val suffixText = " $suffix"
+            val candidate = base.take(KnowledgeTextLimits.MAX_LIBRARY_NAME_CHARS - suffixText.length) + suffixText
+            if (existingLibraries.none { it.name.equals(candidate, ignoreCase = true) }) return candidate
+            suffix += 1
+        }
     }
 
     fun createLibrary(name: String, description: String = ""): Result<KnowledgeLibrary> = synchronized(lock) {
@@ -1822,6 +2145,9 @@ internal class LocalKnowledgeController(
     }
 
     companion object {
+        internal const val REMOTE_SYNC_LIBRARY_ID = "kb-remote-sync"
+        internal const val REMOTE_SYNC_LIBRARY_NAME = "远程同步正文"
+
         fun create(context: Context): LocalKnowledgeController {
             val http = OkHttpKnowledgeHttpClient()
             return LocalKnowledgeController(
