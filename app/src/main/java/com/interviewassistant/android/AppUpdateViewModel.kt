@@ -44,7 +44,13 @@ internal data class AppUpdateState(
 internal class AppUpdateViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("app_updates", Application.MODE_PRIVATE)
     private val directory = File(app.cacheDir, "app-updates")
-    private val github = GitHubUpdates()
+    private val cooldowns = object : UpdateCooldownStore {
+        override fun apiRetryAt() = prefs.getLong("api_retry_at", 0L)
+        override fun assetRetryAt() = prefs.getLong("asset_retry_at", 0L)
+        override fun saveApiRetryAt(at: Long) { prefs.edit().putLong("api_retry_at", at).apply() }
+        override fun saveAssetRetryAt(at: Long) { prefs.edit().putLong("asset_retry_at", at).apply() }
+    }
+    private val github = GitHubUpdates(cooldowns = cooldowns)
     private val mutable = MutableStateFlow(AppUpdateState(prefs.getBoolean("include_tests", false)))
     val state = mutable.asStateFlow()
     private var active: UpdateRequest? = null
@@ -52,6 +58,7 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
     private var installerUri: Uri? = null
     private var initialized = false
     private var cleanup: Job? = null
+    private var lastManualCheck = 0L
 
     private data class Pending(val offer: UpdateOffer, val asset: UpdateAsset, val file: File, val versionCode: Long)
 
@@ -81,6 +88,7 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
         if (active != null || current.phase != UpdatePhase.IDLE || current.includeTests == enabled) return
         discardPending()
         prefs.edit().putBoolean("include_tests", enabled).remove("last_check").remove("remind_after").apply()
+        lastManualCheck = 0L
         mutable.value = current.copy(includeTests = enabled, offer = null, readyVersion = null,
             remind = false, notice = "更新渠道已更改，请重新检查", error = "")
     }
@@ -91,6 +99,13 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
         val now = System.currentTimeMillis()
         val last = prefs.getLong("last_check", 0)
         if (!manual && (now - last in 0 until CHECK_INTERVAL || now < prefs.getLong("remind_after", 0))) return
+        if (manual) {
+            if (now - lastManualCheck in 0 until MANUAL_CHECK_INTERVAL) {
+                mutable.value = current.copy(notice = "检查过于频繁，请稍后再试", error = "")
+                return
+            }
+            lastManualCheck = now
+        }
         prefs.edit().putLong("last_check", now).apply()
         val request = UpdateRequest()
         active = request
@@ -98,16 +113,22 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
             notice = if (manual) "" else current.notice)
         viewModelScope.launch {
             try {
-                val offer = withContext(Dispatchers.IO) { github.check(installedIdentity(), current.includeTests, request) }
+                val result = withContext(Dispatchers.IO) { github.checkDetailed(installedIdentity(), current.includeTests, request) }
+                val offer = result.offer
                 val skipped = prefs.getStringSet("skipped_releases", emptySet()).orEmpty()
                 val visible = offer?.takeIf { manual || it.release.id.toString() !in skipped }
                 mutable.value = current.copy(offer = visible, error = "", notice = when {
+                    result.usedStableFallback && manual && visible == null ->
+                        "GitHub API 已限流，官方最新稳定版未发现高于当前版本的可更新版本"
+                    result.usedStableFallback && visible != null ->
+                        "GitHub API 已限流，已改用官方最新稳定版通道检查"
                     !manual -> current.notice
                     visible == null -> "当前渠道未发现可供检查的新版本"
                     else -> ""
                 }, remind = !manual && visible?.versionCode != null && visible.packages.isNotEmpty())
             } catch (error: Exception) {
-                mutable.value = current.copy(error = if (manual) errorMessage(error) else "", remind = false)
+                mutable.value = current.copy(error = if (manual) errorMessage(error) else "",
+                    notice = if (manual) "" else current.notice, remind = false)
             } finally {
                 active = null
             }
@@ -327,6 +348,7 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
 
     private companion object {
         const val CHECK_INTERVAL = 24 * 60 * 60 * 1000L
+        const val MANUAL_CHECK_INTERVAL = 5_000L
         const val FREE_MARGIN = 32 * 1024 * 1024L
         val cacheName = Regex("[0-9]+-[0-9]+-[0-9a-f]{64}\\.(part|apk)")
     }
