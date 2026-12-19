@@ -44,48 +44,49 @@ class ScreenshotQaCodeTest {
     }
 
     @Test
-    fun displayStripsMarkdownDecorationFromProseButKeepsCodeAndQuestionNumbers() {
-        val raw = "## 1. 消息队列\n**核心结论**：解耦、削峰。\n---\n> 引用：2. 复杂度 O(log n)\n```python\n# comment **not bold**\nprint(1)\n```"
+    fun displayPreservesProseVerbatimIncludingOperatorsInlineCodeAndPowerExpressions() {
+        val raw = "## 1. 结论：2**3**2 = 512，`2**3**2` 保持行内代码\n" +
+            "**重点**：x >= 10、y > 0、z > threshold 时继续\n" +
+            "  > 10 行首带空格比较\n" +
+            "  > threshold 行首带空格变量\n" +
+            "a >> 2 与 b >>> 3、mask >>= 1 保留\n" +
+            "2. 第二题：x**2 + y**3\n" +
+            "> 引用文本也原样保留"
         val segments = parseScreenshotQaAnswer(raw)
-        assertEquals(2, segments.size)
-        val prose = (segments[0] as ScreenshotQaAnswerSegment.Prose).text
-        assertEquals("1. 消息队列\n核心结论：解耦、削峰。\n\n引用：2. 复杂度 O(log n)", prose)
-        val code = segments[1] as ScreenshotQaAnswerSegment.Code
-        assertEquals("python", code.language)
-        assertEquals("# comment **not bold**\nprint(1)", code.code)
+        assertEquals(1, segments.size)
+        val prose = (segments.single() as ScreenshotQaAnswerSegment.Prose).text
+        assertEquals(raw, prose)
+        assertTrue(prose.contains("2**3**2 = 512"))
+        assertTrue(prose.contains("`2**3**2`"))
+        assertTrue(prose.contains("  > 10 行首带空格比较"))
+        assertTrue(prose.contains("  > threshold 行首带空格变量"))
+        assertTrue(prose.contains("a >> 2 与 b >>> 3、mask >>= 1 保留"))
+        assertTrue(prose.contains("1. 结论"))
+        assertTrue(prose.contains("2. 第二题"))
+        assertFalse(prose.contains("232"))
+        assertFalse(prose.contains("= 10 行首"))
     }
 
     @Test
-    fun displayPreservesAmbiguousComparisonShiftOperatorsAndMultiQuestionNumbers() {
-        val raw = "x >= 10 且 y > 0 时继续。\n" +
-            "a >> 2 表示右移；mask >>= 1；\n" +
-            "1. 第一题：n > m 时取 n\n" +
-            "2. 第二题：a >>> 3 无符号右移\n" +
-            "> 0 与 >= 10 均保留\n" +
-            "> 明确引用内容\n" +
-            ">> 保留双大于号\n" +
-            "> **引用加粗**\n" +
-            "```kotlin\n" +
-            "val ok = x >= 10 && y > 0\n" +
-            "val shifted = a shr 2 // >> 保持原样\n" +
-            "```"
+    fun displayPreservesFencedCodeMultiQuestionNumbersAndUnclosedStreamingFence() {
+        val code = "fun pow() = 2**3**2 // ** 保留\nval cmp = x >= 10 && y > 0\nval sh = a >> 2"
+        val raw = "1. 幂运算：2**3**2 = 512\n2. 二分查找：\n```kotlin\n$code\n```"
         val segments = parseScreenshotQaAnswer(raw)
         assertEquals(2, segments.size)
         val prose = (segments[0] as ScreenshotQaAnswerSegment.Prose).text
-        assertTrue(prose.contains("x >= 10 且 y > 0 时继续。"))
-        assertFalse(prose.contains("x = 10"))
-        assertTrue(prose.contains("a >> 2 表示右移；mask >>= 1；"))
-        assertTrue(prose.contains("1. 第一题：n > m 时取 n"))
-        assertTrue(prose.contains("2. 第二题：a >>> 3 无符号右移"))
-        assertTrue(prose.contains("> 0 与 >= 10 均保留"))
-        assertTrue(prose.contains("明确引用内容"))
-        assertFalse(prose.contains("> 明确引用内容"))
-        assertTrue(prose.contains(">> 保留双大于号"))
-        assertTrue(prose.contains("引用加粗"))
-        assertFalse(prose.contains("> **引用加粗**"))
-        val code = segments[1] as ScreenshotQaAnswerSegment.Code
-        assertEquals("kotlin", code.language)
-        assertEquals("val ok = x >= 10 && y > 0\nval shifted = a shr 2 // >> 保持原样", code.code)
+        assertEquals("1. 幂运算：2**3**2 = 512\n2. 二分查找：", prose)
+        val block = segments[1] as ScreenshotQaAnswerSegment.Code
+        assertEquals("kotlin", block.language)
+        assertEquals(code, block.code)
+        assertEquals(code, screenshotQaCopyCode(block))
+
+        val streaming = parseScreenshotQaAnswer("1. 结论：2**3**2\n```kotlin\nfun f() = 2**3**2")
+        assertEquals(2, streaming.size)
+        assertEquals("1. 结论：2**3**2", (streaming[0] as ScreenshotQaAnswerSegment.Prose).text)
+        val partial = streaming[1] as ScreenshotQaAnswerSegment.Code
+        assertEquals("kotlin", partial.language)
+        assertEquals("fun f() = 2**3**2", partial.code)
+        assertEquals("fun f() = 2**3**2", screenshotQaCopyCode(partial))
     }
 
     @Test
