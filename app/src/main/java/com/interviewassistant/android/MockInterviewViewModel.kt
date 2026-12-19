@@ -24,6 +24,13 @@ internal class MockInterviewViewModel(
     storeOverride: MockInterviewSessionRepository? = null,
     private val postMainOverride: ((() -> Unit) -> Unit)? = null,
 ) : AndroidViewModel(application) {
+    /**
+     * JVM entry point required by AndroidX [androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory].
+     * The injectable primary constructor above has default arguments, so Kotlin does not emit a
+     * public `(Application)` overload for AndroidX reflection.
+     */
+    constructor(application: Application) : this(application, null, null)
+
     private val store: MockInterviewSessionRepository = storeOverride ?: MockInterviewSessionStore(application)
     internal var historyControllerOverride: InterviewHistoryController? = null
     internal var persistLegacyMockSession: (MockInterviewSession) -> Unit = store::save

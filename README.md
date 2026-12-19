@@ -197,7 +197,7 @@ keytool -list -v -keystore "$env:USERPROFILE\.android\debug.keystore" -alias and
 - 未配置签名 Secrets 时，发布流程会直接失败，**不会**发布一个临时签名的包。
 - 外部分叉（fork）提交的 PR 不会获得任何签名或发布 Secrets，构建产物为临时 debug 签名。
 - 发布流程只有用真实标签才能完整验证；请勿为测试创建版本标签或重复发布。
-- **模拟面试（v0.0.11，本地开发）** 目前仅经离线全量 JVM 单元测试（824/824，其中 MockInterview 专项 95 项，含生产 ViewModel 编辑/清空/转写失效与乱序追问回调、`AndroidMockInterviewSpeaker` 活动 `onStop`/迟到/焦点丢失 TTS 回调路径自动化）与本地 Debug 构建验证；真机麦克风/TTS/本地 ASR、真实音频焦点中断、真实付费文字模型、远程题库及用户验收尚未完成，详见上文「模拟面试」说明。
+- **模拟面试（v0.0.11，本地开发）** 目前仅经离线全量 JVM 单元测试（826/826，含启动工厂契约回归 2 项验证生产 AndroidX 默认工厂创建 `MockInterviewViewModel`，以及 MockInterview 专项 95 项，覆盖生产 ViewModel 编辑/清空/转写失效与乱序追问回调、`AndroidMockInterviewSpeaker` 活动 `onStop`/迟到/焦点丢失 TTS 回调路径自动化）与本地 Debug 构建验证；真机麦克风/TTS/本地 ASR、真实音频焦点中断、真实付费文字模型、远程题库及用户验收尚未完成，详见上文「模拟面试」说明。
 
 ## ✅ 当前验证范围
 
