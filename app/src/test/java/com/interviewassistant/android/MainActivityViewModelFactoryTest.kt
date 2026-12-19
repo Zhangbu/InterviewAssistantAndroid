@@ -23,10 +23,24 @@ class MainActivityViewModelFactoryTest {
     }
 
     @Test
+    fun productionAndroidViewModelFactoryCreatesScreenshotQaViewModel() {
+        val application = Application()
+
+        // Use a dedicated factory instance: AndroidViewModelFactory.getInstance(application)
+        // is a process-wide singleton and would retain the first Application passed to it.
+        val viewModel = ViewModelProvider.AndroidViewModelFactory(application)
+            .create(ScreenshotQaViewModel::class.java)
+
+        assertNotNull(viewModel)
+        assertSame(application, viewModel.getApplication<Application>())
+    }
+
+    @Test
     fun mainActivityViewModelsExposeApplicationConstructorRequiredByAndroidX() {
         listOf(
             ProjectLibraryViewModel::class.java,
             MockInterviewViewModel::class.java,
+            ScreenshotQaViewModel::class.java,
             AppUpdateViewModel::class.java,
             InterviewViewModel::class.java,
         ).forEach { viewModelClass ->
