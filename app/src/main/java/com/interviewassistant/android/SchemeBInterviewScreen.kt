@@ -69,7 +69,7 @@ import kotlinx.coroutines.withContext
 /**
  * Main Scheme B Interview Screen:
  * - Tab 1 ("prepare"): Converged Home (01-home) with 1 primary Start CTA, Mock Interview card,
- *   and 4 secondary navigation rows leading to dedicated full-screen subpages.
+ *   Screenshot Q&A card, and 4 secondary navigation rows leading to dedicated full-screen subpages.
  * - Tab 2 ("live"): Parallel 3-pipeline status pills (triple-encoded), non-stealing answer scroller
  *   with floating 48dp "New content · Jump to latest" pill, pinned 3-action bar separating
  *   Pause capture / Stop generating / Close overlay, plus expandable transcript & manual input drawer.
@@ -117,6 +117,7 @@ internal fun InterviewScreen(
     uiLanguage: AppLanguage = AppLanguage.SYSTEM,
     changeUiLanguage: (AppLanguage) -> Unit = {},
     openMockInterview: () -> Unit = {},
+    openScreenshotQa: () -> Unit = {},
     openProviderSettingsRequest: Boolean = false,
     clearProviderSettingsRequest: () -> Unit = {},
     modelStore: OfflineAsrModelStore,
@@ -637,6 +638,54 @@ internal fun InterviewScreen(
                                 )
                                 Text(
                                     text = stringResource(R.string.ui_b_home_mock_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                            SchemeBChevronRightIcon(tint = palette.accentIris, size = 20.dp)
+                        }
+                    }
+
+                    // Screenshot Q&A Entry Card
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = openScreenshotQa),
+                        shape = RoundedCornerShape(18.dp),
+                        color = palette.surfaceCard,
+                        border = BorderStroke(1.dp, palette.borderHairline),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 68.dp)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.accentIrisSoft,
+                                border = BorderStroke(1.dp, palette.accentIrisBorder),
+                                modifier = Modifier.size(42.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    SchemeBPracticeIcon(tint = palette.accentIris, size = 20.dp)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.screenshot_qa_entry_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.inkPrimary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.screenshot_qa_entry_subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )

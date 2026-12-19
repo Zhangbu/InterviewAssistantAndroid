@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="screenshot_qa_entry_title">截图问答</string>
+    <string name="screenshot_qa_entry_subtitle">相册选图 · 本机 OCR 或视觉识题 · 算法 / SQL / 代码审查 / 架构图</string>
+    <string name="screenshot_qa_title">截图问答</string>
+    <string name="screenshot_qa_back">返回</string>
+
+    <string name="screenshot_qa_privacy_title">隐私与外发范围</string>
+    <string name="screenshot_qa_privacy_body">本机 OCR 只在本机识别，从不上传截图。文字分析仅把识别出的文字发送给文字模型。视觉分析只有在您确认服务商、模型、目标地址与图片张数/顺序后，才会按确认顺序上传所选截图。在线请求可能产生服务商费用。</string>
+    <string name="screenshot_qa_provider_text">文字模型：%1$s</string>
+    <string name="screenshot_qa_provider_vision">视觉模型：%1$s</string>
+    <string name="screenshot_qa_not_configured">未配置</string>
+    <string name="screenshot_qa_open_settings">打开模型配置</string>
+    <string name="screenshot_qa_vision_unavailable_hint">当前没有可用的视觉模型；请改用本机 OCR（不上传图片），或在模型配置中开启视觉能力。</string>
+
+    <string name="screenshot_qa_images_title">1. 选择截图</string>
+    <string name="screenshot_qa_images_subtitle">已选 %1$d / %2$d 张 · 多图按当前顺序联合分析</string>
+    <string name="screenshot_qa_images_empty">从相册选择最多 8 张截图；长截图会自动分段识别。</string>
+    <string name="screenshot_qa_pick_images">从相册选择截图</string>
+    <string name="screenshot_qa_clear">清空</string>
+    <string name="screenshot_qa_image_label">图片 %1$d</string>
+    <string name="screenshot_qa_move_up">上移</string>
+    <string name="screenshot_qa_move_down">下移</string>
+    <string name="screenshot_qa_remove">移除</string>
+
+    <string name="screenshot_qa_mode_title">2. 识题方式</string>
+    <string name="screenshot_qa_mode_subtitle">选择本机 OCR 或视觉模型</string>
+    <string name="screenshot_qa_mode_local">本机 OCR</string>
+    <string name="screenshot_qa_mode_vision">视觉模型</string>
+    <string name="screenshot_qa_mode_local_hint">截图只在本机识别；识别后可校对文字，再仅将文字发送给文字模型分析。</string>
+    <string name="screenshot_qa_mode_vision_hint">点击后不会立即发送：需在弹窗中确认服务商、模型、目标地址与图片张数/顺序后才会按当前顺序上传截图。</string>
+
+    <string name="screenshot_qa_focus_title">3. 题型侧重</string>
+    <string name="screenshot_qa_focus_auto">自动识别</string>
+    <string name="screenshot_qa_focus_algorithm">算法题</string>
+    <string name="screenshot_qa_focus_sql">SQL 分析</string>
+    <string name="screenshot_qa_focus_code_review">代码审查</string>
+    <string name="screenshot_qa_focus_architecture">架构图</string>
+    <string name="screenshot_qa_auto_detected">自动识别题型：%1$s</string>
+
+    <string name="screenshot_qa_local_action">本机 OCR 识题（不上传图片）</string>
+    <string name="screenshot_qa_analyze_title">4. 识题与分析</string>
+    <string name="screenshot_qa_ocr_text_label">识别到的题目（可校对编辑）</string>
+    <string name="screenshot_qa_ocr_text_hint">点击开始分析后，仅将这段文字发送到 %1$s（最多 12000 字；超限会提示删减，不会发送截断内容），不上传图片。</string>
+    <string name="screenshot_qa_analyze_text">开始分析（仅发送文字）</string>
+    <string name="screenshot_qa_vision_action">视觉模型识题（需确认上传）</string>
+    <string name="screenshot_qa_use_local_fallback">改用本机 OCR（不上传图片）</string>
+    <string name="screenshot_qa_ocr_running">正在本机识别… %1$d / %2$d</string>
+    <string name="screenshot_qa_vision_running">正在上传并分析截图… %1$d / %2$d</string>
+    <string name="screenshot_qa_text_running">正在分析识别文字…</string>
+    <string name="screenshot_qa_cancel_active">取消当前请求</string>
+
+    <string name="screenshot_qa_consent_title">确认上传截图？</string>
+    <string name="screenshot_qa_consent_body">将向 %1$s 发送以下 %2$d 张截图（按当前顺序）。截图可能包含个人信息，且请求可能产生 API 费用。本机 OCR 不会上传图片。</string>
+    <string name="screenshot_qa_consent_endpoint">目标地址：%1$s</string>
+    <string name="screenshot_qa_consent_confirm">确认上传并分析</string>
+    <string name="screenshot_qa_consent_cancel">取消（不上传）</string>
+
+    <string name="screenshot_qa_answer_title">解答</string>
+    <string name="screenshot_qa_answer_provider">由 %1$s 生成</string>
+    <string name="screenshot_qa_copy_code">复制代码</string>
+    <string name="screenshot_qa_copied">代码已复制。</string>
+    <string name="screenshot_qa_error_title">未能完成</string>
+</resources>

@@ -1393,11 +1393,11 @@ class LocalKnowledgeTest {
         assertFalse(persistedText.contains("Bearer"))
     }
 
-    // P1: release identity and 0.0.11 upgrade metadata.
+    // P1: release identity and 0.0.12 upgrade metadata.
     @Test
     fun p1_buildConfigReportsReleaseVersion() {
-        assertEquals(39, BuildConfig.VERSION_CODE)
-        assertEquals("0.0.11", BuildConfig.VERSION_NAME)
+        assertEquals(40, BuildConfig.VERSION_CODE)
+        assertEquals("0.0.12", BuildConfig.VERSION_NAME)
     }
 
     // P1: new library is never implicitly selected; session reset revokes in-flight hits.

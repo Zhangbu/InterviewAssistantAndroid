@@ -61,6 +61,7 @@ internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) 
     RESUME_SUMMARY(3_000, 90),
     PROJECT_SUMMARY(2_200, 90),
     JD_ORGANIZE(3_000, 90),
+    SCREENSHOT_QA(6_000, 180),
 }
 
 private class AnswerFailure(message: String) : IOException(message)
@@ -557,16 +558,18 @@ internal object InterviewNetwork {
         onToken: (String) -> Unit,
         onDone: (String?) -> Unit,
         requestClient: OkHttpClient = client,
+        timeoutSeconds: Long = 90,
+        cancelMessage: String = "请求已取消，原 OCR 草稿和已有 JD 已保留",
     ): Call {
         val timedClient = requestClient.newBuilder().followRedirects(false).followSslRedirects(false)
-            .callTimeout(90, TimeUnit.SECONDS).build()
+            .callTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
         return timedClient.newCall(request).apply {
             activeRequests.incrementAndGet()
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     try {
                         onDone(when {
-                            call.isCanceled() -> "请求已取消，原 OCR 草稿和已有 JD 已保留"
+                            call.isCanceled() -> cancelMessage
                             e is InterruptedIOException -> "${provider.name} 请求超时，未能完成"
                             else -> "无法连接 ${provider.name}，请检查网络"
                         })
@@ -591,7 +594,7 @@ internal object InterviewNetwork {
                         }
                         val error = result.exceptionOrNull()
                         onDone(when {
-                            call.isCanceled() -> "请求已取消，原 OCR 草稿和已有 JD 已保留"
+                            call.isCanceled() -> cancelMessage
                             error == null -> null
                             error is AnswerFailure -> error.message
                             error is InterruptedIOException -> "${provider.name} 请求超时，未能完成"

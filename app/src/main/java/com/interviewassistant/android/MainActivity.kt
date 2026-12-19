@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
     private val interview get() = interviewSession
     private val projects by viewModels<ProjectLibraryViewModel>()
     private val mockInterview by viewModels<MockInterviewViewModel>()
+    private val screenshotQa by viewModels<ScreenshotQaViewModel>()
     private val updates by viewModels<AppUpdateViewModel>()
     private val updateSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         updates.settingsReturned()
@@ -131,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private var pairingPort: Int? = null
     private var showSetup by mutableStateOf(false)
     private var showMockInterview by mutableStateOf(false)
+    private var showScreenshotQa by mutableStateOf(false)
     private var openMockProviderSettings by mutableStateOf(false)
     private var settingsRevision by mutableStateOf(0)
     private var localModeRevision by mutableStateOf(0)
@@ -160,6 +162,9 @@ class MainActivity : ComponentActivity() {
             pendingMockJdBaseline = null
             showMockInterview = true
         } else interview.prepareJdOcr(uris)
+    }
+    private val screenshotQaImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
+        screenshotQa.onImagesPicked(uris)
     }
     private var pendingMockJdBaseline: String? = null
     private var pendingExportSessionId: String? = null
@@ -471,6 +476,7 @@ class MainActivity : ComponentActivity() {
                 (!isCaptureSetupReady() || !modelStore.state.value.installed)
             )
         showMockInterview = savedInstanceState?.getBoolean("show_mock_interview") ?: false
+        showScreenshotQa = savedInstanceState?.getBoolean("show_screenshot_qa") ?: false
         pendingMockJdBaseline = savedInstanceState?.getString("pending_mock_jd_baseline")
         pendingExportSessionId = savedInstanceState?.getString("pending_export_session_id")
         pendingExportFormat = savedInstanceState?.getString("pending_export_format")
@@ -492,6 +498,7 @@ class MainActivity : ComponentActivity() {
                     val updateState by updates.state.collectAsState()
                     val offlineModel by modelStore.state.collectAsState()
                     val mockState by mockInterview.state.collectAsState()
+                    val screenshotQaState by screenshotQa.state.collectAsState()
                     var showUpdates by rememberSaveable { mutableStateOf(false) }
                     LaunchedEffect(Unit) {
                         delay(2_000)
@@ -529,7 +536,45 @@ class MainActivity : ComponentActivity() {
                              showMockInterview = true
                          }
                      }
-                     if (showMockInterview) {
+                    LaunchedEffect(showScreenshotQa, settingsRevision) {
+                        if (showScreenshotQa) screenshotQa.refreshProviders()
+                    }
+                    if (showScreenshotQa) {
+                        ScreenshotQaScreen(
+                            state = screenshotQaState,
+                            onBack = {
+                                screenshotQa.onPageLeft()
+                                showScreenshotQa = false
+                            },
+                            onPickImages = {
+                                screenshotQaImagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            onMoveImage = screenshotQa::moveImage,
+                            onRemoveImage = screenshotQa::removeImage,
+                            onModeChange = screenshotQa::setMode,
+                            onFocusChange = screenshotQa::setFocus,
+                            onLocalOcr = screenshotQa::recognizeWithLocalOcr,
+                            onAnalyzeText = screenshotQa::analyzeRecognizedText,
+                            onVisionAnalyze = screenshotQa::requestVisionAnalysis,
+                            onConfirmUpload = { screenshotQa.confirmUploadConsent() },
+                            onCancelUpload = screenshotQa::cancelUploadConsent,
+                            onCancelActive = screenshotQa::cancelActive,
+                            onOcrTextChange = screenshotQa::updateOcrText,
+                            onClearAll = screenshotQa::clearAll,
+                            onCopyCode = { text ->
+                                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Screenshot Q&A code", text))
+                                Toast.makeText(this, getString(R.string.screenshot_qa_copied), Toast.LENGTH_SHORT).show()
+                            },
+                            onOpenProviderSettings = {
+                                screenshotQa.onPageLeft()
+                                showScreenshotQa = false
+                                openMockProviderSettings = true
+                            },
+                        )
+                    } else if (showMockInterview) {
                          val mockProjectState by projects.state.collectAsState()
                          LaunchedEffect(session.resumes, mockProjectState.documents, capture.running,
                              offlineModel.installed, settingsRevision) {
@@ -657,6 +702,7 @@ class MainActivity : ComponentActivity() {
                         uiLanguage = AppLocale.load(this),
                          changeUiLanguage = ::changeUiLanguage,
                          openMockInterview = { showMockInterview = true },
+                         openScreenshotQa = { showScreenshotQa = true },
                          openProviderSettingsRequest = openMockProviderSettings,
                          clearProviderSettingsRequest = { openMockProviderSettings = false },
                          modelStore = modelStore,
@@ -720,7 +766,9 @@ class MainActivity : ComponentActivity() {
             PlaybackCaptureService.state.value.running || TranscriptStore.state.value.active ||
                 session.autoAssist || session.generating || assistStartReply != null || phoneCapturePending ||
                 mock.recording.isActive || mock.isSubmitting ||
-                showMockInterview && mock.stage == MockInterviewUiStage.ANSWERING ->
+                showMockInterview && mock.stage == MockInterviewUiStage.ANSWERING ||
+                screenshotQa.state.value.isBusy || screenshotQa.state.value.pendingConsent != null ||
+                screenshotQa.state.value.approvedConsentFingerprint != null ->
                 getString(R.string.update_blocker_active_session)
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || isDestroyed ->
                 getString(R.string.update_blocker_return_to_dialog)
@@ -742,6 +790,7 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean("show_first_run_setup", showSetup)
         outState.putBoolean("show_mock_interview", showMockInterview)
+        outState.putBoolean("show_screenshot_qa", showScreenshotQa)
         outState.putString("pending_mock_jd_baseline", pendingMockJdBaseline)
         outState.putString("pending_export_session_id", pendingExportSessionId)
         outState.putString("pending_export_format", pendingExportFormat.name)
@@ -764,6 +813,7 @@ class MainActivity : ComponentActivity() {
         interview.onAppBackgrounded()
         interview.cancelJdOcr(preserveDraft = true)
         mockInterview.onHostBackgrounded()
+        screenshotQa.onHostStopped()
         super.onStop()
     }
 
