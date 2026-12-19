@@ -1,6 +1,7 @@
 package com.interviewassistant.android
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
@@ -315,6 +316,7 @@ internal class MockInterviewMicrophone(
         runCatching { capture.release() }
     }
 
+    @SuppressLint("MissingPermission") // start() verifies RECORD_AUDIO before invoking openAudioRecordCapture().
     private fun openAudioRecordCapture(): MockInterviewPcmCapture {
         val minimum = AudioRecord.getMinBufferSize(
             WavFileRecorder.SAMPLE_RATE,
