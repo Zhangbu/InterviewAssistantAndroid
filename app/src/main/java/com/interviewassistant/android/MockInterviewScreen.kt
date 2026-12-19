@@ -95,22 +95,38 @@ internal fun MockInterviewScreen(
     var showEvaluateDialog by rememberSaveable { mutableStateOf(false) }
     var deleteSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    if (showEvaluateDialog && state.stage == MockInterviewUiStage.ANSWERING && state.canEvaluate) {
+    val willEvaluate = state.canEvaluate
+    if (showEvaluateDialog && state.stage == MockInterviewUiStage.ANSWERING && state.canFinishSession) {
         AlertDialog(
             onDismissRequest = { showEvaluateDialog = false },
-            title = { Text(stringResource(R.string.mock_interview_dialog_evaluate_title)) },
+            title = {
+                Text(stringResource(
+                    if (willEvaluate) R.string.mock_interview_dialog_evaluate_title
+                    else R.string.mock_interview_dialog_finish_title,
+                ))
+            },
             text = {
-                val body = if (state.unansweredCount > 0) {
-                    stringResource(
+                val body = when {
+                    state.recording.isActive ->
+                        stringResource(R.string.mock_interview_dialog_finish_recording_body)
+                    willEvaluate && state.unansweredCount > 0 -> stringResource(
                         R.string.mock_interview_dialog_evaluate_partial_body,
                         state.answeredCount,
                         state.questions.size,
                         state.unansweredCount,
                     )
-                } else {
-                    stringResource(
+                    willEvaluate -> stringResource(
                         R.string.mock_interview_dialog_evaluate_all_body,
                         state.questions.size,
+                    )
+                    !state.settings.textProviderReady ->
+                        stringResource(R.string.mock_interview_dialog_finish_provider_body)
+                    state.answeredCount == 0 ->
+                        stringResource(R.string.mock_interview_dialog_finish_empty_body)
+                    else -> stringResource(
+                        R.string.mock_interview_dialog_finish_partial_body,
+                        state.answeredCount,
+                        state.unansweredCount,
                     )
                 }
                 Text(body, style = MaterialTheme.typography.bodyMedium)
@@ -124,7 +140,10 @@ internal fun MockInterviewScreen(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(stringResource(R.string.mock_interview_action_confirm_evaluate))
+                    Text(stringResource(
+                        if (willEvaluate) R.string.mock_interview_action_confirm_evaluate
+                        else R.string.mock_interview_action_confirm_finish,
+                    ))
                 }
             },
             dismissButton = {
@@ -1043,6 +1062,14 @@ private fun MockInterviewAnsweringContent(
         val isConfirmed = question.id in state.confirmedQuestionIds
         val hasDraft = draft.isNotBlank()
         val palette = mockSemanticColors()
+        val ttsFailureText = state.ttsFailure?.let { reason ->
+            stringResource(when (reason) {
+                MockInterviewTtsFailure.ENGINE_UNAVAILABLE -> R.string.mock_interview_tts_failure_engine_unavailable
+                MockInterviewTtsFailure.LANGUAGE_UNAVAILABLE -> R.string.mock_interview_tts_failure_language_unavailable
+                MockInterviewTtsFailure.PLAYBACK_ERROR -> R.string.mock_interview_tts_failure_playback_error
+                MockInterviewTtsFailure.INTERRUPTED -> R.string.mock_interview_tts_failure_interrupted
+            })
+        }
 
         MockSectionCard(
             title = categoryLabel(question.category),
@@ -1092,6 +1119,15 @@ private fun MockInterviewAnsweringContent(
                 )
             }
 
+            if (state.ttsFailure != null && !state.isSpeaking && ttsFailureText != null) {
+                Text(
+                    text = ttsFailureText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1103,7 +1139,10 @@ private fun MockInterviewAnsweringContent(
                         .weight(1f)
                         .heightIn(min = 44.dp),
                 ) {
-                    Text(stringResource(R.string.mock_interview_action_speak_question))
+                    Text(stringResource(
+                        if (state.ttsFailure != null) R.string.mock_interview_action_retry_speak
+                        else R.string.mock_interview_action_speak_question,
+                    ))
                 }
                 if (state.isSpeaking) {
                     OutlinedButton(
@@ -1115,6 +1154,16 @@ private fun MockInterviewAnsweringContent(
                     ) {
                         Text(stringResource(R.string.mock_interview_action_stop_speaking))
                     }
+                }
+            }
+            if (state.ttsFailure != null) {
+                OutlinedButton(
+                    onClick = { onAction(MockInterviewAction.OpenTtsSettings) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.mock_interview_action_open_tts_settings))
                 }
             }
             if (state.canInterruptSpeaking) {
@@ -1187,6 +1236,8 @@ private fun MockInterviewAnsweringContent(
                 questionId = question.id,
                 recording = state.recording,
                 canStartRecording = state.canStartRecording,
+                canPlayRecording = state.canPlayRecording &&
+                    (state.recording.questionId == null || state.recording.questionId == question.id),
                 isMeetingCaptureActive = state.isMeetingCaptureActive,
                 localAsrModelReady = state.settings.localAsrModelReady,
                 onStartRecording = {
@@ -1194,6 +1245,8 @@ private fun MockInterviewAnsweringContent(
                     onAction(MockInterviewAction.StartRecording)
                 },
                 onStopRecording = { onAction(MockInterviewAction.StopRecording) },
+                onPlayRecording = { onAction(MockInterviewAction.PlayRecording) },
+                onStopPlayback = { onAction(MockInterviewAction.StopPlayback) },
                 onInsertTranscript = { transcript ->
                     onAction(MockInterviewAction.AppendTranscriptToDraft(question.id, transcript))
                 },
@@ -1291,8 +1344,11 @@ private fun MockInterviewAnsweringContent(
         }
 
         SchemeBPrimaryButton(
-            text = stringResource(R.string.mock_interview_action_finish_evaluate),
-            enabled = state.canEvaluate,
+            text = stringResource(
+                if (state.canEvaluate) R.string.mock_interview_action_finish_evaluate
+                else R.string.mock_interview_action_finish_session,
+            ),
+            enabled = state.canFinishSession,
             onClick = onRequestEvaluateConfirmation,
         )
 
@@ -1414,14 +1470,18 @@ private fun VoiceDictationPanel(
     questionId: String,
     recording: MockInterviewRecordingState,
     canStartRecording: Boolean,
+    canPlayRecording: Boolean,
     isMeetingCaptureActive: Boolean,
     localAsrModelReady: Boolean,
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
+    onPlayRecording: () -> Unit,
+    onStopPlayback: () -> Unit,
     onInsertTranscript: (String) -> Unit,
     onClearTranscript: () -> Unit,
 ) {
     val palette = mockSemanticColors()
+    val belongsToQuestion = recording.questionId == null || recording.questionId == questionId
     val effectiveStatus = when {
         recording.status != MockInterviewRecordingStatus.IDLE -> recording.status
         isMeetingCaptureActive -> MockInterviewRecordingStatus.MEETING_CAPTURE_BUSY
@@ -1515,6 +1575,15 @@ private fun VoiceDictationPanel(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
 
+            if (!recording.isActive && (recording.status == MockInterviewRecordingStatus.ERROR ||
+                    (belongsToQuestion && !recording.hasTranscriptPreview && !recording.statusMessage.isNullOrBlank()))) {
+                Text(
+                    text = stringResource(R.string.mock_interview_voice_retry_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = schemeB.inkSecondary,
+                )
+            }
+
             if (isRecordingNow) {
                 val clampedLevel = recording.audioLevel.coerceIn(0f, 1f)
                 val levelDesc = stringResource(
@@ -1541,8 +1610,13 @@ private fun VoiceDictationPanel(
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
+                val needsRetry = recording.status == MockInterviewRecordingStatus.ERROR ||
+                    (belongsToQuestion && !recording.hasTranscriptPreview && !recording.statusMessage.isNullOrBlank())
                 SchemeBSecondaryButton(
-                    text = stringResource(R.string.mock_interview_action_start_recording),
+                    text = stringResource(
+                        if (needsRetry) R.string.mock_interview_action_retry_recording
+                        else R.string.mock_interview_action_start_recording,
+                    ),
                     enabled = canStartRecording,
                     irisTint = true,
                     onClick = onStartRecording,
@@ -1551,7 +1625,32 @@ private fun VoiceDictationPanel(
                 )
             }
 
-            if (recording.hasTranscriptPreview) {
+            if (!recording.isActive && belongsToQuestion && recording.recordingAudioAvailable) {
+                if (recording.isPlayingRecording) {
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.mock_interview_action_stop_playback),
+                        onClick = onStopPlayback,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.mock_interview_action_play_recording),
+                        enabled = canPlayRecording,
+                        onClick = onPlayRecording,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            if (belongsToQuestion) recording.playbackStatusMessage?.takeIf(String::isNotBlank)?.let { playbackMessage ->
+                Text(
+                    text = playbackMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = schemeB.inkSecondary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+
+            if (belongsToQuestion && recording.hasTranscriptPreview) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -2941,6 +3040,9 @@ internal fun MockInterviewInteractivePreview(
                     MockInterviewAction.OpenProviderSettings -> state = state.copy(
                         notice = "Synthetic preview: OpenProviderSettings action dispatched.",
                     )
+                    MockInterviewAction.OpenTtsSettings -> state = state.copy(
+                        notice = "Synthetic preview: OpenTtsSettings action dispatched.",
+                    )
                     MockInterviewAction.StartNewSession -> applyPreset("setup")
                     is MockInterviewAction.UpdateRole -> state = state.copy(
                         settings = state.settings.copy(role = action.role),
@@ -3031,20 +3133,37 @@ internal fun MockInterviewInteractivePreview(
                         recording = state.recording.copy(committedTranscript = "", partialTranscript = ""),
                     )
                     MockInterviewAction.StartRecording -> state = state.copy(
+                        voicePhase = MockInterviewVoicePhase.LISTENING,
                         recording = MockInterviewRecordingState(
                             status = MockInterviewRecordingStatus.RECORDING,
                             committedTranscript = "Synthetic dictation sample:",
                             partialTranscript = "measuring startup latency before and after optimization…",
                             audioLevel = 0.58f,
                             durationSeconds = 12,
+                            questionId = state.currentQuestion?.id,
                         ),
                     )
                     MockInterviewAction.StopRecording -> state = state.copy(
                         recording = state.recording.copy(
                             status = MockInterviewRecordingStatus.IDLE,
                             audioLevel = 0f,
+                            statusMessage = null,
+                            recordingAudioAvailable = true,
+                            questionId = state.recording.questionId ?: state.currentQuestion?.id,
                         ),
                         voicePhase = MockInterviewVoicePhase.IDLE,
+                    )
+                    MockInterviewAction.PlayRecording -> state = state.copy(
+                        recording = state.recording.copy(
+                            isPlayingRecording = true,
+                            playbackStatusMessage = "Synthetic preview: playing original answer.",
+                        ),
+                    )
+                    MockInterviewAction.StopPlayback -> state = state.copy(
+                        recording = state.recording.copy(
+                            isPlayingRecording = false,
+                            playbackStatusMessage = null,
+                        ),
                     )
                     MockInterviewAction.SpeakCurrentQuestion -> state = state.copy(
                         voicePhase = MockInterviewVoicePhase.SPEAKING,

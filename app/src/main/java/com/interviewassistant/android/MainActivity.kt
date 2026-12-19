@@ -540,6 +540,10 @@ class MainActivity : ComponentActivity() {
                              when (action) {
                                  MockInterviewAction.NavigateBack -> showMockInterview = false
                                  MockInterviewAction.OpenProviderSettings -> { showMockInterview = false; openMockProviderSettings = true }
+                                MockInterviewAction.OpenTtsSettings -> {
+                                    val opened = runCatching { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }.isSuccess
+                                    if (!opened) runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                                }
                                  MockInterviewAction.RequestImportResume -> resumePicker.launch(arrayOf("application/pdf",
                                      "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "text/*", "application/octet-stream"))
                                  MockInterviewAction.RequestImportProject -> projectPicker.launch(arrayOf("application/pdf",

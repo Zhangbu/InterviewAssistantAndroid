@@ -42,6 +42,27 @@ internal class SpeechSegmenter(private val emit: (SpeechSegment) -> Unit) {
         }
     }
 
+    /**
+     * Emits any buffered speech as a terminal segment (continuation = false) without waiting
+     * for the normal trailing silence window. Called when capture stops so the last sentence
+     * is not swallowed. Safe to call repeatedly; buffered PCM is zeroed afterwards.
+     */
+    fun flush() {
+        if (fill > 0) {
+            for (i in fill until frame.size) frame[i] = 0
+            process()
+            fill = 0
+        }
+        if (audio.size() > 0 && (voiced >= 3 || continuing)) {
+            emit(SpeechSegment(audio.toByteArray(), continuation = false))
+        } else if (continuing) {
+            // Finalize the accumulated continuation utterance even when the hard-cut segment
+            // already drained the audio buffer.
+            emit(SpeechSegment(byteArrayOf(), continuation = false))
+        }
+        clear()
+    }
+
     private fun process() {
         val speech = sqrt(frame.sumOf { it.toDouble() * it } / frame.size) >= 180
         if (audio.size() == 0 && !speech && !continuing) {

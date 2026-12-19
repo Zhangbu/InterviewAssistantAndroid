@@ -8,9 +8,31 @@ import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.util.UUID
 
+internal enum class MockInterviewTtsFailure {
+    ENGINE_UNAVAILABLE,
+    LANGUAGE_UNAVAILABLE,
+    PLAYBACK_ERROR,
+    INTERRUPTED,
+}
+
+internal data class MockInterviewTtsResult(
+    val success: Boolean,
+    val failure: MockInterviewTtsFailure? = null,
+) {
+    companion object {
+        val Success = MockInterviewTtsResult(success = true)
+        fun failure(reason: MockInterviewTtsFailure) = MockInterviewTtsResult(success = false, failure = reason)
+    }
+}
+
 /** Thin speaker abstraction so the mock interview flow can be driven without Android TTS in tests. */
 internal interface MockInterviewSpeaker {
     fun speak(text: String, languageTag: String, onDone: (Boolean) -> Unit)
+    fun speakResult(text: String, languageTag: String, onDone: (MockInterviewTtsResult) -> Unit) {
+        speak(text, languageTag) { success ->
+            onDone(if (success) MockInterviewTtsResult.Success else MockInterviewTtsResult.failure(MockInterviewTtsFailure.PLAYBACK_ERROR))
+        }
+    }
     fun stop()
     fun shutdown()
 }
@@ -100,6 +122,8 @@ private class AndroidMockInterviewTtsEngine(
 /**
  * Android TextToSpeech adapter. All callbacks are delivered on the main looper and only for the
  * latest utterance; [stop] invalidates pending callbacks so interruption never triggers fallback.
+ * Failures carry a typed reason so the UI can distinguish missing engines, missing language data
+ * and playback errors while offering settings plus an explicit retry.
  */
 internal class AndroidMockInterviewSpeaker(
     context: Context,
@@ -114,6 +138,7 @@ internal class AndroidMockInterviewSpeaker(
     private var engine: MockInterviewTtsEngine? = null
     private var ready = false
     private var failed = false
+    private var failureReason: MockInterviewTtsFailure? = null
     private var constructing = true
     private var synchronousInit: Boolean? = null
     private var utteranceToken = 0L
@@ -124,7 +149,7 @@ internal class AndroidMockInterviewSpeaker(
         val token: Long,
         val text: String,
         val languageTag: String,
-        val onDone: (Boolean) -> Unit,
+        val onDone: (MockInterviewTtsResult) -> Unit,
     )
 
     init {
@@ -136,6 +161,7 @@ internal class AndroidMockInterviewSpeaker(
         constructing = false
         if (engine == null) {
             failed = true
+            failureReason = MockInterviewTtsFailure.ENGINE_UNAVAILABLE
         } else {
             synchronousInit?.let { handleInit(it) }
             synchronousInit = null
@@ -145,10 +171,13 @@ internal class AndroidMockInterviewSpeaker(
     private fun handleInit(success: Boolean) {
         if (!success || engine == null) {
             failed = true
+            failureReason = MockInterviewTtsFailure.ENGINE_UNAVAILABLE
             failPending()
             return
         }
         ready = true
+        failed = false
+        failureReason = null
         configureListener()
         pending?.let { request ->
             pending = null
@@ -162,32 +191,37 @@ internal class AndroidMockInterviewSpeaker(
             override fun onStart(utteranceId: String?) = Unit
 
             override fun onDone(utteranceId: String?) {
-                dispatch { complete(utteranceId, true) }
+                dispatch { complete(utteranceId, MockInterviewTtsResult.Success) }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                dispatch { complete(utteranceId, false) }
+                dispatch { complete(utteranceId, MockInterviewTtsResult.failure(MockInterviewTtsFailure.PLAYBACK_ERROR)) }
             }
 
             override fun onStop(utteranceId: String?, interrupted: Boolean) {
                 // A stopped utterance (interrupted by the client or by focus loss) is never a
                 // normal completion, so it must not trigger fallback-free auto recording.
-                dispatch { complete(utteranceId, false) }
+                dispatch { complete(utteranceId, MockInterviewTtsResult.failure(MockInterviewTtsFailure.INTERRUPTED)) }
             }
         })
     }
 
     override fun speak(text: String, languageTag: String, onDone: (Boolean) -> Unit) {
+        speakResult(text, languageTag) { result -> onDone(result.success) }
+    }
+
+    override fun speakResult(text: String, languageTag: String, onDone: (MockInterviewTtsResult) -> Unit) {
         val clean = text.trim()
         if (clean.isBlank()) {
-            dispatch { onDone(true) }
+            dispatch { onDone(MockInterviewTtsResult.Success) }
             return
         }
         utteranceToken++
         val token = utteranceToken
         val request = Pending(token, clean, languageTag, onDone)
         if (failed) {
-            dispatch { onDone(false) }
+            val reason = failureReason ?: MockInterviewTtsFailure.ENGINE_UNAVAILABLE
+            dispatch { onDone(MockInterviewTtsResult.failure(reason)) }
             return
         }
         if (!ready) {
@@ -200,39 +234,52 @@ internal class AndroidMockInterviewSpeaker(
     private fun speakInternal(request: Pending) {
         val currentEngine = engine
         if (currentEngine == null) {
-            dispatch { request.onDone(false) }
+            failed = true
+            failureReason = MockInterviewTtsFailure.ENGINE_UNAVAILABLE
+            dispatch { request.onDone(MockInterviewTtsResult.failure(MockInterviewTtsFailure.ENGINE_UNAVAILABLE)) }
             return
         }
         active = request
-        val locale = if (request.languageTag == MOCK_INTERVIEW_LANG_EN) Locale.US else Locale.SIMPLIFIED_CHINESE
-        val languageSupported = runCatching { currentEngine.setLanguage(locale) }.getOrDefault(false)
-        if (!languageSupported) {
+        // Prefer the requested locale, then fall back across closely related installed variants
+        // (for example Simplified Chinese -> generic Chinese -> Traditional Chinese).
+        val candidates = if (request.languageTag == MOCK_INTERVIEW_LANG_EN) {
+            listOf(Locale.US, Locale.UK, Locale.ENGLISH)
+        } else {
+            listOf(Locale.SIMPLIFIED_CHINESE, Locale.CHINESE, Locale.TRADITIONAL_CHINESE)
+        }
+        val locale = candidates.firstOrNull { candidate ->
+            runCatching { currentEngine.setLanguage(candidate) }.getOrDefault(false)
+        }
+        if (locale == null) {
             active = null
-            dispatch { request.onDone(false) }
+            failureReason = MockInterviewTtsFailure.LANGUAGE_UNAVAILABLE
+            dispatch { request.onDone(MockInterviewTtsResult.failure(MockInterviewTtsFailure.LANGUAGE_UNAVAILABLE)) }
             return
         }
         val utteranceId = "mock-${request.token}-${UUID.randomUUID()}"
         val accepted = runCatching { currentEngine.speak(request.text, utteranceId) }.getOrDefault(false)
         if (!accepted) {
             active = null
-            dispatch { request.onDone(false) }
+            failureReason = MockInterviewTtsFailure.PLAYBACK_ERROR
+            dispatch { request.onDone(MockInterviewTtsResult.failure(MockInterviewTtsFailure.PLAYBACK_ERROR)) }
         }
     }
 
-    private fun complete(utteranceId: String?, success: Boolean) {
+    private fun complete(utteranceId: String?, result: MockInterviewTtsResult) {
         // Only the active utterance callback matters; stale callbacks are ignored.
         if (utteranceId == null || !utteranceId.startsWith("mock-$utteranceToken-")) return
         val current = active ?: return
         if (current.token != utteranceToken) return
         active = null
-        current.onDone(success)
+        current.onDone(result)
     }
 
     private fun failPending() {
         val current = pending ?: active ?: return
         pending = null
         active = null
-        current.onDone(false)
+        val reason = failureReason ?: MockInterviewTtsFailure.ENGINE_UNAVAILABLE
+        current.onDone(MockInterviewTtsResult.failure(reason))
     }
 
     override fun stop() {
@@ -252,5 +299,6 @@ internal class AndroidMockInterviewSpeaker(
         runCatching { currentEngine?.shutdown() }
         ready = false
         failed = true
+        failureReason = MockInterviewTtsFailure.ENGINE_UNAVAILABLE
     }
 }

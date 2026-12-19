@@ -71,6 +71,8 @@ internal class OfflineAsrTranscription(
     private val lock = java.lang.Object()
     private val pending = ArrayDeque<Pending>()
     private var stopped = false
+    private var finishing = false
+    private var workerDone = false
     private var inputFull = false
     private val segmenter = SpeechSegmenter { segment ->
         if (pending.size >= MAX_PENDING_SEGMENTS) {
@@ -89,7 +91,35 @@ internal class OfflineAsrTranscription(
     }
 
     fun sendAudio(samples: ShortArray, count: Int) = synchronized(lock) {
-        if (!stopped && !inputFull) segmenter.accept(samples, count)
+        if (!stopped && !finishing && !inputFull) segmenter.accept(samples, count)
+    }
+
+    /**
+     * Flushes the segmenter tail, waits for queued segments to decode and publish, and marks the
+     * transcript inactive. Returns false when the worker already failed, was stopped, or did not
+     * drain within [timeoutMillis]. On timeout the session is stopped so late workers cannot publish.
+     */
+    fun finish(timeoutMillis: Long): Boolean = synchronized(lock) {
+        if (stopped) return false
+        if (!finishing) {
+            finishing = true
+            segmenter.flush()
+            lock.notifyAll()
+        }
+        val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0L) * 1_000_000L
+        while (!stopped && !workerDone) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) break
+            lock.wait(remaining / 1_000_000L, (remaining % 1_000_000L).toInt())
+        }
+        val drained = !stopped && workerDone && pending.isEmpty()
+        if (!drained) {
+            stopped = true
+            pending.clear()
+            segmenter.clear()
+            lock.notifyAll()
+        }
+        drained
     }
 
     private fun runRecognizer() {
@@ -105,9 +135,18 @@ internal class OfflineAsrTranscription(
                 var utteranceSpeaker = SpeakerIdentity.UNCERTAIN
                 while (true) {
                     val work = synchronized(lock) {
-                        while (pending.isEmpty() && !stopped && !inputFull) lock.wait()
+                        while (pending.isEmpty() && !stopped && !inputFull && !finishing) lock.wait()
                         if (stopped) return
-                        pending.removeFirstOrNull()
+                        val next = pending.removeFirstOrNull()
+                        if (next == null && finishing) {
+                            workerDone = true
+                            lock.notifyAll()
+                            transcriptPublisher.update(generation) {
+                                it.copy(active = false, partial = "", status = "本地转写已完成")
+                            }
+                            return
+                        }
+                        next
                     } ?: break
                     val segment = work.segment
                     val startedAt = System.nanoTime()
@@ -177,15 +216,26 @@ internal class OfflineAsrTranscription(
     private fun fail(message: String) = synchronized(lock) {
         if (stopped) return
         stopped = true
+        finishing = false
+        workerDone = true
         pending.clear()
+        segmenter.clear()
+        lock.notifyAll()
         transcriptPublisher.update(generation) { it.copy(active = false, partial = "", status = message,
             stage = AssistPipelineStage.ASR_ERROR) }
     }
 
     fun stop() = synchronized(lock) {
-        if (stopped) return
+        if (stopped) {
+            workerDone = true
+            lock.notifyAll()
+            return
+        }
         stopped = true
+        finishing = false
+        workerDone = true
         pending.clear()
+        segmenter.clear()
         lock.notifyAll()
         transcriptPublisher.update(generation) { it.copy(active = false, partial = "", status = "本地转写已暂停") }
     }

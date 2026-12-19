@@ -16,8 +16,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import java.io.File
 
 private const val MOCK_INTERVIEW_FOLLOW_UP_PROGRESS_NOTICE = "正在根据你的回答生成追问…"
+
+internal fun interface MockInterviewEvaluationClient {
+    fun evaluate(
+        credentials: Credentials,
+        settings: MockInterviewSettings,
+        questions: List<MockInterviewQuestion>,
+        answers: Map<String, String>,
+        context: MockInterviewContext,
+        onResult: (Result<MockInterviewReport>) -> Unit,
+    ): Call
+}
 
 internal class MockInterviewViewModel(
     application: Application,
@@ -56,8 +68,14 @@ internal class MockInterviewViewModel(
     private val preparedRagCache = MockInterviewPreparedRagCache()
     private var lastRagBindingKey: String? = null
     private val requestGate = MockInterviewRequestGate()
-    private var microphone: MockInterviewMicrophone? = null
+    private var microphone: MockInterviewRecordingSession? = null
     private var microphoneGeneration = 0L
+    private var recordingQuestionId: String? = null
+    private var recordingAudioFile: File? = null
+    private var recordingAudioQuestionId: String? = null
+    private var playback: MockInterviewPlayback? = null
+    private var playbackToken = 0L
+    private var ttsFailure: MockInterviewTtsFailure? = null
     private var resumes: List<ResumeDocument> = emptyList()
     private var projects: List<ProjectDocument> = emptyList()
     private var providerLabel: String? = null
@@ -75,6 +93,16 @@ internal class MockInterviewViewModel(
     internal var speakerFactory: (() -> MockInterviewSpeaker)? = null
     /** Replaces only the microphone start side effect for JVM tests of TTS/recording hand-off. */
     internal var recordingStartOverride: ((() -> Boolean) -> Unit)? = null
+    /** Replaces only the recording session construction/start boundary for ViewModel wiring tests. */
+    internal var recordingSessionFactoryOverride: ((
+        onTranscript: (TranscriptState) -> Unit,
+        onAudioLevel: (Float, Int) -> Unit,
+    ) -> MockInterviewRecordingSession)? = null
+    internal var playbackFactory: (() -> MockInterviewPlayback)? = null
+    internal var evaluationClient: MockInterviewEvaluationClient = MockInterviewEvaluationClient {
+            credentials, settings, questions, answers, context, onResult ->
+        MockInterviewAi.evaluate(credentials, settings, questions, answers, context, onResult)
+    }
 
     private sealed class SaveSessionOutcome {
         data object Saved : SaveSessionOutcome()
@@ -102,7 +130,9 @@ internal class MockInterviewViewModel(
             cancelRequest(persist = false)
             stopSpeakingInternal()
             stopRecordingInternal(autoAdvance = false)
+            cleanupVoiceArtifacts()
             session = MockInterviewSession(settings = session.settings)
+            publish(recording = MockInterviewRecordingState())
         }
         val visible = runCatching { loadVisibleMockSessions(historyState.deletedSessionTombstones) }.getOrDefault(emptyList())
         if (visible.map { it.id to it.updatedAt } != state.value.history.map { it.sessionId to it.updatedAtMillis } ||
@@ -133,9 +163,10 @@ internal class MockInterviewViewModel(
             save()
         }
         meetingActive = captureActive
-        if (captureActive && (microphone != null || state.value.isSpeaking)) {
+        if (captureActive && (microphone != null || state.value.isSpeaking || state.value.recording.isPlayingRecording)) {
             stopSpeakingInternal()
             stopRecordingInternal(autoAdvance = false)
+            stopPlaybackInternal(publishState = false)
             if (session.settings.fullVoiceMode) voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
             publish(notice = if (session.settings.fullVoiceMode) "正在采集会议音频，已回退文字模式。" else state.value.notice)
         }
@@ -164,20 +195,26 @@ internal class MockInterviewViewModel(
         when (action) {
             MockInterviewAction.NavigateBack -> {
                 followUpCancelled()
-                stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false); onExternal(action)
+                stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false); cleanupVoiceArtifacts()
+                publish(recording = MockInterviewRecordingState())
+                onExternal(action)
             }
-            MockInterviewAction.OpenProviderSettings -> onExternal(action)
+            MockInterviewAction.OpenProviderSettings, MockInterviewAction.OpenTtsSettings -> onExternal(action)
             MockInterviewAction.RequestImportResume, MockInterviewAction.RequestImportProject,
             MockInterviewAction.RequestImportJdFromScreenshots -> onExternal(action)
             MockInterviewAction.StartNewSession -> {
                 cancelRequest(); stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false)
+                cleanupVoiceArtifacts()
                 followUpCancelled()
                 session = MockInterviewSession(settings = session.settings)
                 voicePhase = MockInterviewVoicePhase.IDLE
-                save(); publish(tab = MockInterviewTab.PRACTICE)
+                save(); publish(tab = MockInterviewTab.PRACTICE, recording = MockInterviewRecordingState())
             }
             is MockInterviewAction.SelectTab -> {
-                if (action.tab != state.value.activeTab) stopSpeakingInternal()
+                if (action.tab != state.value.activeTab) {
+                    stopSpeakingInternal()
+                    stopPlaybackInternal(publishState = false)
+                }
                 publish(tab = action.tab)
             }
             is MockInterviewAction.UpdateRole -> updateSettings(session.settings.copy(role = action.role))
@@ -196,7 +233,10 @@ internal class MockInterviewViewModel(
             ))
             is MockInterviewAction.ToggleFullVoiceMode -> updateSettings(session.settings.copy(fullVoiceMode = action.enabled))
             is MockInterviewAction.ToggleTts -> {
-                if (!action.enabled) stopSpeakingInternal()
+                if (!action.enabled) {
+                    stopSpeakingInternal()
+                    ttsFailure = null
+                }
                 updateSettings(session.settings.copy(ttsEnabled = action.enabled))
             }
             MockInterviewAction.RequestGenerateQuestions, MockInterviewAction.RetryError(MockInterviewRetryAction.GENERATE_QUESTIONS) -> generate(interview)
@@ -207,17 +247,20 @@ internal class MockInterviewViewModel(
             MockInterviewAction.CancelActiveRequest -> cancelRequest()
             is MockInterviewAction.SelectQuestion -> {
                 stopSpeakingInternal()
-                publish(questionIndex = action.index)
+                finishRecordingForQuestionTransition()
+                publish(questionIndex = action.index, recording = MockInterviewRecordingState())
                 beginVoiceForCurrentQuestion()
             }
             MockInterviewAction.PreviousQuestion -> {
                 stopSpeakingInternal()
-                publish(questionIndex = state.value.currentQuestionIndex - 1)
+                finishRecordingForQuestionTransition()
+                publish(questionIndex = state.value.currentQuestionIndex - 1, recording = MockInterviewRecordingState())
                 beginVoiceForCurrentQuestion()
             }
             MockInterviewAction.NextQuestion -> {
                 stopSpeakingInternal()
-                publish(questionIndex = state.value.currentQuestionIndex + 1)
+                finishRecordingForQuestionTransition()
+                publish(questionIndex = state.value.currentQuestionIndex + 1, recording = MockInterviewRecordingState())
                 beginVoiceForCurrentQuestion()
             }
             is MockInterviewAction.UpdateAnswerDraft -> {
@@ -227,50 +270,88 @@ internal class MockInterviewViewModel(
                 save()
                 publish(notice = if (clearNotice) null else state.value.notice)
             }
-            is MockInterviewAction.ConfirmCurrentAnswer -> confirmAnswer(action.questionId, autoAdvance = false, interview = interview)
-            is MockInterviewAction.AppendTranscriptToDraft -> {
-                val current = session.answers[action.questionId].orEmpty()
-                val draft = listOf(current.trim(), action.transcript.trim()).filter(String::isNotBlank).joinToString("\n")
-                val changed = session.answers[action.questionId].orEmpty() != draft
-                val clearNotice = changed && invalidatePendingFollowUpForAnswer(action.questionId)
-                session = session.withAnswerDraft(action.questionId, draft)
-                save()
-                publish(recording = MockInterviewRecordingState(), notice = if (clearNotice) null else state.value.notice)
+            is MockInterviewAction.ConfirmCurrentAnswer -> {
+                if (microphone != null || state.value.recording.isActive) {
+                    stopRecordingInternal(autoAdvance = false, preserveTranscript = true)
+                    preserveStoppedRecordingIntoDraft()
+                }
+                confirmAnswer(
+                    action.questionId,
+                    autoAdvance = session.settings.fullVoiceMode,
+                    interview = interview,
+                )
             }
-            MockInterviewAction.ClearTranscriptPreview -> publish(recording = MockInterviewRecordingState())
+            is MockInterviewAction.AppendTranscriptToDraft -> {
+                val boundQuestionId = state.value.recording.questionId
+                if (!boundQuestionId.isNullOrBlank() && action.questionId != boundQuestionId) {
+                    publish(notice = "当前录音转写只属于原题，请回到对应题目或重新录音。")
+                } else {
+                    val current = session.answers[action.questionId].orEmpty().trimEnd()
+                    val incoming = action.transcript.trim()
+                    val draft = listOf(current, incoming).filter(String::isNotBlank).joinToString("\n")
+                    val changed = session.answers[action.questionId].orEmpty() != draft
+                    val clearNotice = changed && invalidatePendingFollowUpForAnswer(action.questionId)
+                    session = session.withAnswerDraft(action.questionId, draft)
+                    save()
+                    publish(
+                        recording = state.value.recording.copy(
+                            committedTranscript = "",
+                            partialTranscript = "",
+                            statusMessage = null,
+                        ),
+                        notice = if (clearNotice) null else state.value.notice,
+                    )
+                }
+            }
+            MockInterviewAction.ClearTranscriptPreview -> publish(
+                recording = state.value.recording.copy(
+                    committedTranscript = "",
+                    partialTranscript = "",
+                    statusMessage = null,
+                ),
+            )
             MockInterviewAction.StartRecording -> onExternal(action)
             MockInterviewAction.StopRecording -> stopRecordingInternal(autoAdvance = true)
+            MockInterviewAction.PlayRecording -> playRecordedAnswer()
+            MockInterviewAction.StopPlayback -> stopPlaybackInternal()
             MockInterviewAction.SpeakCurrentQuestion -> {
                 stopSpeakingInternal()
+                stopPlaybackInternal(publishState = false)
                 if (session.stage == MockInterviewStage.ANSWERING) speakCurrentQuestion(force = true)
             }
             MockInterviewAction.StopSpeaking -> {
                 stopSpeakingInternal()
+                ttsFailure = null
                 if (voicePhase == MockInterviewVoicePhase.TEXT_FALLBACK) voicePhase = MockInterviewVoicePhase.IDLE
                 publish()
             }
             MockInterviewAction.InterruptSpeakingAndListen -> {
                 stopSpeakingInternal()
+                stopPlaybackInternal(publishState = false)
                 if (session.stage == MockInterviewStage.ANSWERING) startRecordingInternal { meetingActive }
             }
             MockInterviewAction.ReturnToSetup -> {
                 cancelRequest(); stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false)
+                cleanupVoiceArtifacts()
                 followUpCancelled()
                 voicePhase = MockInterviewVoicePhase.IDLE
-                session = session.copy(stage = MockInterviewStage.SETUP); save(); publish()
+                session = session.copy(stage = MockInterviewStage.SETUP); save(); publish(recording = MockInterviewRecordingState())
             }
             MockInterviewAction.ReturnToAnswering -> {
-                session = session.copy(stage = MockInterviewStage.ANSWERING); save(); publish()
+                stopPlaybackInternal(publishState = false)
+                session = session.copy(stage = MockInterviewStage.ANSWERING); save()
+                publish(recording = MockInterviewRecordingState())
                 beginVoiceForCurrentQuestion()
             }
             is MockInterviewAction.ResumeHistorySession -> {
                 savedSession(action.sessionId)?.let {
                     cancelRequest()
                     stopSpeakingInternal(); stopRecordingInternal(autoAdvance = false)
+                    cleanupVoiceArtifacts()
                     followUpCancelled()
                     voicePhase = MockInterviewVoicePhase.IDLE
                     session = it
-                    publish(tab = MockInterviewTab.PRACTICE, notice = null, error = null)
+                    publish(tab = MockInterviewTab.PRACTICE, recording = MockInterviewRecordingState(), notice = null, error = null)
                 }
             }
             is MockInterviewAction.DeleteHistorySession -> deleteSession(action.sessionId)
@@ -305,10 +386,12 @@ internal class MockInterviewViewModel(
         cancelRequest()
         stopSpeakingInternal()
         stopRecordingInternal(autoAdvance = false)
+        cleanupVoiceArtifacts()
         followUpCancelled()
         voicePhase = MockInterviewVoicePhase.IDLE
         session = mockInterviewSessionForWeaknessTraining(session, weakness)
         save()
+        publish(recording = MockInterviewRecordingState())
         generate(interview)
     }
 
@@ -342,11 +425,16 @@ internal class MockInterviewViewModel(
             publish()
             return
         }
+        if (microphone != null || state.value.recording.isActive) return
         val fullVoice = session.settings.fullVoiceMode
+        val questionId = state.value.currentQuestion?.id
         if (meetingCaptureActive()) {
             voicePhase = if (fullVoice) MockInterviewVoicePhase.TEXT_FALLBACK else MockInterviewVoicePhase.IDLE
             publish(
-                recording = MockInterviewRecordingState(MockInterviewRecordingStatus.MEETING_CAPTURE_BUSY),
+                recording = MockInterviewRecordingState(
+                    status = MockInterviewRecordingStatus.MEETING_CAPTURE_BUSY,
+                    questionId = questionId,
+                ),
                 notice = if (fullVoice) "正在采集会议音频，已回退文字模式。" else state.value.notice,
             )
             return
@@ -355,24 +443,61 @@ internal class MockInterviewViewModel(
         if (app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             voicePhase = if (fullVoice) MockInterviewVoicePhase.TEXT_FALLBACK else MockInterviewVoicePhase.IDLE
             publish(
-                recording = MockInterviewRecordingState(MockInterviewRecordingStatus.PERMISSION_DENIED),
+                recording = MockInterviewRecordingState(
+                    status = MockInterviewRecordingStatus.PERMISSION_DENIED,
+                    questionId = questionId,
+                ),
                 notice = if (fullVoice) "未授予麦克风权限，已回退文字模式；可点击录音授权并重试。" else state.value.notice,
             )
             return
         }
+        // Re-recording, TTS or playback never overlaps the microphone; stale temporary audio is removed.
+        stopSpeakingInternal()
+        stopPlaybackInternal(publishState = false)
+        cleanupRecordingAudio()
+        recordingQuestionId = questionId
         voicePhase = MockInterviewVoicePhase.LISTENING
-        publish(recording = MockInterviewRecordingState(MockInterviewRecordingStatus.STARTING))
         val generation = ++microphoneGeneration
+        publish(recording = MockInterviewRecordingState(
+            status = MockInterviewRecordingStatus.STARTING,
+            questionId = questionId,
+        ))
         runCatching {
-            val asrLanguage = if (session.settings.language == MOCK_INTERVIEW_LANG_EN) "en" else "zh"
-            val store = OfflineAsrModelStore.get(app)
-            MockInterviewMicrophone(app, store.resolveActiveModel(), asrLanguage,
-                meetingCaptureActive,
-                onTranscript = { update -> onTranscript(generation, update) },
-                onAudioLevel = { level, seconds -> onAudioLevel(generation, level, seconds) },
-                fallbackToInt8 = store::fallbackToInt8AfterFailure,
-            ).also { microphone = it; it.start() }
-        }.onFailure {
+            val onTranscriptUpdate: (TranscriptState) -> Unit = { update -> onTranscript(generation, update) }
+            val onLevelUpdate: (Float, Int) -> Unit = { level, seconds -> onAudioLevel(generation, level, seconds) }
+            val created = recordingSessionFactoryOverride?.invoke(onTranscriptUpdate, onLevelUpdate) ?: run {
+                val asrLanguage = if (session.settings.language == MOCK_INTERVIEW_LANG_EN) "en" else "zh"
+                val store = OfflineAsrModelStore.get(app)
+                MockInterviewMicrophone(app, store.resolveActiveModel(), asrLanguage,
+                    meetingCaptureActive,
+                    onTranscript = onTranscriptUpdate,
+                    onAudioLevel = onLevelUpdate,
+                    fallbackToInt8 = store::fallbackToInt8AfterFailure,
+                )
+            }
+            microphone = created
+            created.start()
+            val file = created.recordingFile
+            if (file != null) {
+                recordingAudioFile = file
+                recordingAudioQuestionId = questionId
+            }
+            val audioAvailable = file?.let { it.isFile && it.length() > WavFileRecorder.WAV_HEADER_BYTES } == true
+            publish(recording = MockInterviewRecordingState(
+                status = MockInterviewRecordingStatus.RECORDING,
+                questionId = questionId,
+                recordingAudioAvailable = audioAvailable,
+            ))
+        }.onFailure { failure ->
+            val failedSession = microphone
+            microphone = null
+            ++microphoneGeneration
+            failedSession?.recordingFile?.let { file -> runCatching { file.delete() } }
+            if (recordingAudioQuestionId == questionId) {
+                recordingAudioFile = null
+                recordingAudioQuestionId = null
+            }
+            recordingQuestionId = null
             if (voicePhase == MockInterviewVoicePhase.LISTENING) {
                 voicePhase = if (fullVoice) MockInterviewVoicePhase.TEXT_FALLBACK else MockInterviewVoicePhase.IDLE
             }
@@ -383,7 +508,8 @@ internal class MockInterviewViewModel(
             publish(
                 recording = MockInterviewRecordingState(
                     if (!localAsrReady) MockInterviewRecordingStatus.MODEL_MISSING else MockInterviewRecordingStatus.ERROR,
-                    statusMessage = it.message,
+                    statusMessage = failure.message ?: "无法开始录音，请重试。",
+                    questionId = questionId,
                 ),
                 notice = fallbackNotice,
             )
@@ -408,68 +534,147 @@ internal class MockInterviewViewModel(
 
     fun onHostBackgrounded() {
         stopSpeakingInternal()
+        stopPlaybackInternal(publishState = false)
         stopRecordingInternal(autoAdvance = false)
+        cleanupVoiceArtifacts()
+        voicePhase = if (session.stage == MockInterviewStage.ANSWERING &&
+            session.settings.fullVoiceMode && voicePhase == MockInterviewVoicePhase.LISTENING
+        ) MockInterviewVoicePhase.TEXT_FALLBACK else MockInterviewVoicePhase.IDLE
+        publish(recording = MockInterviewRecordingState())
     }
 
-    private fun stopRecordingInternal(autoAdvance: Boolean) {
-        val hadActive = microphone != null || state.value.recording.isActive
-        microphoneGeneration++
-        val transcript = microphone?.transcripts?.state?.value
-        microphone?.stop()
-        microphone = null
-        val committed = transcript?.finalized?.joinToString(" ").orEmpty().trim()
-            .ifBlank { transcript?.partial.orEmpty().trim() }
+    private fun stopRecordingInternal(autoAdvance: Boolean, preserveTranscript: Boolean = false) {
+        val mic = microphone
+        val current = state.value.recording
+        val hadActive = mic != null || current.isActive
+        val boundQuestionId = recordingQuestionId ?: current.questionId ?: state.value.currentQuestion?.id
         val listening = voicePhase == MockInterviewVoicePhase.LISTENING
+        if (!hadActive && mic == null) {
+            if (listening) {
+                voicePhase = MockInterviewVoicePhase.IDLE
+                publish(recording = current.copy(status = MockInterviewRecordingStatus.IDLE, audioLevel = 0f))
+            }
+            return
+        }
+        if (hadActive) {
+            publish(recording = current.copy(
+                status = MockInterviewRecordingStatus.STOPPING,
+                audioLevel = 0f,
+                questionId = boundQuestionId,
+            ))
+        }
+        ++microphoneGeneration
+        val transcriptBefore = mic?.transcripts?.state?.value
+        val drained = runCatching { mic?.stop() ?: true }.getOrDefault(false)
+        val transcript = mic?.transcripts?.state?.value ?: transcriptBefore
+        if (mic != null) {
+            val file = mic.recordingFile
+            if (file != null) {
+                if (file.isFile && file.length() > WavFileRecorder.WAV_HEADER_BYTES) {
+                    recordingAudioFile = file
+                    recordingAudioQuestionId = boundQuestionId
+                } else {
+                    runCatching { file.delete() }
+                }
+            }
+            microphone = null
+            recordingQuestionId = boundQuestionId
+        }
+        val committed = transcript?.finalized?.joinToString(" ").orEmpty()
+        val partial = transcript?.partial.orEmpty()
+        val spoken = committed.trim().ifBlank { partial.trim() }
+        val failed = transcript != null && (transcript.stage == AssistPipelineStage.ASR_ERROR || !drained)
+        val failureMessage = when {
+            transcript?.stage == AssistPipelineStage.ASR_ERROR ->
+                transcript.status?.takeIf(String::isNotBlank)
+                    ?: "本地转写失败，已保留当前内容；可重试、补录或手动编辑。"
+            !drained -> "本地转写超时，已停止等待并保留当前内容；可重试、补录或手动编辑。"
+            else -> null
+        }
+        val audioAvailable = recordingAudioFile?.let {
+            it.isFile && it.length() > WavFileRecorder.WAV_HEADER_BYTES
+        } == true && (recordingAudioQuestionId == null || recordingAudioQuestionId == boundQuestionId)
+        val recordingState = when {
+            failed -> MockInterviewRecordingState(
+                status = MockInterviewRecordingStatus.ERROR,
+                partialTranscript = partial,
+                committedTranscript = committed,
+                statusMessage = failureMessage,
+                recordingAudioAvailable = audioAvailable,
+                questionId = boundQuestionId,
+            )
+            spoken.isBlank() -> MockInterviewRecordingState(
+                status = MockInterviewRecordingStatus.IDLE,
+                statusMessage = "未识别到语音内容；可重试录音、补录或手动编辑。",
+                recordingAudioAvailable = audioAvailable,
+                questionId = boundQuestionId,
+            )
+            else -> MockInterviewRecordingState(
+                status = MockInterviewRecordingStatus.IDLE,
+                partialTranscript = partial,
+                committedTranscript = committed,
+                statusMessage = if (preserveTranscript) null else "转写完成，可追加到答案后编辑确认。",
+                recordingAudioAvailable = audioAvailable,
+                questionId = boundQuestionId,
+            )
+        }
         if (listening) voicePhase = MockInterviewVoicePhase.IDLE
-        val recordingState = if (transcript == null) MockInterviewRecordingState() else MockInterviewRecordingState(
-            partialTranscript = transcript.partial, committedTranscript = transcript.finalized.joinToString(" "),
-            statusMessage = transcript.status)
         publish(recording = recordingState)
         if (!autoAdvance || !hadActive || !listening) return
         if (session.settings.fullVoiceMode && session.stage == MockInterviewStage.ANSWERING) {
-            val question = session.questions.getOrNull(state.value.safeQuestionIndex)
+            val question = session.questions.firstOrNull { it.id == boundQuestionId }
+                ?: session.questions.getOrNull(state.value.safeQuestionIndex)
             if (question == null) return
-            if (committed.isBlank()) {
+            if (failed) {
+                voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
+                publish(notice = failureMessage ?: "本地转写失败，已保留当前内容；可重试、补录或手动编辑。")
+                return
+            }
+            if (spoken.isBlank()) {
                 voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
                 publish(notice = "未识别到语音内容，已回退文字模式；可重试录音或直接输入。")
                 return
             }
-            val current = session.answers[question.id].orEmpty().trim()
-            val draft = listOf(current, committed).filter(String::isNotBlank).joinToString("\n")
-            val changed = session.answers[question.id].orEmpty() != draft
-            val clearNotice = changed && invalidatePendingFollowUpForAnswer(question.id)
-            session = session.withAnswerDraft(question.id, draft)
-            save()
-            publish(recording = MockInterviewRecordingState(), notice = if (clearNotice) null else state.value.notice)
-            confirmAnswer(question.id, autoAdvance = true, interview = latestInterview)
+            if (session.questions.getOrNull(state.value.safeQuestionIndex)?.id != question.id) {
+                voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
+                publish(notice = "转写结果属于其他题目，已保留在对应题目预览中，请返回对应题目确认。")
+                return
+            }
+            // Full-voice stops on the current question with a visible preview, editable draft and
+            // same-question replay; confirming the answer advances to the next question.
+            publish(notice = "转写完成，可插入答案后编辑确认，或回听本题原声。")
         }
     }
 
     private fun onTranscript(generation: Long, transcript: TranscriptState) {
         postMain {
             if (generation != microphoneGeneration) return@postMain
-            if (transcript.stage == AssistPipelineStage.ASR_ERROR &&
-                session.settings.fullVoiceMode &&
-                voicePhase == MockInterviewVoicePhase.LISTENING
-            ) {
-                publish(recording = MockInterviewRecordingState(
+            val current = state.value.recording
+            val bound = recordingQuestionId ?: current.questionId
+            if (transcript.stage == AssistPipelineStage.ASR_ERROR) {
+                publish(recording = current.copy(
                     status = MockInterviewRecordingStatus.ERROR,
                     partialTranscript = transcript.partial,
                     committedTranscript = transcript.finalized.joinToString(" "),
-                    statusMessage = transcript.status,
+                    statusMessage = transcript.status?.takeIf(String::isNotBlank)
+                        ?: "本地转写失败，已保留当前内容；可重试、补录或手动编辑。",
+                    questionId = bound,
                 ))
-                stopRecordingInternal(autoAdvance = true)
+                val wasListening = voicePhase == MockInterviewVoicePhase.LISTENING
+                stopRecordingInternal(autoAdvance = false)
+                if (wasListening && session.settings.fullVoiceMode && session.stage == MockInterviewStage.ANSWERING) {
+                    voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
+                    publish(notice = transcript.status?.takeIf(String::isNotBlank)
+                        ?: "本地转写失败，已回退文字模式；可重试、补录或手动编辑。")
+                }
                 return@postMain
             }
-            publish(recording = MockInterviewRecordingState(
-                status = when {
-                    transcript.stage == AssistPipelineStage.ASR_ERROR -> MockInterviewRecordingStatus.ERROR
-                    transcript.active -> MockInterviewRecordingStatus.RECORDING
-                    else -> MockInterviewRecordingStatus.IDLE
-                },
+            publish(recording = current.copy(
+                status = if (transcript.active) MockInterviewRecordingStatus.RECORDING else MockInterviewRecordingStatus.IDLE,
                 partialTranscript = transcript.partial,
                 committedTranscript = transcript.finalized.joinToString(" "),
                 statusMessage = transcript.status,
+                questionId = bound ?: current.questionId,
             ))
         }
     }
@@ -480,6 +685,86 @@ internal class MockInterviewViewModel(
                 publish(recording = state.value.recording.copy(audioLevel = level, durationSeconds = durationSeconds))
             }
         }
+    }
+
+    private fun finishRecordingForQuestionTransition() {
+        if (microphone != null || state.value.recording.isActive) {
+            stopRecordingInternal(autoAdvance = false)
+        }
+        stopPlaybackInternal(publishState = false)
+        cleanupRecordingAudio()
+        recordingQuestionId = null
+        ttsFailure = null
+    }
+
+    /** Deletes only this session's temporary original-answer WAV; never touches persistent storage. */
+    private fun cleanupRecordingAudio() {
+        stopPlaybackInternal(publishState = false)
+        recordingAudioFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        recordingAudioFile = null
+        recordingAudioQuestionId = null
+    }
+
+    private fun cleanupVoiceArtifacts() {
+        stopPlaybackInternal(publishState = false)
+        runCatching { playback?.release() }
+        playback = null
+        recordingAudioFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        recordingAudioFile = null
+        recordingAudioQuestionId = null
+        recordingQuestionId = null
+        microphone?.recordingFile?.let { file -> runCatching { if (file.exists()) file.delete() } }
+        ttsFailure = null
+    }
+
+    private fun playRecordedAnswer() {
+        val currentState = state.value
+        if (currentState.stage != MockInterviewUiStage.ANSWERING) return
+        val question = currentState.currentQuestion ?: return
+        val recording = currentState.recording
+        if (recording.isActive || currentState.isSpeaking || currentState.isSubmitting) return
+        stopSpeakingInternal()
+        stopPlaybackInternal(publishState = false)
+        val file = recordingAudioFile
+        if (recordingAudioQuestionId != question.id || file == null || !file.isFile ||
+            file.length() <= WavFileRecorder.WAV_HEADER_BYTES) {
+            publish(recording = recording.copy(
+                isPlayingRecording = false,
+                recordingAudioAvailable = false,
+                playbackStatusMessage = "本题暂无可回听的原声，请重新录音。",
+            ))
+            return
+        }
+        val token = ++playbackToken
+        publish(recording = recording.copy(
+            isPlayingRecording = true,
+            playbackStatusMessage = "正在回听本题原声…",
+        ))
+        val player = playback ?: (playbackFactory?.invoke() ?: AndroidMockInterviewPlayback()).also { playback = it }
+        runCatching {
+            player.play(file) { success -> postMain { onPlaybackDone(token, success) } }
+        }.onFailure {
+            postMain { onPlaybackDone(token, false) }
+        }
+    }
+
+    private fun onPlaybackDone(token: Long, success: Boolean) {
+        if (token != playbackToken) return
+        val recording = state.value.recording
+        publish(recording = recording.copy(
+            isPlayingRecording = false,
+            playbackStatusMessage = if (success) null else "无法播放原声，请重试录音或检查音量。",
+        ))
+    }
+
+    private fun stopPlaybackInternal(publishState: Boolean = true) {
+        playbackToken++
+        runCatching { playback?.stop() }
+        val recording = state.value.recording
+        val cleared = recording.copy(isPlayingRecording = false, playbackStatusMessage = null)
+        if (recording == cleared) return
+        if (publishState) publish(recording = cleared)
+        else mutable.value = mutable.value.copy(recording = cleared)
     }
 
     private fun speaker(): MockInterviewSpeaker =
@@ -508,23 +793,28 @@ internal class MockInterviewViewModel(
 
     private fun speakText(text: String, questionId: String) {
         val token = ++speakingToken
+        ttsFailure = null
         voicePhase = MockInterviewVoicePhase.SPEAKING
         publish()
         val result = runCatching {
-            speaker().speak(text, session.settings.language) { success ->
-                postMain { onSpeechDone(token, questionId, success) }
+            speaker().speakResult(text, session.settings.language) { outcome ->
+                postMain { onSpeechDone(token, questionId, outcome) }
             }
         }
-        if (result.isFailure && token == speakingToken) onSpeechDone(token, questionId, false)
+        if (result.isFailure && token == speakingToken) {
+            onSpeechDone(token, questionId, MockInterviewTtsResult.failure(MockInterviewTtsFailure.PLAYBACK_ERROR))
+        }
     }
 
-    private fun onSpeechDone(token: Long, questionId: String, success: Boolean) {
+    private fun onSpeechDone(token: Long, questionId: String, result: MockInterviewTtsResult) {
         if (token != speakingToken) return
-        if (!success) {
+        if (!result.success) {
+            ttsFailure = result.failure ?: MockInterviewTtsFailure.PLAYBACK_ERROR
             voicePhase = MockInterviewVoicePhase.TEXT_FALLBACK
             publish(notice = "语音朗读不可用，已回退文字模式；可查看文字题目继续作答。")
             return
         }
+        ttsFailure = null
         val current = session.questions.getOrNull(state.value.safeQuestionIndex)
         if (voicePhase == MockInterviewVoicePhase.SPEAKING &&
             session.stage == MockInterviewStage.ANSWERING && session.settings.fullVoiceMode &&
@@ -605,7 +895,9 @@ internal class MockInterviewViewModel(
                 session = applied.session
                 save()
                 if (applied.focusFollowUp) {
-                    publish(questionIndex = applied.resultingQuestionIndex, notice = "已根据你的回答生成追问。")
+                    finishRecordingForQuestionTransition()
+                    publish(questionIndex = applied.resultingQuestionIndex, recording = MockInterviewRecordingState(),
+                        notice = "已根据你的回答生成追问。")
                     beginVoiceForCurrentQuestion()
                 } else {
                     // Other roots may complete out of order. Preserve the question the user is viewing by
@@ -642,11 +934,15 @@ internal class MockInterviewViewModel(
         if (session.stage != MockInterviewStage.ANSWERING) return
         val next = mockInterviewNextUnansweredIndex(session, state.value.safeQuestionIndex)
         if (next != null) {
-            publish(questionIndex = next, notice = preservedNotice ?: state.value.notice)
+            finishRecordingForQuestionTransition()
+            publish(questionIndex = next, recording = MockInterviewRecordingState(),
+                notice = preservedNotice ?: state.value.notice)
             beginVoiceForCurrentQuestion()
         } else {
+            finishRecordingForQuestionTransition()
             voicePhase = MockInterviewVoicePhase.IDLE
-            publish(notice = preservedNotice ?: "已完成全部题目，可点击完成评估。")
+            publish(recording = MockInterviewRecordingState(),
+                notice = preservedNotice ?: "已完成全部题目，可点击完成评估。")
         }
     }
 
@@ -661,6 +957,7 @@ internal class MockInterviewViewModel(
         followUpCancelled()
         stopSpeakingInternal()
         stopRecordingInternal(autoAdvance = false)
+        cleanupVoiceArtifacts()
         voicePhase = MockInterviewVoicePhase.IDLE
         val operationId = requestGate.begin()
         val sourceSession = session
@@ -673,7 +970,8 @@ internal class MockInterviewViewModel(
         val credentials = interviewCredentials(interview)
         val bindingKey = ragBindingKey(previous.id, settings, interviewConfig, credentials)
         session = previous
-        publish(submitting = true, notice = mockInterviewRagProgressNotice(settings,
+        publish(submitting = true, recording = MockInterviewRecordingState(),
+            notice = mockInterviewRagProgressNotice(settings,
             interviewConfig.remoteQuestionEnabled, interviewConfig.remoteQuestionBaseUrl))
         ragJob = viewModelScope.launch {
             val query = mockInterviewRagQuery(settings)
@@ -760,7 +1058,12 @@ internal class MockInterviewViewModel(
         if (session.questions.isEmpty()) return
         cancelRequest()
         stopSpeakingInternal()
-        stopRecordingInternal(autoAdvance = false)
+        stopPlaybackInternal(publishState = false)
+        if (microphone != null || state.value.recording.isActive) {
+            stopRecordingInternal(autoAdvance = false)
+        }
+        preserveStoppedRecordingIntoDraft()
+        cleanupVoiceArtifacts()
         voicePhase = MockInterviewVoicePhase.IDLE
         val operationId = requestGate.begin()
         val previous = session
@@ -768,17 +1071,36 @@ internal class MockInterviewViewModel(
         val settings = previous.settings
         val interviewConfig = interviewConfig(interview)
         val credentials = interviewCredentials(interview)
+        val hasAnswers = previous.answers.values.any(String::isNotBlank)
+        val provider = selectedTextProvider(credentials)
+        if (!hasAnswers || provider == null) {
+            session = previous.copy(stage = MockInterviewStage.REPORT, report = null,
+                updatedAt = System.currentTimeMillis())
+            val saveOutcome = saveSessionDetailed(session, writeToken, requireWriteToken = true)
+            val finishNotice = when {
+                !hasAnswers && provider == null ->
+                    "没有可评估的答案且未配置文字模型，已结束本次模拟面试并保留全部草稿。"
+                !hasAnswers ->
+                    "没有可评估的答案，已结束本次模拟面试并保留全部草稿。"
+                else ->
+                    "未配置文字模型，已结束本次模拟面试并保留全部答案草稿，未生成评分报告。"
+            }
+            request = null
+            publish(submitting = false, recording = MockInterviewRecordingState(),
+                error = saveOutcome.storageError, notice = finishNotice)
+            return
+        }
         val bindingKey = ragBindingKey(previous.id, settings, interviewConfig, credentials)
         val cachedReference = previous.matchingRagReference(bindingKey)
-        session = session.copy(stage = MockInterviewStage.EVALUATING)
+        session = previous.copy(stage = MockInterviewStage.EVALUATING)
         val notice = when {
             !interviewConfig.remoteQuestionEnabled -> MockInterviewRagOutcome.Disabled.notice()
             !RemoteQuestionLibrary.isValidBaseUrl(interviewConfig.remoteQuestionBaseUrl) -> MockInterviewRagOutcome.NotConfigured.notice()
             else -> mockInterviewRagCacheNotice(previous, bindingKey)
         }
-        publish(submitting = true, notice = notice, error = null)
+        publish(submitting = true, recording = MockInterviewRecordingState(), notice = notice, error = null)
         runCatching {
-            MockInterviewAi.evaluate(credentials, settings, previous.questions, previous.answers,
+            evaluationClient.evaluate(credentials, settings, previous.questions, previous.answers,
                 mockInterviewContext(settings, resumes, projects, cachedReference,
                     trainingFocus = previous.trainingFocus)) { result ->
                 postMain {
@@ -799,9 +1121,25 @@ internal class MockInterviewViewModel(
                 }
             }
         }.onSuccess { request = it }.onFailure {
-            session = previous
+            session = previous.copy(stage = MockInterviewStage.ANSWERING, answers = session.answers)
             publish(submitting = false, error = MockInterviewUiError(it.message ?: "评估失败",
                 retryAction = MockInterviewRetryAction.EVALUATE_ANSWERS))
+        }
+    }
+
+    private fun preserveStoppedRecordingIntoDraft() {
+        val recording = state.value.recording
+        val transcript = recording.combinedTranscriptPreview.trim()
+        if (transcript.isBlank()) return
+        val questionId = recording.questionId ?: recordingQuestionId ?: return
+        if (session.questions.none { it.id == questionId }) return
+        val existing = session.answers[questionId].orEmpty()
+        if (existing.trim() == transcript || existing.contains(transcript)) return
+        val draft = listOf(existing.trimEnd(), transcript).filter(String::isNotBlank).joinToString("\n")
+        if (existing != draft) {
+            invalidatePendingFollowUpForAnswer(questionId)
+            session = session.withAnswerDraft(questionId, draft)
+            save()
         }
     }
 
@@ -1070,13 +1408,16 @@ internal class MockInterviewViewModel(
             isPreparingQuestionBank = isPreparingQuestionBank,
             isMeetingCaptureActive = meetingActive,
             voicePhase = voicePhase,
+            ttsFailure = ttsFailure,
         )
     }
 
     override fun onCleared() {
         cancelRequest()
         stopSpeakingInternal()
+        stopPlaybackInternal(publishState = false)
         stopRecordingInternal(autoAdvance = false)
+        cleanupVoiceArtifacts()
         runCatching { speaker?.shutdown() }
         speaker = null
         super.onCleared()

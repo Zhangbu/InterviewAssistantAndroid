@@ -126,6 +126,12 @@ internal data class MockInterviewRecordingState(
     val audioLevel: Float = 0f,
     val durationSeconds: Int = 0,
     val statusMessage: String? = null,
+    /** True when the just-recorded original WAV is temporarily available for same-question playback. */
+    val recordingAudioAvailable: Boolean = false,
+    val isPlayingRecording: Boolean = false,
+    val playbackStatusMessage: String? = null,
+    /** Question this recording/preview/audio belongs to; prevents attaching results to another question. */
+    val questionId: String? = null,
 ) {
     val isActive: Boolean
         get() = status == MockInterviewRecordingStatus.STARTING ||
@@ -228,6 +234,7 @@ internal data class MockInterviewUiState(
     val progressStatusText: String? = null,
     val voicePhase: MockInterviewVoicePhase = MockInterviewVoicePhase.IDLE,
     val isOfflineSyntheticPreview: Boolean = false,
+    val ttsFailure: MockInterviewTtsFailure? = null,
 ) {
     val isSpeaking: Boolean
         get() = voicePhase == MockInterviewVoicePhase.SPEAKING
@@ -243,6 +250,7 @@ internal data class MockInterviewUiState(
             !isSubmitting &&
             !recording.isActive &&
             !isSpeaking &&
+            !recording.isPlayingRecording &&
             currentQuestion != null
 
     val canInterruptSpeaking: Boolean
@@ -283,12 +291,30 @@ internal data class MockInterviewUiState(
             answeredCount > 0 &&
             settings.textProviderReady
 
+    /**
+     * Finishing the session is decoupled from AI evaluation. Recording can be stopped and its
+     * tail preserved, zero answers or a missing provider end safely with preserved drafts and no
+     * fabricated report.
+     */
+    val canFinishSession: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING && !isSubmitting
+
     val canStartRecording: Boolean
         get() = stage == MockInterviewUiStage.ANSWERING &&
             !isSubmitting &&
             !isMeetingCaptureActive &&
             settings.localAsrModelReady &&
-            !recording.isActive
+            !recording.isActive &&
+            !recording.isPlayingRecording
+
+    val canPlayRecording: Boolean
+        get() = stage == MockInterviewUiStage.ANSWERING &&
+            !isSubmitting &&
+            !recording.isActive &&
+            !isSpeaking &&
+            recording.recordingAudioAvailable &&
+            !recording.isPlayingRecording &&
+            (recording.questionId == null || recording.questionId == currentQuestion?.id)
 }
 
 /**
@@ -301,6 +327,7 @@ internal sealed interface MockInterviewAction {
     data object NavigateBack : MockInterviewAction
     data class SelectTab(val tab: MockInterviewTab) : MockInterviewAction
     data object OpenProviderSettings : MockInterviewAction
+    data object OpenTtsSettings : MockInterviewAction
     data object StartNewSession : MockInterviewAction
 
     // Setup stage
@@ -335,6 +362,8 @@ internal sealed interface MockInterviewAction {
     data object ClearTranscriptPreview : MockInterviewAction
     data object StartRecording : MockInterviewAction
     data object StopRecording : MockInterviewAction
+    data object PlayRecording : MockInterviewAction
+    data object StopPlayback : MockInterviewAction
     data object SpeakCurrentQuestion : MockInterviewAction
     data object StopSpeaking : MockInterviewAction
     data object InterruptSpeakingAndListen : MockInterviewAction
