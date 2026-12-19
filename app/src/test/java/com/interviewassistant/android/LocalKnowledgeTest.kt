@@ -6372,7 +6372,7 @@ class LocalKnowledgeTest {
     }
 
     @Test
-    fun kbPick_screenWiresPickerCallbackAndInlineImportFeedback() {
+    fun kbPick_screenWiresPickerCallbackAndSingleFixedFeedback() {
         val screenFile = listOf(
             File("src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
             File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
@@ -6383,9 +6383,18 @@ class LocalKnowledgeTest {
         assertTrue(screenSource.contains("filePicker.launch(localFilePickerMimeTypes())"))
         assertTrue(screenSource.contains("resolveImportTargetLibraryId("))
         assertTrue(screenSource.contains("controller.noteImportTargetUnavailable()"))
-        assertTrue(Regex("KnowledgeNotice\\(state\\.lastError").findAll(screenSource).count() >= 2)
-        assertTrue(Regex("KnowledgeNotice\\(state\\.lastNotice").findAll(screenSource).count() >= 2)
-        assertTrue(Regex("state\\.importStage\\.ifBlank").findAll(screenSource).count() >= 2)
+        // Progress, error and notice feedback must exist exactly once, fixed below the top bar
+        // and outside the scrolling Column (so it stays visible at any scroll position).
+        assertEquals(1, Regex("if \\(state\\.importing\\)").findAll(screenSource).count())
+        assertEquals(1, Regex("KnowledgeNotice\\(state\\.lastError").findAll(screenSource).count())
+        assertEquals(1, Regex("KnowledgeNotice\\(state\\.lastNotice").findAll(screenSource).count())
+        assertEquals(1, Regex("state\\.importStage\\.ifBlank").findAll(screenSource).count())
+        val topBarIndex = screenSource.indexOf("SchemeBSubPageTopBar(")
+        val feedbackIndex = screenSource.indexOf("if (state.importing)", topBarIndex)
+        val scrollIndex = screenSource.indexOf(".verticalScroll(rememberScrollState())", topBarIndex)
+        assertTrue(topBarIndex >= 0)
+        assertTrue(feedbackIndex > topBarIndex)
+        assertTrue(scrollIndex > feedbackIndex)
 
         val readerFile = listOf(
             File("src/main/java/com/interviewassistant/android/LocalKnowledgeAndroid.kt"),

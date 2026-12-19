@@ -230,6 +230,34 @@ internal fun LocalKnowledgeScreen(
             onBack = onBack,
         )
 
+        // Single fixed feedback area outside the scrolling list: always visible at any scroll
+        // position (including after picking a file at the bottom of a long library list).
+        if (state.importing) {
+            SchemeBCard {
+                Text(
+                    text = state.importStage.ifBlank { stringResource(R.string.local_kb_importing) },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkPrimary,
+                )
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = palette.accentIris,
+                    trackColor = palette.surfaceTrack,
+                )
+                TextButton(
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = { activeImportJob?.cancel() },
+                ) {
+                    Text(stringResource(R.string.local_kb_action_cancel_import), color = palette.semanticDangerInk)
+                }
+            }
+        }
+        if (state.lastError.isNotBlank()) {
+            KnowledgeNotice(state.lastError, isError = true)
+        } else if (state.lastNotice.isNotBlank()) {
+            KnowledgeNotice(state.lastNotice, isError = false)
+        }
+
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -253,31 +281,6 @@ internal fun LocalKnowledgeScreen(
 
             if (state.loadWarning.isNotBlank()) {
                 KnowledgeNotice(state.loadWarning, isError = state.recoveryBlocked)
-            }
-            if (state.importing) {
-                SchemeBCard {
-                    Text(
-                        text = state.importStage.ifBlank { stringResource(R.string.local_kb_importing) },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkPrimary,
-                    )
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = palette.accentIris,
-                        trackColor = palette.surfaceTrack,
-                    )
-                    TextButton(
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        onClick = { activeImportJob?.cancel() },
-                    ) {
-                        Text(stringResource(R.string.local_kb_action_cancel_import), color = palette.semanticDangerInk)
-                    }
-                }
-            }
-            if (state.lastError.isNotBlank()) {
-                KnowledgeNotice(state.lastError, isError = true)
-            } else if (state.lastNotice.isNotBlank()) {
-                KnowledgeNotice(state.lastNotice, isError = false)
             }
 
             if (state.recommendedBankPromotionVisible) {
@@ -645,25 +648,6 @@ internal fun LocalKnowledgeScreen(
                     enabled = enabledForImport,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                // Inline import feedback right beside the picker button, because the top banners
-                // can be scrolled far out of view when the user is at the bottom of a long list.
-                if (state.importing) {
-                    Text(
-                        text = state.importStage.ifBlank { stringResource(R.string.local_kb_importing) },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkPrimary,
-                    )
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = palette.accentIris,
-                        trackColor = palette.surfaceTrack,
-                    )
-                }
-                if (state.lastError.isNotBlank()) {
-                    KnowledgeNotice(state.lastError, isError = true)
-                } else if (state.lastNotice.isNotBlank()) {
-                    KnowledgeNotice(state.lastNotice, isError = false)
-                }
                 SchemeBSecondaryButton(
                     text = stringResource(R.string.local_kb_action_import_github),
                     onClick = { showGithubInput = !showGithubInput },
