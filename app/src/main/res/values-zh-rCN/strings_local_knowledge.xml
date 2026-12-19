@@ -82,4 +82,19 @@
     <string name="local_kb_recommended_update_failed">最近更新失败：%1$s</string>
     <string name="local_kb_recommended_action_refresh">检查更新</string>
     <string name="local_kb_recommended_action_refreshing">正在检查…</string>
+    <string name="local_kb_recommend_title">按简历与 JD 推荐</string>
+    <string name="local_kb_recommend_subtitle">离线匹配已启用的题库 · 无需联网</string>
+    <string name="local_kb_recommend_empty_profile">请先在「准备」页填写简历或 JD，即可按您的背景推荐题目。</string>
+    <string name="local_kb_recommend_no_match">已启用的题库中没有匹配的题目。</string>
+    <string name="local_kb_recommend_no_libraries">暂无可用的已启用题库，请先导入或启用题库。</string>
+    <string name="local_kb_recommend_profile_summary">命中 JD 关键词 %1$d 个、简历关键词 %2$d 个</string>
+    <string name="local_kb_recommend_categories_title">匹配分类</string>
+    <string name="local_kb_recommend_questions_title">推荐题目</string>
+    <string name="local_kb_recommend_all_categories">全部</string>
+    <string name="local_kb_recommend_category_meta">%1$d 题 · 匹配分 %2$s</string>
+    <string name="local_kb_recommend_question_meta">%1$s · 匹配分 %2$s</string>
+    <string name="local_kb_recommend_jd_badge">JD：%1$s</string>
+    <string name="local_kb_recommend_resume_badge">简历：%1$s</string>
+    <string name="local_kb_recommend_action_expand">查看答案</string>
+    <string name="local_kb_recommend_action_collapse">收起答案</string>
 </resources>

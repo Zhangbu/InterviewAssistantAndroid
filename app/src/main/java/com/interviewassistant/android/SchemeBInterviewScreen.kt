@@ -397,6 +397,8 @@ internal fun InterviewScreen(
                     LocalKnowledgeScreen(
                         controller = controller,
                         onBack = { prepareSubPage = null },
+                        resumeText = session.resume,
+                        jdText = session.jd,
                     )
                     return
                 }
