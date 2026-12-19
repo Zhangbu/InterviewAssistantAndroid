@@ -87,6 +87,7 @@ internal fun LocalKnowledgeScreen(
     var showGithubInput by rememberSaveable { mutableStateOf(false) }
     var showWebInput by rememberSaveable { mutableStateOf(false) }
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
+    var pendingImportLibraryId by rememberSaveable { mutableStateOf("") }
     var reimportingRecommended by remember { mutableStateOf(false) }
     var refreshingRecommended by remember { mutableStateOf(false) }
     val recommendedLibrary = state.libraries.firstOrNull { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
@@ -119,11 +120,21 @@ internal fun LocalKnowledgeScreen(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val libraryId = targetLibrary?.id
+        val pendingLibraryId = pendingImportLibraryId
+        pendingImportLibraryId = ""
         if (uri == null) {
             controller.noteFilePickerCancelled()
-        } else if (libraryId != null) {
-            activeImportJob = scope.launch { controller.importLocalUri(context, libraryId, uri) }
+        } else {
+            val libraryId = resolveImportTargetLibraryId(
+                pendingLibraryId = pendingLibraryId,
+                targetLibraryId = targetLibrary?.id,
+                libraries = state.libraries,
+            )
+            if (libraryId != null) {
+                activeImportJob = scope.launch { controller.importLocalUri(context, libraryId, uri) }
+            } else {
+                controller.noteImportTargetUnavailable()
+            }
         }
     }
 
@@ -626,20 +637,33 @@ internal fun LocalKnowledgeScreen(
                 SchemeBSecondaryButton(
                     text = stringResource(R.string.local_kb_action_pick_file),
                     onClick = {
-                        // Public supported document types only; legacy .doc is rejected explicitly.
-                        filePicker.launch(arrayOf(
-                            "application/pdf",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            "text/plain",
-                            "text/markdown",
-                            "application/json",
-                            "text/*",
-                            "application/octet-stream",
-                        ))
+                        // Accept any MIME type; vendors map .md to non-standard types. The parser
+                        // still strictly validates supported formats and rejects legacy .doc.
+                        pendingImportLibraryId = targetLibrary?.id.orEmpty()
+                        filePicker.launch(localFilePickerMimeTypes())
                     },
                     enabled = enabledForImport,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                // Inline import feedback right beside the picker button, because the top banners
+                // can be scrolled far out of view when the user is at the bottom of a long list.
+                if (state.importing) {
+                    Text(
+                        text = state.importStage.ifBlank { stringResource(R.string.local_kb_importing) },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.inkPrimary,
+                    )
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = palette.accentIris,
+                        trackColor = palette.surfaceTrack,
+                    )
+                }
+                if (state.lastError.isNotBlank()) {
+                    KnowledgeNotice(state.lastError, isError = true)
+                } else if (state.lastNotice.isNotBlank()) {
+                    KnowledgeNotice(state.lastNotice, isError = false)
+                }
                 SchemeBSecondaryButton(
                     text = stringResource(R.string.local_kb_action_import_github),
                     onClick = { showGithubInput = !showGithubInput },

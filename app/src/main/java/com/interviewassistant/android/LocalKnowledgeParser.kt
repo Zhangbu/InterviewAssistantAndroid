@@ -208,7 +208,7 @@ internal object KnowledgeDocumentParser {
     }
 
     fun parsePlainText(title: String, text: String, format: String): ParsedKnowledgeContent {
-        val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val normalized = text.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').trim()
         if (normalized.isBlank()) {
             throw KnowledgeImportException(KnowledgeImportFailure.EMPTY_CONTENT, "没有提取到正文内容。")
         }
@@ -221,7 +221,7 @@ internal object KnowledgeDocumentParser {
     }
 
     fun parseMarkdown(title: String, markdown: String, format: String = "markdown"): ParsedKnowledgeContent {
-        val normalized = markdown.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val normalized = markdown.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').trim()
         if (normalized.isBlank()) {
             throw KnowledgeImportException(KnowledgeImportFailure.EMPTY_CONTENT, "没有提取到 Markdown 正文内容。")
         }

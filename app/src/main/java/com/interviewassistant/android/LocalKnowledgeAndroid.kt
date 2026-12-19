@@ -45,16 +45,24 @@ internal class AndroidKnowledgePdfExtractor(context: Context) : KnowledgePdfExtr
 internal object AndroidLocalFileReader {
     fun read(context: Context, uri: Uri): Pair<String, ByteArray> {
         val resolver = context.contentResolver
-        val displayName = try {
+        val queriedName = try {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
         } catch (_: Exception) {
             null
-        }?.trim()?.substringAfterLast('/')?.substringAfterLast('\\')
-            ?.takeIf(String::isNotBlank)
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
-            ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法读取所选文件的文件名。")
+        }
+        val mimeType = try {
+            resolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val resolvedName = resolveLocalImportFileName(
+            displayName = queriedName,
+            lastPathSegment = uri.lastPathSegment,
+            mimeType = mimeType,
+        ) ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法读取所选文件的文件名。")
+        val displayName = truncateLocalFileName(resolvedName, KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS)
         val bytes = try {
             resolver.openInputStream(uri)?.use { input -> readLimited(input, KnowledgeTextLimits.MAX_LOCAL_FILE_BYTES) }
         } catch (error: KnowledgeImportException) {
@@ -64,7 +72,7 @@ internal object AndroidLocalFileReader {
         } catch (_: Exception) {
             throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "读取本地文件失败，未导入。")
         } ?: throw KnowledgeImportException(KnowledgeImportFailure.INVALID_INPUT, "无法打开所选文件。")
-        return displayName.take(KnowledgeTextLimits.MAX_DOCUMENT_TITLE_CHARS) to bytes
+        return displayName to bytes
     }
 
     private fun readLimited(input: InputStream, limit: Int): ByteArray {

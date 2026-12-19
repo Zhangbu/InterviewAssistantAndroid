@@ -6247,4 +6247,152 @@ class LocalKnowledgeTest {
         assertTrue(res("values-zh-rCN/strings_history.xml").contains("history_detail_ended_at"))
         assertTrue(res("values/strings_history.xml").contains("history_detail_ended_at"))
     }
+
+    // fix-kb-md-pick: picker MIME contract, pending-target resolution and inline feedback wiring.
+    @Test
+    fun kbPick_pickerAllowsAllMimeTypesAndResolvesPendingTarget() {
+        assertEquals(listOf("*/*"), localFilePickerMimeTypes().toList())
+        val libA = KnowledgeLibrary(id = "kb-a", name = "A")
+        val libB = KnowledgeLibrary(id = "kb-b", name = "B")
+        val libraries = listOf(libA, libB)
+        assertEquals("kb-a", resolveImportTargetLibraryId("kb-a", "kb-b", libraries))
+        assertEquals("kb-b", resolveImportTargetLibraryId("", "kb-b", libraries))
+        assertEquals("kb-b", resolveImportTargetLibraryId("deleted-lib", "kb-b", libraries))
+        assertEquals("kb-a", resolveImportTargetLibraryId("deleted-lib", null, libraries))
+        assertEquals("kb-a", resolveImportTargetLibraryId(null, null, libraries))
+        assertNull(resolveImportTargetLibraryId("kb-a", "kb-b", emptyList()))
+    }
+
+    @Test
+    fun kbPick_missingTargetShowsExplicitErrorInsteadOfSwallowingUri() {
+        val controller = testController()
+        controller.noteImportTargetUnavailable()
+        val state = controller.state.value
+        assertFalse(state.importing)
+        assertTrue(state.lastError.contains("目标知识库"))
+        assertTrue(state.lastNotice.isBlank())
+        val failure = state.lastImportOutcome as KnowledgeImportOutcome.Failure
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, failure.reason)
+        assertEquals(state.lastError, failure.message)
+    }
+
+    @Test
+    fun kbPick_fileNameResolutionUsesMimeOnlyWhenExtensionMissing() {
+        assertEquals("notes.md", resolveLocalImportFileName("notes", "document/123", "text/markdown"))
+        assertEquals("notes.md", resolveLocalImportFileName("notes", null, "text/x-markdown"))
+        assertEquals("notes.md", resolveLocalImportFileName("notes", null, "application/x-markdown; charset=utf-8"))
+        assertEquals("notes.md", resolveLocalImportFileName("notes", null, "application/markdown"))
+        assertEquals("notes.txt", resolveLocalImportFileName("notes", null, "text/plain"))
+        assertEquals("notes.pdf", resolveLocalImportFileName("notes", null, "application/pdf"))
+        assertEquals("notes.json", resolveLocalImportFileName("notes", null, "application/json"))
+        assertEquals(
+            "notes.docx",
+            resolveLocalImportFileName(
+                "notes",
+                null,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+        )
+        assertEquals("notes.doc", resolveLocalImportFileName("notes", null, "application/msword"))
+        // Explicit extensions always win, even when the MIME type says something else.
+        assertEquals("notes.doc", resolveLocalImportFileName("notes.doc", null, "text/markdown"))
+        assertEquals("report.md", resolveLocalImportFileName("report.md", null, "text/plain"))
+        // DISPLAY_NAME missing/blank falls back to the URI last path segment.
+        assertEquals("msf:100.md", resolveLocalImportFileName(null, "msf:100", "text/markdown"))
+        assertEquals("notes.md", resolveLocalImportFileName("   ", "Download/notes", "text/markdown"))
+        // Unknown MIME keeps the bare name so the parser rejects it explicitly.
+        assertEquals("notes", resolveLocalImportFileName("notes", null, "application/octet-stream"))
+        assertNull(resolveLocalImportFileName(" ", " ", "text/markdown"))
+
+        val truncated = truncateLocalFileName("a".repeat(250) + ".md", 200)
+        assertEquals(200, truncated.length)
+        assertTrue(truncated.endsWith(".md"))
+
+        val inferredName = resolveLocalImportFileName("notes", null, "text/markdown")!!
+        val parsed = KnowledgeDocumentParser.parseLocalFile(inferredName, "# 标题\n\n合成正文".toByteArray())
+        assertEquals(KnowledgeSourceType.MARKDOWN, parsed.sourceType)
+
+        val docError = assertThrows(KnowledgeImportException::class.java) {
+            KnowledgeDocumentParser.parseLocalFile(
+                resolveLocalImportFileName("legacy", null, "application/msword")!!,
+                "# 旧文档\n\n合成正文".toByteArray(),
+            )
+        }
+        assertEquals(KnowledgeImportFailure.UNSUPPORTED_FORMAT, docError.reason)
+        assertTrue(docError.message.orEmpty().contains(".doc"))
+    }
+
+    @Test
+    fun kbPick_markdownWithUtf8BomCrlfAndMixedSyntaxParsesAndChunksCleanly() = runBlocking {
+        val builder = StringBuilder()
+        builder.append("# 面试复习笔记\r\n\r\n")
+        builder.append("## 网络基础 TCP / UDP\r\n\r\n")
+        builder.append("> 引用块：TCP 面向连接，UDP 无连接；二者都属于传输层协议。\r\n\r\n")
+        builder.append("---\r\n\r\n")
+        builder.append("### 高频问答 Q&A\r\n\r\n")
+        builder.append("- Q: What is the three-way handshake?\r\n")
+        builder.append("- A: SYN, SYN-ACK, ACK 同步序列号并确认双方收发能力。\r\n\r\n")
+        repeat(120) { index ->
+            builder.append("#### 主题 ${index + 1} · Synthetic Topic\r\n\r\n")
+            builder.append("问：第 ${index + 1} 个合成问题，关于缓存、索引与并发控制（synthetic only）。\r\n\r\n")
+            builder.append("答：这是完全合成的脱敏测试内容，不来自任何用户文件；")
+                .append("用于验证 UTF-8 BOM、CRLF、中英混合标题、引用块、分割线与列表切片。")
+                .append(" English tokens: cache, index, lock, retry, idempotency, latency. ")
+                .append("重复片段用于让文档长度接近真实导入规模并检查切片边界。\r\n\r\n")
+        }
+        val content = builder.toString()
+        assertTrue(content.length > 18_000)
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val bytes = bom + content.toByteArray(Charsets.UTF_8)
+
+        val parsed = KnowledgeDocumentParser.parseLocalFile("synthetic-notes.md", bytes)
+        assertEquals(KnowledgeSourceType.MARKDOWN, parsed.sourceType)
+        assertFalse(parsed.content.suggestedTitle.contains("\uFEFF"))
+        assertTrue(parsed.content.sections.any { it.heading.contains("网络基础") })
+        assertTrue(parsed.content.sections.any { it.heading.contains("高频问答") })
+        val chunks = KnowledgeChunker.chunk("doc-synthetic", parsed.content.sections)
+        assertTrue(chunks.isNotEmpty())
+        assertTrue(chunks.all { it.text.isNotBlank() })
+        assertEquals(chunks.indices.toList(), chunks.map { it.chunkIndex })
+        assertTrue(chunks.any { it.text.contains("引用块：TCP") })
+        assertTrue(chunks.any { it.text.contains("three-way handshake") })
+        assertTrue(chunks.any { it.text.contains("SYN, SYN-ACK, ACK") })
+        assertTrue(chunks.any { it.text.contains("synthetic only") })
+
+        val controller = testController()
+        val lib = controller.createLibrary("脱敏样例").getOrThrow()
+        val outcome = controller.importLocalFile(lib.id, "synthetic-notes.md", bytes)
+        assertTrue(outcome is KnowledgeImportOutcome.Success)
+        val doc = controller.state.value.libraries.single().documents.single()
+        assertEquals(KnowledgeSourceType.MARKDOWN, doc.sourceType)
+        assertTrue(doc.chunks.isNotEmpty())
+        assertTrue(doc.chunks.all { it.text.isNotBlank() })
+        assertTrue(controller.setLibrarySelectedForSession(lib.id, true).isSuccess)
+        assertTrue(controller.search("three-way handshake").hits.isNotEmpty())
+    }
+
+    @Test
+    fun kbPick_screenWiresPickerCallbackAndInlineImportFeedback() {
+        val screenFile = listOf(
+            File("src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+            File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+        ).firstOrNull { it.isFile } ?: error("LocalKnowledgeScreen.kt not found")
+        val screenSource = screenFile.readText()
+        assertTrue(screenSource.contains("var pendingImportLibraryId by rememberSaveable"))
+        assertTrue(screenSource.contains("pendingImportLibraryId = targetLibrary?.id.orEmpty()"))
+        assertTrue(screenSource.contains("filePicker.launch(localFilePickerMimeTypes())"))
+        assertTrue(screenSource.contains("resolveImportTargetLibraryId("))
+        assertTrue(screenSource.contains("controller.noteImportTargetUnavailable()"))
+        assertTrue(Regex("KnowledgeNotice\\(state\\.lastError").findAll(screenSource).count() >= 2)
+        assertTrue(Regex("KnowledgeNotice\\(state\\.lastNotice").findAll(screenSource).count() >= 2)
+        assertTrue(Regex("state\\.importStage\\.ifBlank").findAll(screenSource).count() >= 2)
+
+        val readerFile = listOf(
+            File("src/main/java/com/interviewassistant/android/LocalKnowledgeAndroid.kt"),
+            File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeAndroid.kt"),
+        ).firstOrNull { it.isFile } ?: error("LocalKnowledgeAndroid.kt not found")
+        val readerSource = readerFile.readText()
+        assertTrue(readerSource.contains("resolver.getType(uri)"))
+        assertTrue(readerSource.contains("resolveLocalImportFileName("))
+    }
 }

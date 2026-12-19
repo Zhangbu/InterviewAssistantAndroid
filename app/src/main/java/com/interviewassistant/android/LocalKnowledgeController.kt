@@ -719,6 +719,24 @@ internal class LocalKnowledgeController(
         }
     }
 
+    /**
+     * The system picker returned a URI but no target library exists (for example, the target was
+     * deleted while the picker was open). Never swallow the selection silently: surface a clear
+     * error so the user knows to create/select a library and pick again.
+     */
+    fun noteImportTargetUnavailable() {
+        synchronized(lock) {
+            val message = "未找到可用的目标知识库，所选文件未导入。请先新建或选择知识库后重新选择文件。"
+            _state.value = _state.value.copy(
+                importing = false,
+                importStage = "",
+                lastNotice = "",
+                lastError = message,
+                lastImportOutcome = KnowledgeImportOutcome.Failure(KnowledgeImportFailure.INVALID_INPUT, message),
+            )
+        }
+    }
+
     suspend fun importLocalFile(libraryId: String, fileName: String, bytes: ByteArray): KnowledgeImportOutcome {
         if (recoveryBlocked) return rejectImport(recoveryMessage, KnowledgeImportFailure.STORAGE_FAILURE)
         if (!hasLibrary(libraryId)) return rejectImport("目标知识库不存在。")
