@@ -274,20 +274,78 @@ class ScreenshotQaControllerTest {
         val algorithm = harness.textInvocations.last()
         assertTrue(algorithm.system.contains("时间与空间复杂度"))
         assertTrue(algorithm.system.contains("用户已选择算法题方向"))
+        algorithm.onDone(null)
 
         controller.setFocus(ScreenshotQaFocus.SQL)
         controller.analyzeRecognizedText()
-        assertTrue(harness.textInvocations.last().system.contains("索引建议"))
+        val sql = harness.textInvocations.last()
+        assertTrue(sql.system.contains("索引与执行计划"))
+        assertTrue(sql.system.contains("用户已选择 SQL 方向"))
+        sql.onDone(null)
 
         controller.setFocus(ScreenshotQaFocus.CODE_REVIEW)
         controller.analyzeRecognizedText()
-        assertTrue(harness.textInvocations.last().system.contains("代码审查"))
-        assertTrue(harness.textInvocations.last().system.contains("严重程度"))
+        val review = harness.textInvocations.last()
+        assertTrue(review.system.contains("代码审查"))
+        assertTrue(review.system.contains("严重程度"))
+        assertTrue(review.system.contains("用户已选择代码审查方向"))
+        review.onDone(null)
 
         controller.setFocus(ScreenshotQaFocus.ARCHITECTURE)
         controller.analyzeRecognizedText()
-        assertTrue(harness.textInvocations.last().system.contains("架构图"))
-        assertTrue(harness.textInvocations.last().system.contains("单点"))
+        val architecture = harness.textInvocations.last()
+        assertTrue(architecture.system.contains("架构图"))
+        assertTrue(architecture.system.contains("风险与对策"))
+        assertTrue(architecture.system.contains("用户已选择架构图方向"))
+        assertEquals(4, harness.textInvocations.size)
+    }
+
+    @Test
+    fun ocrAndVisionPromptsBothRequireConciseDirectAnswersWithMultiQuestionAndCodeRules() {
+        val harness = Harness()
+        val controller = harness.controller
+        assertTrue(controller.setImages(listOf("first", "second")))
+        controller.updateOcrText("1. 什么是消息队列？\n2. 手写二分查找")
+
+        controller.analyzeRecognizedText()
+        val textInvocation = harness.textInvocations.single()
+        listOf(
+            "直接给关键结论",
+            "可口述",
+            "不要复述题目",
+            "不要输出“识题结果”“识别与校对”",
+            "多题必须逐题回答",
+            "不得只答第一题或遗漏题目",
+            "完整可复制",
+            "不机械截字",
+            "不要使用 Markdown 标题",
+        ).forEach { rule -> assertTrue("OCR system prompt missing: $rule", textInvocation.system.contains(rule)) }
+        assertTrue(textInvocation.question.contains("不要复述上述题目文字"))
+        assertTrue(textInvocation.question.contains("多题按题号逐题作答"))
+        assertTrue(textInvocation.question.contains("不要输出识题、校对或“识题结果”段落"))
+        assertFalse(textInvocation.question.contains("请先校对 OCR 文本中的明显错误"))
+        textInvocation.onDone(null)
+
+        controller.requestVisionAnalysis()
+        controller.confirmUploadConsent()
+        val visionInvocation = harness.visionInvocations.single()
+        listOf(
+            "直接给关键结论",
+            "可口述",
+            "不要复述题目",
+            "不要输出“识题结果”“识别与校对”",
+            "多题必须逐题回答",
+            "不得只答第一题或遗漏题目",
+            "完整可复制",
+            "不机械截字",
+            "不要使用 Markdown 标题",
+        ).forEach { rule -> assertTrue("vision system prompt missing: $rule", visionInvocation.system.contains(rule)) }
+        assertTrue(visionInvocation.prompt.contains("逐题直接回答"))
+        assertTrue(visionInvocation.prompt.contains("确保每题都不遗漏"))
+        assertTrue(visionInvocation.prompt.contains("不要复述图片题目"))
+        assertTrue(visionInvocation.prompt.contains("不要长篇推导或模板堆叠"))
+        assertTrue(visionInvocation.prompt.contains("必要的代码/SQL"))
+        assertFalse(visionInvocation.prompt.contains("先在开头用简短一段说明“识题结果"))
     }
 
     @Test

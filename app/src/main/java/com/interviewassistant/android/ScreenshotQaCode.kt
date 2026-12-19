@@ -19,7 +19,7 @@ internal fun parseScreenshotQaAnswer(raw: String): List<ScreenshotQaAnswerSegmen
     var language = ""
 
     fun flushProse() {
-        val text = prose.toString().trim()
+        val text = normalizeScreenshotQaProse(prose.toString())
         prose.clear()
         if (text.isNotEmpty()) result += ScreenshotQaAnswerSegment.Prose(text)
     }
@@ -56,6 +56,38 @@ internal fun parseScreenshotQaAnswer(raw: String): List<ScreenshotQaAnswerSegmen
         flushProse()
     }
     return result
+}
+
+private val SCREENSHOT_QA_MARKDOWN_HEADING = Regex("^#{1,6}\\s+")
+private val SCREENSHOT_QA_MARKDOWN_BOLD = Regex("\\*\\*([^*\\n]+)\\*\\*")
+private val SCREENSHOT_QA_MARKDOWN_RULE = Regex("^([-*_])(\\s*\\1){2,}$")
+private val SCREENSHOT_QA_BLANK_RUN = Regex("\\n{3,}")
+
+/**
+ * Cleans lightweight Markdown decorations (headings, bold, blockquotes, horizontal rules) from
+ * prose so the interview answer reads as plain speakable text. It never truncates wording and is
+ * never applied to fenced code blocks, which stay byte-for-byte intact.
+ */
+internal fun normalizeScreenshotQaProse(raw: String): String {
+    if (raw.isBlank()) return ""
+    return raw.replace("\r\n", "\n").replace('\r', '\n')
+        .split('\n')
+        .map { line ->
+            val trimmedStart = line.trimStart()
+            when {
+                SCREENSHOT_QA_MARKDOWN_RULE.matches(trimmedStart.trimEnd()) -> ""
+                else -> {
+                    val withoutQuote = if (trimmedStart.startsWith(">")) trimmedStart.removePrefix(">").trimStart() else trimmedStart
+                    withoutQuote
+                        .replace(SCREENSHOT_QA_MARKDOWN_HEADING, "")
+                        .replace(SCREENSHOT_QA_MARKDOWN_BOLD, "$1")
+                        .trimEnd()
+                }
+            }
+        }
+        .joinToString("\n")
+        .replace(SCREENSHOT_QA_BLANK_RUN, "\n\n")
+        .trim()
 }
 
 internal fun splitScreenshotQaCodeLines(code: String): List<String> {
