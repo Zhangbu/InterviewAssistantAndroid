@@ -400,6 +400,8 @@ internal fun InterviewScreen(
                         controller = controller,
                         onBack = { prepareSubPage = null },
                         remoteBaseUrl = session.remoteQuestionBaseUrl,
+                        resumeText = session.resume,
+                        jdText = session.jd,
                     )
                     return
                 }
