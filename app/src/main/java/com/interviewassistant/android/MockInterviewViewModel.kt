@@ -492,6 +492,7 @@ internal class MockInterviewViewModel(
             val failedSession = microphone
             microphone = null
             ++microphoneGeneration
+            runCatching { failedSession?.stop() }
             failedSession?.recordingFile?.let { file -> MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
             if (recordingAudioQuestionId == questionId) {
                 recordingAudioFile = null

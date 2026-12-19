@@ -116,10 +116,10 @@ internal object MockInterviewVoiceAudioFiles {
         file
     }
 
-    /** Releases ownership and deletes only the given temporary file. */
+    /** Releases ownership and deletes only the given temporary file, never a directory tree. */
     fun releaseAndDelete(file: File): Boolean = synchronized(lock) {
         protectedFiles -= key(file)
-        runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+        runCatching { !file.exists() || (!file.isDirectory && file.delete()) }.getOrDefault(false)
     }
 
     /**
@@ -160,9 +160,15 @@ internal class WavFileRecorder(private val file: File) {
 
     init {
         file.parentFile?.let { parent -> if (!parent.exists()) parent.mkdirs() }
-        output = RandomAccessFile(file, "rw")
-        output.setLength(0L)
-        output.write(ByteArray(WAV_HEADER_BYTES))
+        val opened = RandomAccessFile(file, "rw")
+        output = try {
+            opened.setLength(0L)
+            opened.write(ByteArray(WAV_HEADER_BYTES))
+            opened
+        } catch (failure: Throwable) {
+            runCatching { opened.close() }
+            throw failure
+        }
     }
 
     @Synchronized fun write(samples: ShortArray, count: Int) {
@@ -228,6 +234,7 @@ internal class MockInterviewMicrophone(
     private val captureFactory: (() -> MockInterviewPcmCapture)? = null,
     private val transcriptionFactory: ((OfflineAsrTranscriptPublisher) -> OfflineAsrTranscription)? = null,
     private val finishTimeoutMillis: Long = DEFAULT_FINISH_TIMEOUT_MS,
+    private val fileProtector: (File) -> Unit = { MockInterviewVoiceAudioFiles.protect(it) },
 ) : MockInterviewRecordingSession {
     override val transcripts = MockInterviewTranscriptStore(onTranscript)
     private val appContext = context.applicationContext
@@ -248,38 +255,64 @@ internal class MockInterviewMicrophone(
         check(resolvedModel.modelFile.isFile && resolvedModel.tokensFile.isFile) { "请先安装并验证本地离线语音模型" }
 
         val capture = captureFactory?.invoke() ?: openAudioRecordCapture()
-        val asr = runCatching {
-            transcriptionFactory?.invoke(transcripts) ?: OfflineAsrTranscription(
+        var captureStartAttempted = false
+        var asr: OfflineAsrTranscription? = null
+        var file: File? = null
+        var wav: WavFileRecorder? = null
+        try {
+            asr = transcriptionFactory?.invoke(transcripts) ?: OfflineAsrTranscription(
                 resolvedModel = resolvedModel,
                 language = language,
                 fallbackToInt8 = fallbackToInt8,
                 transcriptPublisher = transcripts,
             )
-        }.getOrElse { capture.release(); throw it }
-        try {
+            captureStartAttempted = true
             capture.start()
-        } catch (failure: Exception) {
-            asr.stop()
-            capture.release()
+            val injected = recordingFileFactory?.invoke()
+            if (injected != null) {
+                file = injected
+                fileProtector(injected)
+            } else {
+                file = defaultRecordingFile()
+            }
+            val recorder = WavFileRecorder(file!!)
+            wav = recorder
+            captureSource = capture
+            transcription = asr
+            wavRecorder = recorder
+            recordingFile = file
+            running.set(true)
+            val thread = Thread({ readPcm(capture, asr, recorder) }, "MockInterviewMicrophone")
+            captureThread = thread
+            thread.start()
+        } catch (failure: Throwable) {
+            running.set(false)
+            captureSource = null
+            transcription = null
+            wavRecorder = null
+            recordingFile = null
+            captureThread = null
+            cleanupStartResources(capture, captureStartAttempted, asr, file, wav)
             throw failure
         }
-        val file = recordingFileFactory?.invoke()?.let(MockInterviewVoiceAudioFiles::protect)
-            ?: defaultRecordingFile()
-        val wav = try {
-            WavFileRecorder(file)
-        } catch (failure: Exception) {
-            MockInterviewVoiceAudioFiles.releaseAndDelete(file)
-            asr.stop()
-            capture.stop()
-            capture.release()
-            throw failure
-        }
-        captureSource = capture
-        transcription = asr
-        wavRecorder = wav
-        recordingFile = file
-        running.set(true)
-        captureThread = Thread({ readPcm(capture, asr, wav) }, "MockInterviewMicrophone").apply { start() }
+    }
+
+    /**
+     * Best-effort cleanup for every resource acquired by an aborted start. Each release is
+     * isolated so one failing cleanup step never skips the remaining ones or masks the original error.
+     */
+    private fun cleanupStartResources(
+        capture: MockInterviewPcmCapture,
+        captureStartAttempted: Boolean,
+        asr: OfflineAsrTranscription?,
+        file: File?,
+        wav: WavFileRecorder?,
+    ) {
+        if (wav != null) runCatching { wav.closeAndFinalize() }
+        if (file != null) runCatching { MockInterviewVoiceAudioFiles.releaseAndDelete(file) }
+        if (asr != null) runCatching { asr.stop() }
+        if (captureStartAttempted) runCatching { capture.stop() }
+        runCatching { capture.release() }
     }
 
     private fun openAudioRecordCapture(): MockInterviewPcmCapture {
@@ -365,8 +398,9 @@ internal class MockInterviewMicrophone(
                 runCatching { capture.stop() }
                 runCatching { capture.release() }
                 captureSource = null
-                transcription?.stop()
+                runCatching { transcription?.stop() }
                 transcription = null
+                captureThread = null
                 transcripts.fail("麦克风录音失败，请检查系统麦克风状态", partial)
             }
         }
