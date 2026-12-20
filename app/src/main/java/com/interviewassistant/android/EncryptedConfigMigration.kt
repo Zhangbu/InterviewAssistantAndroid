@@ -386,6 +386,13 @@ internal object EncryptedConfigMigration {
     }
 }
 
+internal sealed interface ConfigMigrationApplyResult {
+    data class Applied(val credentials: Credentials) : ConfigMigrationApplyResult
+    data object NoPendingImport : ConfigMigrationApplyResult
+    data object ExistingConfigUnreadable : ConfigMigrationApplyResult
+    data object Failed : ConfigMigrationApplyResult
+}
+
 /**
  * Keeps pending previews in memory only. Cancelling drops the decrypted copy, and confirmation only
  * commits through [save] after a complete merge, so failed or cancelled imports never mutate the
@@ -406,12 +413,26 @@ internal class ConfigMigrationImportSession {
         pending = null
     }
 
-    fun confirm(existing: Credentials, save: (Credentials) -> Boolean): Boolean {
-        val plan = pending ?: return false
-        val merged = runCatching { plan.mergeInto(existing) }.getOrNull() ?: return false
+    fun confirm(existing: Credentials, save: (Credentials) -> Boolean): Boolean =
+        confirm({ CredentialLoadResult.Loaded(existing) }, save) is ConfigMigrationApplyResult.Applied
+
+    fun confirm(
+        loadExisting: () -> CredentialLoadResult,
+        save: (Credentials) -> Boolean,
+    ): ConfigMigrationApplyResult {
+        val plan = pending ?: return ConfigMigrationApplyResult.NoPendingImport
+        val loaded = runCatching { loadExisting() }.getOrElse { CredentialLoadResult.Failed }
+        val existing = when (loaded) {
+            is CredentialLoadResult.Loaded -> loaded.credentials
+            CredentialLoadResult.Empty -> Credentials()
+            CredentialLoadResult.Failed -> return ConfigMigrationApplyResult.ExistingConfigUnreadable
+        }
+        val merged = runCatching { plan.mergeInto(existing) }.getOrNull()
+            ?: return ConfigMigrationApplyResult.Failed
         val saved = runCatching { save(merged) }.getOrDefault(false)
-        if (saved) pending = null
-        return saved
+        if (!saved) return ConfigMigrationApplyResult.Failed
+        pending = null
+        return ConfigMigrationApplyResult.Applied(merged)
     }
 }
 

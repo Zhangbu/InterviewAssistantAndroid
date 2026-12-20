@@ -389,18 +389,26 @@ internal fun ConfigMigrationCard(
                     modifier = Modifier.heightIn(min = 48.dp),
                     onClick = {
                         previewError = ""
-                        val saved = importSession.confirm(interview.credentials()) { merged ->
-                            val committed = interview.saveCredentials(merged)
-                            if (committed) onImported(interview.credentials())
-                            committed
-                        }
-                        if (saved) {
-                            pendingImport = null
-                            importPassphrase = ""
-                            feedback = context.getString(R.string.config_migration_import_success)
-                            error = ""
-                        } else {
-                            previewError = context.getString(R.string.config_migration_import_failed)
+                        when (val result = importSession.confirm(
+                            loadExisting = { interview.loadCredentialsForMigration() },
+                            save = { merged -> interview.saveCredentials(merged) },
+                        )) {
+                            is ConfigMigrationApplyResult.Applied -> {
+                                pendingImport = null
+                                importPassphrase = ""
+                                feedback = context.getString(R.string.config_migration_import_success)
+                                error = ""
+                                onImported(result.credentials)
+                            }
+                            ConfigMigrationApplyResult.ExistingConfigUnreadable -> {
+                                previewError = context.getString(
+                                    R.string.config_migration_error_existing_config_unreadable,
+                                )
+                            }
+                            ConfigMigrationApplyResult.NoPendingImport,
+                            ConfigMigrationApplyResult.Failed -> {
+                                previewError = context.getString(R.string.config_migration_import_failed)
+                            }
                         }
                     },
                 ) {

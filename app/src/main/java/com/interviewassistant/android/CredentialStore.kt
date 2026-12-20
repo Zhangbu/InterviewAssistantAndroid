@@ -229,11 +229,38 @@ internal fun credentialsToJson(value: Credentials): JSONObject = JSONObject()
         (value.visionProviderId != DEEPSEEK_PROVIDER_ID || supportsDeepSeekVision(value.visionModel)))
     .put("speechRouteMode", SpeechRouteMode.parse(value.speechRouteMode)?.wire.orEmpty())
 
+internal sealed interface CredentialLoadResult {
+    data class Loaded(val credentials: Credentials) : CredentialLoadResult
+    data object Empty : CredentialLoadResult
+    data object Failed : CredentialLoadResult
+}
+
 internal class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("provider_credentials", Context.MODE_PRIVATE)
 
     fun load(): Credentials {
         val encoded = prefs.getString("credentials", null) ?: return Credentials()
+        return decode(encoded)
+    }
+
+    /**
+     * Distinguishes a first-run empty store from a stored credential that exists but cannot be
+     * decoded, decrypted or parsed. Callers that merge into the current configuration must abort
+     * on [CredentialLoadResult.Failed] instead of replacing the unreadable value.
+     */
+    fun loadForMigration(): CredentialLoadResult {
+        val encoded = try {
+            prefs.getString("credentials", null)
+        } catch (_: Exception) {
+            return CredentialLoadResult.Failed
+        } ?: return CredentialLoadResult.Empty
+        return runCatching { decode(encoded) }.fold(
+            onSuccess = { CredentialLoadResult.Loaded(it) },
+            onFailure = { CredentialLoadResult.Failed },
+        )
+    }
+
+    private fun decode(encoded: String): Credentials {
         val bytes = Base64.decode(encoded, Base64.NO_WRAP)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, IV_SIZE)))

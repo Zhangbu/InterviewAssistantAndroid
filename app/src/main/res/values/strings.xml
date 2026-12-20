@@ -753,4 +753,5 @@
     <string name="config_migration_error_invalid_payload">The decrypted configuration is invalid or incomplete.</string>
     <string name="config_migration_error_file_too_large">Configuration file is too large.</string>
     <string name="config_migration_error_io">Unable to read or write the configuration file.</string>
+    <string name="config_migration_error_existing_config_unreadable">Unable to read the existing configuration on this device. Import was stopped and the existing configuration was not changed.</string>
 </resources>

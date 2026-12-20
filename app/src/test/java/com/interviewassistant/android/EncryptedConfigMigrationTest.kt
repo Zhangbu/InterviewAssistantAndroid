@@ -507,6 +507,156 @@ class EncryptedConfigMigrationTest {
     }
 
     @Test
+    fun confirmAbortsWithoutSavingWhenExistingConfigLoadFails() {
+        val source = fixtureCredentials()
+        val envelope = EncryptedConfigMigration.createEnvelope(
+            source, passphrase, false, "0.0.12", 1_700_000_000_000L, iterations,
+        )
+        val existing = Credentials(deepSeekKey = "target-key", model = "target-model")
+        var stored = existing
+        var saveCalls = 0
+        val session = ConfigMigrationImportSession()
+        session.prepare(envelope, passphrase)
+
+        val failed = session.confirm(
+            loadExisting = { CredentialLoadResult.Failed },
+            save = { merged -> saveCalls++; stored = merged; true },
+        )
+        assertEquals(ConfigMigrationApplyResult.ExistingConfigUnreadable, failed)
+        assertEquals(0, saveCalls)
+        assertEquals(existing, stored)
+        assertNotNull(session.pending)
+
+        val thrown = session.confirm(
+            loadExisting = { throw IllegalStateException("fixture load failure fake-key-012") },
+            save = { merged -> saveCalls++; stored = merged; true },
+        )
+        assertEquals(ConfigMigrationApplyResult.ExistingConfigUnreadable, thrown)
+        assertEquals(0, saveCalls)
+        assertEquals(existing, stored)
+        assertNotNull(session.pending)
+    }
+
+    @Test
+    fun confirmWithEmptyExistingConfigAppliesImportOnFirstUse() {
+        val source = fixtureCredentials()
+        val envelope = EncryptedConfigMigration.createEnvelope(
+            source, passphrase, true, "0.0.12", 1_700_000_000_000L, iterations,
+        )
+        val session = ConfigMigrationImportSession()
+        session.prepare(envelope, passphrase)
+        var stored: Credentials? = null
+        val result = session.confirm(
+            loadExisting = { CredentialLoadResult.Empty },
+            save = { merged -> stored = merged; true },
+        )
+        val applied = result as? ConfigMigrationApplyResult.Applied
+        assertNotNull(applied)
+        assertEquals(stored, applied!!.credentials)
+        assertEquals("fake-deepseek-key-012", stored?.deepSeekKey)
+        assertEquals("fake-custom-key-012", stored?.providers?.single()?.apiKey)
+        assertEquals("fixture-model-b", stored?.providers?.single()?.selectedModel)
+        assertEquals(credentialsFromJson(credentialsToJson(source)), stored)
+        assertNull(session.pending)
+    }
+
+    @Test
+    fun confirmMergesIntoExistingConfigAndPreservesMatchingEndpointKeys() {
+        val source = fixtureCredentials()
+        val envelope = EncryptedConfigMigration.createEnvelope(
+            source, passphrase, false, "0.0.12", 1_700_000_000_000L, iterations,
+        )
+        val importedProfile = source.providers.single()
+        val existingProfile = ProviderProfile(
+            id = importedProfile.id,
+            name = "Target Provider",
+            baseUrl = importedProfile.baseUrl,
+            apiKey = "target-custom-key",
+            models = listOf("target-model"),
+            selectedModel = "target-model",
+            protocol = importedProfile.protocol,
+            manualModels = listOf("target-model"),
+            discoveredModels = listOf("target-discovered"),
+            discoveryCacheKey = "target-cache",
+        )
+        val existing = Credentials(
+            deepSeekKey = "target-deepseek-key",
+            model = "target-model",
+            deepSeekAsrKey = "target-asr-key",
+            doubaoToken = "target-doubao-token",
+            providers = listOf(existingProfile),
+        )
+        val session = ConfigMigrationImportSession()
+        session.prepare(envelope, passphrase)
+        var stored: Credentials? = null
+        val result = session.confirm(
+            loadExisting = { CredentialLoadResult.Loaded(existing) },
+            save = { merged -> stored = merged; true },
+        )
+        val applied = result as? ConfigMigrationApplyResult.Applied
+        assertNotNull(applied)
+        val merged = stored!!
+        assertEquals(merged, applied!!.credentials)
+        assertEquals("target-deepseek-key", merged.deepSeekKey)
+        assertEquals("target-asr-key", merged.deepSeekAsrKey)
+        assertEquals("target-doubao-token", merged.doubaoToken)
+        assertEquals("Fixture Provider", merged.providers.single().name)
+        assertEquals("target-custom-key", merged.providers.single().apiKey)
+        assertEquals("fixture-model-b", merged.providers.single().selectedModel)
+        assertNull(session.pending)
+    }
+
+    @Test
+    fun cancelAndFailedSaveWithExistingConfigLoaderProtectStoredConfiguration() {
+        val source = fixtureCredentials()
+        val envelope = EncryptedConfigMigration.createEnvelope(
+            source, passphrase, true, "0.0.12", 1_700_000_000_000L, iterations,
+        )
+        val existing = Credentials(deepSeekKey = "target-key", model = "target-model")
+        var stored = existing
+        var saveCalls = 0
+        val session = ConfigMigrationImportSession()
+        session.prepare(envelope, passphrase)
+        session.cancel()
+        assertNull(session.pending)
+        val cancelled = session.confirm(
+            loadExisting = { CredentialLoadResult.Loaded(existing) },
+            save = { saveCalls++; true },
+        )
+        assertEquals(ConfigMigrationApplyResult.NoPendingImport, cancelled)
+        assertEquals(0, saveCalls)
+        assertEquals(existing, stored)
+
+        session.prepare(envelope, passphrase)
+        val rejected = session.confirm(
+            loadExisting = { CredentialLoadResult.Loaded(existing) },
+            save = { saveCalls++; false },
+        )
+        assertEquals(ConfigMigrationApplyResult.Failed, rejected)
+        assertEquals(1, saveCalls)
+        assertEquals(existing, stored)
+        assertNotNull(session.pending)
+
+        val thrown = session.confirm(
+            loadExisting = { CredentialLoadResult.Loaded(existing) },
+            save = { throw IllegalStateException("fixture save failure") },
+        )
+        assertEquals(ConfigMigrationApplyResult.Failed, thrown)
+        assertEquals(existing, stored)
+        assertNotNull(session.pending)
+
+        var saved: Credentials? = null
+        val applied = session.confirm(
+            loadExisting = { CredentialLoadResult.Loaded(existing) },
+            save = { merged -> saved = merged; stored = merged; true },
+        )
+        assertTrue(applied is ConfigMigrationApplyResult.Applied)
+        assertNull(session.pending)
+        assertEquals(saved, stored)
+        assertEquals("fake-deepseek-key-012", stored.deepSeekKey)
+    }
+
+    @Test
     fun noSecretImportKeepsTargetKeysOnlyWhenProviderEndpointAndProtocolAreUnchanged() {
         val source = fixtureCredentials()
         val exported = EncryptedConfigMigration.readEnvelope(

@@ -1637,6 +1637,7 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     internal fun credentials(): Credentials = runCatching { settings.load() }.getOrDefault(Credentials())
+    internal fun loadCredentialsForMigration(): CredentialLoadResult = settings.loadForMigration()
     internal fun saveCredentials(value: Credentials): Boolean = runCatching {
         check(!mutable.value.generating && mutable.value.resumeAiId == null && !InterviewNetwork.hasActiveRequests()) { "请先停止正在进行的文本生成" }
         val profiles = value.providers.map { profile ->

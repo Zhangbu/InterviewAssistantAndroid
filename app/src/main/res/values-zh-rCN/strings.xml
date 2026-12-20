@@ -753,4 +753,5 @@
     <string name="config_migration_error_invalid_payload">解密后的配置无效或不完整。</string>
     <string name="config_migration_error_file_too_large">配置文件过大。</string>
     <string name="config_migration_error_io">无法读取或写入配置文件。</string>
+    <string name="config_migration_error_existing_config_unreadable">无法读取本机已有配置，已中止导入，原配置未更改。</string>
 </resources>
