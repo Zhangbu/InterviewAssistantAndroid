@@ -126,7 +126,7 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 
 ## 🧭 Job Analysis (JOB-01–08, v0.0.13 in development)
 
-> **Release status:** Job Analysis (JOB-01–08, Jira AI-89–AI-96) is implemented on the `v0.0.13` development branch; the app display version remains `v0.0.12` (`versionCode` 40) and has not been released. It is pending independent review and item-by-item user acceptance. Release assets and digests are authoritative on GitHub Releases.
+> **Release status:** Job Analysis (JOB-01–08, Jira AI-89–AI-96) is integrated on the `v0.0.13` development branch; the app display version remains `v0.0.12` (`versionCode` 40) and has not been released. It awaits post-integration incremental independent review, real-device installation verification, and item-by-item user acceptance. Release assets and digests are authoritative on GitHub Releases.
 
 **Scope (JOB-01–08)**
 
@@ -154,7 +154,7 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 - Local offline analysis uses a built-in skill catalog and rules covering common technical skills and is for preparation reference only. AI analysis depends on how well the selected model follows prompts and on network conditions, and online requests may incur provider fees.
 - STAR material and self-introductions never invent experience, numbers, or results; missing content is explicitly marked and must be completed with real facts. You remain responsible for the truthfulness of your final interview answers.
 - Job data is stored only in app-private storage on this device (excluded from system backup); uninstalling or clearing app data deletes it. There is currently no separate import/export for job analysis data. If locally stored job data is corrupted or unreadable, the page clearly reports the read failure and pauses saving, creating, and other writes so damaged data is never treated as an empty list and overwritten; back up anything you need, then explicitly confirm **Reset local job data** to clear the corrupted data and start fresh.
-- This change does not alter the version name/code (still `0.0.12` / `versionCode` 40) and does not touch encrypted-config migration (AI-121 / CFG-01).
+- The version name/code stays `0.0.12` / `versionCode` 40 without a bump; Job Analysis, encrypted config migration (AI-121 / CFG-01), and the update rate-limit fix are integrated on the `v0.0.13` development branch and are not part of the `v0.0.12` formal release.
 
 **Privacy and data flow**
 
@@ -165,11 +165,12 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 
 **Verification scope**
 
-- Passed the offline full JVM unit-test run (954/954, including Job Analysis codec, corrupt-storage protection and explicit reset, bounds/truncation, skill extraction, local match/gaps/predicted questions/intros/ask/STAR, AI parsing with per-evidence/per-field/per-source verification plus negative regressions rejecting case and internal-whitespace changes, controller state machine, cancellation and late callbacks, persistence-failure regressions, and the default ViewModel factory contract), `:app:lintDebug` (0 errors), the offline `:app:assembleDebug` build, and `git diff --check`.
+- After integration, passed the offline full JVM unit-test run (990/990, including Job Analysis codec, corrupt-storage protection and explicit reset, bounds/truncation, skill extraction, local match/gaps/predicted questions/intros/ask/STAR, AI parsing with per-evidence/per-field/per-source verification plus negative regressions rejecting case and internal-whitespace changes, controller state machine, cancellation and late callbacks, persistence-failure regressions, the default ViewModel factory contract, and encrypted-config-migration and update-rate-limit regressions), `:app:lintDebug` (0 errors), the offline `:app:assembleDebug` build, and `git diff --check`.
 - Not verified: real-device installation and UI testing, real paid online model calls, and compatibility across all providers/models; these await independent review and acceptance arrangements.
+
 ## 🔐 Encrypted config migration (CFG-01, planned for v0.0.13)
 
-> **Release status:** Encrypted config migration (CFG-01, Jira AI-121) is planned for `v0.0.13` and **has not been released yet**. The current formal release remains [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), and its release record is unchanged. This capability is not included in the `v0.0.12` formal release.
+> **Release status:** Encrypted config migration (CFG-01, Jira AI-121) is planned for `v0.0.13` and integrated on the development branch, and **has not been released yet**. The current formal release remains [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), and its release record is unchanged. This capability is not included in the `v0.0.12` formal release.
 
 **Entry and steps**
 
@@ -194,9 +195,11 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 
 **Verification status (development branch)**
 
-- On the development branch, this planned feature has passed the offline full JVM unit-test run (925/925, including 16 encrypted-config-migration tests covering fake-data round trips, wrong passphrase/tampering/format failures, cancellation and save failures without changing the configuration, confirmation aborting without saving when the existing configuration cannot be read, first-run empty configuration, normal merge, and not retaining keys on endpoint changes in secret-free imports), `:app:lintDebug` (0 errors), and the offline `:app:assembleDebug` build. It has not yet completed independent review, real-device installation verification, or user acceptance, and has not been formally released.
+- After integration, the offline full JVM unit-test run (990/990, including 16 encrypted-config-migration tests covering fake-data round trips, wrong passphrase/tampering/format failures, cancellation and save failures without changing the configuration, confirmation aborting without saving when the existing configuration cannot be read, first-run empty configuration, normal merge, and not retaining keys on endpoint changes in secret-free imports), `:app:lintDebug` (0 errors), and the offline `:app:assembleDebug` build passed. It has not yet completed post-integration incremental independent review, real-device installation verification, or user acceptance, and has not been formally released.
 
 ## 🔄 In-app updates
+
+> **Release status:** the update rate-limit fix is integrated on the `v0.0.13` development branch and **has not been released yet**. The current formal release remains [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40).
 
 Open **服务设置 → App 更新** (Service settings → App updates) to check GitHub Releases manually; the app also runs a rate-limited background check after launch. The default channel checks stable releases only; turn on **包含测试版** (Include test releases) to check prereleases. Manual checks are locally throttled to one every 5 seconds. Short-lived caches, metadata caching, and same-channel concurrency deduplication reduce repeated requests; each check evaluates only the newest candidate in the selected channel, so an up-to-date user never triggers one metadata request per older release.
 
@@ -205,11 +208,15 @@ Open **服务设置 → App 更新** (Service settings → App updates) to check
 - **Prerelease channel and fallback entry:** with **包含测试版** enabled, an API rate limit is reported explicitly instead of silently falling back to stable and missing a prerelease. Whenever a check fails, fallback verification fails, or an asset is unavailable, the update dialog always offers an entry to the official GitHub Releases page for manual review and download.
 - **Limits:** the fallback can verify only the official latest stable release and requires access to GitHub web/asset download hosts; attachment rate limits are not bypassed through the API or third-party mirrors. In-app updates do not push or auto-install anything; Android's system installer confirmation is still required.
 
+**Verification status (development branch)**
+
+- After integration, the offline full JVM unit-test run (990/990, including update rate-limit and 403 classification, cooldown, stable-release fallback, prerelease channel, cancellation, and serialized cache-commit regressions), `:app:lintDebug` (0 errors), the offline `:app:assembleDebug` build, and `git diff --check` passed. It has not yet completed post-integration incremental independent review, real-device installation verification, or user acceptance, and has not been formally released.
+
 ## 📥 Download the APK
 
 Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). Formal releases and prereleases both ship a Debug-signed APK (same stable signing key); an in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
-> **Release status:** GitHub Releases is the only source of published versions. The current formal release is [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), with release assets `InterviewAssistantAndroid-0.0.12.apk`, `InterviewAssistantAndroid-0.0.12-offline.apk`, `build-info.txt`, `SHA256SUMS.txt`, `third-party-licenses.zip`, and `THIRD_PARTY_NOTICES.md`; after downloading, verify the APK against `SHA256SUMS.txt` or the digest shown on the Release page. `v0.0.12` upgrades directly from `v0.0.11` (`versionCode` 39) with the same signing key and local data preserved (`v0.0.10` was delivered by a separate question-bank repository). `v0.0.13` is still a planned version and has not been released; encrypted config migration (CFG-01, Jira AI-121) is planned for `v0.0.13` and is not included in the current `v0.0.12` formal release.
+> **Release status:** GitHub Releases is the only source of published versions. The current formal release is [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), with release assets `InterviewAssistantAndroid-0.0.12.apk`, `InterviewAssistantAndroid-0.0.12-offline.apk`, `build-info.txt`, `SHA256SUMS.txt`, `third-party-licenses.zip`, and `THIRD_PARTY_NOTICES.md`; after downloading, verify the APK against `SHA256SUMS.txt` or the digest shown on the Release page. `v0.0.12` upgrades directly from `v0.0.11` (`versionCode` 39) with the same signing key and local data preserved (`v0.0.10` was delivered by a separate question-bank repository). `v0.0.13` is still a planned version and has not been released; Job Analysis (JOB-01–08), encrypted config migration (CFG-01, Jira AI-121), and the update rate-limit fix are integrated on the `v0.0.13` development branch and are not included in the current `v0.0.12` formal release.
 
 An upgrade also requires a higher `versionCode` than the installed build. Changing display-version numbering must not reset this counter. Check the version code and certificate before proceeding; do not uninstall or clear data to work around a lower version code.
 
