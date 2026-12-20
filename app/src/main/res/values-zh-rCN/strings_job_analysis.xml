@@ -6,7 +6,7 @@
     <string name="job_analysis_back">返回</string>
 
     <string name="job_analysis_privacy_title">隐私与外发范围</string>
-    <string name="job_analysis_privacy_body">岗位、公司资料、面试进度与分析结果仅保存在本机应用私有存储中。本地离线分析不发送任何数据。点击 AI 分析时，当前岗位的 JD 与公司资料、当前所选简历及项目资料会发送给已配置的文字模型；在线请求可能产生服务商费用。公司资料为手动离线记录：应用不会联网抓取、打开或校验你填写的链接。</string>
+    <string name="job_analysis_privacy_body">岗位、公司资料、面试进度与分析结果仅保存在本机应用私有存储中。本地离线分析不发送任何数据。点击 AI 分析时，当前岗位的 JD 与公司资料、当前所选简历及项目资料会发送给已配置的文字模型；在线请求可能产生服务商费用。公司资料默认仍为手动离线记录；仅在你明确点击 URL 自动填写时，应用才会读取该公开网页并把提取出的正文发送给已配置的文字模型；仅在你明确选择截图时，才会把截图发送给已配置的视觉模型，或先在本机离线 OCR 再交给文字模型提取。</string>
     <string name="job_analysis_provider_text">文字模型：%1$s</string>
     <string name="job_analysis_not_configured">未配置</string>
     <string name="job_analysis_open_settings">打开模型配置</string>
@@ -16,7 +16,7 @@
     <string name="job_analysis_sources_resume_none">尚未选择简历；请先在「本场资料」导入并选择简历。</string>
     <string name="job_analysis_sources_projects">项目资料（%1$d 份）：%2$s</string>
     <string name="job_analysis_sources_projects_none">尚未导入项目资料。</string>
-    <string name="job_analysis_sources_hint">匹配、自我介绍与 STAR 仅使用上述当前简历与项目资料；公司资料为手动记录。</string>
+    <string name="job_analysis_sources_hint">匹配、自我介绍与 STAR 仅使用上述当前简历与项目资料；公司资料默认为手动记录，仅在你明确点击 URL 或截图自动填写时联网识别。</string>
 
     <string name="job_analysis_jobs_title">岗位与面试进度（%1$d/%2$d）</string>
     <string name="job_analysis_jobs_empty">尚未添加岗位。请新建岗位并填写岗位名称、公司资料与 JD。</string>
@@ -55,8 +55,8 @@
     <string name="job_analysis_company_industry">所属行业</string>
     <string name="job_analysis_company_location">工作地点</string>
     <string name="job_analysis_company_size">公司规模</string>
-    <string name="job_analysis_company_source">来源备注（手动记录，不联网抓取）</string>
-    <string name="job_analysis_company_source_placeholder">来源名称、链接文本或内推人等；应用不会打开或校验链接</string>
+    <string name="job_analysis_company_source">来源备注（自动填写会补充公开链接）</string>
+    <string name="job_analysis_company_source_placeholder">来源名称、链接文本或内推人等；已有内容会保留</string>
     <string name="job_analysis_company_notes">公司资料与关注点</string>
     <string name="job_analysis_company_notes_placeholder">业务、产品、近期动态、文化等你希望记住的信息</string>
     <string name="job_analysis_jd_title">岗位 JD</string>
@@ -105,4 +105,30 @@
     <string name="job_analysis_intro_medium">中版 · 约 1 分钟</string>
     <string name="job_analysis_intro_long">长版 · 约 2 分钟</string>
     <string name="job_analysis_skill_none">无</string>
+
+    <string name="job_analysis_autofill_title">从网页或截图自动填写</string>
+    <string name="job_analysis_autofill_notice">仅在明确点击按钮后触发。URL 自动填写会读取该公开网页，并把网址与提取出的正文发送给已配置的文字模型；截图自动填写优先使用已配置的视觉模型，否则先在本机离线 OCR 再交给已配置的文字模型提取。在线请求可能产生服务商费用。失败、取消或迟到回调都不会清空已有字段，完成后会列出本次自动填写的字段。</string>
+    <string name="job_analysis_autofill_public_only">仅支持公开的 http/https 网页；本机、内网、链路本地、保留地址、无法验证目标的系统代理以及跳转到这些地址的重定向都会被拒绝，并强制超时与响应体大小上限。遇到需登录、反爬验证、超时或网页过大时会明确报错并中止，请改用截图识别或手动粘贴岗位信息。</string>
+    <string name="job_analysis_autofill_url_label">公开岗位或公司网页地址（http/https）</string>
+    <string name="job_analysis_autofill_url_placeholder">https://example.com/jobs/123</string>
+    <string name="job_analysis_autofill_url_action">识别网页并自动填写</string>
+    <string name="job_analysis_autofill_url_need_provider">使用 URL 自动填写前请先配置文字模型。</string>
+    <string name="job_analysis_autofill_screenshot_action">选择 1～3 张截图</string>
+    <string name="job_analysis_autofill_screenshot_hint">截图可能包含个人信息，请只处理你有权使用的图片；一次最多选择 3 张清晰截图。</string>
+    <string name="job_analysis_autofill_fetching">正在读取公开网页…</string>
+    <string name="job_analysis_autofill_extracting">正在用文字模型提取字段…</string>
+    <string name="job_analysis_autofill_recognizing">正在识别截图…</string>
+    <string name="job_analysis_autofill_cancel">取消自动填写</string>
+    <string name="job_analysis_autofill_applied_title">本次自动填写字段</string>
+    <string name="job_analysis_autofill_route_vision">视觉模型：%1$s</string>
+    <string name="job_analysis_autofill_route_ocr">本机离线 OCR → 文字模型：%1$s</string>
+    <string name="job_analysis_autofill_route_none">未配置模型</string>
+    <string name="job_analysis_autofill_field_title">岗位名称</string>
+    <string name="job_analysis_autofill_field_company_name">公司名称</string>
+    <string name="job_analysis_autofill_field_industry">所属行业</string>
+    <string name="job_analysis_autofill_field_location">工作地点</string>
+    <string name="job_analysis_autofill_field_company_size">公司规模</string>
+    <string name="job_analysis_autofill_field_focus_areas">关注点</string>
+    <string name="job_analysis_autofill_field_jd_text">岗位 JD</string>
+    <string name="job_analysis_autofill_field_source_note">来源备注</string>
 </resources>

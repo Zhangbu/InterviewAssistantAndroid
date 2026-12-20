@@ -6,7 +6,7 @@
     <string name="job_analysis_back">Back</string>
 
     <string name="job_analysis_privacy_title">Privacy &amp; data flow</string>
-    <string name="job_analysis_privacy_body">Jobs, company notes, interview progress and analysis results are stored only in app-private storage on this device. Local analysis never sends data. When you tap AI analysis, the selected job\'s JD and company notes, the selected resume and project materials are sent to the configured text model; online requests may incur provider fees. Company information is manual offline reference: the app never fetches, opens or validates links you type.</string>
+    <string name="job_analysis_privacy_body">Jobs, company notes, interview progress and analysis results are stored only in app-private storage on this device. Local analysis never sends data. When you tap AI analysis, the selected job\'s JD and company notes, the selected resume and project materials are sent to the configured text model; online requests may incur provider fees. Company information stays manual by default. Only when you explicitly tap URL auto-fill does the app fetch that public page and send its extracted text to the configured text model; only when you explicitly pick screenshots does it send them to the configured vision model, or run local offline OCR followed by the text model.</string>
     <string name="job_analysis_provider_text">Text model: %1$s</string>
     <string name="job_analysis_not_configured">Not configured</string>
     <string name="job_analysis_open_settings">Open model settings</string>
@@ -16,7 +16,7 @@
     <string name="job_analysis_sources_resume_none">No resume selected. Import and select one in Materials first.</string>
     <string name="job_analysis_sources_projects">Project materials (%1$d): %2$s</string>
     <string name="job_analysis_sources_projects_none">No project materials imported.</string>
-    <string name="job_analysis_sources_hint">Match, introductions and STAR use the selected resume and project materials above. Company fields are manual notes.</string>
+    <string name="job_analysis_sources_hint">Match, introductions and STAR use the selected resume and project materials above. Company fields are manual notes unless you explicitly run URL or screenshot auto-fill.</string>
 
     <string name="job_analysis_jobs_title">Jobs &amp; interview progress (%1$d/%2$d)</string>
     <string name="job_analysis_jobs_empty">No jobs yet. Create one and fill in the title, company details and job description.</string>
@@ -55,8 +55,8 @@
     <string name="job_analysis_company_industry">Industry</string>
     <string name="job_analysis_company_location">Location</string>
     <string name="job_analysis_company_size">Company size</string>
-    <string name="job_analysis_company_source">Source note (manual, not fetched)</string>
-    <string name="job_analysis_company_source_placeholder">Source name, link text or referral; the app does not open or validate links</string>
+    <string name="job_analysis_company_source">Source note (auto-fill appends public URL)</string>
+    <string name="job_analysis_company_source_placeholder">Source name, link text or referral; existing values are kept</string>
     <string name="job_analysis_company_notes">Company notes / talking points</string>
     <string name="job_analysis_company_notes_placeholder">Business, products, recent news or culture notes you want to remember</string>
     <string name="job_analysis_jd_title">Job description (JD)</string>
@@ -105,4 +105,30 @@
     <string name="job_analysis_intro_medium">Medium · about 1 minute</string>
     <string name="job_analysis_intro_long">Long · about 2 minutes</string>
     <string name="job_analysis_skill_none">None</string>
+
+    <string name="job_analysis_autofill_title">Auto-fill from URL or screenshots</string>
+    <string name="job_analysis_autofill_notice">Runs only after you tap a button. URL auto-fill fetches the public page and sends its address and extracted text to the configured text model; screenshot auto-fill prefers the configured vision model, otherwise local offline OCR followed by the configured text model. Online requests may incur provider fees. Failure, cancellation or a late callback never clears existing fields, and every auto-filled field is listed afterwards.</string>
+    <string name="job_analysis_autofill_public_only">Only public http/https pages are allowed. Local, private, link-local, reserved addresses, unverifiable system proxies and redirects to them are blocked; requests have strict timeouts and response-size limits. Sign-in walls, anti-bot checks, timeouts and oversized pages stop with a clear error—use screenshots or paste the job details manually instead.</string>
+    <string name="job_analysis_autofill_url_label">Public job/company page URL (http/https)</string>
+    <string name="job_analysis_autofill_url_placeholder">https://example.com/jobs/123</string>
+    <string name="job_analysis_autofill_url_action">Fetch URL and auto-fill</string>
+    <string name="job_analysis_autofill_url_need_provider">Configure a text model before using URL auto-fill.</string>
+    <string name="job_analysis_autofill_screenshot_action">Choose 1–3 screenshots</string>
+    <string name="job_analysis_autofill_screenshot_hint">Screenshots may contain personal information; only process images you have the right to use. Up to 3 clear screenshots at a time.</string>
+    <string name="job_analysis_autofill_fetching">Fetching the public page…</string>
+    <string name="job_analysis_autofill_extracting">Extracting fields with the text model…</string>
+    <string name="job_analysis_autofill_recognizing">Recognizing screenshots…</string>
+    <string name="job_analysis_autofill_cancel">Cancel auto-fill</string>
+    <string name="job_analysis_autofill_applied_title">Auto-filled this time</string>
+    <string name="job_analysis_autofill_route_vision">Vision model: %1$s</string>
+    <string name="job_analysis_autofill_route_ocr">Local OCR → text model: %1$s</string>
+    <string name="job_analysis_autofill_route_none">No model configured</string>
+    <string name="job_analysis_autofill_field_title">Job title</string>
+    <string name="job_analysis_autofill_field_company_name">Company name</string>
+    <string name="job_analysis_autofill_field_industry">Industry</string>
+    <string name="job_analysis_autofill_field_location">Location</string>
+    <string name="job_analysis_autofill_field_company_size">Company size</string>
+    <string name="job_analysis_autofill_field_focus_areas">Focus areas</string>
+    <string name="job_analysis_autofill_field_jd_text">Job description</string>
+    <string name="job_analysis_autofill_field_source_note">Source note</string>
 </resources>

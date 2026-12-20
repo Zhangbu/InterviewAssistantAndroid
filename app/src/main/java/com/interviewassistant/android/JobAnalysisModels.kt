@@ -89,9 +89,12 @@ internal data class JobAnalysisUiState(
     val storageCorrupted: Boolean = false,
     val error: String = "",
     val notice: String = "",
+    val autoFill: JobAutoFillUiState? = null,
+    val autoFillApplied: List<JobAutoFillField> = emptyList(),
 ) {
     val selectedJob: JobTarget? get() = jobs.firstOrNull { it.id == selectedJobId }
-    val isBusy: Boolean get() = runningSection != null
+    val isBusy: Boolean get() = runningSection != null || autoFill != null
+    val isAutoFilling: Boolean get() = autoFill != null
     val canUseAi: Boolean get() = textProviderLabel.isNotBlank()
 }
 

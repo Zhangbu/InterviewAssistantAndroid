@@ -168,6 +168,17 @@ class MainActivity : ComponentActivity() {
     private val screenshotQaImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
         screenshotQa.onImagesPicked(uris)
     }
+    private val jobAutoFillImagePicker = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(JOB_AUTOFILL_MAX_IMAGES),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            jobAnalysis.startScreenshotAutoFill(
+                uris.take(JOB_AUTOFILL_MAX_IMAGES).mapIndexed { index, uri ->
+                    JobAutoFillImage(uri.toString(), "Screenshot ${index + 1}")
+                },
+            )
+        }
+    }
     private var pendingMockJdBaseline: String? = null
     private var pendingExportSessionId: String? = null
     private var pendingExportFormat: HistoryExportFormat = HistoryExportFormat.MARKDOWN
@@ -613,6 +624,12 @@ class MainActivity : ComponentActivity() {
                             onAnalyzeAi = jobAnalysis::analyzeWithAi,
                             onClearSection = jobAnalysis::clearSection,
                             onCancelActive = jobAnalysis::cancelActive,
+                            onUrlAutoFill = jobAnalysis::startUrlAutoFill,
+                            onPickScreenshot = {
+                                jobAutoFillImagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
                             onCopy = { text ->
                                 val clipboard = getSystemService(android.content.ClipboardManager::class.java)
                                 clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Job analysis", text))

@@ -33,6 +33,25 @@ internal class JobAnalysisController(
     private val preferredChinese: () -> Boolean = { false },
     private val clock: () -> Long = System::currentTimeMillis,
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val sourceFetch: (
+        url: String,
+        onResult: (JobSourceFetchResult) -> Unit,
+    ) -> JobAnalysisCall = { _, onResult ->
+        onResult(JobSourceFetchResult.Failure(JobSourceFetchFailure.NETWORK))
+        JobAnalysisCall {}
+    },
+    private val screenshotCall: (
+        credentials: Credentials,
+        images: List<JobAutoFillImage>,
+        zh: Boolean,
+        onToken: (String) -> Unit,
+        onDone: (String?) -> Unit,
+    ) -> JobAnalysisCall = { _, _, _, _, onDone ->
+        onDone("Screenshot recognition is not available.")
+        JobAnalysisCall {}
+    },
+    private val screenshotRoute: (Credentials) -> JobAutoFillScreenshotRoute = { JobAutoFillScreenshotRoute.NONE },
+    private val screenshotProviderLabel: (Credentials, JobAutoFillScreenshotRoute) -> String = { _, _ -> "" },
 ) {
     private val mutable = MutableStateFlow(JobAnalysisUiState())
     val state: StateFlow<JobAnalysisUiState> = mutable.asStateFlow()
@@ -42,6 +61,8 @@ internal class JobAnalysisController(
     private var projects: List<ProjectDocument> = emptyList()
     private var activeCall: JobAnalysisCall? = null
     private var requestId = 0L
+    private var autoFillRequestId = 0L
+    private var autoFillCall: JobAnalysisCall? = null
 
     init {
         val loaded = runCatching { repository.loadJobs() }
@@ -88,11 +109,16 @@ internal class JobAnalysisController(
 
     fun selectJob(id: String) {
         val current = mutable.value
-        if (current.isBusy) return
+        if (current.runningSection != null) return
         if (current.jobs.none { it.id == id }) return
         if (current.selectedJobId == id) return
-        if (!persist(current.jobs, id)) return
-        mutable.value = mutable.value.copy(selectedJobId = id, tab = JobAnalysisTab.PROFILE, error = "", notice = "", streamingOutput = "")
+        if (current.autoFill != null) {
+            invalidateAutoFill()
+            mutable.value = current.copy(autoFill = null, autoFillApplied = emptyList())
+        }
+        val latest = mutable.value
+        if (!persist(latest.jobs, id)) return
+        mutable.value = latest.copy(selectedJobId = id, tab = JobAnalysisTab.PROFILE, error = "", notice = "", streamingOutput = "")
     }
 
     fun setTab(tab: JobAnalysisTab) {
@@ -134,17 +160,22 @@ internal class JobAnalysisController(
 
     fun deleteJob(id: String) {
         val current = mutable.value
-        if (current.isBusy) return
+        if (current.runningSection != null) return
         if (current.jobs.none { it.id == id }) return
+        if (current.autoFill != null) {
+            invalidateAutoFill()
+            mutable.value = current.copy(autoFill = null, autoFillApplied = emptyList())
+        }
+        val latest = mutable.value
         val zh = preferredChinese()
-        val next = current.jobs.filterNot { it.id == id }
-        val nextSelected = current.selectedJobId.takeIf { selected -> next.any { it.id == selected } }
+        val next = latest.jobs.filterNot { it.id == id }
+        val nextSelected = latest.selectedJobId.takeIf { selected -> next.any { it.id == selected } }
             ?: next.firstOrNull()?.id
         if (!persist(next, nextSelected)) return
-        mutable.value = current.copy(
+        mutable.value = latest.copy(
             jobs = next,
             selectedJobId = nextSelected,
-            tab = if (nextSelected == null) JobAnalysisTab.PROFILE else current.tab,
+            tab = if (nextSelected == null) JobAnalysisTab.PROFILE else latest.tab,
             error = "",
             notice = if (zh) "岗位已删除。" else "Job deleted.",
             streamingOutput = "",
@@ -360,15 +391,377 @@ internal class JobAnalysisController(
         )
     }
 
+    /**
+     * URL auto-fill: explicit user action only. The URL is validated as a public http/https target
+     * before any request is sent, fetched through the public-only client, and the extracted page
+     * text is sent to the configured text model. Existing fields are never cleared on failure,
+     * cancellation or a late callback, and the completed field list is reported in the notice.
+     */
+    fun startUrlAutoFill(rawUrl: String) {
+        val current = mutable.value
+        if (current.isBusy) return
+        val zh = preferredChinese()
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(error = corruptedStorageMessage(zh), notice = "")
+            return
+        }
+        val job = current.selectedJob
+        if (job == null) {
+            mutable.value = current.copy(
+                error = if (zh) "请先新建岗位。" else "Create a job first.",
+                notice = "",
+            )
+            return
+        }
+        val validation = validateJobSourceUrl(rawUrl)
+        if (validation is JobSourceUrlValidation.Invalid) {
+            mutable.value = current.copy(
+                error = jobSourceFetchErrorMessage(
+                    JobSourceFetchResult.Failure(validation.reason, detail = validation.detail),
+                    zh,
+                ),
+                notice = "",
+                autoFillApplied = emptyList(),
+            )
+            return
+        }
+        val normalizedUrl = (validation as JobSourceUrlValidation.Valid).url.toString()
+        val secrets = credentials()
+        val label = runCatching { textProviderLabel(secrets) }.getOrDefault("")
+        if (label.isBlank()) {
+            mutable.value = current.copy(
+                textProviderLabel = "",
+                error = if (zh) "请先配置并选择文本 AI 服务商和模型后再使用 URL 自动填写。"
+                else "Configure and select a text AI provider/model before using URL auto-fill.",
+                notice = "",
+            )
+            return
+        }
+        val token = ++autoFillRequestId
+        val jobId = job.id
+        mutable.value = current.copy(
+            textProviderLabel = label,
+            autoFill = JobAutoFillUiState(
+                source = JobAutoFillSource.URL,
+                targetJobId = jobId,
+                stage = JobAutoFillStage.FETCHING_URL,
+                providerLabel = label,
+                sourceUrl = normalizedUrl,
+            ),
+            autoFillApplied = emptyList(),
+            streamingOutput = "",
+            error = "",
+            notice = "",
+        )
+        val call = try {
+            sourceFetch(normalizedUrl) { result ->
+                postMain {
+                    if (token == autoFillRequestId) {
+                        handleUrlFetchResult(token, jobId, normalizedUrl, secrets, zh, result)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (token == autoFillRequestId) {
+                mutable.value = mutable.value.copy(
+                    autoFill = null,
+                    error = if (zh) "URL 自动填写无法启动：${e.message ?: "请检查网络后重试"}"
+                    else "Could not start URL auto-fill: ${e.message ?: "check the network and try again"}",
+                )
+            }
+            return
+        }
+        if (token == autoFillRequestId && mutable.value.autoFill?.stage == JobAutoFillStage.FETCHING_URL) {
+            autoFillCall = call
+        }
+    }
+
+    private fun handleUrlFetchResult(
+        token: Long,
+        jobId: String,
+        requestedUrl: String,
+        secrets: Credentials,
+        zh: Boolean,
+        result: JobSourceFetchResult,
+    ) {
+        if (token != autoFillRequestId) return
+        val current = mutable.value
+        val active = current.autoFill
+        if (active == null || active.targetJobId != jobId) return
+        when (result) {
+            is JobSourceFetchResult.Failure -> {
+                autoFillCall = null
+                mutable.value = current.copy(
+                    autoFill = null,
+                    autoFillApplied = emptyList(),
+                    error = jobSourceFetchErrorMessage(result, zh),
+                    notice = "",
+                )
+            }
+            is JobSourceFetchResult.Success -> {
+                mutable.value = current.copy(
+                    autoFill = active.copy(
+                        stage = JobAutoFillStage.EXTRACTING,
+                        sourceUrl = requestedUrl,
+                    ),
+                )
+                val output = StringBuilder()
+                val system = jobAutoFillSystemPrompt(zh, JobAutoFillSource.URL)
+                val prompt = jobAutoFillTextUserPrompt(result.text, result.finalUrl, zh)
+                val call = try {
+                    textCall(
+                        secrets,
+                        system,
+                        prompt,
+                        { chunk -> synchronized(output) { output.append(chunk) } },
+                        { error ->
+                            val raw = synchronized(output) { output.toString() }
+                            postMain {
+                                if (token == autoFillRequestId) {
+                                    finishAutoFillSuccess(
+                                        token = token,
+                                        jobId = jobId,
+                                        sourceUrl = requestedUrl,
+                                        raw = raw,
+                                        error = error,
+                                        zh = zh,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (token == autoFillRequestId) {
+                        autoFillCall = null
+                        mutable.value = mutable.value.copy(
+                            autoFill = null,
+                            autoFillApplied = emptyList(),
+                            error = if (zh) "自动填写请求无法启动：${e.message ?: "请检查服务配置"}"
+                            else "Could not start auto-fill: ${e.message ?: "check provider settings"}",
+                            notice = "",
+                        )
+                    }
+                    return
+                }
+                if (token == autoFillRequestId && mutable.value.autoFill?.stage == JobAutoFillStage.EXTRACTING) {
+                    autoFillCall = call
+                }
+            }
+        }
+    }
+
+    /**
+     * Screenshot auto-fill: uses the configured vision model when available, otherwise local
+     * offline OCR followed by the configured text model (route decided by the host gateway).
+     * Only 1..3 images are accepted and late callbacks are ignored once cancelled, switched or
+     * deleted.
+     */
+    fun startScreenshotAutoFill(images: List<JobAutoFillImage>) {
+        val current = mutable.value
+        if (current.isBusy) return
+        val zh = preferredChinese()
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(error = corruptedStorageMessage(zh), notice = "")
+            return
+        }
+        val job = current.selectedJob
+        if (job == null) {
+            mutable.value = current.copy(
+                error = if (zh) "请先新建岗位。" else "Create a job first.",
+                notice = "",
+            )
+            return
+        }
+        if (images.isEmpty() || images.size > JOB_AUTOFILL_MAX_IMAGES || images.any { it.ref.isBlank() }) {
+            mutable.value = current.copy(
+                error = if (zh) "请选择 1～3 张清晰的岗位截图后再自动填写。"
+                else "Choose 1–3 clear job screenshots before using auto-fill.",
+                notice = "",
+            )
+            return
+        }
+        val secrets = credentials()
+        val route = runCatching { screenshotRoute(secrets) }.getOrDefault(JobAutoFillScreenshotRoute.NONE)
+        if (route == JobAutoFillScreenshotRoute.NONE) {
+            mutable.value = current.copy(
+                error = if (zh) "请先配置视觉模型，或配置文本模型以便在本机离线 OCR 后提取岗位信息。"
+                else "Configure a vision model, or configure a text model so local offline OCR can extract the job details.",
+                notice = "",
+            )
+            return
+        }
+        val label = runCatching { screenshotProviderLabel(secrets, route) }.getOrDefault("")
+        val token = ++autoFillRequestId
+        val jobId = job.id
+        mutable.value = current.copy(
+            autoFill = JobAutoFillUiState(
+                source = JobAutoFillSource.SCREENSHOT,
+                targetJobId = jobId,
+                stage = JobAutoFillStage.RECOGNIZING_SCREENSHOT,
+                providerLabel = label,
+                imageCount = images.size,
+                screenshotRoute = route,
+            ),
+            autoFillApplied = emptyList(),
+            streamingOutput = "",
+            error = "",
+            notice = "",
+        )
+        val output = StringBuilder()
+        val call = try {
+            screenshotCall(
+                secrets,
+                images,
+                zh,
+                { chunk -> synchronized(output) { output.append(chunk) } },
+                { error ->
+                    val raw = synchronized(output) { output.toString() }
+                    postMain {
+                        if (token == autoFillRequestId) {
+                            finishAutoFillSuccess(
+                                token = token,
+                                jobId = jobId,
+                                sourceUrl = "",
+                                raw = raw,
+                                error = error,
+                                zh = zh,
+                            )
+                        }
+                    }
+                },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (token == autoFillRequestId) {
+                autoFillCall = null
+                mutable.value = mutable.value.copy(
+                    autoFill = null,
+                    autoFillApplied = emptyList(),
+                    error = if (zh) "截图识别无法启动：${e.message ?: "请检查图片或服务配置"}"
+                    else "Could not start screenshot recognition: ${e.message ?: "check the images or provider settings"}",
+                    notice = "",
+                )
+            }
+            return
+        }
+        if (token == autoFillRequestId && mutable.value.autoFill?.stage == JobAutoFillStage.RECOGNIZING_SCREENSHOT) {
+            autoFillCall = call
+        }
+    }
+
+    private fun finishAutoFillSuccess(
+        token: Long,
+        jobId: String,
+        sourceUrl: String,
+        raw: String,
+        error: String?,
+        zh: Boolean,
+    ) {
+        if (token != autoFillRequestId) return
+        val current = mutable.value
+        val active = current.autoFill
+        if (active == null || active.targetJobId != jobId) return
+        autoFillCall = null
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(
+                autoFill = null,
+                autoFillApplied = emptyList(),
+                error = corruptedStorageMessage(zh),
+                notice = "",
+            )
+            return
+        }
+        if (error != null) {
+            val detail = error.trim()
+            mutable.value = current.copy(
+                autoFill = null,
+                autoFillApplied = emptyList(),
+                error = if (zh) {
+                    "自动识别失败：${detail.ifBlank { "请检查网络与模型配置后重试" }}。请改用截图识别或手动粘贴岗位信息。"
+                } else {
+                    "Auto-fill failed: ${detail.ifBlank { "check the network and model settings and try again" }}. Use screenshot recognition or paste the job details manually instead."
+                },
+                notice = "",
+            )
+            return
+        }
+        val job = current.jobs.firstOrNull { it.id == jobId }
+        if (job == null) {
+            mutable.value = current.copy(
+                autoFill = null,
+                autoFillApplied = emptyList(),
+                error = if (zh) "岗位已不存在，自动填写结果未保存。" else "The job no longer exists; auto-fill results were not saved.",
+                notice = "",
+            )
+            return
+        }
+        if (current.selectedJobId != jobId) {
+            mutable.value = current.copy(autoFill = null, autoFillApplied = emptyList())
+            return
+        }
+        val parsed = runCatching { parseJobAutoFillAi(raw) }
+        if (parsed.isFailure) {
+            val detail = parsed.exceptionOrNull()?.message?.take(120).orEmpty()
+            mutable.value = current.copy(
+                autoFill = null,
+                autoFillApplied = emptyList(),
+                error = if (zh) {
+                    "自动识别返回内容未通过校验${if (detail.isBlank()) "" else "：$detail"}。原有内容已保留，请重试或改用截图/手动粘贴。"
+                } else {
+                    "The auto-fill response failed validation${if (detail.isBlank()) "" else ": $detail"}. Existing content was kept; retry or use a screenshot/manual paste."
+                },
+                notice = "",
+            )
+            return
+        }
+        val (merged, applied) = mergeJobAutoFill(job, parsed.getOrThrow(), sourceUrl)
+        if (applied.isEmpty()) {
+            mutable.value = current.copy(
+                autoFill = null,
+                autoFillApplied = emptyList(),
+                error = "",
+                notice = jobAutoFillNotice(emptyList(), zh),
+            )
+            return
+        }
+        val updated = sanitizeJobTarget(merged.copy(updatedAt = clock()))
+        val next = current.jobs.map { if (it.id == jobId) updated else it }
+        if (!persist(next, current.selectedJobId)) {
+            mutable.value = mutable.value.copy(autoFill = null, autoFillApplied = emptyList())
+            return
+        }
+        mutable.value = mutable.value.copy(
+            jobs = next,
+            autoFill = null,
+            autoFillApplied = applied,
+            error = "",
+            notice = jobAutoFillNotice(applied, zh),
+        )
+    }
+
     fun cancelActive() {
         val current = mutable.value
         if (!current.isBusy) return
         val zh = preferredChinese()
+        val hadAnalysis = current.runningSection != null
+        val hadAutoFill = current.autoFill != null
         invalidateActive()
-        mutable.value = mutable.value.copy(
+        mutable.value = current.copy(
             runningSection = null,
             streamingOutput = "",
-            notice = if (zh) "已取消当前请求，已保留原有结果。" else "Request cancelled; previous results were kept.",
+            autoFill = null,
+            autoFillApplied = emptyList(),
+            error = "",
+            notice = when {
+                hadAnalysis -> if (zh) "已取消当前请求，已保留原有结果。" else "Request cancelled; previous results were kept."
+                hadAutoFill -> if (zh) "已取消自动填写，原有内容已保留。" else "Auto-fill cancelled; existing content was kept."
+                else -> current.notice
+            },
         )
     }
 
@@ -377,11 +770,16 @@ internal class JobAnalysisController(
         val current = mutable.value
         if (!current.isBusy) return
         val zh = preferredChinese()
+        val hadAnalysis = current.runningSection != null
         invalidateActive()
-        mutable.value = mutable.value.copy(
+        mutable.value = current.copy(
             runningSection = null,
             streamingOutput = "",
-            notice = if (zh) "已取消当前请求，已保留原有结果。" else "Request cancelled; previous results were kept.",
+            autoFill = null,
+            autoFillApplied = emptyList(),
+            notice = if (hadAnalysis) {
+                if (zh) "已取消当前请求，已保留原有结果。" else "Request cancelled; previous results were kept."
+            } else if (zh) "已取消自动填写，原有内容已保留。" else "Auto-fill cancelled; existing content was kept.",
         )
     }
 
@@ -392,7 +790,12 @@ internal class JobAnalysisController(
 
     fun dispose() {
         invalidateActive()
-        mutable.value = mutable.value.copy(runningSection = null, streamingOutput = "")
+        mutable.value = mutable.value.copy(
+            runningSection = null,
+            streamingOutput = "",
+            autoFill = null,
+            autoFillApplied = emptyList(),
+        )
     }
 
     /**
@@ -427,6 +830,13 @@ internal class JobAnalysisController(
         requestId += 1
         activeCall?.cancel()
         activeCall = null
+        invalidateAutoFill()
+    }
+
+    private fun invalidateAutoFill() {
+        autoFillRequestId += 1
+        autoFillCall?.cancel()
+        autoFillCall = null
     }
 
     private fun resolveChinese(job: JobTarget?): Boolean =

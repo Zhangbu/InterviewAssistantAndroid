@@ -5,6 +5,7 @@ package com.interviewassistant.android
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -28,14 +31,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -175,6 +181,8 @@ internal fun JobAnalysisScreen(
     onAnalyzeAi: (JobAnalysisSection) -> Unit,
     onClearSection: (JobAnalysisSection) -> Unit,
     onCancelActive: () -> Unit,
+    onUrlAutoFill: (String) -> Unit,
+    onPickScreenshot: () -> Unit,
     onCopy: (String) -> Unit,
     onOpenProviderSettings: () -> Unit,
     onResetStorage: () -> Unit,
@@ -291,7 +299,7 @@ internal fun JobAnalysisScreen(
                             FilterChip(
                                 selected = state.selectedJobId == job.id,
                                 onClick = { onSelectJob(job.id) },
-                                enabled = !state.isBusy,
+                                enabled = state.runningSection == null,
                                 label = {
                                     Text(
                                         text = stringResource(
@@ -423,6 +431,9 @@ internal fun JobAnalysisScreen(
                 JobProfileTab(
                     job = job,
                     busy = state.isBusy,
+                    autoFill = state.autoFill,
+                    autoFillApplied = state.autoFillApplied,
+                    canUseAi = state.canUseAi,
                     canImportSessionJd = canImportSessionJd,
                     onTitleChange = onTitleChange,
                     onCompanyChange = onCompanyChange,
@@ -430,6 +441,10 @@ internal fun JobAnalysisScreen(
                     onStageChange = onStageChange,
                     onNotesChange = onNotesChange,
                     onImportSessionJd = onImportSessionJd,
+                    onUrlAutoFill = onUrlAutoFill,
+                    onPickScreenshot = onPickScreenshot,
+                    onCancelAutoFill = onCancelActive,
+                    canDelete = state.runningSection == null,
                     onDelete = { confirmDelete = true },
                 )
             } else {
@@ -496,9 +511,46 @@ internal fun JobAnalysisScreen(
 }
 
 @Composable
+private fun jobAutoFillFieldLabelRes(field: JobAutoFillField): String = stringResource(
+    when (field) {
+        JobAutoFillField.TITLE -> R.string.job_analysis_autofill_field_title
+        JobAutoFillField.COMPANY_NAME -> R.string.job_analysis_autofill_field_company_name
+        JobAutoFillField.INDUSTRY -> R.string.job_analysis_autofill_field_industry
+        JobAutoFillField.LOCATION -> R.string.job_analysis_autofill_field_location
+        JobAutoFillField.COMPANY_SIZE -> R.string.job_analysis_autofill_field_company_size
+        JobAutoFillField.FOCUS_AREAS -> R.string.job_analysis_autofill_field_focus_areas
+        JobAutoFillField.JD_TEXT -> R.string.job_analysis_autofill_field_jd_text
+        JobAutoFillField.SOURCE_NOTE -> R.string.job_analysis_autofill_field_source_note
+    },
+)
+
+@Composable
+private fun jobAutoFillStageText(autoFill: JobAutoFillUiState): String = stringResource(
+    when (autoFill.stage) {
+        JobAutoFillStage.FETCHING_URL -> R.string.job_analysis_autofill_fetching
+        JobAutoFillStage.EXTRACTING -> R.string.job_analysis_autofill_extracting
+        JobAutoFillStage.RECOGNIZING_SCREENSHOT -> R.string.job_analysis_autofill_recognizing
+    },
+)
+
+@Composable
+private fun jobAutoFillRouteText(autoFill: JobAutoFillUiState): String {
+    if (autoFill.source != JobAutoFillSource.SCREENSHOT) return ""
+    val provider = autoFill.providerLabel.ifBlank { stringResource(R.string.job_analysis_not_configured) }
+    return when (autoFill.screenshotRoute) {
+        JobAutoFillScreenshotRoute.VISION -> stringResource(R.string.job_analysis_autofill_route_vision, provider)
+        JobAutoFillScreenshotRoute.LOCAL_OCR_TEXT -> stringResource(R.string.job_analysis_autofill_route_ocr, provider)
+        JobAutoFillScreenshotRoute.NONE, null -> stringResource(R.string.job_analysis_autofill_route_none)
+    }
+}
+
+@Composable
 private fun JobProfileTab(
     job: JobTarget,
     busy: Boolean,
+    autoFill: JobAutoFillUiState?,
+    autoFillApplied: List<JobAutoFillField>,
+    canUseAi: Boolean,
     canImportSessionJd: Boolean,
     onTitleChange: (String) -> Unit,
     onCompanyChange: (CompanyProfile) -> Unit,
@@ -506,10 +558,116 @@ private fun JobProfileTab(
     onStageChange: (JobStage) -> Unit,
     onNotesChange: (String) -> Unit,
     onImportSessionJd: () -> Unit,
+    onUrlAutoFill: (String) -> Unit,
+    onPickScreenshot: () -> Unit,
+    onCancelAutoFill: () -> Unit,
+    canDelete: Boolean,
     onDelete: () -> Unit,
 ) {
     val palette = schemeBColors()
     val editable = !busy
+    var url by rememberSaveable { mutableStateOf("") }
+    var stageExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(editable) {
+        if (!editable) stageExpanded = false
+    }
+
+    SchemeBCard(title = stringResource(R.string.job_analysis_autofill_title)) {
+        Text(
+            text = stringResource(R.string.job_analysis_autofill_notice),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
+        Text(
+            text = stringResource(R.string.job_analysis_autofill_public_only),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
+        OutlinedTextField(
+            value = url,
+            onValueChange = { url = it.take(JOB_AUTOFILL_MAX_URL_CHARS) },
+            enabled = editable,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.job_analysis_autofill_url_label)) },
+            placeholder = { Text(stringResource(R.string.job_analysis_autofill_url_placeholder)) },
+            singleLine = true,
+        )
+        SchemeBSecondaryButton(
+            text = stringResource(R.string.job_analysis_autofill_url_action),
+            onClick = { onUrlAutoFill(url) },
+            enabled = editable && canUseAi,
+            irisTint = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (!canUseAi) {
+            Text(
+                text = stringResource(R.string.job_analysis_autofill_url_need_provider),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.semanticWarning,
+            )
+        }
+        SchemeBSecondaryButton(
+            text = stringResource(R.string.job_analysis_autofill_screenshot_action),
+            onClick = onPickScreenshot,
+            enabled = editable,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = stringResource(R.string.job_analysis_autofill_screenshot_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
+        if (autoFill != null) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(
+                text = jobAutoFillStageText(autoFill),
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.inkPrimary,
+            )
+            val routeText = jobAutoFillRouteText(autoFill)
+            if (routeText.isNotBlank()) {
+                Text(
+                    text = routeText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+            }
+            SchemeBDangerButton(
+                text = stringResource(R.string.job_analysis_autofill_cancel),
+                onClick = onCancelAutoFill,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (autoFillApplied.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.job_analysis_autofill_applied_title),
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.inkPrimary,
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                autoFillApplied.forEach { field ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.accentIrisSoft,
+                        border = BorderStroke(1.dp, palette.accentIrisBorder),
+                    ) {
+                        Text(
+                            text = jobAutoFillFieldLabelRes(field),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentIris,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     SchemeBCard(title = stringResource(R.string.job_analysis_profile_title)) {
         OutlinedTextField(
             value = job.title,
@@ -520,23 +678,73 @@ private fun JobProfileTab(
             placeholder = { Text(stringResource(R.string.job_analysis_title_placeholder)) },
             singleLine = true,
         )
-        Text(
-            text = stringResource(R.string.job_analysis_stage_label),
-            style = MaterialTheme.typography.labelLarge,
-            color = palette.inkPrimary,
-        )
-        FlowRow(
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            JobStage.entries.forEach { stage ->
-                FilterChip(
-                    selected = job.stage == stage,
-                    onClick = { onStageChange(stage) },
+            Text(
+                text = stringResource(R.string.job_analysis_stage_label),
+                style = MaterialTheme.typography.labelLarge,
+                color = palette.inkPrimary,
+            )
+            Box {
+                Surface(
+                    onClick = { stageExpanded = true },
                     enabled = editable,
-                    label = { Text(jobStageLabel(stage)) },
-                )
+                    shape = RoundedCornerShape(999.dp),
+                    color = palette.accentIrisSoft,
+                    border = BorderStroke(1.dp, palette.accentIrisBorder),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = jobStageLabel(job.stage),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accentIris,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "▾",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.accentIris,
+                        )
+                    }
+                }
+                DropdownMenu(
+                    expanded = stageExpanded && editable,
+                    onDismissRequest = { stageExpanded = false },
+                ) {
+                    JobStage.entries.forEach { stage ->
+                        val selected = stage == job.stage
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = jobStageLabel(stage),
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.accentIris else palette.inkPrimary,
+                                )
+                            },
+                            leadingIcon = if (selected) {
+                                { Text(text = "✓", color = palette.accentIris) }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                stageExpanded = false
+                                onStageChange(stage)
+                            },
+                            enabled = editable,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
             }
         }
         OutlinedTextField(
@@ -633,7 +841,7 @@ private fun JobProfileTab(
         SchemeBDangerButton(
             text = stringResource(R.string.job_analysis_delete_job),
             onClick = onDelete,
-            enabled = editable,
+            enabled = canDelete,
             modifier = Modifier.fillMaxWidth(),
         )
     }
