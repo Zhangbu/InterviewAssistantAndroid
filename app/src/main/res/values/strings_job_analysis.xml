@@ -6,6 +6,13 @@
     <string name="job_analysis_back">Back</string>
 
     <string name="job_analysis_privacy_title">Privacy &amp; data flow</string>
+    <string name="job_analysis_status_summary">Model: %1$s · Resume: %2$s · Projects: %3$s</string>
+    <string name="job_analysis_status_resume_none">None selected</string>
+    <string name="job_analysis_status_projects_count">%1$d</string>
+    <string name="job_analysis_status_projects_none">None</string>
+    <string name="job_analysis_status_expand">Show privacy &amp; sources</string>
+    <string name="job_analysis_status_collapse">Hide privacy &amp; sources</string>
+    <string name="job_analysis_unified_profile_title">Job profile</string>
     <string name="job_analysis_privacy_body">Jobs, company notes, interview progress and analysis results are stored only in app-private storage on this device. Local analysis never sends data. When you tap AI analysis, the selected job\'s JD and company notes, the selected resume and project materials are sent to the configured text model; online requests may incur provider fees. Company information stays manual by default. Only when you explicitly tap URL auto-fill does the app fetch that public page and send its extracted text to the configured text model; only when you explicitly pick screenshots does it send them to the configured vision model, or run local offline OCR followed by the text model.</string>
     <string name="job_analysis_provider_text">Text model: %1$s</string>
     <string name="job_analysis_not_configured">Not configured</string>
@@ -63,7 +70,9 @@
     <string name="job_analysis_jd_label">JD text</string>
     <string name="job_analysis_jd_placeholder">Paste the job description here</string>
     <string name="job_analysis_jd_counter">%1$d / %2$d characters</string>
-    <string name="job_analysis_import_session_jd">Fill from current session JD</string>
+    <string name="job_analysis_import_session_jd">Import session JD</string>
+    <string name="job_analysis_sync_session_jd">Sync to session JD</string>
+    <string name="job_analysis_sync_session_jd_done">Synced to the current session JD.</string>
     <string name="job_analysis_notes_label">My notes</string>
     <string name="job_analysis_notes_placeholder">Interviewers, questions asked, follow-ups</string>
     <string name="job_analysis_delete_job">Delete this job</string>
@@ -112,8 +121,11 @@
     <string name="job_analysis_autofill_url_label">Public job/company page URL (http/https)</string>
     <string name="job_analysis_autofill_url_placeholder">https://example.com/jobs/123</string>
     <string name="job_analysis_autofill_url_action">Fetch URL and auto-fill</string>
+    <string name="job_analysis_autofill_url_action_short">URL auto-fill</string>
     <string name="job_analysis_autofill_url_need_provider">Configure a text model before using URL auto-fill.</string>
     <string name="job_analysis_autofill_screenshot_action">Choose 1–3 screenshots</string>
+    <string name="job_analysis_autofill_screenshot_action_short">Screenshots</string>
+    <string name="job_analysis_autofill_compact_hint">Runs online only after you tap a button; failures, cancellation or late callbacks never clear existing fields. Public http/https pages only.</string>
     <string name="job_analysis_autofill_screenshot_hint">Screenshots may contain personal information; only process images you have the right to use. Up to 3 clear screenshots at a time.</string>
     <string name="job_analysis_autofill_fetching">Fetching the public page…</string>
     <string name="job_analysis_autofill_extracting">Extracting fields with the text model…</string>

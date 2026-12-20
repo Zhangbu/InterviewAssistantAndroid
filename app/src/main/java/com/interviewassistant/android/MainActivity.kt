@@ -620,6 +620,13 @@ class MainActivity : ComponentActivity() {
                             onNotesChange = jobAnalysis::updateNotes,
                             onImportSessionJd = { jobAnalysis.updateJd(session.jd) },
                             canImportSessionJd = session.jd.isNotBlank(),
+                            onSyncToSessionJd = {
+                                val jd = jobAnalysisState.selectedJob?.jdText.orEmpty()
+                                if (jd.isNotBlank()) {
+                                    interview.setJd(jd)
+                                    Toast.makeText(this, getString(R.string.job_analysis_sync_session_jd_done), Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onAnalyzeLocal = jobAnalysis::analyzeLocal,
                             onAnalyzeAi = jobAnalysis::analyzeWithAi,
                             onClearSection = jobAnalysis::clearSection,

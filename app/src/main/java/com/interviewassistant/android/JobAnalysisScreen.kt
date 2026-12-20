@@ -24,6 +24,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -177,6 +178,7 @@ internal fun JobAnalysisScreen(
     onNotesChange: (String) -> Unit,
     onImportSessionJd: () -> Unit,
     canImportSessionJd: Boolean,
+    onSyncToSessionJd: () -> Unit,
     onAnalyzeLocal: (JobAnalysisSection) -> Unit,
     onAnalyzeAi: (JobAnalysisSection) -> Unit,
     onClearSection: (JobAnalysisSection) -> Unit,
@@ -192,6 +194,7 @@ internal fun JobAnalysisScreen(
     BackHandler(enabled = true, onBack = onBack)
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
+    var statusExpanded by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -208,60 +211,127 @@ internal fun JobAnalysisScreen(
             onBack = onBack,
         )
 
-        SchemeBCard(title = stringResource(R.string.job_analysis_privacy_title)) {
-            Text(
-                text = stringResource(R.string.job_analysis_privacy_body),
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.inkSecondary,
-            )
+        SchemeBCard {
             Text(
                 text = stringResource(
-                    R.string.job_analysis_provider_text,
+                    R.string.job_analysis_status_summary,
                     state.textProviderLabel.ifBlank { stringResource(R.string.job_analysis_not_configured) },
+                    if (state.resumeName.isNotBlank()) {
+                        state.resumeName
+                    } else {
+                        stringResource(R.string.job_analysis_status_resume_none)
+                    },
+                    if (state.projectNames.isNotEmpty()) {
+                        stringResource(R.string.job_analysis_status_projects_count, state.projectNames.size)
+                    } else {
+                        stringResource(R.string.job_analysis_status_projects_none)
+                    },
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            TextButton(
-                onClick = onOpenProviderSettings,
-                modifier = Modifier.heightIn(min = 48.dp),
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                TextButton(
+                    onClick = { statusExpanded = !statusExpanded },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (statusExpanded) R.string.job_analysis_status_collapse
+                            else R.string.job_analysis_status_expand,
+                        ),
+                        color = palette.accentIris,
+                    )
+                }
+                TextButton(
+                    onClick = onOpenProviderSettings,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.job_analysis_open_settings),
+                        color = palette.accentIris,
+                    )
+                }
+            }
+            if (statusExpanded) {
+                HorizontalDivider(color = palette.borderHairline)
                 Text(
-                    text = stringResource(R.string.job_analysis_open_settings),
-                    color = palette.accentIris,
+                    text = stringResource(R.string.job_analysis_privacy_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.job_analysis_privacy_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.job_analysis_provider_text,
+                        state.textProviderLabel.ifBlank { stringResource(R.string.job_analysis_not_configured) },
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.job_analysis_autofill_notice),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = stringResource(R.string.job_analysis_autofill_public_only),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = stringResource(R.string.job_analysis_autofill_screenshot_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                HorizontalDivider(color = palette.borderHairline)
+                Text(
+                    text = stringResource(R.string.job_analysis_sources_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = if (state.resumeName.isNotBlank()) {
+                        stringResource(R.string.job_analysis_sources_resume, state.resumeName)
+                    } else {
+                        stringResource(R.string.job_analysis_sources_resume_none)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = if (state.projectNames.isNotEmpty()) {
+                        stringResource(
+                            R.string.job_analysis_sources_projects,
+                            state.projectNames.size,
+                            state.projectNames.take(6).joinToString(", "),
+                        )
+                    } else {
+                        stringResource(R.string.job_analysis_sources_projects_none)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.job_analysis_sources_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
                 )
             }
-        }
-
-        SchemeBCard(title = stringResource(R.string.job_analysis_sources_title)) {
-            Text(
-                text = if (state.resumeName.isNotBlank()) {
-                    stringResource(R.string.job_analysis_sources_resume, state.resumeName)
-                } else {
-                    stringResource(R.string.job_analysis_sources_resume_none)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.inkPrimary,
-            )
-            Text(
-                text = if (state.projectNames.isNotEmpty()) {
-                    stringResource(
-                        R.string.job_analysis_sources_projects,
-                        state.projectNames.size,
-                        state.projectNames.take(6).joinToString(", "),
-                    )
-                } else {
-                    stringResource(R.string.job_analysis_sources_projects_none)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.inkPrimary,
-            )
-            Text(
-                text = stringResource(R.string.job_analysis_sources_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.inkSecondary,
-            )
         }
 
         val jobsTitle = if (state.storageCorrupted) {
@@ -441,6 +511,7 @@ internal fun JobAnalysisScreen(
                     onStageChange = onStageChange,
                     onNotesChange = onNotesChange,
                     onImportSessionJd = onImportSessionJd,
+                    onSyncToSessionJd = onSyncToSessionJd,
                     onUrlAutoFill = onUrlAutoFill,
                     onPickScreenshot = onPickScreenshot,
                     onCancelAutoFill = onCancelActive,
@@ -558,6 +629,7 @@ private fun JobProfileTab(
     onStageChange: (JobStage) -> Unit,
     onNotesChange: (String) -> Unit,
     onImportSessionJd: () -> Unit,
+    onSyncToSessionJd: () -> Unit,
     onUrlAutoFill: (String) -> Unit,
     onPickScreenshot: () -> Unit,
     onCancelAutoFill: () -> Unit,
@@ -566,22 +638,19 @@ private fun JobProfileTab(
 ) {
     val palette = schemeBColors()
     val editable = !busy
+    val canSyncToSessionJd = job.jdText.isNotBlank()
     var url by rememberSaveable { mutableStateOf("") }
     var stageExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(editable) {
         if (!editable) stageExpanded = false
     }
 
-    SchemeBCard(title = stringResource(R.string.job_analysis_autofill_title)) {
+    SchemeBCard(title = stringResource(R.string.job_analysis_unified_profile_title)) {
         Text(
-            text = stringResource(R.string.job_analysis_autofill_notice),
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.inkSecondary,
-        )
-        Text(
-            text = stringResource(R.string.job_analysis_autofill_public_only),
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.inkSecondary,
+            text = stringResource(R.string.job_analysis_autofill_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
         )
         OutlinedTextField(
             value = url,
@@ -592,13 +661,24 @@ private fun JobProfileTab(
             placeholder = { Text(stringResource(R.string.job_analysis_autofill_url_placeholder)) },
             singleLine = true,
         )
-        SchemeBSecondaryButton(
-            text = stringResource(R.string.job_analysis_autofill_url_action),
-            onClick = { onUrlAutoFill(url) },
-            enabled = editable && canUseAi,
-            irisTint = true,
+        Row(
             modifier = Modifier.fillMaxWidth(),
-        )
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SchemeBSecondaryButton(
+                text = stringResource(R.string.job_analysis_autofill_url_action_short),
+                onClick = { onUrlAutoFill(url) },
+                enabled = editable && canUseAi,
+                irisTint = true,
+                modifier = Modifier.weight(1f),
+            )
+            SchemeBSecondaryButton(
+                text = stringResource(R.string.job_analysis_autofill_screenshot_action_short),
+                onClick = onPickScreenshot,
+                enabled = editable,
+                modifier = Modifier.weight(1f),
+            )
+        }
         if (!canUseAi) {
             Text(
                 text = stringResource(R.string.job_analysis_autofill_url_need_provider),
@@ -606,14 +686,8 @@ private fun JobProfileTab(
                 color = palette.semanticWarning,
             )
         }
-        SchemeBSecondaryButton(
-            text = stringResource(R.string.job_analysis_autofill_screenshot_action),
-            onClick = onPickScreenshot,
-            enabled = editable,
-            modifier = Modifier.fillMaxWidth(),
-        )
         Text(
-            text = stringResource(R.string.job_analysis_autofill_screenshot_hint),
+            text = stringResource(R.string.job_analysis_autofill_compact_hint),
             style = MaterialTheme.typography.bodySmall,
             color = palette.inkSecondary,
         )
@@ -666,9 +740,15 @@ private fun JobProfileTab(
                 }
             }
         }
-    }
 
-    SchemeBCard(title = stringResource(R.string.job_analysis_profile_title)) {
+        HorizontalDivider(color = palette.borderHairline)
+
+        Text(
+            text = stringResource(R.string.job_analysis_profile_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
+        )
         OutlinedTextField(
             value = job.title,
             onValueChange = onTitleChange,
@@ -804,9 +884,15 @@ private fun JobProfileTab(
             minLines = 2,
             maxLines = 5,
         )
-    }
 
-    SchemeBCard(title = stringResource(R.string.job_analysis_jd_title)) {
+        HorizontalDivider(color = palette.borderHairline)
+
+        Text(
+            text = stringResource(R.string.job_analysis_jd_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
+        )
         OutlinedTextField(
             value = job.jdText,
             onValueChange = onJdChange,
@@ -820,14 +906,33 @@ private fun JobProfileTab(
             minLines = 6,
             maxLines = 14,
         )
-        if (canImportSessionJd) {
-            SchemeBSecondaryButton(
-                text = stringResource(R.string.job_analysis_import_session_jd),
-                onClick = onImportSessionJd,
-                enabled = editable,
+        if (canImportSessionJd || canSyncToSessionJd) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-            )
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (canImportSessionJd) {
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.job_analysis_import_session_jd),
+                        onClick = onImportSessionJd,
+                        enabled = editable,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (canSyncToSessionJd) {
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.job_analysis_sync_session_jd),
+                        onClick = onSyncToSessionJd,
+                        enabled = editable,
+                        irisTint = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
+
+        HorizontalDivider(color = palette.borderHairline)
+
         OutlinedTextField(
             value = job.notes,
             onValueChange = onNotesChange,

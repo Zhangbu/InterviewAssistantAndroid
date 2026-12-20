@@ -489,6 +489,95 @@ class JobAutoFillTest {
         assertTrue(result.text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
     }
 
+    private val longStructuredJd: String = (1..14).joinToString(" ") { index ->
+        "Section $index: design, build and ship Android features with Kotlin, Compose and Coroutines; review quality and tests."
+    }
+
+    private fun structuredFallback(jd: String = longStructuredJd): JobAutoFillExtraction = JobAutoFillExtraction(
+        title = "Senior Android Engineer",
+        companyName = "Ashby Test Co",
+        industry = "Recruiting Software",
+        location = "San Francisco, US",
+        jdText = jd,
+    )
+
+    private fun jsonLdJobPostingHtml(descriptionHtml: String): String = """
+        <html><head>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"JobPosting","title":"Senior Android Engineer","hiringOrganization":{"@type":"Organization","name":"Acme"},"industry":"Software","jobLocation":{"@type":"Place","address":{"@type":"PostalAddress","addressLocality":"San Francisco","addressCountry":"US"}},"description":"$descriptionHtml"}
+        </script>
+        </head><body><div id="root"></div></body></html>
+    """.trimIndent()
+
+    @Test
+    fun structuredFallbackExtractsJsonLdPlainTextAndFetcherAttachesIt() = kotlinx.coroutines.runBlocking {
+        val html = jsonLdJobPostingHtml(
+            "<div><p>Responsibilities:</p><ul><li>Build Kotlin and Compose features.</li>" +
+                "<li>Own Android testing and release quality.</li></ul>" +
+                "<p>Requirements: 5+ years Android, Coroutines, Compose.</p></div>",
+        )
+        val fallback = extractJobAutoFillStructuredFallback(html)
+        assertNotNull(fallback)
+        fallback!!
+        assertEquals("Senior Android Engineer", fallback.title)
+        assertEquals("Acme", fallback.companyName)
+        assertEquals("Software", fallback.industry)
+        assertTrue(fallback.location.contains("San Francisco"))
+        assertTrue(fallback.jdText.contains("Build Kotlin and Compose features."))
+        assertTrue(fallback.jdText.contains("5+ years Android"))
+        assertFalse(fallback.jdText.contains("<"))
+        assertTrue(fallback.jdText.length <= JOB_ANALYSIS_MAX_JD_CHARS)
+
+        val http = FakeHttpClient(
+            ArrayDeque(listOf(KnowledgeHttpResult.Success(200, html, "text/html; charset=utf-8"))),
+        )
+        val result = JobSourceFetcher(http).fetch("https://jobs.ashbyhq.com/acme/123")
+        assertTrue(result is JobSourceFetchResult.Success)
+        result as JobSourceFetchResult.Success
+        val attached = result.structuredFallback
+        assertNotNull(attached)
+        assertEquals(fallback.jdText, attached!!.jdText)
+        assertEquals("Senior Android Engineer", attached.title)
+        assertEquals("Acme", attached.companyName)
+    }
+
+    @Test
+    fun structuredFallbackMergeFillsMissingFieldsAndReplacesTruncatedJd() {
+        val fallback = structuredFallback()
+        assertTrue(longStructuredJd.length >= 200)
+
+        val filled = applyJobAutoFillStructuredFallback(JobAutoFillExtraction(), fallback)
+        assertEquals("Senior Android Engineer", filled.title)
+        assertEquals("Ashby Test Co", filled.companyName)
+        assertEquals("Recruiting Software", filled.industry)
+        assertEquals("San Francisco, US", filled.location)
+        assertEquals(longStructuredJd, filled.jdText)
+
+        val truncated = applyJobAutoFillStructuredFallback(
+            JobAutoFillExtraction(title = "AI Title", jdText = "short summary"),
+            fallback,
+        )
+        assertEquals("AI Title", truncated.title)
+        assertEquals("Ashby Test Co", truncated.companyName)
+        assertEquals(longStructuredJd, truncated.jdText)
+
+        val completeAiJd = longStructuredJd.take((longStructuredJd.length * 0.8).toInt())
+        val kept = applyJobAutoFillStructuredFallback(
+            JobAutoFillExtraction(title = "AI Title", companyName = "AI Co", jdText = completeAiJd),
+            fallback,
+        )
+        assertEquals("AI Title", kept.title)
+        assertEquals("AI Co", kept.companyName)
+        assertEquals(completeAiJd, kept.jdText)
+
+        val shortFallback = JobAutoFillExtraction(jdText = "A short structured JD under two hundred characters.")
+        val shortKept = applyJobAutoFillStructuredFallback(JobAutoFillExtraction(jdText = "ai"), shortFallback)
+        assertEquals("ai", shortKept.jdText)
+
+        val unchanged = JobAutoFillExtraction(title = "Only AI", jdText = completeAiJd)
+        assertEquals(unchanged, applyJobAutoFillStructuredFallback(unchanged, null))
+    }
+
     private class FakeHttpClient(
         private val responses: ArrayDeque<KnowledgeHttpResult>,
     ) : KnowledgeHttpClient {
@@ -882,6 +971,152 @@ class JobAutoFillTest {
     }
 
     @Test
+    fun urlAutoFillBackfillsMissingJdAndFieldsFromStructuredFallback() {
+        val harness = Harness()
+        harness.seed(title = "", jd = "", company = CompanyProfile())
+        harness.controller.startUrlAutoFill("https://jobs.example.com/job")
+        harness.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        val invocation = harness.invocations.single()
+        assertTrue(invocation.system.contains("never leave it empty"))
+        invocation.onToken("""{"title":"AI Title","companyName":"","industry":"","location":"","companySize":"","focusAreas":[],"jdText":""}""")
+        invocation.onDone(null)
+        val state = harness.controller.state.value
+        assertNull(state.autoFill)
+        assertTrue(state.error.isBlank())
+        val job = state.selectedJob!!
+        assertEquals("AI Title", job.title)
+        assertEquals("Ashby Test Co", job.company.name)
+        assertEquals("Recruiting Software", job.company.industry)
+        assertTrue(job.company.location.contains("San Francisco"))
+        assertEquals(longStructuredJd, job.jdText)
+        assertTrue(state.autoFillApplied.contains(JobAutoFillField.JD_TEXT))
+        assertTrue(state.notice.contains("岗位 JD"))
+    }
+
+    @Test
+    fun urlAutoFillReplacesOverAbbreviatedJdWithStructuredFallback() {
+        val harness = Harness()
+        harness.seed(title = "", jd = "", company = CompanyProfile())
+        harness.controller.startUrlAutoFill("https://jobs.example.com/job")
+        harness.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        val invocation = harness.invocations.single()
+        invocation.onToken("""{"title":"AI Title","companyName":"","industry":"","location":"","companySize":"","focusAreas":[],"jdText":"Short AI JD"}""")
+        invocation.onDone(null)
+        val state = harness.controller.state.value
+        assertNull(state.autoFill)
+        assertTrue(state.error.isBlank())
+        val job = state.selectedJob!!
+        assertEquals("AI Title", job.title)
+        assertEquals("Ashby Test Co", job.company.name)
+        assertEquals(longStructuredJd, job.jdText)
+        assertTrue(state.autoFillApplied.contains(JobAutoFillField.JD_TEXT))
+    }
+
+    @Test
+    fun urlAutoFillKeepsCompleteModelJdWhenNotTruncated() {
+        val harness = Harness()
+        harness.seed(title = "", jd = "", company = CompanyProfile())
+        val completeAiJd = longStructuredJd.take((longStructuredJd.length * 0.8).toInt())
+        harness.controller.startUrlAutoFill("https://jobs.example.com/job")
+        harness.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        val invocation = harness.invocations.single()
+        invocation.onToken("""{"title":"AI Title","companyName":"","industry":"","location":"","companySize":"","focusAreas":[],"jdText":"$completeAiJd"}""")
+        invocation.onDone(null)
+        val state = harness.controller.state.value
+        assertNull(state.autoFill)
+        assertTrue(state.error.isBlank())
+        val job = state.selectedJob!!
+        assertEquals("AI Title", job.title)
+        assertEquals("Ashby Test Co", job.company.name)
+        assertEquals(completeAiJd, job.jdText)
+        assertFalse(state.notice.contains("结构化"))
+    }
+
+    @Test
+    fun urlAutoFillFallsBackToStructuredDataWhenModelErrorsOrReturnsInvalidJson() {
+        val failed = Harness()
+        failed.seed(title = "", jd = "", company = CompanyProfile())
+        failed.controller.startUrlAutoFill("https://jobs.example.com/job")
+        failed.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        failed.invocations.single().onDone("网络超时")
+        var state = failed.controller.state.value
+        assertNull(state.autoFill)
+        assertTrue(state.error.isBlank())
+        assertEquals("Senior Android Engineer", state.selectedJob!!.title)
+        assertEquals("Ashby Test Co", state.selectedJob!!.company.name)
+        assertEquals(longStructuredJd, state.selectedJob!!.jdText)
+        assertTrue(state.notice.contains("模型请求异常"))
+        assertTrue(state.notice.contains("结构化岗位与 JD"))
+
+        val invalid = Harness()
+        invalid.seed(title = "", jd = "", company = CompanyProfile())
+        invalid.controller.startUrlAutoFill("https://jobs.example.com/job")
+        invalid.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        invalid.invocations.single().onToken("not json")
+        invalid.invocations.single().onDone(null)
+        state = invalid.controller.state.value
+        assertNull(state.autoFill)
+        assertTrue(state.error.isBlank())
+        assertEquals("Senior Android Engineer", state.selectedJob!!.title)
+        assertEquals(longStructuredJd, state.selectedJob!!.jdText)
+        assertTrue(state.notice.contains("模型解析异常"))
+        assertTrue(state.notice.contains("结构化岗位与 JD"))
+
+        val english = Harness(zh = false)
+        english.seed(title = "", jd = "", company = CompanyProfile())
+        english.controller.startUrlAutoFill("https://jobs.example.com/job")
+        english.fetchInvocations.single().onResult(
+            JobSourceFetchResult.Success(
+                "https://jobs.example.com/job",
+                "https://jobs.example.com/job",
+                "visible text",
+                structuredFallback(),
+            ),
+        )
+        english.invocations.single().onToken("not json")
+        english.invocations.single().onDone(null)
+        state = english.controller.state.value
+        assertTrue(state.error.isBlank())
+        assertEquals(longStructuredJd, state.selectedJob!!.jdText)
+        assertTrue(state.notice.contains("structured job and JD"))
+    }
+
+    @Test
     fun urlAutoFillValidationFetchFailureAndModelFailureKeepExistingFieldsAndGuideFallback() {
         val harness = Harness()
         harness.seed()
@@ -1156,9 +1391,17 @@ class JobAutoFillTest {
             "job_analysis_autofill_title",
             "job_analysis_autofill_url_action",
             "job_analysis_autofill_screenshot_action",
+            "job_analysis_autofill_url_action_short",
+            "job_analysis_autofill_screenshot_action_short",
             "job_analysis_autofill_cancel",
             "job_analysis_autofill_field_title",
             "job_analysis_autofill_field_source_note",
+            "job_analysis_status_summary",
+            "job_analysis_status_expand",
+            "job_analysis_status_collapse",
+            "job_analysis_unified_profile_title",
+            "job_analysis_sync_session_jd",
+            "job_analysis_sync_session_jd_done",
         )
         assertTrue(enKeys.containsAll(required))
     }
@@ -1172,8 +1415,17 @@ class JobAutoFillTest {
         assertTrue(screen.contains("DropdownMenu("))
         assertTrue(screen.contains("JobStage.entries.forEach"))
         assertTrue(screen.contains("R.string.job_analysis_autofill_title"))
+        assertTrue(screen.contains("R.string.job_analysis_unified_profile_title"))
+        assertTrue(screen.contains("R.string.job_analysis_status_summary"))
+        assertTrue(screen.contains("HorizontalDivider("))
+        assertTrue(screen.contains("R.string.job_analysis_sync_session_jd"))
+        assertTrue(screen.contains("onSyncToSessionJd"))
         assertTrue(screen.contains("onPickScreenshot"))
         assertTrue(screen.contains("onUrlAutoFill"))
+        val mainActivity = source("MainActivity.kt")
+        assertTrue(mainActivity.contains("onSyncToSessionJd ="))
+        assertTrue(mainActivity.contains("interview.setJd(jd)"))
+        assertTrue(mainActivity.contains("R.string.job_analysis_sync_session_jd_done"))
         val viewModel = source("JobAnalysisViewModel.kt")
         assertTrue(viewModel.contains("JobSourceFetcher"))
         assertTrue(viewModel.contains("JobAutoFillScreenshotRoute.LOCAL_OCR_TEXT"))

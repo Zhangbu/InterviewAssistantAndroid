@@ -79,6 +79,7 @@ internal sealed interface JobSourceFetchResult {
         val requestedUrl: String,
         val finalUrl: String,
         val text: String,
+        val structuredFallback: JobAutoFillExtraction? = null,
     ) : JobSourceFetchResult
 
     data class Failure(
@@ -510,6 +511,23 @@ private fun extractJobAutoFillJobPosting(html: String): JobAutoFillJobPosting? {
     return merged.takeIf { !it.isEmpty }
 }
 
+/**
+ * Deterministic fallback extracted straight from the page's JSON-LD `JobPosting`, independent of
+ * the language model. Values are already cleaned to plain text and bounded by the JD limit.
+ */
+internal fun extractJobAutoFillStructuredFallback(html: String): JobAutoFillExtraction? {
+    val posting = runCatching { extractJobAutoFillJobPosting(html) }.getOrNull() ?: return null
+    if (posting.isEmpty) return null
+    val fallback = JobAutoFillExtraction(
+        title = posting.title.take(200),
+        companyName = posting.companyName.take(200),
+        industry = posting.industry.take(200),
+        location = posting.location.take(200),
+        jdText = posting.description.take(JOB_ANALYSIS_MAX_JD_CHARS),
+    )
+    return fallback.takeIf { !it.isEmpty }
+}
+
 internal fun extractJobSourceText(body: String, contentType: String, fallbackTitle: String): String {
     val lowerType = contentType.lowercase(Locale.ROOT)
     val trimmed = body.trimStart()
@@ -667,7 +685,8 @@ internal class JobSourceFetcher(
                     if (looksLikeLoginOrAntiBotWall(limited)) {
                         return JobSourceFetchResult.Failure(JobSourceFetchFailure.LOGIN_REQUIRED, status)
                     }
-                    return JobSourceFetchResult.Success(requestedUrl, current.toString(), limited)
+                    val structuredFallback = extractJobAutoFillStructuredFallback(result.body)
+                    return JobSourceFetchResult.Success(requestedUrl, current.toString(), limited, structuredFallback)
                 }
             }
         }
@@ -731,7 +750,7 @@ internal fun jobAutoFillSystemPrompt(zh: Boolean, source: JobAutoFillSource): St
         - "location": job location or work city.
         - "companySize": company size or employee count only if stated.
         - "focusAreas": up to $JOB_AUTOFILL_MAX_FOCUS_AREAS short company/role focus points or preparation priorities explicitly supported by the source.
-        - "jdText": the full job description text (responsibilities, requirements, nice-to-haves) in reading order; omit navigation, ads, contact details and unrelated UI text.
+        - "jdText": the full job description text (responsibilities, requirements, nice-to-haves) in reading order; omit navigation, ads, contact details and unrelated UI text. If the source already contains a complete job description, jdText must keep the full responsibilities and requirements; never leave it empty or over-abbreviate it.
     """.trimIndent()
 }
 
@@ -832,6 +851,31 @@ internal fun parseJobAutoFillAi(raw: String): JobAutoFillExtraction {
     )
     require(!extraction.isEmpty) { "No job fields extracted" }
     return extraction
+}
+
+/**
+ * Deterministic merge of model output with the page's JSON-LD fallback. Missing basic fields are
+ * filled from the fallback, and an empty or heavily truncated model JD is replaced by the complete
+ * structured JD. A reasonably complete model JD is never overwritten.
+ */
+internal fun applyJobAutoFillStructuredFallback(
+    ai: JobAutoFillExtraction,
+    fallback: JobAutoFillExtraction?,
+): JobAutoFillExtraction {
+    if (fallback == null || fallback.isEmpty) return ai
+    val fallbackJd = fallback.jdText.trim().take(JOB_ANALYSIS_MAX_JD_CHARS)
+    val aiJd = ai.jdText.trim()
+    val useFallbackJd = fallbackJd.isNotBlank() && (
+        aiJd.isBlank() ||
+            (fallbackJd.length >= 200 && aiJd.length < (fallbackJd.length * 0.5).toInt())
+        )
+    return ai.copy(
+        title = ai.title.ifBlank { fallback.title.trim().take(200) },
+        companyName = ai.companyName.ifBlank { fallback.companyName.trim().take(200) },
+        industry = ai.industry.ifBlank { fallback.industry.trim().take(200) },
+        location = ai.location.ifBlank { fallback.location.trim().take(200) },
+        jdText = if (useFallbackJd) fallbackJd else ai.jdText,
+    )
 }
 
 internal fun mergeJobAutoFillFocusAreas(existing: String, focusAreas: List<String>): String {

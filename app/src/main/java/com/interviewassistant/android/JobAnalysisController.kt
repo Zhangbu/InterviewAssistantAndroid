@@ -527,6 +527,7 @@ internal class JobAnalysisController(
                                         raw = raw,
                                         error = error,
                                         zh = zh,
+                                        structuredFallback = result.structuredFallback,
                                     )
                                 }
                             }
@@ -661,6 +662,7 @@ internal class JobAnalysisController(
         raw: String,
         error: String?,
         zh: Boolean,
+        structuredFallback: JobAutoFillExtraction? = null,
     ) {
         if (token != autoFillRequestId) return
         val current = mutable.value
@@ -672,20 +674,6 @@ internal class JobAnalysisController(
                 autoFill = null,
                 autoFillApplied = emptyList(),
                 error = corruptedStorageMessage(zh),
-                notice = "",
-            )
-            return
-        }
-        if (error != null) {
-            val detail = error.trim()
-            mutable.value = current.copy(
-                autoFill = null,
-                autoFillApplied = emptyList(),
-                error = if (zh) {
-                    "自动识别失败：${detail.ifBlank { "请检查网络与模型配置后重试" }}。请改用截图识别或手动粘贴岗位信息。"
-                } else {
-                    "Auto-fill failed: ${detail.ifBlank { "check the network and model settings and try again" }}. Use screenshot recognition or paste the job details manually instead."
-                },
                 notice = "",
             )
             return
@@ -704,28 +692,66 @@ internal class JobAnalysisController(
             mutable.value = current.copy(autoFill = null, autoFillApplied = emptyList())
             return
         }
-        val parsed = runCatching { parseJobAutoFillAi(raw) }
-        if (parsed.isFailure) {
-            val detail = parsed.exceptionOrNull()?.message?.take(120).orEmpty()
-            mutable.value = current.copy(
-                autoFill = null,
-                autoFillApplied = emptyList(),
-                error = if (zh) {
-                    "自动识别返回内容未通过校验${if (detail.isBlank()) "" else "：$detail"}。原有内容已保留，请重试或改用截图/手动粘贴。"
+        val fallback = structuredFallback?.takeIf { !it.isEmpty }
+        val extraction: JobAutoFillExtraction
+        var fallbackNotice = ""
+        if (error != null) {
+            if (fallback != null) {
+                extraction = fallback
+                fallbackNotice = if (zh) {
+                    "模型请求异常，已直接填入网页结构化岗位与 JD 信息。"
                 } else {
-                    "The auto-fill response failed validation${if (detail.isBlank()) "" else ": $detail"}. Existing content was kept; retry or use a screenshot/manual paste."
-                },
-                notice = "",
-            )
-            return
+                    "The model request failed, so the page's structured job and JD details were filled in directly."
+                }
+            } else {
+                val detail = error.trim()
+                mutable.value = current.copy(
+                    autoFill = null,
+                    autoFillApplied = emptyList(),
+                    error = if (zh) {
+                        "自动识别失败：${detail.ifBlank { "请检查网络与模型配置后重试" }}。请改用截图识别或手动粘贴岗位信息。"
+                    } else {
+                        "Auto-fill failed: ${detail.ifBlank { "check the network and model settings and try again" }}. Use screenshot recognition or paste the job details manually instead."
+                    },
+                    notice = "",
+                )
+                return
+            }
+        } else {
+            val parsed = runCatching { parseJobAutoFillAi(raw) }
+            if (parsed.isFailure) {
+                if (fallback != null) {
+                    extraction = fallback
+                    fallbackNotice = if (zh) {
+                        "模型解析异常，已直接填入网页结构化岗位与 JD 信息。"
+                    } else {
+                        "The model response could not be parsed, so the page's structured job and JD details were filled in directly."
+                    }
+                } else {
+                    val detail = parsed.exceptionOrNull()?.message?.take(120).orEmpty()
+                    mutable.value = current.copy(
+                        autoFill = null,
+                        autoFillApplied = emptyList(),
+                        error = if (zh) {
+                            "自动识别返回内容未通过校验${if (detail.isBlank()) "" else "：$detail"}。原有内容已保留，请重试或改用截图/手动粘贴。"
+                        } else {
+                            "The auto-fill response failed validation${if (detail.isBlank()) "" else ": $detail"}. Existing content was kept; retry or use a screenshot/manual paste."
+                        },
+                        notice = "",
+                    )
+                    return
+                }
+            } else {
+                extraction = applyJobAutoFillStructuredFallback(parsed.getOrThrow(), fallback)
+            }
         }
-        val (merged, applied) = mergeJobAutoFill(job, parsed.getOrThrow(), sourceUrl)
+        val (merged, applied) = mergeJobAutoFill(job, extraction, sourceUrl)
         if (applied.isEmpty()) {
             mutable.value = current.copy(
                 autoFill = null,
                 autoFillApplied = emptyList(),
                 error = "",
-                notice = jobAutoFillNotice(emptyList(), zh),
+                notice = fallbackNotice.ifBlank { jobAutoFillNotice(emptyList(), zh) },
             )
             return
         }
@@ -740,7 +766,7 @@ internal class JobAnalysisController(
             autoFill = null,
             autoFillApplied = applied,
             error = "",
-            notice = jobAutoFillNotice(applied, zh),
+            notice = fallbackNotice.ifBlank { jobAutoFillNotice(applied, zh) },
         )
     }
 
