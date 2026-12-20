@@ -173,6 +173,33 @@ class CustomProviderTest {
         assertTrue(withDoubao.doubaoAppId.isNotBlank() && withDoubao.doubaoToken.isNotBlank() && withDoubao.doubaoResource.isNotBlank())
     }
 
+    @Test fun qwenRealtimeAsrCredentialsRoundTripIndependentlyFromTextQwenKey() {
+        val profile = ProviderProfile(QWEN_PRESET_ID, "通义千问 · 百炼",
+            "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "fake-qwen-text-key",
+            listOf(QWEN_DEFAULT_MODEL), QWEN_DEFAULT_MODEL)
+        val credentials = Credentials(
+            deepSeekKey = "fake-deepseek",
+            providers = listOf(profile),
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = QWEN_PRESET_ID,
+            speechProviderId = QWEN_ASR_ID,
+            dashScopeAsrKey = "fake-bailian-asr",
+            dashScopeAsrEndpoint = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
+        )
+        val loaded = credentialsFromJson(credentialsToJson(credentials))
+        assertEquals("fake-bailian-asr", loaded.dashScopeAsrKey)
+        assertEquals(credentials.dashScopeAsrEndpoint, loaded.dashScopeAsrEndpoint)
+        assertEquals("fake-qwen-text-key", selectedTextProvider(loaded)?.apiKey)
+        assertEquals("fake-deepseek", loaded.deepSeekKey)
+        assertEquals(QWEN_ASR_ID, loaded.speechProviderId)
+        assertFalse(credentials.toString().contains("fake-bailian-asr"))
+        assertFalse(credentials.toString().contains("fake-qwen-text-key"))
+
+        val legacy = credentialsFromJson(JSONObject("""{"deepSeekKey":"fake-deepseek"}"""))
+        assertEquals("", legacy.dashScopeAsrKey)
+        assertEquals(DEFAULT_DASHSCOPE_REALTIME_URL, legacy.dashScopeAsrEndpoint)
+    }
+
     @Test fun providerCrudPreservesSelectionAndDeletingActiveProfileFallsBackToDeepseek() {
         val first = ProviderProfile("one", "One", "https://one.invalid/v1", "fake-one", listOf("a"), "a")
         val second = ProviderProfile("two", "Two", "https://two.invalid/v1", "fake-two", listOf("b"), "b")

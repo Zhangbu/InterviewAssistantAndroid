@@ -133,6 +133,7 @@ internal fun ProviderSettingsDialog(
                         listOf(
                             DEEPSEEK_ASR_ID to "DeepSeek ASR",
                             DOUBAO_ASR_ID to stringResource(R.string.asr_option_doubao),
+                            QWEN_ASR_ID to stringResource(R.string.asr_option_qwen),
                             LOCAL_ASR_ID to stringResource(R.string.asr_option_local),
                         ).forEach { entry ->
                             FilterChip(selected = credentials.speechProviderId == entry.first,
@@ -546,16 +547,32 @@ private fun DeepSeekProfileEditorDialog(credentials: Credentials, onDismiss: () 
 @Composable
 private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () -> Unit, onSave: (Credentials) -> Unit) {
     var draft by remember { mutableStateOf(credentials) }
-    val doubao = draft.speechProviderId == DOUBAO_ASR_ID
+    val providerId = draft.speechProviderId
+    val title = when (providerId) {
+        DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
+        QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
+        else -> R.string.editor_configure_deepseek_asr_title
+    }
     AlertDialog(onDismissRequest = onDismiss,
-        title = { Text(stringResource(if (doubao) R.string.editor_configure_doubao_asr_title else R.string.editor_configure_deepseek_asr_title)) },
+        title = { Text(stringResource(title)) },
         text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (doubao) {
-                SettingsField("App ID", draft.doubaoAppId) { draft = draft.copy(doubaoAppId = it) }
-                SettingsField("Access Token", draft.doubaoToken, secret = true) { draft = draft.copy(doubaoToken = it) }
-                SettingsField("Resource ID", draft.doubaoResource) { draft = draft.copy(doubaoResource = it) }
-            } else {
-                SettingsField("DeepSeek ASR Key", draft.deepSeekAsrKey, secret = true) { draft = draft.copy(deepSeekAsrKey = it) }
+            when (providerId) {
+                DOUBAO_ASR_ID -> {
+                    SettingsField("App ID", draft.doubaoAppId) { draft = draft.copy(doubaoAppId = it) }
+                    SettingsField("Access Token", draft.doubaoToken, secret = true) { draft = draft.copy(doubaoToken = it) }
+                    SettingsField("Resource ID", draft.doubaoResource) { draft = draft.copy(doubaoResource = it) }
+                }
+                QWEN_ASR_ID -> {
+                    SettingsField(stringResource(R.string.settings_qwen_asr_key_label), draft.dashScopeAsrKey, secret = true) {
+                        draft = draft.copy(dashScopeAsrKey = it)
+                    }
+                    SettingsField(stringResource(R.string.settings_qwen_asr_endpoint_label), draft.dashScopeAsrEndpoint) {
+                        draft = draft.copy(dashScopeAsrEndpoint = it)
+                    }
+                }
+                else -> {
+                    SettingsField("DeepSeek ASR Key", draft.deepSeekAsrKey, secret = true) { draft = draft.copy(deepSeekAsrKey = it) }
+                }
             }
         } },
         confirmButton = { TextButton(onClick = { onSave(draft) }) { Text(stringResource(R.string.action_save_asr_credentials)) } },
