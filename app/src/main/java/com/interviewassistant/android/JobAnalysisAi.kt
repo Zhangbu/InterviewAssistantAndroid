@@ -87,7 +87,7 @@ internal fun jobAnalysisSystemPrompt(section: JobAnalysisSection, zh: Boolean): 
             Build real STAR (Situation, Task, Action, Result) interview material strictly from the provided resume and project materials.
             - "evidence" MUST be a verbatim quote copied from the named source material. Do not paraphrase or combine text into evidence.
             - "project" and "source" MUST be the exact name of the provided resume or project material that contains the evidence. Never invent or rename a source.
-            - Every non-empty STAR field ("situation", "task", "action", "result") MUST be a verbatim quote or contiguous fragment copied from that same source material. Never paraphrase, translate, infer, combine or invent responsibilities, actions, results, metrics or dates; if a field is not stated verbatim, use an empty string and it will be marked as not stated.
+            - Every non-empty STAR field ("situation", "task", "action", "result") MUST be a verbatim quote or contiguous fragment copied from that same source material, preserving exact letter case and internal whitespace (only leading/trailing whitespace may be trimmed). Never paraphrase, translate, change case/spacing, infer, combine or invent responsibilities, actions, results, metrics or dates; if a field is not stated verbatim, use an empty string and it will be marked as not stated.
             - Prefer projects explicitly present in the project materials; list at most 4 stories.
             JSON schema:
             {"stories":[{"project":"...","situation":"...","task":"...","action":"...","result":"...","evidence":"...","source":"..."}]}
@@ -146,20 +146,30 @@ internal fun jobAnalysisUserPrompt(
 private fun defusePromptTags(text: String): String =
     text.replace(Regex("(?i)</?(?:job|job_description|resume|project|project_materials|company_[a-z_]+|my_notes|task)[^>]*>"), "[tag]")
 
+/** Used only by JOB-03 match evidence verification; JOB-08 STAR uses the strict checks below. */
 private fun normalizeEvidence(text: String): String =
     text.replace(Regex("\\s+"), " ").trim().lowercase(Locale.ROOT)
 
-internal fun evidenceSupportedBySources(evidence: String, sources: List<StarSource>): Boolean {
-    val normalized = normalizeEvidence(evidence)
-    if (normalized.length < 4) return false
-    return sources.any { normalizeEvidence(it.text).contains(normalized) }
+private fun trimEdgeWhitespace(text: String): String = text.trim()
+
+/**
+ * Strict verbatim check for JOB-08: only leading/trailing whitespace and newlines are trimmed from
+ * the candidate; letter case and internal whitespace must match the source exactly.
+ */
+internal fun starEvidenceSupportedBySource(evidence: String, sourceText: String): Boolean {
+    val trimmed = trimEdgeWhitespace(evidence)
+    if (trimmed.length < 4 || trimmed.none { it.isLetterOrDigit() }) return false
+    return sourceText.contains(trimmed)
 }
 
-/** A STAR field is accepted only when its normalized text appears verbatim in the matched source. */
+internal fun evidenceSupportedBySources(evidence: String, sources: List<StarSource>): Boolean =
+    sources.any { starEvidenceSupportedBySource(evidence, it.text) }
+
+/** A STAR field is accepted only when its edge-trimmed text appears verbatim (exact case/whitespace) in the matched source. */
 internal fun starFieldSupportedBySource(field: String, source: StarSource): Boolean {
-    val normalized = normalizeEvidence(field)
-    if (normalized.length < 2 || normalized.none { it.isLetterOrDigit() }) return false
-    return normalizeEvidence(source.text).contains(normalized)
+    val trimmed = trimEdgeWhitespace(field)
+    if (trimmed.length < 2 || trimmed.none { it.isLetterOrDigit() }) return false
+    return source.text.contains(trimmed)
 }
 
 private fun verifiedStarField(value: Any?, source: StarSource, missing: String, maxChars: Int): String {
@@ -341,10 +351,8 @@ internal fun parseStarStoriesAi(raw: String, sources: List<StarSource>, zh: Bool
     for (index in 0 until minOf(array.length(), 20)) {
         val obj = array.optJSONObject(index) ?: continue
         val evidence = cleanText(obj.opt("evidence")) ?: continue
-        val normalizedEvidence = normalizeEvidence(evidence)
-        if (normalizedEvidence.length < 4) continue
-        val matchingSources = sources.filter { normalizeEvidence(it.text).contains(normalizedEvidence) }
-        if (matchingSources.isEmpty()) continue
+        if (!evidenceSupportedBySources(evidence, sources)) continue
+        val matchingSources = sources.filter { it.text.contains(evidence) }
         val claimedSource = cleanText(obj.opt("source"))?.take(120)
         val claimedProject = cleanText(obj.opt("project"))?.take(120)
         // Project/source always come from a real local source that contains the verified evidence.

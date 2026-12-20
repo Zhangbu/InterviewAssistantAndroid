@@ -249,10 +249,13 @@ class JobAnalysisOfflineTest {
     }
 
     @Test
-    fun evidenceSupportRequiresVerbatimNormalizedQuote() {
+    fun evidenceSupportRequiresExactVerbatimQuote() {
         val sources = listOf(StarSource("Orders", "Led the Order-Service refactor.\nReduced p95 latency by 40% using Redis."))
-        assertTrue(evidenceSupportedBySources("reduced   p95 latency by 40%", sources))
-        assertTrue(evidenceSupportedBySources("Led the Order-Service refactor.", sources))
+        assertTrue(evidenceSupportedBySources("Reduced p95 latency by 40% using Redis.", sources))
+        assertTrue(evidenceSupportedBySources("  Led the Order-Service refactor.\n", sources))
+        assertFalse(evidenceSupportedBySources("reduced   p95 latency by 40%", sources))
+        assertFalse(evidenceSupportedBySources("reduced p95 latency by 40%", sources))
+        assertFalse(evidenceSupportedBySources("Reduced  p95 latency by 40%", sources))
         assertFalse(evidenceSupportedBySources("Reduced p95 latency by 60%", sources))
         assertFalse(evidenceSupportedBySources("abc", sources))
         assertFalse(evidenceSupportedBySources("", sources))
@@ -353,8 +356,19 @@ class JobAnalysisOfflineTest {
     @Test
     fun starFieldSupportRequiresVerbatimTextInMatchedSource() {
         val source = StarSource("Orders", "Led order service refactor.\nReduced p95 latency by 40% using Redis cache.")
-        assertTrue(starFieldSupportedBySource("  led   ORDER service refactor. ", source))
+        assertTrue(starFieldSupportedBySource("  Led order service refactor.\n", source))
         assertTrue(starFieldSupportedBySource("Reduced p95 latency by 40%", source))
+        // Case changes are rejected.
+        assertFalse(starFieldSupportedBySource("led order service refactor.", source))
+        assertFalse(starFieldSupportedBySource("LED ORDER SERVICE REFACTOR.", source))
+        assertFalse(starFieldSupportedBySource("Reduced P95 latency by 40%", source))
+        // Internal whitespace additions, removals or substitutions are rejected.
+        assertFalse(starFieldSupportedBySource("Led  order service refactor.", source))
+        assertFalse(starFieldSupportedBySource("Led order  service refactor.", source))
+        assertFalse(starFieldSupportedBySource("Led\torder service refactor.", source))
+        assertFalse(starFieldSupportedBySource("Led order service refactor. Reduced p95 latency by 40%", source))
+        assertFalse(starFieldSupportedBySource("Led order service refactor.Reduced p95 latency by 40%", source))
+        assertFalse(starFieldSupportedBySource("Reduced  p95 latency by 40%", source))
         assertFalse(starFieldSupportedBySource("Refactored service", source))
         assertFalse(starFieldSupportedBySource("Reduced p95 latency by 60%", source))
         assertFalse(starFieldSupportedBySource("...", source))
@@ -362,6 +376,51 @@ class JobAnalysisOfflineTest {
         val other = StarSource("Resume", "Built an internal tool.")
         assertFalse(starFieldSupportedBySource("Built an internal tool", source))
         assertTrue(starFieldSupportedBySource("Built an internal tool", other))
+        assertFalse(starFieldSupportedBySource("built an internal tool", other))
+        assertFalse(starFieldSupportedBySource("Built  an internal tool", other))
+    }
+
+    @Test
+    fun parseStarStoriesAiRejectsCaseAndInternalWhitespaceAlterations() {
+        val sources = listOf(
+            StarSource("Orders", "Led order service refactor. Reduced p95 latency by 40% using Redis cache."),
+        )
+        val raw = """
+            {"stories":[
+              {"project":"Orders","action":"led order service refactor.","evidence":"led order service refactor.","source":"Orders"},
+              {"project":"Orders","action":"Led  order service refactor.","evidence":"Led  order service refactor.","source":"Orders"},
+              {"project":"Orders","situation":"Led order service refactor.","task":"Led  order service refactor.","action":"Led\torder service refactor.","result":"reduced p95 latency by 40%","evidence":"Led order service refactor.","source":"Orders"},
+              {"project":"Orders","action":"  Reduced p95 latency by 40%  ","evidence":"  Reduced p95 latency by 40%  ","source":"Orders"}
+            ]}
+        """.trimIndent()
+        val parsed = parseStarStoriesAi(raw, sources, zh = false)
+        // First two stories fail evidence verification (case change / internal whitespace added) and are dropped.
+        // Third keeps the exact evidence and situation but downgrades every altered STAR field.
+        // Fourth is accepted after trimming only edge whitespace.
+        assertEquals(2, parsed.split("Project/Source:").size - 1)
+        assertFalse(parsed.contains("led order service refactor."))
+        assertFalse(parsed.contains("Led  order service refactor."))
+        assertFalse(parsed.contains("Led\torder service refactor."))
+        assertFalse(parsed.contains("reduced p95 latency by 40%"))
+        assertTrue(parsed.contains("S Situation: Led order service refactor."))
+        assertTrue(parsed.contains("T Task: Not stated in source"))
+        assertTrue(parsed.contains("A Action: Not stated in source"))
+        assertTrue(parsed.contains("R Result: Not stated in source"))
+        assertTrue(parsed.contains("Evidence (verbatim): Led order service refactor."))
+        assertTrue(parsed.contains("A Action: Reduced p95 latency by 40%"))
+        assertTrue(parsed.contains("Evidence (verbatim): Reduced p95 latency by 40%"))
+
+        val onlyAlteredEvidence = """
+            {"stories":[
+              {"project":"Orders","action":"Led order service refactor.","evidence":"led order service refactor."},
+              {"project":"Orders","action":"Led order service refactor.","evidence":"Led  order service refactor."}
+            ]}
+        """.trimIndent()
+        assertTrue(runCatching { parseStarStoriesAi(onlyAlteredEvidence, sources, zh = false) }.isFailure)
+        val zhParsed = parseStarStoriesAi(raw, sources, zh = true)
+        assertEquals(2, zhParsed.split("项目/来源：").size - 1)
+        assertTrue(zhParsed.contains("原始材料未提及"))
+        assertTrue(zhParsed.contains("A 行动：Reduced p95 latency by 40%"))
     }
 
     @Test
