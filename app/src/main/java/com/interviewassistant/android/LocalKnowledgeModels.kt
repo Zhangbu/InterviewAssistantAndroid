@@ -291,8 +291,18 @@ internal class RemoteKnowledgeSyncResult(
     val statusCode: String = RemoteKnowledgeSyncContract.STATUS_CODE,
     val dependency: String = RemoteKnowledgeSyncContract.REQUIRED_SERVER_CAPABILITY,
     val uploadedDocumentCount: Int = 0,
+    val addedCount: Int = 0,
+    val updatedCount: Int = 0,
+    val unchangedCount: Int = 0,
+    val removedCount: Int = 0,
+    val documentCount: Int = 0,
+    val lastSyncedAtEpochMs: Long = 0L,
+    val lastError: String = "",
+    val httpStatus: Int? = null,
+    val libraryId: String = "",
+    private val messageOverride: String? = null,
 ) {
-    val message: String get() = RemoteKnowledgeSyncContract.USER_MESSAGE
+    val message: String get() = messageOverride ?: RemoteKnowledgeSyncContract.USER_MESSAGE
 }
 
 internal enum class KnowledgeSemanticAvailability(val wire: String) {

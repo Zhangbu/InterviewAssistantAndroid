@@ -28,7 +28,7 @@ internal data class RemoteQuestionResult(
 ) {
     val failed: Boolean get() = failure != null
 }
-internal data class RemoteQuestionEndpoints(val ask: HttpUrl, val health: HttpUrl)
+internal data class RemoteQuestionEndpoints(val ask: HttpUrl, val health: HttpUrl, val export: HttpUrl)
 
 internal object RemoteQuestionLibrary {
     val configuredBaseUrl: String get() = BuildConfig.RAG_BASE_URL
@@ -69,6 +69,7 @@ internal object RemoteQuestionLibrary {
         return RemoteQuestionEndpoints(
             parsed.newBuilder().addPathSegments("api/ask").build(),
             parsed.newBuilder().addPathSegments("health").build(),
+            parsed.newBuilder().addPathSegments("api/export").build(),
         )
     }
 

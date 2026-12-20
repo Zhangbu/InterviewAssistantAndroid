@@ -66,6 +66,7 @@ private fun formatRecommendedUpdateTime(epochMs: Long): String {
 internal fun LocalKnowledgeScreen(
     controller: LocalKnowledgeController,
     onBack: () -> Unit,
+    remoteBaseUrl: String = RemoteQuestionLibrary.configuredBaseUrl,
 ) {
     BackHandler(onBack = onBack)
     val palette = schemeBColors()
@@ -845,25 +846,100 @@ internal fun LocalKnowledgeScreen(
                 title = stringResource(R.string.local_kb_remote_sync_title),
                 subtitle = stringResource(R.string.local_kb_remote_sync_subtitle),
             ) {
-                Text(
-                    text = state.remoteSyncStatus.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.local_kb_remote_sync_dependency,
-                        state.remoteSyncStatus.statusCode,
-                        state.remoteSyncStatus.dependency,
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.inkMuted,
-                )
-                SchemeBSecondaryButton(
-                    text = stringResource(R.string.local_kb_action_check_remote_sync),
-                    onClick = { controller.requestRemoteContentSync() },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                val normalizedRemoteBaseUrl = RemoteQuestionLibrary.normalizeBaseUrl(remoteBaseUrl)
+                if (normalizedRemoteBaseUrl == null) {
+                    Text(
+                        text = stringResource(R.string.local_kb_remote_sync_unconfigured),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(
+                            R.string.local_kb_remote_sync_endpoint,
+                            "$normalizedRemoteBaseUrl/api/export",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted,
+                    )
+                    if (normalizedRemoteBaseUrl.startsWith("http://", ignoreCase = true)) {
+                        Text(
+                            text = stringResource(R.string.local_kb_remote_sync_http_warning),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.semanticDangerInk,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.local_kb_remote_sync_local_only),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    if (state.remoteSyncInProgress) {
+                        Text(
+                            text = stringResource(R.string.local_kb_remote_sync_syncing),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.accentIris,
+                        )
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = palette.accentIris,
+                            trackColor = palette.surfaceTrack,
+                        )
+                    }
+                    val syncStatus = state.remoteSyncStatus
+                    if (syncStatus.lastSyncedAtEpochMs > 0L) {
+                        Text(
+                            text = stringResource(
+                                R.string.local_kb_remote_sync_summary,
+                                syncStatus.documentCount,
+                                syncStatus.addedCount,
+                                syncStatus.updatedCount,
+                                syncStatus.unchangedCount,
+                                syncStatus.removedCount,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.local_kb_remote_sync_last_time,
+                                formatRecommendedUpdateTime(syncStatus.lastSyncedAtEpochMs),
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted,
+                        )
+                    }
+                    if (syncStatus.lastError.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.local_kb_remote_sync_failed, syncStatus.lastError),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.semanticDangerInk,
+                        )
+                    } else if (syncStatus.successful && syncStatus.message.isNotBlank()) {
+                        Text(
+                            text = syncStatus.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                    SchemeBSecondaryButton(
+                        text = stringResource(
+                            if (state.remoteSyncInProgress) R.string.local_kb_remote_sync_syncing
+                            else R.string.local_kb_remote_sync_action,
+                        ),
+                        enabled = !state.remoteSyncInProgress && !state.importing && !state.recoveryBlocked,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            if (!state.remoteSyncInProgress) {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        controller.syncRemoteContent(normalizedRemoteBaseUrl)
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))

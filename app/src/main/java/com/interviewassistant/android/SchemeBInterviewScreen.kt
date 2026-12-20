@@ -399,6 +399,7 @@ internal fun InterviewScreen(
                     LocalKnowledgeScreen(
                         controller = controller,
                         onBack = { prepareSubPage = null },
+                        remoteBaseUrl = session.remoteQuestionBaseUrl,
                     )
                     return
                 }
