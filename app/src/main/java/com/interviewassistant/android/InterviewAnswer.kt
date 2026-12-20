@@ -62,6 +62,7 @@ internal enum class AnswerPurpose(val maxTokens: Int, val timeoutSeconds: Long) 
     PROJECT_SUMMARY(2_200, 90),
     JD_ORGANIZE(3_000, 90),
     SCREENSHOT_QA(6_000, 180),
+    JOB_ANALYSIS(6_000, 180),
 }
 
 private class AnswerFailure(message: String) : IOException(message)

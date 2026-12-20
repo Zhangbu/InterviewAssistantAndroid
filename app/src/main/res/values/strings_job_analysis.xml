@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="job_analysis_entry_title">Job Analysis</string>
+    <string name="job_analysis_entry_subtitle">Multi-job progress · match &amp; gaps · predicted questions · intros · questions to ask · real STAR</string>
+    <string name="job_analysis_title">Job Analysis</string>
+    <string name="job_analysis_back">Back</string>
+
+    <string name="job_analysis_privacy_title">Privacy &amp; data flow</string>
+    <string name="job_analysis_privacy_body">Jobs, company notes, interview progress and analysis results are stored only in app-private storage on this device. Local analysis never sends data. When you tap AI analysis, the selected job\'s JD and company notes, the selected resume and project materials are sent to the configured text model; online requests may incur provider fees. Company information is manual offline reference: the app never fetches, opens or validates links you type.</string>
+    <string name="job_analysis_provider_text">Text model: %1$s</string>
+    <string name="job_analysis_not_configured">Not configured</string>
+    <string name="job_analysis_open_settings">Open model settings</string>
+
+    <string name="job_analysis_sources_title">Materials in use</string>
+    <string name="job_analysis_sources_resume">Selected resume: %1$s</string>
+    <string name="job_analysis_sources_resume_none">No resume selected. Import and select one in Materials first.</string>
+    <string name="job_analysis_sources_projects">Project materials (%1$d): %2$s</string>
+    <string name="job_analysis_sources_projects_none">No project materials imported.</string>
+    <string name="job_analysis_sources_hint">Match, introductions and STAR use the selected resume and project materials above. Company fields are manual notes.</string>
+
+    <string name="job_analysis_jobs_title">Jobs &amp; interview progress (%1$d/%2$d)</string>
+    <string name="job_analysis_jobs_empty">No jobs yet. Create one and fill in the title, company details and job description.</string>
+    <string name="job_analysis_new_job">New job</string>
+    <string name="job_analysis_unnamed_job">Untitled job</string>
+    <string name="job_analysis_job_chip">%1$s · %2$s</string>
+
+    <string name="job_stage_saved">Saved</string>
+    <string name="job_stage_applied">Applied</string>
+    <string name="job_stage_screening">Screening</string>
+    <string name="job_stage_interview_1">Interview 1</string>
+    <string name="job_stage_interview_2">Interview 2</string>
+    <string name="job_stage_final">Final interview</string>
+    <string name="job_stage_hr">HR interview</string>
+    <string name="job_stage_offer">Offer</string>
+    <string name="job_stage_closed">Closed</string>
+
+    <string name="job_tab_profile">Job</string>
+    <string name="job_tab_match">Match</string>
+    <string name="job_tab_questions">Tech Qs</string>
+    <string name="job_tab_intro">Intro</string>
+    <string name="job_tab_ask">Ask</string>
+    <string name="job_tab_star">STAR</string>
+
+    <string name="job_analysis_profile_title">Job &amp; company details</string>
+    <string name="job_analysis_title_label">Job title</string>
+    <string name="job_analysis_title_placeholder">e.g. Android Engineer</string>
+    <string name="job_analysis_stage_label">Interview progress</string>
+    <string name="job_analysis_company_name">Company name</string>
+    <string name="job_analysis_company_industry">Industry</string>
+    <string name="job_analysis_company_location">Location</string>
+    <string name="job_analysis_company_size">Company size</string>
+    <string name="job_analysis_company_source">Source note (manual, not fetched)</string>
+    <string name="job_analysis_company_source_placeholder">Source name, link text or referral; the app does not open or validate links</string>
+    <string name="job_analysis_company_notes">Company notes / talking points</string>
+    <string name="job_analysis_company_notes_placeholder">Business, products, recent news or culture notes you want to remember</string>
+    <string name="job_analysis_jd_title">Job description (JD)</string>
+    <string name="job_analysis_jd_label">JD text</string>
+    <string name="job_analysis_jd_placeholder">Paste the job description here</string>
+    <string name="job_analysis_jd_counter">%1$d / %2$d characters</string>
+    <string name="job_analysis_import_session_jd">Fill from current session JD</string>
+    <string name="job_analysis_notes_label">My notes</string>
+    <string name="job_analysis_notes_placeholder">Interviewers, questions asked, follow-ups</string>
+    <string name="job_analysis_delete_job">Delete this job</string>
+    <string name="job_analysis_delete_confirm_title">Delete this job?</string>
+    <string name="job_analysis_delete_confirm_body">The job, company notes and all analysis results for it will be removed from this device.</string>
+    <string name="job_analysis_delete_confirm_ok">Delete</string>
+    <string name="job_analysis_cancel">Cancel</string>
+    <string name="job_analysis_busy_edit_hint">A request is running. Editing is locked until it finishes or is cancelled.</string>
+
+    <string name="job_analysis_match_title">Resume–job match &amp; skill gaps</string>
+    <string name="job_analysis_match_subtitle">Compare the selected resume with this JD and list matched skills, gaps and learning suggestions.</string>
+    <string name="job_analysis_questions_title">Predicted technical questions</string>
+    <string name="job_analysis_questions_subtitle">Predict technical questions from the JD and resume, with answer key points.</string>
+    <string name="job_analysis_intro_title">Self-introduction in different lengths</string>
+    <string name="job_analysis_intro_subtitle">Generate about 30-second, 1-minute and 2-minute self-introductions using only facts from your resume.</string>
+    <string name="job_analysis_ask_title">Smart questions to ask</string>
+    <string name="job_analysis_ask_subtitle">Suggest questions to ask the interviewer based on the role, company notes and interview stage.</string>
+    <string name="job_analysis_star_title">Real-project STAR material</string>
+    <string name="job_analysis_star_subtitle">Build STAR stories strictly from your real resume and project materials; missing fields are marked for you to fill with real facts.</string>
+    <string name="job_analysis_star_notice">No experience, numbers or results are invented. Missing fields must be completed with real facts.</string>
+    <string name="job_analysis_local_action">Local offline analysis (no upload)</string>
+    <string name="job_analysis_ai_action">AI analysis (sends selected materials)</string>
+    <string name="job_analysis_ai_running">AI is analyzing…</string>
+    <string name="job_analysis_cancel_active">Cancel request</string>
+    <string name="job_analysis_ai_need_provider">No text model configured. Local offline analysis is still available; configure a text model to use AI analysis.</string>
+    <string name="job_analysis_clear_section">Clear this section</string>
+    <string name="job_analysis_copy">Copy</string>
+    <string name="job_analysis_copied">Copied.</string>
+    <string name="job_analysis_error_title">Could not complete</string>
+    <string name="job_analysis_streaming_title">AI output</string>
+    <string name="job_analysis_empty_result">No result yet. Run local or AI analysis.</string>
+
+    <string name="job_analysis_match_score">Match score: %1$d / 100</string>
+    <string name="job_analysis_match_summary">Summary</string>
+    <string name="job_analysis_matched_skills">Matched skills (%1$d)</string>
+    <string name="job_analysis_gap_skills">Skill gaps (%1$d)</string>
+    <string name="job_analysis_gap_report">Gap details &amp; suggestions</string>
+    <string name="job_analysis_intro_short">Short · about 30 seconds</string>
+    <string name="job_analysis_intro_medium">Medium · about 1 minute</string>
+    <string name="job_analysis_intro_long">Long · about 2 minutes</string>
+    <string name="job_analysis_skill_none">None</string>
+</resources>

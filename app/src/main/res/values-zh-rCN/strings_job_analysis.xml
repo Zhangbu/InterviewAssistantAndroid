@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="job_analysis_entry_title">岗位分析</string>
+    <string name="job_analysis_entry_subtitle">多岗位与面试进度 · 匹配与技能差距 · 技术问题预测 · 多长度自我介绍 · 智能反问 · 真实 STAR 素材</string>
+    <string name="job_analysis_title">岗位分析</string>
+    <string name="job_analysis_back">返回</string>
+
+    <string name="job_analysis_privacy_title">隐私与外发范围</string>
+    <string name="job_analysis_privacy_body">岗位、公司资料、面试进度与分析结果仅保存在本机应用私有存储中。本地离线分析不发送任何数据。点击 AI 分析时，当前岗位的 JD 与公司资料、当前所选简历及项目资料会发送给已配置的文字模型；在线请求可能产生服务商费用。公司资料为手动离线记录：应用不会联网抓取、打开或校验你填写的链接。</string>
+    <string name="job_analysis_provider_text">文字模型：%1$s</string>
+    <string name="job_analysis_not_configured">未配置</string>
+    <string name="job_analysis_open_settings">打开模型配置</string>
+
+    <string name="job_analysis_sources_title">本场资料</string>
+    <string name="job_analysis_sources_resume">当前简历：%1$s</string>
+    <string name="job_analysis_sources_resume_none">尚未选择简历；请先在「本场资料」导入并选择简历。</string>
+    <string name="job_analysis_sources_projects">项目资料（%1$d 份）：%2$s</string>
+    <string name="job_analysis_sources_projects_none">尚未导入项目资料。</string>
+    <string name="job_analysis_sources_hint">匹配、自我介绍与 STAR 仅使用上述当前简历与项目资料；公司资料为手动记录。</string>
+
+    <string name="job_analysis_jobs_title">岗位与面试进度（%1$d/%2$d）</string>
+    <string name="job_analysis_jobs_empty">尚未添加岗位。请新建岗位并填写岗位名称、公司资料与 JD。</string>
+    <string name="job_analysis_new_job">新建岗位</string>
+    <string name="job_analysis_unnamed_job">未命名岗位</string>
+    <string name="job_analysis_job_chip">%1$s · %2$s</string>
+
+    <string name="job_stage_saved">已收藏</string>
+    <string name="job_stage_applied">已投递</string>
+    <string name="job_stage_screening">简历筛选</string>
+    <string name="job_stage_interview_1">一面</string>
+    <string name="job_stage_interview_2">二面</string>
+    <string name="job_stage_final">终面</string>
+    <string name="job_stage_hr">HR 面</string>
+    <string name="job_stage_offer">Offer</string>
+    <string name="job_stage_closed">已结束</string>
+
+    <string name="job_tab_profile">岗位</string>
+    <string name="job_tab_match">匹配</string>
+    <string name="job_tab_questions">技术问题</string>
+    <string name="job_tab_intro">自我介绍</string>
+    <string name="job_tab_ask">反问</string>
+    <string name="job_tab_star">STAR</string>
+
+    <string name="job_analysis_profile_title">岗位与公司资料</string>
+    <string name="job_analysis_title_label">岗位名称</string>
+    <string name="job_analysis_title_placeholder">例如：Android 开发工程师</string>
+    <string name="job_analysis_stage_label">面试进度</string>
+    <string name="job_analysis_company_name">公司名称</string>
+    <string name="job_analysis_company_industry">所属行业</string>
+    <string name="job_analysis_company_location">工作地点</string>
+    <string name="job_analysis_company_size">公司规模</string>
+    <string name="job_analysis_company_source">来源备注（手动记录，不联网抓取）</string>
+    <string name="job_analysis_company_source_placeholder">来源名称、链接文本或内推人等；应用不会打开或校验链接</string>
+    <string name="job_analysis_company_notes">公司资料与关注点</string>
+    <string name="job_analysis_company_notes_placeholder">业务、产品、近期动态、文化等你希望记住的信息</string>
+    <string name="job_analysis_jd_title">岗位 JD</string>
+    <string name="job_analysis_jd_label">JD 正文</string>
+    <string name="job_analysis_jd_placeholder">在此粘贴岗位 JD</string>
+    <string name="job_analysis_jd_counter">%1$d / %2$d 字</string>
+    <string name="job_analysis_import_session_jd">填入本场资料中的 JD</string>
+    <string name="job_analysis_notes_label">我的备注</string>
+    <string name="job_analysis_notes_placeholder">面试官、被问到的问题、后续跟进</string>
+    <string name="job_analysis_delete_job">删除当前岗位</string>
+    <string name="job_analysis_delete_confirm_title">删除当前岗位？</string>
+    <string name="job_analysis_delete_confirm_body">该岗位、公司资料与全部分析结果将从本机删除。</string>
+    <string name="job_analysis_delete_confirm_ok">删除</string>
+    <string name="job_analysis_cancel">取消</string>
+    <string name="job_analysis_busy_edit_hint">正在生成中，完成或取消前暂不可编辑。</string>
+
+    <string name="job_analysis_match_title">简历岗位匹配与技能差距</string>
+    <string name="job_analysis_match_subtitle">对比当前简历与本岗位 JD，列出匹配技能、技能差距与补齐建议。</string>
+    <string name="job_analysis_questions_title">技术问题预测</string>
+    <string name="job_analysis_questions_subtitle">结合 JD 与简历预测技术面试问题，并给出回答要点。</string>
+    <string name="job_analysis_intro_title">不同长度自我介绍</string>
+    <string name="job_analysis_intro_subtitle">仅基于简历中的真实信息，生成约 30 秒、1 分钟与 2 分钟三个版本的自我介绍。</string>
+    <string name="job_analysis_ask_title">智能反问</string>
+    <string name="job_analysis_ask_subtitle">结合岗位、公司资料与当前面试进度，生成适合反问面试官的问题。</string>
+    <string name="job_analysis_star_title">真实项目 STAR 素材</string>
+    <string name="job_analysis_star_subtitle">仅从你的真实简历与项目材料中整理 STAR 素材；缺失项会标注，需用真实经历补充。</string>
+    <string name="job_analysis_star_notice">不会编造任何经历、数据或结果；缺失项请用真实经历补充。</string>
+    <string name="job_analysis_local_action">本地离线分析（不上传）</string>
+    <string name="job_analysis_ai_action">AI 分析（发送所选资料）</string>
+    <string name="job_analysis_ai_running">AI 正在分析…</string>
+    <string name="job_analysis_cancel_active">取消当前请求</string>
+    <string name="job_analysis_ai_need_provider">尚未配置文本模型，仍可使用本地离线分析；如需 AI 分析请先配置文本模型。</string>
+    <string name="job_analysis_clear_section">清除本节结果</string>
+    <string name="job_analysis_copy">复制</string>
+    <string name="job_analysis_copied">已复制。</string>
+    <string name="job_analysis_error_title">未能完成</string>
+    <string name="job_analysis_streaming_title">AI 输出</string>
+    <string name="job_analysis_empty_result">尚无结果，请点击本地离线分析或 AI 分析。</string>
+
+    <string name="job_analysis_match_score">匹配度：%1$d / 100</string>
+    <string name="job_analysis_match_summary">匹配总结</string>
+    <string name="job_analysis_matched_skills">已匹配技能（%1$d）</string>
+    <string name="job_analysis_gap_skills">待补齐技能（%1$d）</string>
+    <string name="job_analysis_gap_report">差距说明与补齐建议</string>
+    <string name="job_analysis_intro_short">短版 · 约 30 秒</string>
+    <string name="job_analysis_intro_medium">中版 · 约 1 分钟</string>
+    <string name="job_analysis_intro_long">长版 · 约 2 分钟</string>
+    <string name="job_analysis_skill_none">无</string>
+</resources>

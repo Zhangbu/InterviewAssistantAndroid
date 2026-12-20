@@ -118,6 +118,7 @@ internal fun InterviewScreen(
     changeUiLanguage: (AppLanguage) -> Unit = {},
     openMockInterview: () -> Unit = {},
     openScreenshotQa: () -> Unit = {},
+    openJobAnalysis: () -> Unit = {},
     openProviderSettingsRequest: Boolean = false,
     clearProviderSettingsRequest: () -> Unit = {},
     modelStore: OfflineAsrModelStore,
@@ -686,6 +687,54 @@ internal fun InterviewScreen(
                                 )
                                 Text(
                                     text = stringResource(R.string.screenshot_qa_entry_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                            SchemeBChevronRightIcon(tint = palette.accentIris, size = 20.dp)
+                        }
+                    }
+
+                    // Job Analysis Entry Card
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = openJobAnalysis),
+                        shape = RoundedCornerShape(18.dp),
+                        color = palette.surfaceCard,
+                        border = BorderStroke(1.dp, palette.borderHairline),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 68.dp)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.accentIrisSoft,
+                                border = BorderStroke(1.dp, palette.accentIrisBorder),
+                                modifier = Modifier.size(42.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    SchemeBPracticeIcon(tint = palette.accentIris, size = 20.dp)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.job_analysis_entry_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.inkPrimary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.job_analysis_entry_subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.inkSecondary,
                                 )
