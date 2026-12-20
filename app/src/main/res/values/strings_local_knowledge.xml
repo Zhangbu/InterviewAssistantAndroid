@@ -91,4 +91,19 @@
     <string name="local_kb_recommended_update_failed">Last update failed: %1$s</string>
     <string name="local_kb_recommended_action_refresh">Check for updates</string>
     <string name="local_kb_recommended_action_refreshing">Checking…</string>
+    <string name="local_kb_recommend_title">Recommended for your Resume &amp; JD</string>
+    <string name="local_kb_recommend_subtitle">Offline ranking across enabled question banks · no network needed</string>
+    <string name="local_kb_recommend_empty_profile">Add a Resume or JD on the Prepare screen to get question recommendations matched to your background.</string>
+    <string name="local_kb_recommend_no_match">No matching questions found in the enabled question banks.</string>
+    <string name="local_kb_recommend_no_libraries">No enabled question bank with questions yet. Import or enable a question bank first.</string>
+    <string name="local_kb_recommend_profile_summary" tools:ignore="PluralsCandidate">Matched %1$d JD terms and %2$d Resume terms</string>
+    <string name="local_kb_recommend_categories_title">Matched categories</string>
+    <string name="local_kb_recommend_questions_title">Recommended questions</string>
+    <string name="local_kb_recommend_all_categories">All</string>
+    <string name="local_kb_recommend_category_meta" tools:ignore="PluralsCandidate">%1$d questions · score %2$s</string>
+    <string name="local_kb_recommend_question_meta">%1$s · score %2$s</string>
+    <string name="local_kb_recommend_jd_badge">JD: %1$s</string>
+    <string name="local_kb_recommend_resume_badge">Resume: %1$s</string>
+    <string name="local_kb_recommend_action_expand">View answer</string>
+    <string name="local_kb_recommend_action_collapse">Hide answer</string>
 </resources>

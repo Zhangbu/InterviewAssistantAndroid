@@ -6,8 +6,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,9 +44,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +72,8 @@ internal fun LocalKnowledgeScreen(
     controller: LocalKnowledgeController,
     onBack: () -> Unit,
     remoteBaseUrl: String = RemoteQuestionLibrary.configuredBaseUrl,
+    resumeText: String = "",
+    jdText: String = "",
 ) {
     BackHandler(onBack = onBack)
     val palette = schemeBColors()
@@ -283,6 +290,12 @@ internal fun LocalKnowledgeScreen(
             if (state.loadWarning.isNotBlank()) {
                 KnowledgeNotice(state.loadWarning, isError = state.recoveryBlocked)
             }
+
+            ResumeJdRecommendationCard(
+                resumeText = resumeText,
+                jdText = jdText,
+                libraries = state.libraries,
+            )
 
             if (state.recommendedBankPromotionVisible) {
                 SchemeBCard(
@@ -944,6 +957,277 @@ internal fun LocalKnowledgeScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ResumeJdRecommendationCard(
+    resumeText: String,
+    jdText: String,
+    libraries: List<KnowledgeLibrary>,
+) {
+    val palette = schemeBColors()
+    val recommendation = remember(resumeText, jdText, libraries) {
+        QuestionBankRecommender.recommend(resumeText, jdText, libraries)
+    }
+    var selectedCategoryId by rememberSaveable { mutableStateOf("") }
+    var expandedQuestionId by rememberSaveable { mutableStateOf("") }
+    val activeCategory = recommendation.categories.firstOrNull { it.id == selectedCategoryId }
+    val activeCategoryId = activeCategory?.id.orEmpty()
+    val visibleQuestions = if (activeCategory == null) {
+        recommendation.questions
+    } else {
+        recommendation.questions.filter {
+            it.documentId == activeCategory.id && it.libraryId == activeCategory.libraryId
+        }
+    }
+    val hasEnabledQuestionBank = libraries.any { it.enabled && it.chunkCount > 0 }
+
+    SchemeBCard(
+        title = stringResource(R.string.local_kb_recommend_title),
+        subtitle = stringResource(R.string.local_kb_recommend_subtitle),
+    ) {
+        when (recommendation.state) {
+            QuestionBankRecommendationState.EMPTY_PROFILE -> {
+                Text(
+                    text = stringResource(R.string.local_kb_recommend_empty_profile),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+            }
+
+            QuestionBankRecommendationState.NO_MATCH -> {
+                Text(
+                    text = stringResource(
+                        if (hasEnabledQuestionBank) {
+                            R.string.local_kb_recommend_no_match
+                        } else {
+                            R.string.local_kb_recommend_no_libraries
+                        },
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+            }
+
+            QuestionBankRecommendationState.OK -> {
+                Text(
+                    text = stringResource(
+                        R.string.local_kb_recommend_profile_summary,
+                        recommendation.matchedJdTerms.size,
+                        recommendation.matchedResumeTerms.size,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                if (recommendation.categories.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.local_kb_recommend_categories_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.inkPrimary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RecommendationChip(
+                            label = stringResource(R.string.local_kb_recommend_all_categories),
+                            selected = activeCategory == null,
+                            onClick = { selectedCategoryId = "" },
+                        )
+                        recommendation.categories.forEach { category ->
+                            RecommendationChip(
+                                label = category.title,
+                                selected = activeCategoryId == category.id,
+                                onClick = {
+                                    selectedCategoryId = if (activeCategoryId == category.id) "" else category.id
+                                },
+                            )
+                        }
+                    }
+                    activeCategory?.let { category ->
+                        Text(
+                            text = stringResource(
+                                R.string.local_kb_recommend_category_meta,
+                                category.questionCount,
+                                String.format(Locale.US, "%.2f", category.score),
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted,
+                        )
+                        RecommendationTermBadges(
+                            jdTerms = category.matchedJdTerms,
+                            resumeTerms = category.matchedResumeTerms,
+                        )
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.local_kb_recommend_questions_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                if (visibleQuestions.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.local_kb_recommend_no_match),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+                visibleQuestions.forEach { question ->
+                    val expanded = expandedQuestionId == question.id
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                expandedQuestionId = if (expanded) "" else question.id
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.surfaceSubtle,
+                        border = BorderStroke(1.dp, palette.borderHairline),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = question.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.inkPrimary,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.local_kb_recommend_question_meta,
+                                    question.categoryTitle,
+                                    String.format(Locale.US, "%.2f", question.score),
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.inkMuted,
+                            )
+                            if (question.questionPreview.isNotBlank() && question.questionPreview != question.title) {
+                                Text(
+                                    text = question.questionPreview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            RecommendationTermBadges(
+                                jdTerms = question.matchedJdTerms,
+                                resumeTerms = question.matchedResumeTerms,
+                            )
+                            if (expanded) {
+                                HorizontalDivider(color = palette.borderHairline)
+                                Text(
+                                    text = question.content,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkPrimary,
+                                )
+                                if (question.attribution.isNotBlank()) {
+                                    Text(
+                                        text = question.attribution,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.inkMuted,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = stringResource(
+                                    if (expanded) {
+                                        R.string.local_kb_recommend_action_collapse
+                                    } else {
+                                        R.string.local_kb_recommend_action_expand
+                                    },
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accentIris,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecommendationChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = schemeBColors()
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) palette.accentIrisSoft else palette.surfaceSubtle,
+        border = BorderStroke(1.dp, if (selected) palette.accentIrisBorder else palette.borderHairline),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) palette.accentIris else palette.inkSecondary,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RecommendationTermBadges(
+    jdTerms: List<String>,
+    resumeTerms: List<String>,
+) {
+    if (jdTerms.isEmpty() && resumeTerms.isEmpty()) return
+    val palette = schemeBColors()
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        jdTerms.forEach { term ->
+            RecommendationTermBadge(
+                text = stringResource(R.string.local_kb_recommend_jd_badge, term),
+                background = palette.accentIrisSoft,
+                border = palette.accentIrisBorder,
+                ink = palette.accentIris,
+            )
+        }
+        resumeTerms.forEach { term ->
+            RecommendationTermBadge(
+                text = stringResource(R.string.local_kb_recommend_resume_badge, term),
+                background = palette.surfaceTrack,
+                border = palette.borderHairline,
+                ink = palette.inkSecondary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecommendationTermBadge(
+    text: String,
+    background: androidx.compose.ui.graphics.Color,
+    border: androidx.compose.ui.graphics.Color,
+    ink: androidx.compose.ui.graphics.Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = background,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = ink,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
