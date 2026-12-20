@@ -109,11 +109,13 @@ internal fun AppUpdateDialog(
                         Text(stringResource(R.string.update_apk_verified, state.readyVersion))
                         Button(onClick = install, modifier = action, enabled = idle) { Text(stringResource(R.string.action_install_update)) }
                     }
-                    TextButton(onClick = { openPage(release.page) }, modifier = action) { Text(stringResource(R.string.action_open_github_release)) }
                     if (idle) {
                         TextButton(onClick = { vm.defer(skip = false); dismiss() }, modifier = action) { Text(stringResource(R.string.action_later)) }
                         TextButton(onClick = { vm.defer(skip = true); dismiss() }, modifier = action) { Text(stringResource(R.string.action_skip_version)) }
                     }
+                }
+                TextButton(onClick = { openPage(offer?.release?.page ?: UpdatePolicy.RELEASES_PAGE) }, modifier = action) {
+                    Text(stringResource(R.string.action_open_github_release))
                 }
             }
         },
