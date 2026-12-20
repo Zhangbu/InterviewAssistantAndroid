@@ -134,6 +134,7 @@ internal fun ProviderSettingsDialog(
                             DEEPSEEK_ASR_ID to "DeepSeek ASR",
                             DOUBAO_ASR_ID to stringResource(R.string.asr_option_doubao),
                             QWEN_ASR_ID to stringResource(R.string.asr_option_qwen),
+                            FUN_ASR_ID to stringResource(R.string.asr_option_fun),
                             LOCAL_ASR_ID to stringResource(R.string.asr_option_local),
                         ).forEach { entry ->
                             FilterChip(selected = credentials.speechProviderId == entry.first,
@@ -551,6 +552,7 @@ private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () ->
     val title = when (providerId) {
         DOUBAO_ASR_ID -> R.string.editor_configure_doubao_asr_title
         QWEN_ASR_ID -> R.string.editor_configure_qwen_asr_title
+        FUN_ASR_ID -> R.string.editor_configure_fun_asr_title
         else -> R.string.editor_configure_deepseek_asr_title
     }
     AlertDialog(onDismissRequest = onDismiss,
@@ -568,6 +570,14 @@ private fun SpeechProfileEditorDialog(credentials: Credentials, onDismiss: () ->
                     }
                     SettingsField(stringResource(R.string.settings_qwen_asr_endpoint_label), draft.dashScopeAsrEndpoint) {
                         draft = draft.copy(dashScopeAsrEndpoint = it)
+                    }
+                }
+                FUN_ASR_ID -> {
+                    SettingsField(stringResource(R.string.settings_qwen_asr_key_label), draft.dashScopeAsrKey, secret = true) {
+                        draft = draft.copy(dashScopeAsrKey = it)
+                    }
+                    SettingsField(stringResource(R.string.settings_fun_asr_endpoint_label), draft.dashScopeFunAsrEndpoint) {
+                        draft = draft.copy(dashScopeFunAsrEndpoint = it)
                     }
                 }
                 else -> {

@@ -198,6 +198,35 @@ class CustomProviderTest {
         val legacy = credentialsFromJson(JSONObject("""{"deepSeekKey":"fake-deepseek"}"""))
         assertEquals("", legacy.dashScopeAsrKey)
         assertEquals(DEFAULT_DASHSCOPE_REALTIME_URL, legacy.dashScopeAsrEndpoint)
+        assertEquals(DEFAULT_DASHSCOPE_FUN_ASR_URL, legacy.dashScopeFunAsrEndpoint)
+    }
+
+    @Test fun funAsrRealtimeReusesBailianKeyAndKeepsTextQwenConfigurationUntouched() {
+        val profile = ProviderProfile(QWEN_PRESET_ID, "通义千问 · 百炼",
+            "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", "fake-qwen-text-key",
+            listOf(QWEN_DEFAULT_MODEL), QWEN_DEFAULT_MODEL)
+        val credentials = Credentials(
+            deepSeekKey = "fake-deepseek",
+            model = "fake-text-model",
+            providers = listOf(profile),
+            activeProviderId = CUSTOM_PROVIDER_ID,
+            activeCustomProviderId = QWEN_PRESET_ID,
+            speechProviderId = FUN_ASR_ID,
+            dashScopeAsrKey = "fake-bailian-asr",
+            dashScopeFunAsrEndpoint = "https://dashscope-intl.aliyuncs.com/api-ws/v1/inference/",
+        )
+        val loaded = credentialsFromJson(credentialsToJson(credentials))
+        assertEquals("fake-bailian-asr", loaded.dashScopeAsrKey)
+        assertEquals(credentials.dashScopeFunAsrEndpoint, loaded.dashScopeFunAsrEndpoint)
+        assertEquals(FUN_ASR_ID, loaded.speechProviderId)
+        assertEquals("fake-qwen-text-key", selectedTextProvider(loaded)?.apiKey)
+        assertEquals("fake-deepseek", loaded.deepSeekKey)
+        assertEquals("fake-text-model", loaded.model)
+        assertEquals(CUSTOM_PROVIDER_ID, loaded.activeProviderId)
+        assertEquals(QWEN_PRESET_ID, loaded.activeCustomProviderId)
+        assertEquals(credentials.providers, loaded.providers)
+        assertFalse(credentials.toString().contains("fake-bailian-asr"))
+        assertFalse(credentials.toString().contains("fake-qwen-text-key"))
     }
 
     @Test fun providerCrudPreservesSelectionAndDeletingActiveProfileFallsBackToDeepseek() {
