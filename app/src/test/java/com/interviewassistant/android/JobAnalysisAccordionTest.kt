@@ -179,7 +179,7 @@ class JobAnalysisAccordionTest {
     }
 
     @Test
-    fun readmesDocumentCollapsibleJobCardsAndVersionStaysUnchanged() {
+    fun readmesDocumentCollapsibleJobCardsAndReleaseVersion() {
         val zhReadme = readme("README.md")
         val enReadme = readme("README.en.md")
         listOf("折叠", "手风琴").forEach { marker ->
@@ -190,8 +190,8 @@ class JobAnalysisAccordionTest {
         }
         val gradle = listOf(File("build.gradle.kts"), File("app/build.gradle.kts"))
             .firstOrNull { it.isFile }?.readText() ?: error("build.gradle.kts not found")
-        assertTrue(gradle.contains("versionCode = 40"))
-        assertTrue(gradle.contains("versionName = \"0.0.12\""))
+        assertTrue(gradle.contains("versionCode = 41"))
+        assertTrue(gradle.contains("versionName = \"0.0.13\""))
     }
 
     private fun source(path: String): String = listOf(
