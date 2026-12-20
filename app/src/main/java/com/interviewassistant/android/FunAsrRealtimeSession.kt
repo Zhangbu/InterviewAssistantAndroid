@@ -34,6 +34,8 @@ internal class FunAsrRealtimeSession(
     private val scheduler: RealtimeTaskScheduler = DefaultRealtimeTaskScheduler,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
     private val reconnectBaseDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+    private val metricsTracker: AsrProviderMetricsTracker? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) : WebSocketListener(), RealtimeAsrSession {
     constructor(
         credentials: Credentials,
@@ -43,6 +45,8 @@ internal class FunAsrRealtimeSession(
         scheduler: RealtimeTaskScheduler = DefaultRealtimeTaskScheduler,
         maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
         reconnectBaseDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+        metricsTracker: AsrProviderMetricsTracker? = null,
+        clockMs: () -> Long = System::currentTimeMillis,
     ) : this(
         credentials = credentials,
         language = language,
@@ -51,6 +55,8 @@ internal class FunAsrRealtimeSession(
         scheduler = scheduler,
         maxReconnectAttempts = maxReconnectAttempts,
         reconnectBaseDelayMs = reconnectBaseDelayMs,
+        metricsTracker = metricsTracker,
+        clockMs = clockMs,
     )
 
     private val generation = TranscriptStore.begin("正在连接 Fun-ASR")
@@ -64,6 +70,28 @@ internal class FunAsrRealtimeSession(
     private var currentPartial = ""
     private val finalizedSentenceKeys = LinkedHashSet<String>()
     private val pendingAudio = ArrayDeque<ByteArray>()
+    private var utteranceStartedAtMs: Long? = null
+    private var firstCharRecorded = false
+
+    private fun markUtteranceActivityLocked() {
+        if (utteranceStartedAtMs == null) {
+            utteranceStartedAtMs = clockMs()
+            firstCharRecorded = false
+        }
+    }
+
+    private fun recordFirstCharLocked(text: String) {
+        val tracker = metricsTracker ?: return
+        if (text.isEmpty() || firstCharRecorded) return
+        val started = utteranceStartedAtMs ?: clockMs().also { utteranceStartedAtMs = it }
+        firstCharRecorded = true
+        tracker.recordFirstCharLatency(FUN_ASR_ID, (clockMs() - started).coerceAtLeast(0L))
+    }
+
+    private fun resetUtteranceLocked() {
+        utteranceStartedAtMs = null
+        firstCharRecorded = false
+    }
 
     @Synchronized fun connect() {
         if (stopped || socket != null) return
@@ -120,6 +148,7 @@ internal class FunAsrRealtimeSession(
         if (stopped || count <= 0) return
         val safeCount = count.coerceAtMost(samples.size)
         if (safeCount <= 0) return
+        markUtteranceActivityLocked()
         val bytes = pcm16Bytes(samples, safeCount)
         val current = socket
         if (ready && current != null) {
@@ -262,6 +291,7 @@ internal class FunAsrRealtimeSession(
         val sentenceEnd = sentence.optBoolean("sentence_end", false)
         if (!sentenceEnd) {
             currentPartial = text
+            if (text.isNotEmpty()) recordFirstCharLocked(text)
             TranscriptStore.update(generation) {
                 it.copy(
                     status = "Fun-ASR 实时转写中",
@@ -280,6 +310,7 @@ internal class FunAsrRealtimeSession(
             return
         }
         if (!recordFinalizedSentenceLocked(sentence, text)) return
+        recordFirstCharLocked(text)
         TranscriptStore.appendFinalized(
             id = generation,
             confirmed = listOf(text),
@@ -291,6 +322,7 @@ internal class FunAsrRealtimeSession(
             timestampEpochMs = System.currentTimeMillis(),
             maxUiItems = 60,
         )
+        resetUtteranceLocked()
     }
 
     /**
@@ -463,6 +495,7 @@ internal class FunAsrRealtimeSession(
         reconnectTask = null
         pendingAudio.clear()
         currentPartial = ""
+        resetUtteranceLocked()
         val current = socket
         socket = null
         if (current != null) {
