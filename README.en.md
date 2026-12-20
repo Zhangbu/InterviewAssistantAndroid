@@ -137,7 +137,7 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 - **JOB-05 Predicted technical questions:** Predict technical interview questions from the JD and resume with key answer points.
 - **JOB-06 Self-introductions in different lengths:** Generate about 30-second, 1-minute, and 2-minute introductions using only real facts from the selected resume; no experience is invented.
 - **JOB-07 Smart questions to ask:** Suggest questions for the interviewer based on the role, company notes, JD, and current interview stage (with purpose/stage hints).
-- **JOB-08 Real-project STAR material:** Build STAR stories only from excerpts of the selected resume and project materials; missing fields are explicitly marked as not stated in the source. No experience, numbers, or results are invented; AI results also verify that each evidence quote matches the original materials verbatim, and unverifiable items are dropped.
+- **JOB-08 Real-project STAR material:** Build STAR stories only from excerpts of the selected resume and project materials; missing fields are explicitly marked as not stated in the source. No experience, numbers, or results are invented. AI results are verified field by field: the evidence quote must match the original materials verbatim, and every non-empty STAR field (Situation/Task/Action/Result) must appear verbatim in the matched source, otherwise it is downgraded to not stated. The project/source name comes only from a real local resume or project material that actually contains the verified evidence; fabricated model sources are rejected, and entries with no verifiable field are dropped.
 
 **Entry and steps**
 
@@ -153,7 +153,7 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 - Company details and public sources are manual offline notes only; there is no URL fetching/online validation and no built-in company database. You are responsible for the source and accuracy of company information.
 - Local offline analysis uses a built-in skill catalog and rules covering common technical skills and is for preparation reference only. AI analysis depends on how well the selected model follows prompts and on network conditions, and online requests may incur provider fees.
 - STAR material and self-introductions never invent experience, numbers, or results; missing content is explicitly marked and must be completed with real facts. You remain responsible for the truthfulness of your final interview answers.
-- Job data is stored only in app-private storage on this device (excluded from system backup); uninstalling or clearing app data deletes it. There is currently no separate import/export for job analysis data.
+- Job data is stored only in app-private storage on this device (excluded from system backup); uninstalling or clearing app data deletes it. There is currently no separate import/export for job analysis data. If locally stored job data is corrupted or unreadable, the page clearly reports the read failure and pauses saving, creating, and other writes so damaged data is never treated as an empty list and overwritten; back up anything you need, then explicitly confirm **Reset local job data** to clear the corrupted data and start fresh.
 - This change does not alter the version name/code (still `0.0.12` / `versionCode` 40) and does not touch encrypted-config migration (AI-121 / CFG-01).
 
 **Privacy and data flow**
@@ -165,7 +165,7 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 
 **Verification scope**
 
-- Passed the offline full JVM unit-test run (945/945, including Job Analysis codec, bounds/truncation, skill extraction, local match/gaps/predicted questions/intros/ask/STAR, AI parsing and evidence verification, controller state machine, cancellation and late callbacks, and persistence-failure regressions), `:app:lintDebug` (0 errors), the offline `:app:assembleDebug` build, and `git diff --check`.
+- Passed the offline full JVM unit-test run (953/953, including Job Analysis codec, corrupt-storage protection and explicit reset, bounds/truncation, skill extraction, local match/gaps/predicted questions/intros/ask/STAR, AI parsing with per-evidence/per-field/per-source verification, controller state machine, cancellation and late callbacks, persistence-failure regressions, and the default ViewModel factory contract), `:app:lintDebug` (0 errors), the offline `:app:assembleDebug` build, and `git diff --check`.
 - Not verified: real-device installation and UI testing, real paid online model calls, and compatibility across all providers/models; these await independent review and acceptance arrangements.
 
 ## 📥 Download the APK

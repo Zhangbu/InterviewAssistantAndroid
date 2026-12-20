@@ -20,6 +20,12 @@
 
     <string name="job_analysis_jobs_title">Jobs &amp; interview progress (%1$d/%2$d)</string>
     <string name="job_analysis_jobs_empty">No jobs yet. Create one and fill in the title, company details and job description.</string>
+    <string name="job_analysis_storage_corrupted_title">Could not read local job data</string>
+    <string name="job_analysis_storage_corrupted_body">The job data stored on this device is corrupted or unreadable. Saving and creating jobs are paused to avoid overwriting existing data. Back up anything you need, then explicitly choose whether to clear the corrupted data.</string>
+    <string name="job_analysis_storage_reset_action">Reset local job data</string>
+    <string name="job_analysis_storage_reset_confirm_title">Reset local job data?</string>
+    <string name="job_analysis_storage_reset_confirm_body">This clears all job data stored on this device (including the corrupted data) and cannot be undone.</string>
+    <string name="job_analysis_storage_reset_confirm_ok">Clear and reset</string>
     <string name="job_analysis_new_job">New job</string>
     <string name="job_analysis_unnamed_job">Untitled job</string>
     <string name="job_analysis_job_chip">%1$s · %2$s</string>

@@ -4,26 +4,50 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal sealed interface JobLoadResult {
+    data class Loaded(val jobs: List<JobTarget>) : JobLoadResult
+    data class Corrupted(val reason: String) : JobLoadResult
+}
+
 internal interface JobAnalysisRepository {
-    fun loadJobs(): List<JobTarget>
+    fun loadJobs(): JobLoadResult
     fun loadSelectedJobId(): String?
     fun save(jobs: List<JobTarget>, selectedJobId: String?)
+    fun resetStorage()
 }
 
 /** App-private local storage. Company sources, resume text and results never leave the device here. */
 internal class JobAnalysisStore(context: Context) : JobAnalysisRepository {
     private val preferences = context.getSharedPreferences("job_analysis", Context.MODE_PRIVATE)
+    private var storageCorrupted = false
 
-    override fun loadJobs(): List<JobTarget> =
-        JobAnalysisCodec.decodeJobs(preferences.getString(KEY_JOBS, "[]") ?: "[]")
+    override fun loadJobs(): JobLoadResult {
+        val result = if (!preferences.contains(KEY_JOBS)) {
+            JobLoadResult.Loaded(emptyList())
+        } else {
+            val raw = preferences.getString(KEY_JOBS, null)
+            if (raw == null) JobLoadResult.Corrupted("missing raw jobs") else JobAnalysisCodec.decodeJobs(raw)
+        }
+        storageCorrupted = result is JobLoadResult.Corrupted
+        return result
+    }
 
     override fun loadSelectedJobId(): String? = preferences.getString(KEY_SELECTED, null)
 
     override fun save(jobs: List<JobTarget>, selectedJobId: String?) {
+        check(!storageCorrupted) { "Refusing to overwrite corrupted job storage" }
         preferences.edit()
             .putString(KEY_JOBS, JobAnalysisCodec.encodeJobs(jobs))
             .putString(KEY_SELECTED, selectedJobId)
             .apply()
+    }
+
+    override fun resetStorage() {
+        preferences.edit()
+            .remove(KEY_JOBS)
+            .remove(KEY_SELECTED)
+            .apply()
+        storageCorrupted = false
     }
 
     private companion object {
@@ -37,14 +61,25 @@ internal object JobAnalysisCodec {
         jobs.take(JOB_ANALYSIS_MAX_JOBS).forEach { job -> put(encodeJob(sanitizeJobTarget(job))) }
     }.toString()
 
-    fun decodeJobs(raw: String): List<JobTarget> {
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val result = mutableListOf<JobTarget>()
-        for (index in 0 until minOf(array.length(), JOB_ANALYSIS_MAX_JOBS)) {
-            val item = array.optJSONObject(index) ?: continue
-            runCatching { decodeJob(item) }.getOrNull()?.let(result::add)
+    fun decodeJobs(raw: String): JobLoadResult {
+        val array = runCatching { JSONArray(raw) }.getOrNull()
+            ?: return JobLoadResult.Corrupted("invalid JSON array")
+        if (array.length() > JOB_ANALYSIS_MAX_JOBS) {
+            return JobLoadResult.Corrupted("too many jobs: ${array.length()}")
         }
-        return result.distinctBy { it.id }
+        val result = mutableListOf<JobTarget>()
+        val seenIds = mutableSetOf<String>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index)
+                ?: return JobLoadResult.Corrupted("invalid job at index $index")
+            val job = runCatching { decodeJob(item) }.getOrNull()
+                ?: return JobLoadResult.Corrupted("invalid job at index $index")
+            if (!seenIds.add(job.id)) {
+                return JobLoadResult.Corrupted("duplicate job id at index $index")
+            }
+            result += job
+        }
+        return JobLoadResult.Loaded(result)
     }
 
     fun encodeJob(job: JobTarget): JSONObject = JSONObject()

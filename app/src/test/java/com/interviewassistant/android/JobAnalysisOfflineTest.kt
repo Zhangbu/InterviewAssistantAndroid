@@ -39,29 +39,37 @@ class JobAnalysisOfflineTest {
         )
         val encoded = JobAnalysisCodec.encodeJobs(listOf(job))
         val decoded = JobAnalysisCodec.decodeJobs(encoded)
-        assertEquals(listOf(job), decoded)
+        assertTrue(decoded is JobLoadResult.Loaded)
+        assertEquals(listOf(job), (decoded as JobLoadResult.Loaded).jobs)
     }
 
     @Test
-    fun codecToleratesCorruptOrPartialDataAndSanitizesBounds() {
-        assertTrue(JobAnalysisCodec.decodeJobs("not-json").isEmpty())
-        assertTrue(JobAnalysisCodec.decodeJobs("{}").isEmpty())
+    fun codecReportsCorruptNonArrayMalformedAndDuplicateDataAsCorrupted() {
+        assertTrue(JobAnalysisCodec.decodeJobs("not-json") is JobLoadResult.Corrupted)
+        assertTrue(JobAnalysisCodec.decodeJobs("{}") is JobLoadResult.Corrupted)
+        assertTrue(JobAnalysisCodec.decodeJobs("") is JobLoadResult.Corrupted)
+        assertTrue(JobAnalysisCodec.decodeJobs("[1,2]") is JobLoadResult.Corrupted)
+        assertTrue(JobAnalysisCodec.decodeJobs("""[{"title":"missing id"}]""") is JobLoadResult.Corrupted)
+        assertTrue(JobAnalysisCodec.decodeJobs("""[{"id":"a"},{"id":"a"}]""") is JobLoadResult.Corrupted)
+        val tooMany = JSONArray().apply {
+            (1..JOB_ANALYSIS_MAX_JOBS + 1).forEach { put(JSONObject().put("id", "j$it")) }
+        }.toString()
+        assertTrue(JobAnalysisCodec.decodeJobs(tooMany) is JobLoadResult.Corrupted)
+
         val partial = JSONArray().apply {
             put(JSONObject().put("id", "a").put("stage", "UNKNOWN_STAGE").put("matchScore", 999))
-            put(JSONObject().put("title", "missing id"))
-            put(JSONObject().put("id", "a").put("title", "duplicate id"))
         }.toString()
-        val decoded = JobAnalysisCodec.decodeJobs(partial)
-        assertEquals(1, decoded.size)
-        assertEquals("a", decoded.first().id)
-        assertEquals(JobStage.SAVED, decoded.first().stage)
-        assertEquals(100, decoded.first().matchScore)
+        val decoded = JobAnalysisCodec.decodeJobs(partial) as JobLoadResult.Loaded
+        assertEquals(1, decoded.jobs.size)
+        assertEquals("a", decoded.jobs.first().id)
+        assertEquals(JobStage.SAVED, decoded.jobs.first().stage)
+        assertEquals(100, decoded.jobs.first().matchScore)
 
         val many = (1..25).map { JobTarget(id = "j$it", title = "t".repeat(300), jdText = "j".repeat(JOB_ANALYSIS_MAX_JD_CHARS + 50)) }
-        val decodedMany = JobAnalysisCodec.decodeJobs(JobAnalysisCodec.encodeJobs(many))
-        assertEquals(JOB_ANALYSIS_MAX_JOBS, decodedMany.size)
-        assertEquals(200, decodedMany.first().title.length)
-        assertEquals(JOB_ANALYSIS_MAX_JD_CHARS, decodedMany.first().jdText.length)
+        val decodedMany = JobAnalysisCodec.decodeJobs(JobAnalysisCodec.encodeJobs(many)) as JobLoadResult.Loaded
+        assertEquals(JOB_ANALYSIS_MAX_JOBS, decodedMany.jobs.size)
+        assertEquals(200, decodedMany.jobs.first().title.length)
+        assertEquals(JOB_ANALYSIS_MAX_JD_CHARS, decodedMany.jobs.first().jdText.length)
     }
 
     @Test
@@ -343,31 +351,69 @@ class JobAnalysisOfflineTest {
     }
 
     @Test
-    fun parseStarStoriesAiRequiresVerbatimEvidenceAndKeepsMissingFieldsExplicit() {
-        val sources = listOf(StarSource("Orders", "Led order service refactor. Reduced p95 latency by 40% using Redis cache."))
+    fun starFieldSupportRequiresVerbatimTextInMatchedSource() {
+        val source = StarSource("Orders", "Led order service refactor.\nReduced p95 latency by 40% using Redis cache.")
+        assertTrue(starFieldSupportedBySource("  led   ORDER service refactor. ", source))
+        assertTrue(starFieldSupportedBySource("Reduced p95 latency by 40%", source))
+        assertFalse(starFieldSupportedBySource("Refactored service", source))
+        assertFalse(starFieldSupportedBySource("Reduced p95 latency by 60%", source))
+        assertFalse(starFieldSupportedBySource("...", source))
+        assertFalse(starFieldSupportedBySource("", source))
+        val other = StarSource("Resume", "Built an internal tool.")
+        assertFalse(starFieldSupportedBySource("Built an internal tool", source))
+        assertTrue(starFieldSupportedBySource("Built an internal tool", other))
+    }
+
+    @Test
+    fun parseStarStoriesAiBindsEveryFieldAndSourceToRealMaterials() {
+        val sources = listOf(
+            StarSource("Orders", "Led order service refactor. Reduced p95 latency by 40% using Redis cache."),
+            StarSource("Resume", "Built an internal tool for reporting."),
+        )
         val raw = """
             {"stories":[
-              {"project":"Orders","situation":"Slow checkout","task":"Improve latency","action":"Refactored service","result":"40% faster","evidence":"Reduced p95 latency by 40%","source":"Invented Source"},
-              {"project":"Orders","action":"Led refactor","evidence":"Led order service refactor"},
+              {"project":"Orders","situation":"Slow checkout","task":"Improve latency","action":"Led order service refactor","result":"Reduced p95 latency by 40%","evidence":"Reduced p95 latency by 40%","source":"Invented Source"},
+              {"project":"Fake Project","action":"Built an internal tool","evidence":"Built an internal tool","source":"Fake Source"},
+              {"project":"Orders","situation":"Slow checkout","task":"Improve latency","action":"Refactored service","result":"40% faster","evidence":"Reduced p95 latency by 40%","source":"Orders"},
               {"project":"Fake","situation":"Made up","action":"Made up","result":"200% growth","evidence":"Increased revenue by 200%"}
             ]}
         """.trimIndent()
         val parsed = parseStarStoriesAi(raw, sources, zh = false)
-        assertTrue(parsed.contains("Evidence (verbatim): Reduced p95 latency by 40%"))
-        assertTrue(parsed.contains("Source: Invented Source"))
-        assertTrue(parsed.contains("S Situation: Slow checkout"))
-        assertTrue(parsed.contains("A Action: Led refactor"))
+        assertTrue(parsed.contains("Project/Source: Orders"))
+        assertTrue(parsed.contains("Source: Orders"))
+        assertFalse(parsed.contains("Invented Source"))
+        assertFalse(parsed.contains("Slow checkout"))
+        assertFalse(parsed.contains("Improve latency"))
+        assertTrue(parsed.contains("S Situation: Not stated in source"))
         assertTrue(parsed.contains("T Task: Not stated in source"))
-        assertTrue(parsed.contains("R Result: Not stated in source"))
+        assertTrue(parsed.contains("A Action: Led order service refactor"))
+        assertTrue(parsed.contains("R Result: Reduced p95 latency by 40%"))
+        assertTrue(parsed.contains("Evidence (verbatim): Reduced p95 latency by 40%"))
+        assertTrue(parsed.contains("Project/Source: Resume"))
+        assertTrue(parsed.contains("Source: Resume"))
+        assertFalse(parsed.contains("Fake Project"))
+        assertFalse(parsed.contains("Fake Source"))
+        assertTrue(parsed.contains("A Action: Built an internal tool"))
+        assertFalse(parsed.contains("Refactored service"))
+        assertFalse(parsed.contains("40% faster"))
         assertFalse(parsed.contains("Increased revenue"))
         assertFalse(parsed.contains("200% growth"))
-        assertTrue(parsed.contains("each evidence quote was verified"))
+        assertFalse(parsed.contains("Made up"))
+        assertTrue(parsed.contains("each STAR field and evidence quote was verified"))
+        assertEquals(2, parsed.split("Project/Source:").size - 1)
 
-        val onlyFabricated = """{"stories":[{"project":"Fake","evidence":"Invented metric 999%"}]}"""
-        assertTrue(runCatching { parseStarStoriesAi(onlyFabricated, sources, zh = false) }.isFailure)
+        val onlyFabricatedFields = """{"stories":[{"project":"Orders","situation":"Made up","task":"Fake task","action":"Refactored service","result":"200% growth","evidence":"Reduced p95 latency by 40%","source":"Orders"}]}"""
+        assertTrue(runCatching { parseStarStoriesAi(onlyFabricatedFields, sources, zh = false) }.isFailure)
+        val fabricatedEvidence = """{"stories":[{"project":"Fake","evidence":"Invented metric 999%"}]}"""
+        assertTrue(runCatching { parseStarStoriesAi(fabricatedEvidence, sources, zh = false) }.isFailure)
+
         val zhParsed = parseStarStoriesAi(raw, sources, zh = true)
+        assertTrue(zhParsed.contains("项目/来源：Orders"))
+        assertTrue(zhParsed.contains("来源：Orders"))
         assertTrue(zhParsed.contains("证据（原文摘录）：Reduced p95 latency by 40%"))
         assertTrue(zhParsed.contains("原始材料未提及"))
+        assertFalse(zhParsed.contains("Invented Source"))
+        assertFalse(zhParsed.contains("Fake Source"))
     }
 
     @Test
@@ -375,6 +421,8 @@ class JobAnalysisOfflineTest {
         val starPrompt = jobAnalysisSystemPrompt(JobAnalysisSection.STAR, zh = false)
         assertTrue(starPrompt.contains("verbatim"))
         assertTrue(starPrompt.contains("Never invent"))
+        assertTrue(starPrompt.contains("exact name of the provided resume or project material"))
+        assertTrue(starPrompt.contains("contiguous fragment"))
         assertTrue(starPrompt.contains("Output valid JSON only"))
         val zhPrompt = jobAnalysisSystemPrompt(JobAnalysisSection.MATCH, zh = true)
         assertTrue(zhPrompt.contains("Simplified Chinese"))

@@ -31,13 +31,16 @@ class JobAnalysisControllerTest {
     ) : JobAnalysisRepository {
         var jobs: List<JobTarget> = initialJobs
         var selected: String? = initialSelected
+        var loadResult: JobLoadResult? = null
         var saveCount = 0
+        var resetCount = 0
         var failSave = false
         var failLoad = false
+        var failReset = false
 
-        override fun loadJobs(): List<JobTarget> {
+        override fun loadJobs(): JobLoadResult {
             if (failLoad) throw IllegalStateException("corrupt")
-            return jobs
+            return loadResult ?: JobLoadResult.Loaded(jobs)
         }
 
         override fun loadSelectedJobId(): String? {
@@ -51,14 +54,24 @@ class JobAnalysisControllerTest {
             this.jobs = jobs
             this.selected = selectedJobId
         }
+
+        override fun resetStorage() {
+            if (failReset) throw IllegalStateException("reset failed")
+            resetCount++
+            jobs = emptyList()
+            selected = null
+        }
     }
 
     private class Harness(
         initialJobs: List<JobTarget> = emptyList(),
         initialSelected: String? = null,
         var zh: Boolean = true,
+        corrupted: Boolean = false,
     ) {
-        val repo = FakeRepository(initialJobs, initialSelected)
+        val repo = FakeRepository(initialJobs, initialSelected).also {
+            if (corrupted) it.loadResult = JobLoadResult.Corrupted("invalid JSON array")
+        }
         var now = 1_000L
         var nextId = 1
         var label = "DeepSeek · deepseek-chat"
@@ -119,7 +132,9 @@ class JobAnalysisControllerTest {
             preferredChinese = { true },
         )
         assertTrue(failed.state.value.jobs.isEmpty())
-        assertTrue(failed.state.value.error.contains("读取失败"))
+        assertTrue(failed.state.value.storageCorrupted)
+        assertTrue(failed.state.value.error.contains("岗位数据读取失败"))
+        assertTrue(failed.state.value.error.contains("已暂停保存"))
 
         val failedEn = JobAnalysisController(
             postMain = { it() },
@@ -129,7 +144,65 @@ class JobAnalysisControllerTest {
             textCall = { _, _, _, _, _ -> FakeCall() },
             preferredChinese = { false },
         )
+        assertTrue(failedEn.state.value.storageCorrupted)
         assertTrue(failedEn.state.value.error.contains("Could not load saved jobs"))
+    }
+
+    @Test
+    fun corruptedStorageLoadBlocksAllWritesUntilExplicitReset() {
+        val harness = Harness(corrupted = true)
+        var state = harness.controller.state.value
+        assertTrue(state.storageCorrupted)
+        assertTrue(state.jobs.isEmpty())
+        assertNull(state.selectedJobId)
+        assertTrue(state.error.contains("岗位数据读取失败"))
+        assertTrue(state.error.contains("重置本机岗位数据"))
+
+        assertNull(harness.controller.createJob())
+        harness.controller.selectJob("any")
+        harness.controller.deleteJob("any")
+        harness.controller.updateTitle("t")
+        harness.controller.updateCompany(CompanyProfile(name = "x"))
+        harness.controller.updateJd("jd")
+        harness.controller.updateStage(JobStage.OFFER)
+        harness.controller.updateNotes("n")
+        harness.controller.clearSection(JobAnalysisSection.MATCH)
+        harness.controller.analyzeLocal(JobAnalysisSection.MATCH)
+        harness.controller.analyzeWithAi(JobAnalysisSection.MATCH)
+        assertEquals(0, harness.repo.saveCount)
+        assertEquals(0, harness.repo.resetCount)
+        assertTrue(harness.repo.jobs.isEmpty())
+        assertTrue(harness.controller.state.value.storageCorrupted)
+        assertTrue(harness.controller.state.value.error.contains("重置本机岗位数据"))
+        assertTrue(harness.invocations.isEmpty())
+
+        harness.controller.resetStorage()
+        state = harness.controller.state.value
+        assertFalse(state.storageCorrupted)
+        assertTrue(state.error.isBlank())
+        assertTrue(state.notice.contains("已清除损坏的本机岗位数据"))
+        assertEquals(1, harness.repo.resetCount)
+
+        assertEquals("job-1", harness.controller.createJob())
+        assertEquals(1, harness.repo.saveCount)
+        assertEquals("job-1", harness.repo.jobs.single().id)
+    }
+
+    @Test
+    fun corruptedStorageResetFailureKeepsWriteBlockAndEnglishMessages() {
+        val harness = Harness(zh = false, corrupted = true)
+        assertTrue(harness.controller.state.value.error.contains("Reset local job data"))
+        assertNull(harness.controller.createJob())
+        assertTrue(harness.controller.state.value.error.contains("Could not load saved jobs"))
+        assertEquals(0, harness.repo.saveCount)
+
+        harness.repo.failReset = true
+        harness.controller.resetStorage()
+        assertTrue(harness.controller.state.value.storageCorrupted)
+        assertTrue(harness.controller.state.value.error.contains("Reset failed"))
+        assertNull(harness.controller.createJob())
+        assertEquals(0, harness.repo.saveCount)
+        assertEquals(0, harness.repo.resetCount)
     }
 
     @Test
@@ -633,12 +706,18 @@ class JobAnalysisControllerTest {
 
         harness.controller.analyzeWithAi(JobAnalysisSection.STAR)
         harness.invocations.last().apply {
-            onToken("""{"stories":[{"project":"订单项目","action":"重构订单服务","evidence":"负责订单服务重构。","source":"订单项目"},{"project":"虚构","evidence":"不存在的证据"}]}""")
+            onToken("""{"stories":[{"project":"订单项目","action":"负责订单服务重构","result":"将接口延迟降低 40%","evidence":"负责订单服务重构。","source":"订单项目"},{"project":"虚构项目","action":"主导缓存优化","evidence":"主导缓存优化","source":"虚构来源"},{"project":"虚构","evidence":"不存在的证据"}]}""")
             onDone(null)
         }
         job = harness.controller.state.value.selectedJob!!
-        assertTrue(job.starStories.contains("负责订单服务重构。"))
+        assertTrue(job.starStories.contains("项目/来源：订单项目"))
+        assertTrue(job.starStories.contains("来源：订单项目"))
+        assertTrue(job.starStories.contains("A 行动：负责订单服务重构"))
+        assertTrue(job.starStories.contains("R 结果：将接口延迟降低 40%"))
         assertTrue(job.starStories.contains("证据（原文摘录）：负责订单服务重构。"))
+        assertTrue(job.starStories.contains("A 行动：主导缓存优化"))
+        assertFalse(job.starStories.contains("虚构项目"))
+        assertFalse(job.starStories.contains("虚构来源"))
         assertFalse(job.starStories.contains("不存在的证据"))
         assertTrue(harness.controller.state.value.error.isBlank())
         assertNotNull(harness.controller.state.value.selectedJob)

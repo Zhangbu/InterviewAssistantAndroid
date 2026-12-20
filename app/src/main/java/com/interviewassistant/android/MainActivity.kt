@@ -623,6 +623,7 @@ class MainActivity : ComponentActivity() {
                                 showJobAnalysis = false
                                 openMockProviderSettings = true
                             },
+                            onResetStorage = jobAnalysis::resetStorage,
                         )
                     } else if (showMockInterview) {
                          val mockProjectState by projects.state.collectAsState()

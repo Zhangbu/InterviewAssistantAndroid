@@ -20,6 +20,12 @@
 
     <string name="job_analysis_jobs_title">岗位与面试进度（%1$d/%2$d）</string>
     <string name="job_analysis_jobs_empty">尚未添加岗位。请新建岗位并填写岗位名称、公司资料与 JD。</string>
+    <string name="job_analysis_storage_corrupted_title">本地岗位数据读取失败</string>
+    <string name="job_analysis_storage_corrupted_body">本机保存的岗位数据已损坏或无法读取。为避免覆盖原有数据，已暂停保存与新建。请先备份需要保留的信息，再明确选择是否清除损坏数据。</string>
+    <string name="job_analysis_storage_reset_action">重置本机岗位数据</string>
+    <string name="job_analysis_storage_reset_confirm_title">重置本机岗位数据？</string>
+    <string name="job_analysis_storage_reset_confirm_body">将清除本机保存的全部岗位数据（包括损坏的数据），此操作不可恢复。</string>
+    <string name="job_analysis_storage_reset_confirm_ok">清除并重置</string>
     <string name="job_analysis_new_job">新建岗位</string>
     <string name="job_analysis_unnamed_job">未命名岗位</string>
     <string name="job_analysis_job_chip">%1$s · %2$s</string>

@@ -28,11 +28,13 @@ internal class JobAnalysisViewModel(application: Application) : AndroidViewModel
             JobAnalysisCall { call.cancel() }
         },
         preferredChinese = {
-            when (AppLocale.load(application)) {
-                AppLanguage.ZH_CN -> true
-                AppLanguage.EN -> false
-                AppLanguage.SYSTEM -> Locale.getDefault().language.lowercase(Locale.ROOT).startsWith("zh")
-            }
+            runCatching {
+                when (AppLocale.load(application)) {
+                    AppLanguage.ZH_CN -> true
+                    AppLanguage.EN -> false
+                    AppLanguage.SYSTEM -> Locale.getDefault().language.lowercase(Locale.ROOT).startsWith("zh")
+                }
+            }.getOrDefault(Locale.getDefault().language.lowercase(Locale.ROOT).startsWith("zh"))
         },
     )
 
@@ -56,6 +58,7 @@ internal class JobAnalysisViewModel(application: Application) : AndroidViewModel
     fun cancelActive() = controller.cancelActive()
     fun onPageLeft() = controller.onPageLeft()
     fun onHostStopped() = controller.onHostStopped()
+    fun resetStorage() = controller.resetStorage()
 
     override fun onCleared() {
         controller.dispose()

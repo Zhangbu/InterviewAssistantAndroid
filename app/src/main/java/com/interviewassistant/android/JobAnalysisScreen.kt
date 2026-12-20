@@ -177,11 +177,13 @@ internal fun JobAnalysisScreen(
     onCancelActive: () -> Unit,
     onCopy: (String) -> Unit,
     onOpenProviderSettings: () -> Unit,
+    onResetStorage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
     BackHandler(enabled = true, onBack = onBack)
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmReset by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -254,61 +256,119 @@ internal fun JobAnalysisScreen(
             )
         }
 
-        SchemeBCard(
-            title = stringResource(R.string.job_analysis_jobs_title, state.jobs.size, JOB_ANALYSIS_MAX_JOBS),
-        ) {
-            if (state.jobs.isEmpty()) {
+        val jobsTitle = if (state.storageCorrupted) {
+            stringResource(R.string.job_analysis_storage_corrupted_title)
+        } else {
+            stringResource(R.string.job_analysis_jobs_title, state.jobs.size, JOB_ANALYSIS_MAX_JOBS)
+        }
+        SchemeBCard(title = jobsTitle) {
+            if (state.storageCorrupted) {
                 Text(
-                    text = stringResource(R.string.job_analysis_jobs_empty),
+                    text = stringResource(R.string.job_analysis_storage_corrupted_body),
                     style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
+                    color = palette.semanticDangerInk,
+                )
+                SchemeBDangerButton(
+                    text = stringResource(R.string.job_analysis_storage_reset_action),
+                    onClick = { confirmReset = true },
+                    enabled = !state.isBusy,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             } else {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    state.jobs.forEach { job ->
-                        FilterChip(
-                            selected = state.selectedJobId == job.id,
-                            onClick = { onSelectJob(job.id) },
-                            enabled = !state.isBusy,
-                            label = {
-                                Text(
-                                    text = stringResource(
-                                        R.string.job_analysis_job_chip,
-                                        job.title.ifBlank { stringResource(R.string.job_analysis_unnamed_job) },
-                                        jobStageLabel(job.stage),
-                                    ),
-                                )
-                            },
-                        )
+                if (state.jobs.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.job_analysis_jobs_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        state.jobs.forEach { job ->
+                            FilterChip(
+                                selected = state.selectedJobId == job.id,
+                                onClick = { onSelectJob(job.id) },
+                                enabled = !state.isBusy,
+                                label = {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.job_analysis_job_chip,
+                                            job.title.ifBlank { stringResource(R.string.job_analysis_unnamed_job) },
+                                            jobStageLabel(job.stage),
+                                        ),
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
+                SchemeBSecondaryButton(
+                    text = stringResource(R.string.job_analysis_new_job),
+                    onClick = onCreateJob,
+                    enabled = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS,
+                    irisTint = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
-            SchemeBSecondaryButton(
-                text = stringResource(R.string.job_analysis_new_job),
-                onClick = onCreateJob,
-                enabled = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS,
-                irisTint = true,
+        }
+
+        if (state.error.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.semanticDangerBg,
+                border = BorderStroke(1.dp, palette.semanticDangerBorder),
                 modifier = Modifier.fillMaxWidth(),
-            )
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = stringResource(R.string.job_analysis_error_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.semanticDangerInk,
+                    )
+                    Text(
+                        text = state.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDangerInk,
+                    )
+                }
+            }
+        }
+
+        if (state.notice.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.semanticSuccessBg,
+                border = BorderStroke(1.dp, palette.semanticSuccessBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = state.notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.semanticSuccess,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
         }
 
         val job = state.selectedJob
         if (job == null) {
-            SchemeBCard {
-                Text(
-                    text = stringResource(R.string.job_analysis_jobs_empty),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
-                SchemeBPrimaryButton(
-                    text = stringResource(R.string.job_analysis_new_job),
-                    onClick = onCreateJob,
-                    enabled = !state.isBusy,
-                )
+            if (!state.storageCorrupted) {
+                SchemeBCard {
+                    Text(
+                        text = stringResource(R.string.job_analysis_jobs_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                    SchemeBPrimaryButton(
+                        text = stringResource(R.string.job_analysis_new_job),
+                        onClick = onCreateJob,
+                        enabled = !state.isBusy,
+                    )
+                }
             }
         } else {
             FlowRow(
@@ -331,45 +391,6 @@ internal fun JobAnalysisScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
-            }
-
-            if (state.error.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.semanticDangerBg,
-                    border = BorderStroke(1.dp, palette.semanticDangerBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = stringResource(R.string.job_analysis_error_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.semanticDangerInk,
-                        )
-                        Text(
-                            text = state.error,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.semanticDangerInk,
-                        )
-                    }
-                }
-            }
-
-            if (state.notice.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.semanticSuccessBg,
-                    border = BorderStroke(1.dp, palette.semanticSuccessBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = state.notice,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.semanticSuccess,
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
             }
 
             val running = state.runningSection
@@ -444,6 +465,28 @@ internal fun JobAnalysisScreen(
                 },
                 dismissButton = {
                     TextButton(onClick = { confirmDelete = false }) {
+                        Text(stringResource(R.string.job_analysis_cancel))
+                    }
+                },
+            )
+        }
+        if (confirmReset && state.storageCorrupted) {
+            AlertDialog(
+                onDismissRequest = { confirmReset = false },
+                title = { Text(stringResource(R.string.job_analysis_storage_reset_confirm_title)) },
+                text = { Text(stringResource(R.string.job_analysis_storage_reset_confirm_body)) },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            confirmReset = false
+                            onResetStorage()
+                        },
+                    ) {
+                        Text(stringResource(R.string.job_analysis_storage_reset_confirm_ok))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmReset = false }) {
                         Text(stringResource(R.string.job_analysis_cancel))
                     }
                 },

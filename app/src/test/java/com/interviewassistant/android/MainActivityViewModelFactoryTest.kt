@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.ViewModelProvider
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -36,6 +37,19 @@ class MainActivityViewModelFactoryTest {
     }
 
     @Test
+    fun productionAndroidViewModelFactoryCreatesJobAnalysisViewModel() {
+        val application = Application()
+
+        val viewModel = ViewModelProvider.AndroidViewModelFactory(application)
+            .create(JobAnalysisViewModel::class.java)
+
+        assertNotNull(viewModel)
+        assertSame(application, viewModel.getApplication<Application>())
+        // Construction must not throw even when the test Application has no real storage.
+        assertTrue(viewModel.state.value.jobs.isEmpty())
+    }
+
+    @Test
     fun mainActivityViewModelsExposeApplicationConstructorRequiredByAndroidX() {
         listOf(
             ProjectLibraryViewModel::class.java,
@@ -43,6 +57,7 @@ class MainActivityViewModelFactoryTest {
             ScreenshotQaViewModel::class.java,
             AppUpdateViewModel::class.java,
             InterviewViewModel::class.java,
+            JobAnalysisViewModel::class.java,
         ).forEach { viewModelClass ->
             assertNotNull(
                 "${viewModelClass.name} must expose the (Application) constructor required by AndroidX",

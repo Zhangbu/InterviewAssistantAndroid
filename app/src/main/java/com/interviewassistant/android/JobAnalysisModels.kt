@@ -86,6 +86,7 @@ internal data class JobAnalysisUiState(
     val textProviderLabel: String = "",
     val runningSection: JobAnalysisSection? = null,
     val streamingOutput: String = "",
+    val storageCorrupted: Boolean = false,
     val error: String = "",
     val notice: String = "",
 ) {

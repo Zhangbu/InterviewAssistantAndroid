@@ -85,8 +85,9 @@ internal fun jobAnalysisSystemPrompt(section: JobAnalysisSection, zh: Boolean): 
         """.trimIndent()
         JobAnalysisSection.STAR -> """
             Build real STAR (Situation, Task, Action, Result) interview material strictly from the provided resume and project materials.
-            - For every story, "evidence" MUST be a verbatim quote copied from the named source material. Do not paraphrase or combine text into evidence.
-            - Use an empty string for any STAR field not stated in the source. Never invent responsibilities, actions, results, metrics or dates.
+            - "evidence" MUST be a verbatim quote copied from the named source material. Do not paraphrase or combine text into evidence.
+            - "project" and "source" MUST be the exact name of the provided resume or project material that contains the evidence. Never invent or rename a source.
+            - Every non-empty STAR field ("situation", "task", "action", "result") MUST be a verbatim quote or contiguous fragment copied from that same source material. Never paraphrase, translate, infer, combine or invent responsibilities, actions, results, metrics or dates; if a field is not stated verbatim, use an empty string and it will be marked as not stated.
             - Prefer projects explicitly present in the project materials; list at most 4 stories.
             JSON schema:
             {"stories":[{"project":"...","situation":"...","task":"...","action":"...","result":"...","evidence":"...","source":"..."}]}
@@ -152,6 +153,18 @@ internal fun evidenceSupportedBySources(evidence: String, sources: List<StarSour
     val normalized = normalizeEvidence(evidence)
     if (normalized.length < 4) return false
     return sources.any { normalizeEvidence(it.text).contains(normalized) }
+}
+
+/** A STAR field is accepted only when its normalized text appears verbatim in the matched source. */
+internal fun starFieldSupportedBySource(field: String, source: StarSource): Boolean {
+    val normalized = normalizeEvidence(field)
+    if (normalized.length < 2 || normalized.none { it.isLetterOrDigit() }) return false
+    return normalizeEvidence(source.text).contains(normalized)
+}
+
+private fun verifiedStarField(value: Any?, source: StarSource, missing: String, maxChars: Int): String {
+    val raw = cleanText(value) ?: return missing
+    return if (starFieldSupportedBySource(raw, source)) raw.take(maxChars) else missing
 }
 
 private fun jsonRoot(raw: String): Any {
@@ -328,14 +341,23 @@ internal fun parseStarStoriesAi(raw: String, sources: List<StarSource>, zh: Bool
     for (index in 0 until minOf(array.length(), 20)) {
         val obj = array.optJSONObject(index) ?: continue
         val evidence = cleanText(obj.opt("evidence")) ?: continue
-        if (!evidenceSupportedBySources(evidence, sources)) continue
-        val matchedSource = sources.firstOrNull { normalizeEvidence(it.text).contains(normalizeEvidence(evidence)) }
-        val source = cleanText(obj.opt("source"))?.take(120) ?: matchedSource?.name ?: (if (zh) "材料" else "Material")
-        val project = cleanText(obj.opt("project"))?.take(120) ?: source
-        val situation = cleanText(obj.opt("situation"))?.take(800) ?: missing
-        val task = cleanText(obj.opt("task"))?.take(800) ?: missing
-        val action = cleanText(obj.opt("action"))?.take(1_200) ?: missing
-        val result = cleanText(obj.opt("result"))?.take(800) ?: missing
+        val normalizedEvidence = normalizeEvidence(evidence)
+        if (normalizedEvidence.length < 4) continue
+        val matchingSources = sources.filter { normalizeEvidence(it.text).contains(normalizedEvidence) }
+        if (matchingSources.isEmpty()) continue
+        val claimedSource = cleanText(obj.opt("source"))?.take(120)
+        val claimedProject = cleanText(obj.opt("project"))?.take(120)
+        // Project/source always come from a real local source that contains the verified evidence.
+        // A model-provided name can only disambiguate among those real matches, never introduce one.
+        val matchedSource = matchingSources.firstOrNull { source ->
+            source.name.equals(claimedSource, ignoreCase = true) || source.name.equals(claimedProject, ignoreCase = true)
+        } ?: matchingSources.first()
+        val source = matchedSource.name.ifBlank { if (zh) "材料" else "Material" }
+        val project = source
+        val situation = verifiedStarField(obj.opt("situation"), matchedSource, missing, 800)
+        val task = verifiedStarField(obj.opt("task"), matchedSource, missing, 800)
+        val action = verifiedStarField(obj.opt("action"), matchedSource, missing, 1_200)
+        val result = verifiedStarField(obj.opt("result"), matchedSource, missing, 800)
         if (situation == missing && task == missing && action == missing && result == missing) continue
         if (stories.size >= 6) break
         stories += buildString {
@@ -350,9 +372,9 @@ internal fun parseStarStoriesAi(raw: String, sources: List<StarSource>, zh: Bool
     }
     if (stories.isEmpty()) throw IllegalArgumentException("No verifiable stories")
     val header = if (zh) {
-        "以下 STAR 素材由 AI 仅基于你提供的真实材料生成，证据字段已逐条与原始材料核对；缺失项请用真实经历补充，禁止编造。"
+        "以下 STAR 素材由 AI 仅基于你提供的真实材料生成，各 STAR 字段与证据均已逐条与匹配来源核对，无法核对的字段已标注为未提及；缺失项请用真实经历补充，禁止编造。"
     } else {
-        "AI generated these STAR stories only from your real materials; each evidence quote was verified against the source. Fill missing fields with real details only."
+        "AI generated these STAR stories only from your real materials; each STAR field and evidence quote was verified verbatim against the matched source, and unverifiable fields are marked as not stated. Fill missing fields with real details only."
     }
     return (listOf(header) + stories).joinToString("\n\n").take(JOB_ANALYSIS_MAX_OUTPUT_CHARS)
 }

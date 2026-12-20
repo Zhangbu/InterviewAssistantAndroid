@@ -44,21 +44,31 @@ internal class JobAnalysisController(
     private var requestId = 0L
 
     init {
-        val loaded = runCatching {
-            val jobs = repository.loadJobs().map(::sanitizeJobTarget).take(JOB_ANALYSIS_MAX_JOBS)
-            val selected = repository.loadSelectedJobId()?.takeIf { id -> jobs.any { it.id == id } }
-                ?: jobs.firstOrNull()?.id
-            jobs to selected
-        }
-        if (loaded.isSuccess) {
-            val (jobs, selected) = loaded.getOrThrow()
-            mutable.value = mutable.value.copy(jobs = jobs, selectedJobId = selected)
-        } else {
-            mutable.value = mutable.value.copy(
-                error = if (preferredChinese()) "岗位数据读取失败，原数据未被覆盖。" else "Could not load saved jobs; existing data was not overwritten.",
-            )
+        val loaded = runCatching { repository.loadJobs() }
+        val zh = runCatching { preferredChinese() }.getOrDefault(false)
+        val result = loaded.getOrNull()
+        when {
+            loaded.isFailure || result is JobLoadResult.Corrupted -> {
+                mutable.value = mutable.value.copy(
+                    storageCorrupted = true,
+                    error = corruptedStorageMessage(zh),
+                )
+            }
+            result is JobLoadResult.Loaded -> {
+                val jobs = result.jobs.map(::sanitizeJobTarget).take(JOB_ANALYSIS_MAX_JOBS)
+                val selected = runCatching { repository.loadSelectedJobId() }.getOrNull()
+                    ?.takeIf { id -> jobs.any { it.id == id } }
+                    ?: jobs.firstOrNull()?.id
+                mutable.value = mutable.value.copy(jobs = jobs, selectedJobId = selected)
+            }
         }
         refreshProviders()
+    }
+
+    private fun corruptedStorageMessage(zh: Boolean): String = if (zh) {
+        "岗位数据读取失败：本机保存的岗位数据已损坏或无法读取。为避免覆盖原有数据，已暂停保存；请点击「重置本机岗位数据」明确清除损坏数据后重新开始。"
+    } else {
+        "Could not load saved jobs: the locally stored job data is corrupted or unreadable. Saving is paused to avoid overwriting existing data; tap Reset local job data to explicitly clear the corrupted data and start fresh."
     }
 
     fun refreshProviders() {
@@ -93,6 +103,10 @@ internal class JobAnalysisController(
         val current = mutable.value
         val zh = preferredChinese()
         if (current.isBusy) return null
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(error = corruptedStorageMessage(zh), notice = "")
+            return null
+        }
         if (current.jobs.size >= JOB_ANALYSIS_MAX_JOBS) {
             mutable.value = current.copy(
                 error = if (zh) "最多保存 $JOB_ANALYSIS_MAX_JOBS 个岗位，请先删除不再需要的岗位。"
@@ -183,6 +197,10 @@ internal class JobAnalysisController(
         val current = mutable.value
         if (current.isBusy) return
         val zh = resolveChinese(current.selectedJob)
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(error = corruptedStorageMessage(zh), notice = "", streamingOutput = "")
+            return
+        }
         val job = current.selectedJob
         if (job == null) {
             mutable.value = current.copy(
@@ -211,6 +229,10 @@ internal class JobAnalysisController(
         val current = mutable.value
         if (current.isBusy) return
         val zh = resolveChinese(current.selectedJob)
+        if (current.storageCorrupted) {
+            mutable.value = current.copy(error = corruptedStorageMessage(zh), notice = "", streamingOutput = "")
+            return
+        }
         val job = current.selectedJob
         if (job == null) {
             mutable.value = current.copy(
@@ -373,6 +395,34 @@ internal class JobAnalysisController(
         mutable.value = mutable.value.copy(runningSection = null, streamingOutput = "")
     }
 
+    /**
+     * Explicit user-triggered recovery for corrupted local job storage. All other write paths stay
+     * blocked until this succeeds so damaged data is never silently overwritten.
+     */
+    fun resetStorage() {
+        val current = mutable.value
+        if (!current.storageCorrupted || current.isBusy) return
+        val zh = preferredChinese()
+        val reset = runCatching { repository.resetStorage() }
+        if (reset.isFailure) {
+            mutable.value = current.copy(
+                error = if (zh) "重置失败：无法清除本机岗位数据，请检查存储权限后重试。"
+                else "Reset failed: could not clear local job data. Check storage access and try again.",
+                notice = "",
+            )
+            return
+        }
+        mutable.value = current.copy(
+            jobs = emptyList(),
+            selectedJobId = null,
+            tab = JobAnalysisTab.PROFILE,
+            storageCorrupted = false,
+            error = "",
+            notice = if (zh) "已清除损坏的本机岗位数据，可重新新建岗位。" else "Corrupted local job data was cleared. You can create jobs again.",
+            streamingOutput = "",
+        )
+    }
+
     private fun invalidateActive() {
         requestId += 1
         activeCall?.cancel()
@@ -426,6 +476,13 @@ internal class JobAnalysisController(
     }
 
     private fun persist(jobs: List<JobTarget>, selectedJobId: String?): Boolean {
+        if (mutable.value.storageCorrupted) {
+            mutable.value = mutable.value.copy(
+                error = corruptedStorageMessage(preferredChinese()),
+                notice = "",
+            )
+            return false
+        }
         val sanitized = jobs.map(::sanitizeJobTarget)
         val saved = runCatching { repository.save(sanitized, selectedJobId) }
         if (saved.isFailure) {
