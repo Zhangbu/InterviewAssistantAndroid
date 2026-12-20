@@ -204,6 +204,9 @@ internal fun looksLikeLoginOrAntiBotWall(text: String): Boolean {
 }
 
 private const val JOB_AUTOFILL_SHORT_BODY_CHARS = 400
+private const val JOB_AUTOFILL_MAX_JSON_LD_CHARS = 256 * 1024
+private const val JOB_AUTOFILL_MAX_JSON_LD_BLOCKS = 32
+private const val JOB_AUTOFILL_MAX_JSON_LD_DEPTH = 24
 
 private val JOB_AUTOFILL_JSON_LD_SCRIPT = Regex(
     "(?is)<script\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(.*?)</script\\s*>",
@@ -445,15 +448,53 @@ private fun extractJobAutoFillJobPostingFields(posting: JSONObject): JobAutoFill
     )
 }
 
+private fun isJobAutoFillJsonLdSafeToParse(payload: String): Boolean {
+    if (payload.length > JOB_AUTOFILL_MAX_JSON_LD_CHARS) return false
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (ch in payload) {
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                ch == '\\' -> escaped = true
+                ch == '"' -> inString = false
+            }
+            continue
+        }
+        when (ch) {
+            '"' -> inString = true
+            '{', '[' -> {
+                depth += 1
+                if (depth > JOB_AUTOFILL_MAX_JSON_LD_DEPTH) return false
+            }
+            '}', ']' -> {
+                depth -= 1
+                if (depth < 0) return false
+            }
+        }
+    }
+    return !inString && depth == 0
+}
+
 private fun extractJobAutoFillJobPosting(html: String): JobAutoFillJobPosting? {
     val postings = mutableListOf<JSONObject>()
-    JOB_AUTOFILL_JSON_LD_SCRIPT.findAll(html).forEach { match ->
+    var scannedJsonLdBlocks = 0
+    for (match in JOB_AUTOFILL_JSON_LD_SCRIPT.findAll(html)) {
+        if (scannedJsonLdBlocks >= JOB_AUTOFILL_MAX_JSON_LD_BLOCKS) break
         val attributes = parseJobAutoFillHtmlAttributes(match.groupValues[1])
         val scriptType = attributes["type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-        if (scriptType != "application/ld+json") return@forEach
-        val payload = match.groupValues[2].trim().removePrefix("\uFEFF")
-        if (payload.isEmpty()) return@forEach
-        val root = runCatching { JSONTokener(payload).nextValue() }.getOrNull() ?: return@forEach
+        if (scriptType != "application/ld+json") continue
+        scannedJsonLdBlocks += 1
+        val rawBlock = match.groupValues[2]
+        if (rawBlock.length > JOB_AUTOFILL_MAX_JSON_LD_CHARS) continue
+        val payload = rawBlock.trim().removePrefix("\uFEFF")
+        if (payload.isEmpty()) continue
+        if (!isJobAutoFillJsonLdSafeToParse(payload)) continue
+        val tokener = JSONTokener(payload)
+        val root = runCatching { tokener.nextValue() }.getOrNull() ?: continue
+        val trailing = runCatching { tokener.nextClean() }.getOrNull()
+        if (trailing != '\u0000') continue
         jobAutoFillCollectPostings(root, postings)
     }
     if (postings.isEmpty()) return null

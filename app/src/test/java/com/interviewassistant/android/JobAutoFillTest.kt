@@ -367,6 +367,70 @@ class JobAutoFillTest {
     }
 
     @Test
+    fun oversizedJsonLdBlockIsSkippedAndFallsBackToOpenGraphMeta() {
+        val hugeDescription = "a".repeat(256 * 1024 + 1_024)
+        val html = """
+            <html><head>
+              <meta property="og:description" content="Oversized JSON-LD fallback summary.">
+              <script type="application/ld+json">
+              {"@type":"JobPosting","title":"Hidden Oversized Title","description":"$hugeDescription"}
+              </script>
+            </head><body><div id="root">Open role</div></body></html>
+        """.trimIndent()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.example.com")
+        assertTrue(text.contains("页面摘要：Oversized JSON-LD fallback summary."))
+        assertFalse(text.contains("岗位名称："))
+        assertFalse(text.contains("Hidden Oversized Title"))
+        assertFalse(text.contains("岗位描述："))
+        assertTrue(text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
+    }
+
+    @Test
+    fun deeplyNestedJsonLdIsRejectedAndFallsBackToOpenGraphMeta() {
+        val deepDescription = "[".repeat(64) + "\"deep\"" + "]".repeat(64)
+        val html = """
+            <html><head>
+              <meta property="og:description" content="Deep nesting fallback summary.">
+              <script type="application/ld+json">
+              {"@type":"JobPosting","title":"Deeply Nested Job","description":$deepDescription}
+              </script>
+            </head><body><div id="root">Open role</div></body></html>
+        """.trimIndent()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.example.com")
+        assertTrue(text.contains("页面摘要：Deep nesting fallback summary."))
+        assertFalse(text.contains("岗位名称："))
+        assertFalse(text.contains("Deeply Nested Job"))
+
+        val bracesInString = """
+            <html><head>
+              <script type="application/ld+json">
+              {"@type":"JobPosting","title":"Brace { Engineer }","description":"Handles [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[ and {{{{{{{{{{{{{{{{{{{{{{{{{{{{{{ safely."}
+              </script>
+            </head><body><p>Open role</p></body></html>
+        """.trimIndent()
+        val parsed = extractJobSourceText(bracesInString, "text/html", "jobs.example.com")
+        assertTrue(parsed.contains("岗位名称：Brace { Engineer }"))
+        assertTrue(parsed.contains("Handles [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[ and {{{{{{{{{{{{{{{{{{{{{{{{{{{{{{ safely."))
+    }
+
+    @Test
+    fun jsonLdWithTrailingGarbageIsRejectedAndFallsBackToOpenGraphMeta() {
+        val html = """
+            <html><head>
+              <meta property="og:description" content="Trailing garbage fallback summary.">
+              <script type="application/ld+json">
+              {"@type":"JobPosting","title":"Trailing Garbage Job","description":"Should not be parsed"} trailing-garbage
+              </script>
+            </head><body><div id="root">Open role</div></body></html>
+        """.trimIndent()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.example.com")
+        assertTrue(text.contains("页面摘要：Trailing garbage fallback summary."))
+        assertFalse(text.contains("岗位名称："))
+        assertFalse(text.contains("Trailing Garbage Job"))
+        assertFalse(text.contains("Should not be parsed"))
+    }
+
+    @Test
     fun plainBodyPageKeepsLegacyOutputWithoutStructuredOrMetaLabels() {
         val longBody = "Responsibilities: build Kotlin and Jetpack Compose features. ".repeat(10)
         val html = """
