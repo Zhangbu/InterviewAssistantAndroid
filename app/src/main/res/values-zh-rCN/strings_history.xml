@@ -113,6 +113,7 @@
     <string name="history_source_deepseek_asr">DeepSeek 转写</string>
     <string name="history_source_qwen_asr">千问转写</string>
     <string name="history_source_fun_asr">Fun-ASR 转写</string>
+    <string name="history_source_tencent_asr">腾讯云转写</string>
     <string name="history_source_manual">手动输入</string>
     <string name="history_source_mock_mic">模拟麦克风</string>
     <string name="history_speaker_self">本人</string>

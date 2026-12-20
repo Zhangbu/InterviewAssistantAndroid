@@ -139,4 +139,46 @@ class ProviderCatalogTest {
         assertEquals("", selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).activeCustomProviderId)
         assertTrue(selectSpeechRoute(funAsr, SpeechRouteMode.ONLINE_ONLY).providers.isEmpty())
     }
+
+    @Test fun tencentRealtimeOptionIsIndependentAndValidatesConfig() {
+        val tencent = Credentials(
+            deepSeekKey = "fake-text-secret",
+            model = "fake-text-model",
+            tencentAsrAppId = "1250000000",
+            tencentAsrSecretId = "AKIDfakeTencentSecretId",
+            tencentAsrSecretKey = "fake-tencent-secret-key-Qz7",
+            speechProviderId = TENCENT_ASR_ID,
+        )
+        assertEquals(TENCENT_ASR_ID, selectedSpeechProvider(tencent))
+        assertEquals(TENCENT_ASR_ID, onlineSpeechProviderId(tencent))
+        assertNull(asrConfigurationError(tencent))
+        assertNotNull(asrConfigurationError(tencent.copy(tencentAsrAppId = "")))
+        assertNotNull(asrConfigurationError(tencent.copy(tencentAsrAppId = "12ab")))
+        assertNotNull(asrConfigurationError(tencent.copy(tencentAsrSecretId = "")))
+        assertNotNull(asrConfigurationError(tencent.copy(tencentAsrSecretKey = "")))
+        assertNotNull(asrConfigurationError(tencent.copy(tencentAsrEngineModel = "16k_xx")))
+        assertNull(asrConfigurationError(tencent.copy(tencentAsrEngineModel = "16k_en")))
+        assertEquals(TENCENT_ASR_ENGINE_EN, resolveTencentAsrEngineModel(tencent.tencentAsrEngineModel, "en-US"))
+        assertEquals(TENCENT_ASR_ENGINE_ZH_EN, resolveTencentAsrEngineModel(tencent.tencentAsrEngineModel, "auto"))
+        assertEquals(TENCENT_ASR_ENGINE_ZH, resolveTencentAsrEngineModel(tencent.tencentAsrEngineModel, "zh-CN"))
+
+        val restored = credentialsFromJson(credentialsToJson(tencent))
+        assertEquals("1250000000", restored.tencentAsrAppId)
+        assertEquals("AKIDfakeTencentSecretId", restored.tencentAsrSecretId)
+        assertEquals("fake-tencent-secret-key-Qz7", restored.tencentAsrSecretKey)
+        assertEquals(TENCENT_ASR_ID, restored.speechProviderId)
+        assertEquals("fake-text-secret", restored.deepSeekKey)
+        assertEquals("fake-text-model", restored.model)
+        val rendered = tencent.toString()
+        assertFalse(rendered.contains("1250000000"))
+        assertFalse(rendered.contains("AKIDfakeTencentSecretId"))
+        assertFalse(rendered.contains("fake-tencent-secret-key-Qz7"))
+        assertFalse(rendered.contains("fake-text-secret"))
+
+        // Selecting Tencent ASR never changes the text model provider selection.
+        assertEquals("fake-text-model", selectSpeechRoute(tencent, SpeechRouteMode.ONLINE_ONLY).model)
+        assertEquals(DEEPSEEK_PROVIDER_ID, selectSpeechRoute(tencent, SpeechRouteMode.ONLINE_ONLY).activeProviderId)
+        assertEquals("", selectSpeechRoute(tencent, SpeechRouteMode.ONLINE_ONLY).activeCustomProviderId)
+        assertTrue(selectSpeechRoute(tencent, SpeechRouteMode.ONLINE_ONLY).providers.isEmpty())
+    }
 }

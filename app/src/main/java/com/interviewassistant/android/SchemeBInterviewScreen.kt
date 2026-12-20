@@ -429,6 +429,7 @@ internal fun InterviewScreen(
             DOUBAO_ASR_ID -> stringResource(R.string.asr_option_doubao)
             QWEN_ASR_ID -> stringResource(R.string.asr_option_qwen)
             FUN_ASR_ID -> stringResource(R.string.asr_option_fun)
+            TENCENT_ASR_ID -> stringResource(R.string.asr_option_tencent)
             else -> "DeepSeek ASR"
         }
     }
