@@ -626,6 +626,102 @@ class UpdatePolicyTest {
         assertEquals(2, metadataCalls)
     }
 
+    @Test fun cancelBeforeCommitWinsAtomicallyAndNormalCommitStillCaches() {
+        val version = "0.0.12"
+        val candidate = installed.copy(versionName = "0.0.11", versionCode = 39)
+        var apiCalls = 0
+        val client = github { request ->
+            apiCalls++
+            response(request, 200, JSONArray().put(release(version)).toString())
+        }
+        val cancelled = UpdateRequest()
+        var outcome: UpdateCheckResult? = null
+        var error: Throwable? = null
+        val worker = Thread {
+            try {
+                outcome = client.checkDetailed(candidate, false, cancelled)
+            } catch (failure: Throwable) {
+                error = failure
+            }
+        }.apply { isDaemon = true }
+        synchronized(cancelled) {
+            worker.start()
+            awaitBlockedOnCommit(worker)
+            cancelled.cancel()
+        }
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertNull(outcome)
+        assertTrue(error is CancellationException)
+        assertEquals(1, apiCalls)
+
+        val normal = client.checkDetailed(candidate, false, UpdateRequest())
+        assertEquals(version, normal.offer!!.release.version)
+        assertEquals(2, apiCalls)
+        val cached = client.checkDetailed(candidate, false, UpdateRequest())
+        assertEquals(version, cached.offer!!.release.version)
+        assertEquals(2, apiCalls)
+    }
+
+    @Test fun cancelBeforeCommitReleasesWinsAtomicallyAndNormalErrorPathStillCachesReleases() {
+        val version = "0.0.12"
+        val info = makeBuildInfo(version, 40, "a".repeat(64))
+        val candidateRelease = releaseWithId(402, version, assets = listOf(
+            asset(version, "build-info.txt", info.length, sha256(info.toByteArray())),
+        ))
+        val candidate = installed.copy(versionName = "0.0.11", versionCode = 39)
+        var apiCalls = 0
+        var metadataCalls = 0
+        val client = github { request ->
+            when (request.url.pathSegments.last()) {
+                "releases" -> {
+                    apiCalls++
+                    response(request, 200, JSONArray().put(candidateRelease).toString())
+                }
+                "build-info.txt" -> {
+                    metadataCalls++
+                    response(request, 500, "")
+                }
+                else -> error("Unexpected request ${request.url}")
+            }
+        }
+        val cancelled = UpdateRequest()
+        var outcome: UpdateCheckResult? = null
+        var error: Throwable? = null
+        val worker = Thread {
+            try {
+                outcome = client.checkDetailed(candidate, false, cancelled)
+            } catch (failure: Throwable) {
+                error = failure
+            }
+        }.apply { isDaemon = true }
+        synchronized(cancelled) {
+            worker.start()
+            awaitBlockedOnCommit(worker)
+            cancelled.cancel()
+        }
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertNull(outcome)
+        assertTrue(error is CancellationException)
+        assertEquals(1, apiCalls)
+        assertEquals(1, metadataCalls)
+
+        val failure = assertThrows(UpdateFailure::class.java) {
+            client.checkDetailed(candidate, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.GENERIC, failure.kind)
+        assertEquals(2, apiCalls)
+        assertEquals(2, metadataCalls)
+
+        val cachedFailure = assertThrows(UpdateFailure::class.java) {
+            client.checkDetailed(candidate, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.GENERIC, cachedFailure.kind)
+        assertEquals(2, apiCalls)
+        assertEquals(3, metadataCalls)
+    }
+
     @Test fun persistedCooldownAppliesToNewUpdaterInstance() {
         val clock = 1_700_000_000_000L
         val store = MemoryCooldownStore()
@@ -736,6 +832,16 @@ class UpdatePolicyTest {
         .put("id", name.hashCode().toLong() and 0xffffffffL).put("name", name).put("size", size).put("state", "uploaded")
         .put("browser_download_url", "https://github.com/${UpdatePolicy.REPOSITORY}/releases/download/v$version/$name")
         .put("digest", sha?.let { "sha256:$it" } ?: JSONObject.NULL)
+
+    private fun awaitBlockedOnCommit(worker: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (worker.state == Thread.State.BLOCKED) return
+            if (!worker.isAlive) break
+            Thread.sleep(2)
+        }
+        throw AssertionError("Check thread did not block on the request commit lock (state=${worker.state})")
+    }
 
     private fun github(response: (Request) -> Response) = githubWith(response = response)
 

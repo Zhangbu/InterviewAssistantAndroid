@@ -43,8 +43,24 @@ internal class UpdateRequest {
     val isCancelled get() = cancelled
 
     fun cancel() {
-        cancelled = true
-        active?.cancel()
+        val call: Call?
+        synchronized(this) {
+            cancelled = true
+            call = active
+        }
+        call?.cancel()
+    }
+
+    /**
+     * Serializes cache commits with [cancel]. Cancellation that acquires this lock first makes
+     * the checkpoint throw before [block] runs; a commit that acquires it first finishes its
+     * in-memory writes before cancel can return. [block] must never perform network I/O.
+     */
+    fun commitIfActive(block: () -> Unit) {
+        synchronized(this) {
+            checkpoint()
+            block()
+        }
     }
 
     fun checkpoint() {
@@ -147,17 +163,19 @@ internal class GitHubUpdates(
     private fun commitReleases(batch: CacheBatch, request: UpdateRequest) {
         if (batch.releases.isEmpty()) return
         synchronized(cacheLock) {
-            request.checkpoint()
-            releaseCache.putAll(batch.releases)
+            request.commitIfActive {
+                releaseCache.putAll(batch.releases)
+            }
         }
     }
 
     private fun commit(batch: CacheBatch, request: UpdateRequest) {
         synchronized(cacheLock) {
-            request.checkpoint()
-            releaseCache.putAll(batch.releases)
-            metadataCache.putAll(batch.metadata)
-            sizeCache.putAll(batch.sizes)
+            request.commitIfActive {
+                releaseCache.putAll(batch.releases)
+                metadataCache.putAll(batch.metadata)
+                sizeCache.putAll(batch.sizes)
+            }
         }
     }
 
