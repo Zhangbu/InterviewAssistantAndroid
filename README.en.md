@@ -124,11 +124,40 @@ On **Prepare**, look under **Preparation & connection**. Open **Session material
 - Vision analysis sends the confirmed screenshots (in the confirmed order and count) and prompt to the provider/model and concrete target endpoint shown in the confirmation dialog only after explicit confirmation; the dialog never shows the API key. Consent binds the concrete target endpoint, provider identity, model, protocol, focus, and image order; editing a base URL or switching to a same-named provider at a different address is refused and requires a fresh confirmation, and each confirmation is single-use. Changing images, order, question type, or recognition mode, cancelling, leaving the page, opening model settings, or the app entering the background (`onStop`) invalidates pending and confirmed consent and cancels active OCR/network requests; late results are ignored while images and OCR drafts are preserved.
 - Screenshots may contain personal information; process only images you are authorized to use. Online requests may incur provider fees. The app does not log or print image content, recognized text, API keys, or model responses. See [PRIVACY.md](PRIVACY.md).
 
+## 🔐 Encrypted config migration (CFG-01, planned for v0.0.13)
+
+> **Release status:** Encrypted config migration (CFG-01, Jira AI-121) is planned for `v0.0.13` and **has not been released yet**. The current formal release remains [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), and its release record is unchanged. This capability is not included in the `v0.0.12` formal release.
+
+**Entry and steps**
+
+1. On **Prepare**, open **Model config** and find the **Encrypted Config Migration** card. Export uses the configuration already saved on this device; save pending edits first.
+2. Enter and confirm an export passphrase (at least 8 characters). **Include API keys and access tokens (default off)** is unchecked by default; the exported file contains API keys and access tokens only when you explicitly check it. When unchecked, only non-secret service configuration is exported, with keys and key-derived model catalogs/caches removed.
+3. Tap **Export encrypted file** and save the `.iacfg` encrypted file through the system file picker (default filename `interview-config-<time>.iacfg`). Cancelling or a failed export does not change the current configuration.
+4. On the target device, open the same card, enter the import passphrase, and tap **Choose encrypted file and preview**. After the passphrase is verified and the file passes validation, an in-memory import preview shows the export time, app version, whether secrets are included, text model, vision model, custom provider count and names, and speech provider/route/recognition language; nothing is applied yet.
+5. Review the preview and tap **Apply import** to merge, atomically save through the Android Keystore-protected credential store on this device, and reload the UI. Cancelling, dismissing the preview, a wrong passphrase, tampering or damage, unsupported format or version, an oversized file, an invalid decrypted payload, read/write failure, or save failure never changes the existing configuration.
+
+**Passphrase protection and file format**
+
+- Export passphrases must be at least 8 characters and both entries must match; passphrases cannot be recovered, so choose one you can remember that is not easy to guess.
+- Files derive the key with `PBKDF2-HMAC-SHA256` (16-byte random salt, 210,000 iterations by default, with import validation accepting 100,000–1,000,000) and use `AES-256-GCM` (12-byte random nonce, 128-bit authentication tag, envelope header as AAD) authenticated encryption; every export generates a fresh random salt and nonce.
+- Exported files contain only the ciphertext envelope and no plaintext configuration. Passphrases and decrypted configuration stay in memory only and are never written to logs or transmitted over the network.
+
+**Migration scope and security notes**
+
+- Migration covers only text, vision, and speech service configuration: model providers, service endpoints, model lists and current selections, speech routes, and online ASR service settings. It excludes device keys, pairing identities, interview sessions, resumes, and personal profile data, and does not migrate other app data.
+- When secrets are not included, import brings in no API keys or tokens; the target device keeps its existing keys only for a provider whose endpoint and protocol are both unchanged. If the endpoint or protocol changed, keys are cleared and key-derived model catalogs/caches are dropped so keys cannot be sent to a changed address.
+- Checking the include-secrets option exports API keys and access tokens: anyone who has both the file and the passphrase can recover those credentials. Migrate only between trusted devices, keep or delete extra copies safely after use, and do not share config files or passphrases through public channels.
+- A wrong passphrase or a tampered/damaged file never applies a partial configuration; export again and verify the passphrase. Before migrating, confirm the target device's existing configuration and keep a working configuration if needed.
+
+**Verification status (development branch)**
+
+- On the development branch, this planned feature has passed the offline full JVM unit-test run (921/921, including 12 encrypted-config-migration tests covering fake-data round trips, wrong passphrase/tampering/format failures, cancellation and save failures without changing the configuration, and not retaining keys on endpoint changes in secret-free imports) and the offline `:app:assembleDebug` build. It has not yet completed independent review, real-device installation verification, or user acceptance, and has not been formally released. Those results are from the existing test run of the implementation commit; this README-only update did not re-run code tests.
+
 ## 📥 Download the APK
 
 Download the APK and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/tokayye/InterviewAssistantAndroid/releases). Formal releases and prereleases both ship a Debug-signed APK (same stable signing key); an in-place update requires the same signing certificate as the installed app. If Android reports a signature mismatch, back up your data before deciding how to handle the existing installation. Production distribution requires a maintainer-managed release signing key.
 
-> **Release status:** GitHub Releases is the only source of published versions. The current formal release is [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), with release assets `InterviewAssistantAndroid-0.0.12.apk`, `InterviewAssistantAndroid-0.0.12-offline.apk`, `build-info.txt`, `SHA256SUMS.txt`, `third-party-licenses.zip`, and `THIRD_PARTY_NOTICES.md`; after downloading, verify the APK against `SHA256SUMS.txt` or the digest shown on the Release page. `v0.0.12` upgrades directly from `v0.0.11` (`versionCode` 39) with the same signing key and local data preserved (`v0.0.10` was delivered by a separate question-bank repository).
+> **Release status:** GitHub Releases is the only source of published versions. The current formal release is [`v0.0.12`](https://github.com/tokayye/InterviewAssistantAndroid/releases/tag/v0.0.12) (`versionCode` 40), with release assets `InterviewAssistantAndroid-0.0.12.apk`, `InterviewAssistantAndroid-0.0.12-offline.apk`, `build-info.txt`, `SHA256SUMS.txt`, `third-party-licenses.zip`, and `THIRD_PARTY_NOTICES.md`; after downloading, verify the APK against `SHA256SUMS.txt` or the digest shown on the Release page. `v0.0.12` upgrades directly from `v0.0.11` (`versionCode` 39) with the same signing key and local data preserved (`v0.0.10` was delivered by a separate question-bank repository). `v0.0.13` is still a planned version and has not been released; encrypted config migration (CFG-01, Jira AI-121) is planned for `v0.0.13` and is not included in the current `v0.0.12` formal release.
 
 An upgrade also requires a higher `versionCode` than the installed build. Changing display-version numbering must not reset this counter. Check the version code and certificate before proceeding; do not uninstall or clear data to work around a lower version code.
 
