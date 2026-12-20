@@ -114,6 +114,7 @@ class MainActivity : ComponentActivity() {
     private val projects by viewModels<ProjectLibraryViewModel>()
     private val mockInterview by viewModels<MockInterviewViewModel>()
     private val screenshotQa by viewModels<ScreenshotQaViewModel>()
+    private val jobAnalysis by viewModels<JobAnalysisViewModel>()
     private val updates by viewModels<AppUpdateViewModel>()
     private val updateSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         updates.settingsReturned()
@@ -133,6 +134,7 @@ class MainActivity : ComponentActivity() {
     private var showSetup by mutableStateOf(false)
     private var showMockInterview by mutableStateOf(false)
     private var showScreenshotQa by mutableStateOf(false)
+    private var showJobAnalysis by mutableStateOf(false)
     private var openMockProviderSettings by mutableStateOf(false)
     private var settingsRevision by mutableStateOf(0)
     private var localModeRevision by mutableStateOf(0)
@@ -165,6 +167,17 @@ class MainActivity : ComponentActivity() {
     }
     private val screenshotQaImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
         screenshotQa.onImagesPicked(uris)
+    }
+    private val jobAutoFillImagePicker = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(JOB_AUTOFILL_MAX_IMAGES),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            jobAnalysis.startScreenshotAutoFill(
+                uris.take(JOB_AUTOFILL_MAX_IMAGES).mapIndexed { index, uri ->
+                    JobAutoFillImage(uri.toString(), "Screenshot ${index + 1}")
+                },
+            )
+        }
     }
     private var pendingMockJdBaseline: String? = null
     private var pendingExportSessionId: String? = null
@@ -477,6 +490,7 @@ class MainActivity : ComponentActivity() {
             )
         showMockInterview = savedInstanceState?.getBoolean("show_mock_interview") ?: false
         showScreenshotQa = savedInstanceState?.getBoolean("show_screenshot_qa") ?: false
+        showJobAnalysis = savedInstanceState?.getBoolean("show_job_analysis") ?: false
         pendingMockJdBaseline = savedInstanceState?.getString("pending_mock_jd_baseline")
         pendingExportSessionId = savedInstanceState?.getString("pending_export_session_id")
         pendingExportFormat = savedInstanceState?.getString("pending_export_format")
@@ -499,6 +513,7 @@ class MainActivity : ComponentActivity() {
                     val offlineModel by modelStore.state.collectAsState()
                     val mockState by mockInterview.state.collectAsState()
                     val screenshotQaState by screenshotQa.state.collectAsState()
+                    val jobAnalysisState by jobAnalysis.state.collectAsState()
                     var showUpdates by rememberSaveable { mutableStateOf(false) }
                     LaunchedEffect(Unit) {
                         delay(2_000)
@@ -539,6 +554,19 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(showScreenshotQa, settingsRevision) {
                         if (showScreenshotQa) screenshotQa.refreshProviders()
                     }
+                    LaunchedEffect(showJobAnalysis, settingsRevision) {
+                        if (showJobAnalysis) jobAnalysis.refreshProviders()
+                    }
+                    LaunchedEffect(showJobAnalysis, session.resumes, session.selectedResumeId, projectState.documents) {
+                        if (showJobAnalysis) {
+                            val resume = session.resumes.firstOrNull { it.id == session.selectedResumeId }
+                            jobAnalysis.syncSources(
+                                resumeName = resume?.name.orEmpty(),
+                                resumeText = resume?.contextText.orEmpty(),
+                                projects = projectState.documents,
+                            )
+                        }
+                    }
                     if (showScreenshotQa) {
                         ScreenshotQaScreen(
                             state = screenshotQaState,
@@ -573,6 +601,53 @@ class MainActivity : ComponentActivity() {
                                 showScreenshotQa = false
                                 openMockProviderSettings = true
                             },
+                        )
+                    } else if (showJobAnalysis) {
+                        JobAnalysisScreen(
+                            state = jobAnalysisState,
+                            onBack = {
+                                jobAnalysis.onPageLeft()
+                                showJobAnalysis = false
+                            },
+                            onSelectJob = jobAnalysis::selectJob,
+                            onCreateJob = { jobAnalysis.createJob() },
+                            onDeleteJob = jobAnalysis::deleteJob,
+                            onTabChange = jobAnalysis::setTab,
+                            onTitleChange = jobAnalysis::updateTitle,
+                            onCompanyChange = jobAnalysis::updateCompany,
+                            onJdChange = jobAnalysis::updateJd,
+                            onStageChange = jobAnalysis::updateStage,
+                            onNotesChange = jobAnalysis::updateNotes,
+                            onImportSessionJd = { jobAnalysis.updateJd(session.jd) },
+                            canImportSessionJd = session.jd.isNotBlank(),
+                            onSyncToSessionJd = {
+                                val jd = jobAnalysisState.selectedJob?.jdText.orEmpty()
+                                if (jd.isNotBlank()) {
+                                    interview.setJd(jd)
+                                    Toast.makeText(this, getString(R.string.job_analysis_sync_session_jd_done), Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onAnalyzeLocal = jobAnalysis::analyzeLocal,
+                            onAnalyzeAi = jobAnalysis::analyzeWithAi,
+                            onClearSection = jobAnalysis::clearSection,
+                            onCancelActive = jobAnalysis::cancelActive,
+                            onUrlAutoFill = jobAnalysis::startUrlAutoFill,
+                            onPickScreenshot = {
+                                jobAutoFillImagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            onCopy = { text ->
+                                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Job analysis", text))
+                                Toast.makeText(this, getString(R.string.job_analysis_copied), Toast.LENGTH_SHORT).show()
+                            },
+                            onOpenProviderSettings = {
+                                jobAnalysis.onPageLeft()
+                                showJobAnalysis = false
+                                openMockProviderSettings = true
+                            },
+                            onResetStorage = jobAnalysis::resetStorage,
                         )
                     } else if (showMockInterview) {
                          val mockProjectState by projects.state.collectAsState()
@@ -703,6 +778,7 @@ class MainActivity : ComponentActivity() {
                          changeUiLanguage = ::changeUiLanguage,
                          openMockInterview = { showMockInterview = true },
                          openScreenshotQa = { showScreenshotQa = true },
+                         openJobAnalysis = { showJobAnalysis = true },
                          openProviderSettingsRequest = openMockProviderSettings,
                          clearProviderSettingsRequest = { openMockProviderSettings = false },
                          modelStore = modelStore,
@@ -768,7 +844,8 @@ class MainActivity : ComponentActivity() {
                 mock.recording.isActive || mock.isSubmitting ||
                 showMockInterview && mock.stage == MockInterviewUiStage.ANSWERING ||
                 screenshotQa.state.value.isBusy || screenshotQa.state.value.pendingConsent != null ||
-                screenshotQa.state.value.approvedConsentFingerprint != null ->
+                screenshotQa.state.value.approvedConsentFingerprint != null ||
+                jobAnalysis.state.value.isBusy ->
                 getString(R.string.update_blocker_active_session)
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || isFinishing || isDestroyed ->
                 getString(R.string.update_blocker_return_to_dialog)
@@ -791,6 +868,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("show_first_run_setup", showSetup)
         outState.putBoolean("show_mock_interview", showMockInterview)
         outState.putBoolean("show_screenshot_qa", showScreenshotQa)
+        outState.putBoolean("show_job_analysis", showJobAnalysis)
         outState.putString("pending_mock_jd_baseline", pendingMockJdBaseline)
         outState.putString("pending_export_session_id", pendingExportSessionId)
         outState.putString("pending_export_format", pendingExportFormat.name)
@@ -814,6 +892,7 @@ class MainActivity : ComponentActivity() {
         interview.cancelJdOcr(preserveDraft = true)
         mockInterview.onHostBackgrounded()
         screenshotQa.onHostStopped()
+        jobAnalysis.onHostStopped()
         super.onStop()
     }
 

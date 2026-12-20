@@ -151,6 +151,13 @@
     <string name="runtime_update_metadata_size">GitHub release metadata size does not match</string>
     <string name="runtime_update_untrusted_redirect">The GitHub asset redirected to an untrusted address</string>
     <string name="runtime_update_rate_limited">GitHub API rate limit reached. Try again later.</string>
+    <string name="runtime_update_asset_rate_limited">GitHub attachment requests are rate-limited. Try again later.</string>
+    <string name="runtime_update_prerelease_rate_limited">GitHub API is rate-limited, so test releases cannot be checked right now. Try again later or open the GitHub release page.</string>
+    <string name="runtime_update_fallback_invalid">Could not verify the official latest stable release information. Open the GitHub release page.</string>
+    <string name="runtime_update_fallback_size_invalid">The official latest stable APK size is invalid. Open the GitHub release page.</string>
+    <string name="runtime_update_fallback_used">GitHub API is rate-limited. Checked the official latest stable release channel instead.</string>
+    <string name="runtime_update_fallback_no_update">GitHub API is rate-limited. The official latest stable release is not newer than the installed version.</string>
+    <string name="runtime_update_manual_throttled">Checks are too frequent. Try again shortly.</string>
     <string name="runtime_update_empty_response">Empty update response</string>
     <string name="runtime_update_redirect_limit">The GitHub asset redirected too many times</string>
     <string name="runtime_update_download_oversize">The download exceeds the release asset size</string>
