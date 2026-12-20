@@ -1442,4 +1442,21 @@ class JobAutoFillTest {
             "http/https", "onStop", "1–3", "vision model", "text model", "auto-fill", "anti-bot", "compact",
         ).forEach { marker -> assertTrue("README.en.md missing $marker", enReadme.contains(marker)) }
     }
+
+    @Test
+    fun jobAnalysisScreenRendersSingleNewJobButtonInJobsCard() {
+        fun source(path: String): String = listOf(File("src/main/java/com/interviewassistant/android/$path"),
+            File("app/src/main/java/com/interviewassistant/android/$path"))
+            .firstOrNull { it.isFile }?.readText() ?: error("$path not found")
+        val screen = source("JobAnalysisScreen.kt")
+        val jobsCard = screen.substringAfter("SchemeBCard(title = jobsTitle)")
+            .substringBefore("if (state.error.isNotBlank())")
+        assertEquals(1, Regex("R\\.string\\.job_analysis_jobs_empty").findAll(screen).count())
+        assertTrue(jobsCard.contains("R.string.job_analysis_jobs_empty"))
+        assertTrue(jobsCard.contains("SchemeBPrimaryButton("))
+        assertTrue(jobsCard.contains("SchemeBSecondaryButton("))
+        assertEquals(2, Regex("R\\.string\\.job_analysis_new_job").findAll(jobsCard).count())
+        assertTrue(jobsCard.contains("val canCreateJob = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS"))
+        assertFalse(screen.contains("if (job == null)"))
+    }
 }

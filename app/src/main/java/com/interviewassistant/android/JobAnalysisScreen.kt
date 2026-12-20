@@ -353,11 +353,18 @@ internal fun JobAnalysisScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
+                val canCreateJob = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS
                 if (state.jobs.isEmpty()) {
                     Text(
                         text = stringResource(R.string.job_analysis_jobs_empty),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.inkSecondary,
+                    )
+                    SchemeBPrimaryButton(
+                        text = stringResource(R.string.job_analysis_new_job),
+                        onClick = onCreateJob,
+                        enabled = canCreateJob,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
                     FlowRow(
@@ -382,14 +389,14 @@ internal fun JobAnalysisScreen(
                             )
                         }
                     }
+                    SchemeBSecondaryButton(
+                        text = stringResource(R.string.job_analysis_new_job),
+                        onClick = onCreateJob,
+                        enabled = canCreateJob,
+                        irisTint = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-                SchemeBSecondaryButton(
-                    text = stringResource(R.string.job_analysis_new_job),
-                    onClick = onCreateJob,
-                    enabled = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS,
-                    irisTint = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
         }
 
@@ -433,22 +440,7 @@ internal fun JobAnalysisScreen(
         }
 
         val job = state.selectedJob
-        if (job == null) {
-            if (!state.storageCorrupted) {
-                SchemeBCard {
-                    Text(
-                        text = stringResource(R.string.job_analysis_jobs_empty),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                    )
-                    SchemeBPrimaryButton(
-                        text = stringResource(R.string.job_analysis_new_job),
-                        onClick = onCreateJob,
-                        enabled = !state.isBusy,
-                    )
-                }
-            }
-        } else {
+        if (job != null) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
