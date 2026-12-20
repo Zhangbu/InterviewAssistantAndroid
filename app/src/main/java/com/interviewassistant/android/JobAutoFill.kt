@@ -5,6 +5,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 
@@ -202,6 +203,272 @@ internal fun looksLikeLoginOrAntiBotWall(text: String): Boolean {
     return LOGIN_WALL_MARKERS.any { lowered.contains(it) }
 }
 
+private const val JOB_AUTOFILL_SHORT_BODY_CHARS = 400
+
+private val JOB_AUTOFILL_JSON_LD_SCRIPT = Regex(
+    "(?is)<script\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(.*?)</script\\s*>",
+)
+private val JOB_AUTOFILL_META_TAG = Regex(
+    "(?is)<meta\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)/?>",
+)
+private val JOB_AUTOFILL_HTML_ATTRIBUTE = Regex(
+    "([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))",
+)
+
+private data class JobAutoFillPageMeta(
+    val ogTitle: String = "",
+    val ogDescription: String = "",
+    val description: String = "",
+) {
+    val isEmpty: Boolean
+        get() = ogTitle.isBlank() && ogDescription.isBlank() && description.isBlank()
+}
+
+private data class JobAutoFillJobPosting(
+    val title: String = "",
+    val companyName: String = "",
+    val industry: String = "",
+    val location: String = "",
+    val employmentType: String = "",
+    val description: String = "",
+) {
+    val isEmpty: Boolean
+        get() = title.isBlank() && companyName.isBlank() && industry.isBlank() && location.isBlank() &&
+            employmentType.isBlank() && description.isBlank()
+}
+
+private fun parseJobAutoFillHtmlAttributes(raw: String): Map<String, String> {
+    val attributes = LinkedHashMap<String, String>()
+    JOB_AUTOFILL_HTML_ATTRIBUTE.findAll(raw).forEach { match ->
+        val name = match.groupValues[1].lowercase(Locale.ROOT)
+        if (!attributes.containsKey(name)) {
+            val value = match.groups[2]?.value ?: match.groups[3]?.value ?: match.groups[4]?.value ?: ""
+            attributes[name] = value
+        }
+    }
+    return attributes
+}
+
+private fun jobAutoFillCleanInline(raw: String): String =
+    KnowledgeHtmlExtractor.decodeEntities(raw)
+        .replace('\u00A0', ' ')
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+private fun jobAutoFillHtmlToPlainText(raw: String): String {
+    if (raw.isBlank()) return ""
+    var text = raw.replace("\r\n", "\n").replace('\r', '\n')
+    text = Regex("(?is)<(script|style|noscript|svg)\\b[^>]*>.*?</\\1\\s*>").replace(text, " ")
+    text = Regex("(?is)<br\\s*/?>").replace(text, "\n")
+    text = Regex("(?is)<li\\b[^>]*>").replace(text, "\n- ")
+    text = Regex("(?is)</(?:p|div|li|ul|ol|tr|section|article|main|blockquote|pre|h[1-6])\\s*>").replace(text, "\n")
+    text = Regex("(?is)<[^>]+>").replace(text, " ")
+    text = KnowledgeHtmlExtractor.decodeEntities(text).replace('\u00A0', ' ')
+    val lines = text.lines().map { line -> line.replace(Regex("[ \\t\\f\\u000B]+"), " ").trim() }
+    val output = StringBuilder()
+    var pendingBlank = false
+    lines.forEach { line ->
+        if (line.isBlank()) {
+            if (output.isNotEmpty()) pendingBlank = true
+        } else {
+            if (pendingBlank && output.isNotEmpty()) output.append('\n')
+            output.append(line).append('\n')
+            pendingBlank = false
+        }
+    }
+    return output.toString().trim()
+}
+
+private fun extractJobAutoFillPageMeta(html: String): JobAutoFillPageMeta {
+    var ogTitle = ""
+    var ogDescription = ""
+    var description = ""
+    JOB_AUTOFILL_META_TAG.findAll(html).forEach { match ->
+        val attributes = parseJobAutoFillHtmlAttributes(match.groupValues[1])
+        val content = jobAutoFillCleanInline(attributes["content"].orEmpty())
+        if (content.isBlank()) return@forEach
+        val property = attributes["property"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val name = attributes["name"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        when {
+            property == "og:title" && ogTitle.isBlank() -> ogTitle = content
+            property == "og:description" && ogDescription.isBlank() -> ogDescription = content
+            name == "description" && description.isBlank() -> description = content
+        }
+    }
+    return JobAutoFillPageMeta(ogTitle, ogDescription, description)
+}
+
+private fun jobAutoFillJsonRawString(value: Any?): String = when (value) {
+    is String -> value
+    is Number -> value.toString()
+    else -> ""
+}
+
+private fun jobAutoFillJsonText(value: Any?): String = when (value) {
+    is String -> jobAutoFillCleanInline(value)
+    is Number -> value.toString()
+    is Boolean -> value.toString()
+    is JSONObject -> listOf("name", "alternateName", "addressCountry", "addressRegion", "addressLocality", "address")
+        .firstNotNullOfOrNull { key -> jobAutoFillJsonText(value.opt(key)).takeIf(String::isNotBlank) }
+        .orEmpty()
+    is JSONArray -> (0 until minOf(value.length(), 20))
+        .mapNotNull { index -> jobAutoFillJsonText(value.opt(index)).takeIf(String::isNotBlank) }
+        .distinctBy { it.lowercase(Locale.ROOT) }
+        .joinToString(", ")
+    else -> ""
+}
+
+private fun jobAutoFillJsonTextList(value: Any?, limit: Int = 20): List<String> = when (value) {
+    is JSONArray -> (0 until minOf(value.length(), limit)).flatMap { jobAutoFillJsonTextList(value.opt(it), limit) }
+    else -> jobAutoFillJsonText(value).takeIf(String::isNotBlank)?.let(::listOf).orEmpty()
+}
+
+private fun jobAutoFillIsJobPostingType(value: Any?): Boolean = when (value) {
+    is String -> value.trim().substringAfterLast('/').substringAfterLast('#').equals("JobPosting", ignoreCase = true)
+    is JSONArray -> (0 until minOf(value.length(), 10)).any { jobAutoFillIsJobPostingType(value.opt(it)) }
+    else -> false
+}
+
+private fun jobAutoFillCollectPostings(node: Any?, out: MutableList<JSONObject>, depth: Int = 0) {
+    if (depth > 4 || out.size >= 8) return
+    when (node) {
+        is JSONArray -> {
+            val count = minOf(node.length(), 50)
+            for (index in 0 until count) {
+                jobAutoFillCollectPostings(node.opt(index), out, depth + 1)
+            }
+        }
+        is JSONObject -> {
+            if (jobAutoFillIsJobPostingType(node.opt("@type"))) out += node
+            val graph = node.opt("@graph")
+            if (graph != null) jobAutoFillCollectPostings(graph, out, depth + 1)
+        }
+    }
+}
+
+private fun jobAutoFillJsonLdAddress(value: Any?): String = when (value) {
+    is String -> jobAutoFillCleanInline(value)
+    is JSONObject -> {
+        val parts = LinkedHashSet<String>()
+        listOf("streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry").forEach { key ->
+            val part = jobAutoFillJsonText(value.opt(key))
+            if (part.isNotBlank()) parts += part
+        }
+        parts.joinToString(", ")
+    }
+    is JSONArray -> (0 until minOf(value.length(), 10))
+        .mapNotNull { index -> jobAutoFillJsonLdAddress(value.opt(index)).takeIf(String::isNotBlank) }
+        .distinctBy { it.lowercase(Locale.ROOT) }
+        .joinToString(", ")
+    else -> ""
+}
+
+private fun jobAutoFillJsonLdLocations(value: Any?, limit: Int = 10): List<String> {
+    val places = mutableListOf<String>()
+    fun visit(node: Any?, depth: Int) {
+        if (depth > 4 || places.size >= limit) return
+        when (node) {
+            is JSONArray -> {
+                val count = minOf(node.length(), limit)
+                for (index in 0 until count) visit(node.opt(index), depth + 1)
+            }
+            is JSONObject -> {
+                val parts = LinkedHashSet<String>()
+                val address = jobAutoFillJsonLdAddress(node.opt("address"))
+                val name = jobAutoFillJsonText(node.opt("name"))
+                if (name.isNotBlank() && !address.contains(name, ignoreCase = true)) parts += name
+                if (address.isNotBlank()) parts += address
+                if (parts.isNotEmpty()) places += parts.joinToString(", ")
+            }
+            is String -> {
+                val text = jobAutoFillCleanInline(node)
+                if (text.isNotBlank()) places += text
+            }
+        }
+    }
+    visit(value, 0)
+    return places.distinctBy { it.lowercase(Locale.ROOT) }
+}
+
+private fun jobAutoFillEmploymentTypeLabel(raw: String): String {
+    val token = jobAutoFillCleanInline(raw)
+    if (token.isBlank()) return ""
+    val key = token.uppercase(Locale.ROOT).replace('-', '_').replace(' ', '_')
+    val label = when (key) {
+        "FULL_TIME" -> "Full-time"
+        "PART_TIME" -> "Part-time"
+        "CONTRACTOR", "CONTRACT" -> "Contract"
+        "TEMPORARY" -> "Temporary"
+        "INTERN", "INTERNSHIP" -> "Internship"
+        "VOLUNTEER" -> "Volunteer"
+        "PER_DIEM" -> "Per diem"
+        else -> token
+    }
+    return if (label.equals(token, ignoreCase = true)) label else "$label ($token)"
+}
+
+private fun jobAutoFillLocationTypeLabel(raw: String): String {
+    val token = jobAutoFillCleanInline(raw)
+    if (token.isBlank()) return ""
+    val key = token.uppercase(Locale.ROOT).replace('-', '_').replace(' ', '_')
+    val label = if (key == "TELECOMMUTE" || key == "REMOTE") "Remote" else token
+    return if (label.equals(token, ignoreCase = true)) label else "$label ($token)"
+}
+
+private fun extractJobAutoFillJobPostingFields(posting: JSONObject): JobAutoFillJobPosting {
+    val title = jobAutoFillJsonText(posting.opt("title"))
+    val company = jobAutoFillJsonText(posting.opt("hiringOrganization"))
+    val industry = jobAutoFillJsonTextList(posting.opt("industry")).joinToString(", ")
+    val locationParts = mutableListOf<String>()
+    locationParts += jobAutoFillJsonLdLocations(posting.opt("jobLocation"))
+    jobAutoFillJsonTextList(posting.opt("jobLocationType"))
+        .map(::jobAutoFillLocationTypeLabel)
+        .filter(String::isNotBlank)
+        .distinctBy { it.lowercase(Locale.ROOT) }
+        .forEach { locationParts += it }
+    val applicant = jobAutoFillJsonText(posting.opt("applicantLocationRequirements"))
+    if (applicant.isNotBlank()) locationParts += "Applicant location: $applicant"
+    val employment = jobAutoFillJsonTextList(posting.opt("employmentType"))
+        .map(::jobAutoFillEmploymentTypeLabel)
+        .filter(String::isNotBlank)
+        .distinctBy { it.lowercase(Locale.ROOT) }
+        .joinToString(", ")
+    val description = jobAutoFillHtmlToPlainText(jobAutoFillJsonRawString(posting.opt("description")))
+        .take(JOB_AUTOFILL_MAX_SOURCE_CHARS)
+    return JobAutoFillJobPosting(
+        title = title,
+        companyName = company,
+        industry = industry,
+        location = locationParts.joinToString("; "),
+        employmentType = employment,
+        description = description,
+    )
+}
+
+private fun extractJobAutoFillJobPosting(html: String): JobAutoFillJobPosting? {
+    val postings = mutableListOf<JSONObject>()
+    JOB_AUTOFILL_JSON_LD_SCRIPT.findAll(html).forEach { match ->
+        val attributes = parseJobAutoFillHtmlAttributes(match.groupValues[1])
+        val scriptType = attributes["type"]?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        if (scriptType != "application/ld+json") return@forEach
+        val payload = match.groupValues[2].trim().removePrefix("\uFEFF")
+        if (payload.isEmpty()) return@forEach
+        val root = runCatching { JSONTokener(payload).nextValue() }.getOrNull() ?: return@forEach
+        jobAutoFillCollectPostings(root, postings)
+    }
+    if (postings.isEmpty()) return null
+    val fields = postings.map(::extractJobAutoFillJobPostingFields)
+    val merged = JobAutoFillJobPosting(
+        title = fields.firstNotNullOfOrNull { it.title.takeIf(String::isNotBlank) }.orEmpty(),
+        companyName = fields.firstNotNullOfOrNull { it.companyName.takeIf(String::isNotBlank) }.orEmpty(),
+        industry = fields.firstNotNullOfOrNull { it.industry.takeIf(String::isNotBlank) }.orEmpty(),
+        location = fields.firstNotNullOfOrNull { it.location.takeIf(String::isNotBlank) }.orEmpty(),
+        employmentType = fields.firstNotNullOfOrNull { it.employmentType.takeIf(String::isNotBlank) }.orEmpty(),
+        description = fields.firstNotNullOfOrNull { it.description.takeIf(String::isNotBlank) }.orEmpty(),
+    )
+    return merged.takeIf { !it.isEmpty }
+}
+
 internal fun extractJobSourceText(body: String, contentType: String, fallbackTitle: String): String {
     val lowerType = contentType.lowercase(Locale.ROOT)
     val trimmed = body.trimStart()
@@ -211,16 +478,86 @@ internal fun extractJobSourceText(body: String, contentType: String, fallbackTit
             trimmed.contains("<p", ignoreCase = true) ||
             trimmed.contains("<div", ignoreCase = true))
     if (!looksLikeHtml) return body.trim()
-    return runCatching {
-        val parsed = KnowledgeHtmlExtractor.extract(body, fallbackTitle)
-        val bodyText = parsed.sections.joinToString("\n\n") { it.text.trim() }.trim()
-        val title = parsed.suggestedTitle.trim()
-        if (title.isNotBlank() && title != fallbackTitle && !bodyText.contains(title, ignoreCase = true)) {
-            "标题：$title\n\n$bodyText".trim()
-        } else {
-            bodyText
+    val parsed = runCatching { KnowledgeHtmlExtractor.extract(body, fallbackTitle) }.getOrNull()
+    val bodyText = parsed?.sections?.joinToString("\n\n") { it.text.trim() }?.trim().orEmpty()
+        .take(JOB_AUTOFILL_MAX_SOURCE_CHARS).trim()
+    val title = parsed?.suggestedTitle?.trim().orEmpty()
+    val hasTitlePrefix = title.isNotBlank() && title != fallbackTitle && !bodyText.contains(title, ignoreCase = true)
+    val visibleText = if (hasTitlePrefix) {
+        if (bodyText.isBlank()) "标题：$title" else "标题：$title\n\n$bodyText"
+    } else {
+        bodyText
+    }
+    val posting = runCatching { extractJobAutoFillJobPosting(body) }.getOrNull()
+    val meta = runCatching { extractJobAutoFillPageMeta(body) }.getOrDefault(JobAutoFillPageMeta())
+    val hasStructured = posting != null && !posting.isEmpty
+    val shortBody = bodyText.length < JOB_AUTOFILL_SHORT_BODY_CHARS
+    if (!hasStructured && (meta.isEmpty || !shortBody)) {
+        return visibleText.take(JOB_AUTOFILL_MAX_SOURCE_CHARS).trim()
+    }
+    val seen = mutableListOf<String>()
+    fun normalize(value: String): String = value.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+    fun isCovered(value: String): Boolean {
+        val norm = normalize(value)
+        if (norm.isBlank()) return true
+        return seen.any { it.contains(norm) }
+    }
+    fun remember(value: String) {
+        val norm = normalize(value)
+        if (norm.isNotBlank()) seen += norm
+    }
+    val structuredLines = mutableListOf<String>()
+    if (posting != null && !posting.isEmpty) {
+        if (posting.title.isNotBlank()) {
+            structuredLines += "岗位名称：${posting.title}"
+            remember(posting.title)
         }
-    }.getOrDefault("")
+        if (posting.companyName.isNotBlank()) {
+            structuredLines += "公司名称：${posting.companyName}"
+            remember(posting.companyName)
+        }
+        if (posting.industry.isNotBlank()) {
+            structuredLines += "所属行业：${posting.industry}"
+            remember(posting.industry)
+        }
+        if (posting.location.isNotBlank()) {
+            structuredLines += "工作地点：${posting.location}"
+            remember(posting.location)
+        }
+        if (posting.employmentType.isNotBlank()) {
+            structuredLines += "工作类型：${posting.employmentType}"
+            remember(posting.employmentType)
+        }
+        if (posting.description.isNotBlank()) {
+            structuredLines += "岗位描述：\n${posting.description}"
+            remember(posting.description)
+        }
+    }
+    val metaLines = mutableListOf<String>()
+    fun addMeta(label: String, value: String) {
+        if (value.isBlank() || isCovered(value)) return
+        metaLines += "$label：$value"
+        remember(value)
+    }
+    addMeta("页面标题", meta.ogTitle)
+    addMeta("页面摘要", meta.ogDescription)
+    addMeta("页面描述", meta.description)
+    val visibleLines = mutableListOf<String>()
+    if (hasTitlePrefix && !isCovered(title)) {
+        visibleLines += "标题：$title"
+        remember(title)
+    }
+    if (bodyText.isNotBlank()) {
+        bodyText.lines().map { it.trim() }.filter(String::isNotBlank).forEach { line ->
+            if (!isCovered(line)) visibleLines += line
+        }
+    }
+    val blocks = buildList {
+        if (structuredLines.isNotEmpty()) add(structuredLines.joinToString("\n"))
+        if (metaLines.isNotEmpty()) add(metaLines.joinToString("\n"))
+        if (visibleLines.isNotEmpty()) add(visibleLines.joinToString("\n"))
+    }
+    return blocks.joinToString("\n\n").trim().take(JOB_AUTOFILL_MAX_SOURCE_CHARS).trim()
 }
 
 /**

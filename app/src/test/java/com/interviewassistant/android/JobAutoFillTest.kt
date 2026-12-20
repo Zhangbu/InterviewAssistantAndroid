@@ -221,6 +221,210 @@ class JobAutoFillTest {
         assertTrue(text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
     }
 
+    private fun ashbyStyleSpaHtml(): String = """
+        <!doctype html>
+        <html lang="en">
+          <head>
+            <title>Senior Android Engineer @ Acme</title>
+            <meta property="og:title" content="Senior Android Engineer @ Acme">
+            <meta property="og:description" content="Join Acme&#39;s mobile team &amp; build the next generation of recruiting tools.">
+            <meta name="description" content="Acme is hiring a Senior Android Engineer in San Francisco or remote.">
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org/",
+              "@type": "JobPosting",
+              "title": "Senior Android Engineer",
+              "description": "<h2>About the role</h2><p>Build &amp; ship Kotlin and Jetpack Compose features for Acme&#39;s recruiting platform.</p><ul><li>Own Android architecture and testing.</li><li>Partner with design and backend teams.</li></ul><p>Requirements: 5+ years Android, Coroutines, Flow, and Compose.</p>",
+              "hiringOrganization": {"@type": "Organization", "name": "Acme"},
+              "industry": "Recruiting Software",
+              "employmentType": "FULL_TIME",
+              "jobLocation": {
+                "@type": "Place",
+                "address": {
+                  "@type": "PostalAddress",
+                  "addressLocality": "San Francisco",
+                  "addressRegion": "CA",
+                  "addressCountry": "US"
+                }
+              },
+              "jobLocationType": "TELECOMMUTE",
+              "applicantLocationRequirements": {"@type": "Country", "name": "United States"}
+            }
+            </script>
+          </head>
+          <body><div id="root">Senior Android Engineer</div></body>
+        </html>
+    """.trimIndent()
+
+    @Test
+    fun ashbyStyleSpaPageExtractsJsonLdJobPostingAndOpenGraphMeta() {
+        val html = ashbyStyleSpaHtml()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.ashbyhq.com")
+        assertTrue(text.contains("岗位名称：Senior Android Engineer"))
+        assertTrue(text.contains("公司名称：Acme"))
+        assertTrue(text.contains("所属行业：Recruiting Software"))
+        assertTrue(text.contains("工作地点：San Francisco, CA, US"))
+        assertTrue(text.contains("Remote (TELECOMMUTE)"))
+        assertTrue(text.contains("Applicant location: United States"))
+        assertTrue(text.contains("工作类型：Full-time (FULL_TIME)"))
+        assertTrue(text.contains("岗位描述："))
+        assertTrue(text.contains("About the role"))
+        assertTrue(text.contains("Build & ship Kotlin and Jetpack Compose features for Acme's recruiting platform."))
+        assertTrue(text.contains("Own Android architecture and testing."))
+        assertTrue(text.contains("Requirements: 5+ years Android, Coroutines, Flow, and Compose."))
+        assertTrue(text.contains("页面标题：Senior Android Engineer @ Acme"))
+        assertTrue(text.contains("页面摘要：Join Acme's mobile team & build the next generation of recruiting tools."))
+        assertTrue(text.contains("页面描述：Acme is hiring a Senior Android Engineer in San Francisco or remote."))
+        assertFalse(text.contains("<h2>"))
+        assertFalse(text.contains("<p>"))
+        assertFalse(text.contains("<li>"))
+        assertFalse(text.contains("&amp;"))
+        assertFalse(text.contains("&#39;"))
+        // The visible 21-character SPA body title is deduplicated against the structured title.
+        assertFalse(text.lines().any { it.trim() == "Senior Android Engineer" })
+        assertTrue(text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
+    }
+
+    @Test
+    fun jsonLdGraphAndTopLevelArrayExtractJobPostingFields() {
+        val graphHtml = """
+            <html>
+              <head>
+                <script type="application/ld+json">
+                {
+                  "@context": "https://schema.org",
+                  "@graph": [
+                    {"@type": "WebSite", "name": "Globex Careers"},
+                    {
+                      "@type": "JobPosting",
+                      "title": "Staff Backend Engineer",
+                      "hiringOrganization": {"@type": "Organization", "name": "Globex"},
+                      "industry": ["Cloud", "AI"],
+                      "employmentType": ["FULL_TIME", "CONTRACTOR"],
+                      "jobLocation": [
+                        {"@type": "Place", "address": {"@type": "PostalAddress", "addressLocality": "Berlin", "addressCountry": {"@type": "Country", "name": "Germany"}}},
+                        {"@type": "Place", "address": {"@type": "PostalAddress", "addressLocality": "London", "addressCountry": "UK"}}
+                      ],
+                      "description": "<p>Design distributed systems &amp; mentor engineers.</p>"
+                    }
+                  ]
+                }
+                </script>
+              </head>
+              <body><p>Careers at Globex</p></body>
+            </html>
+        """.trimIndent()
+        val graphText = extractJobSourceText(graphHtml, "text/html", "jobs.example.com")
+        assertTrue(graphText.contains("岗位名称：Staff Backend Engineer"))
+        assertTrue(graphText.contains("公司名称：Globex"))
+        assertTrue(graphText.contains("所属行业：Cloud, AI"))
+        assertTrue(graphText.contains("工作地点：Berlin, Germany; London, UK"))
+        assertTrue(graphText.contains("工作类型：Full-time (FULL_TIME), Contract (CONTRACTOR)"))
+        assertTrue(graphText.contains("Design distributed systems & mentor engineers."))
+        assertFalse(graphText.contains("<p>"))
+        assertFalse(graphText.contains("岗位名称：WebSite"))
+
+        val arrayHtml = """
+            <html><head>
+              <script type="application/ld+json">
+              [
+                {"@type": "BreadcrumbList", "name": "Open roles"},
+                {
+                  "@type": "JobPosting",
+                  "title": "Mobile Engineer",
+                  "hiringOrganization": "Initech",
+                  "jobLocation": {"@type": "Place", "address": "Austin, TX"},
+                  "description": "Plain description text."
+                }
+              ]
+              </script>
+            </head><body><p>Open roles</p></body></html>
+        """.trimIndent()
+        val arrayText = extractJobSourceText(arrayHtml, "text/html", "jobs.example.com")
+        assertTrue(arrayText.contains("岗位名称：Mobile Engineer"))
+        assertTrue(arrayText.contains("公司名称：Initech"))
+        assertTrue(arrayText.contains("工作地点：Austin, TX"))
+        assertTrue(arrayText.contains("Plain description text."))
+    }
+
+    @Test
+    fun malformedJsonLdFallsBackToOpenGraphMetaWithoutCrashing() {
+        val html = """
+            <html><head>
+              <meta property="og:title" content="Product Engineer at Hooli">
+              <meta property="og:description" content="Build tools for developers &amp; ship fast.">
+              <meta name="description" content="Hooli is hiring a Product Engineer&#39;s teammate.">
+              <script type="application/ld+json">{"@type":"JobPosting","title":"Product Engineer", BROKEN</script>
+            </head><body><div id="root">Hooli</div></body></html>
+        """.trimIndent()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.example.com")
+        assertTrue(text.contains("页面标题：Product Engineer at Hooli"))
+        assertTrue(text.contains("页面摘要：Build tools for developers & ship fast."))
+        assertTrue(text.contains("页面描述：Hooli is hiring a Product Engineer's teammate."))
+        assertFalse(text.contains("岗位名称："))
+        assertFalse(text.contains("&amp;"))
+        assertFalse(text.contains("&#39;"))
+    }
+
+    @Test
+    fun plainBodyPageKeepsLegacyOutputWithoutStructuredOrMetaLabels() {
+        val longBody = "Responsibilities: build Kotlin and Jetpack Compose features. ".repeat(10)
+        val html = """
+            <html><head>
+              <title>Android Engineer - Acme</title>
+              <meta name="description" content="Meta description should not replace a long body">
+            </head><body>
+              <h1>Android Engineer</h1>
+              <p>$longBody</p>
+            </body></html>
+        """.trimIndent()
+        val text = extractJobSourceText(html, "text/html; charset=utf-8", "jobs.example.com")
+        assertTrue(text.contains("Android Engineer"))
+        assertTrue(text.contains("Kotlin and Jetpack Compose features"))
+        assertFalse(text.contains("岗位名称："))
+        assertFalse(text.contains("页面描述："))
+        assertFalse(text.contains("Meta description should not replace a long body"))
+        assertTrue(text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
+
+        val shortPlain = "<html><body><p>Android Engineer</p><p>Kotlin Compose JD body</p></body></html>"
+        val plainText = extractJobSourceText(shortPlain, "text/html", "jobs.example.com")
+        assertTrue(plainText.contains("Android Engineer"))
+        assertTrue(plainText.contains("Kotlin Compose JD body"))
+        assertFalse(plainText.contains("岗位名称："))
+        assertFalse(plainText.contains("页面标题："))
+    }
+
+    @Test
+    fun structuredExtractionRespectsMaxSourceCharsAndFetcherSucceeds() = kotlinx.coroutines.runBlocking {
+        val longDescription = "<p>" + "Kotlin Compose ".repeat(3_000) + "</p>"
+        val longHtml = """
+            <html><head>
+              <script type="application/ld+json">
+              {"@type":"JobPosting","title":"Long JD","description":"$longDescription"}
+              </script>
+            </head><body></body></html>
+        """.trimIndent()
+        val limited = extractJobSourceText(longHtml, "text/html", "jobs.example.com")
+        assertTrue(limited.contains("岗位名称：Long JD"))
+        assertTrue(limited.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
+
+        val http = FakeHttpClient(
+            ArrayDeque(
+                listOf(
+                    KnowledgeHttpResult.Success(200, ashbyStyleSpaHtml(), "text/html; charset=utf-8"),
+                ),
+            ),
+        )
+        val result = JobSourceFetcher(http).fetch("https://jobs.ashbyhq.com/acme/123")
+        assertTrue(result is JobSourceFetchResult.Success)
+        result as JobSourceFetchResult.Success
+        assertTrue(result.text.contains("Senior Android Engineer"))
+        assertTrue(result.text.contains("San Francisco"))
+        assertTrue(result.text.contains("Remote"))
+        assertTrue(result.text.contains("Requirements: 5+ years Android"))
+        assertTrue(result.text.length <= JOB_AUTOFILL_MAX_SOURCE_CHARS)
+    }
+
     private class FakeHttpClient(
         private val responses: ArrayDeque<KnowledgeHttpResult>,
     ) : KnowledgeHttpClient {
