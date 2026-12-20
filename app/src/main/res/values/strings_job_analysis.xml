@@ -35,7 +35,11 @@
     <string name="job_analysis_storage_reset_confirm_ok">Clear and reset</string>
     <string name="job_analysis_new_job">New job</string>
     <string name="job_analysis_unnamed_job">Untitled job</string>
-    <string name="job_analysis_job_chip">%1$s · %2$s</string>
+    <string name="job_analysis_job_jd_summary">JD chars: %1$d</string>
+    <string name="job_analysis_job_expand_action">Expand job: %1$s</string>
+    <string name="job_analysis_job_collapse_action">Collapse job: %1$s</string>
+    <string name="job_analysis_job_expanded_state">Expanded</string>
+    <string name="job_analysis_job_collapsed_state">Collapsed</string>
 
     <string name="job_stage_saved">Saved</string>
     <string name="job_stage_applied">Applied</string>

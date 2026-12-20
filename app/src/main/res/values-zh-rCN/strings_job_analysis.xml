@@ -35,7 +35,11 @@
     <string name="job_analysis_storage_reset_confirm_ok">清除并重置</string>
     <string name="job_analysis_new_job">新建岗位</string>
     <string name="job_analysis_unnamed_job">未命名岗位</string>
-    <string name="job_analysis_job_chip">%1$s · %2$s</string>
+    <string name="job_analysis_job_jd_summary">JD 字数：%1$d</string>
+    <string name="job_analysis_job_expand_action">展开岗位：%1$s</string>
+    <string name="job_analysis_job_collapse_action">收起岗位：%1$s</string>
+    <string name="job_analysis_job_expanded_state">已展开</string>
+    <string name="job_analysis_job_collapsed_state">已折叠</string>
 
     <string name="job_stage_saved">已收藏</string>
     <string name="job_stage_applied">已投递</string>

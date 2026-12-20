@@ -41,6 +41,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -168,7 +172,7 @@ internal fun JobAnalysisScreen(
     state: JobAnalysisUiState,
     onBack: () -> Unit,
     onSelectJob: (String) -> Unit,
-    onCreateJob: () -> Unit,
+    onCreateJob: () -> String?,
     onDeleteJob: (String) -> Unit,
     onTabChange: (JobAnalysisTab) -> Unit,
     onTitleChange: (String) -> Unit,
@@ -195,6 +199,17 @@ internal fun JobAnalysisScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var statusExpanded by rememberSaveable { mutableStateOf(false) }
+    var expandedJobId by rememberSaveable { mutableStateOf<String?>(null) }
+    val effectiveExpandedJobId = resolveExpandedJobId(expandedJobId, state)
+    LaunchedEffect(effectiveExpandedJobId) {
+        if (expandedJobId != effectiveExpandedJobId) {
+            expandedJobId = effectiveExpandedJobId
+        }
+    }
+    val createJobAndExpand: () -> Unit = {
+        val createdId = onCreateJob()
+        expandedJobId = nextExpandedJobAfterCreate(expandedJobId, createdId)
+    }
 
     Column(
         modifier = modifier
@@ -339,8 +354,8 @@ internal fun JobAnalysisScreen(
         } else {
             stringResource(R.string.job_analysis_jobs_title, state.jobs.size, JOB_ANALYSIS_MAX_JOBS)
         }
-        SchemeBCard(title = jobsTitle) {
-            if (state.storageCorrupted) {
+        if (state.storageCorrupted) {
+            SchemeBCard(title = jobsTitle) {
                 Text(
                     text = stringResource(R.string.job_analysis_storage_corrupted_body),
                     style = MaterialTheme.typography.bodySmall,
@@ -352,9 +367,11 @@ internal fun JobAnalysisScreen(
                     enabled = !state.isBusy,
                     modifier = Modifier.fillMaxWidth(),
                 )
-            } else {
-                val canCreateJob = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS
-                if (state.jobs.isEmpty()) {
+            }
+        } else {
+            val canCreateJob = !state.isBusy && state.jobs.size < JOB_ANALYSIS_MAX_JOBS
+            if (state.jobs.isEmpty()) {
+                SchemeBCard(title = jobsTitle) {
                     Text(
                         text = stringResource(R.string.job_analysis_jobs_empty),
                         style = MaterialTheme.typography.bodySmall,
@@ -362,41 +379,57 @@ internal fun JobAnalysisScreen(
                     )
                     SchemeBPrimaryButton(
                         text = stringResource(R.string.job_analysis_new_job),
-                        onClick = onCreateJob,
+                        onClick = createJobAndExpand,
                         enabled = canCreateJob,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        state.jobs.forEach { job ->
-                            FilterChip(
-                                selected = state.selectedJobId == job.id,
-                                onClick = { onSelectJob(job.id) },
-                                enabled = state.runningSection == null,
-                                label = {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.job_analysis_job_chip,
-                                            job.title.ifBlank { stringResource(R.string.job_analysis_unnamed_job) },
-                                            jobStageLabel(job.stage),
-                                        ),
-                                    )
-                                },
-                            )
-                        }
-                    }
-                    SchemeBSecondaryButton(
-                        text = stringResource(R.string.job_analysis_new_job),
-                        onClick = onCreateJob,
-                        enabled = canCreateJob,
-                        irisTint = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+            } else {
+                Text(
+                    text = jobsTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.inkPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                state.jobs.forEach { job ->
+                    JobAccordionCard(
+                        job = job,
+                        expanded = effectiveExpandedJobId == job.id,
+                        state = state,
+                        onHeaderClick = {
+                            val outcome = jobCardHeaderClick(expandedJobId, job.id, state)
+                            if (outcome != null) {
+                                expandedJobId = outcome.expandedJobId
+                                outcome.selectJobId?.let(onSelectJob)
+                            }
+                        },
+                        onTabChange = onTabChange,
+                        onTitleChange = onTitleChange,
+                        onCompanyChange = onCompanyChange,
+                        onJdChange = onJdChange,
+                        onStageChange = onStageChange,
+                        onNotesChange = onNotesChange,
+                        onImportSessionJd = onImportSessionJd,
+                        canImportSessionJd = canImportSessionJd,
+                        onSyncToSessionJd = onSyncToSessionJd,
+                        onAnalyzeLocal = onAnalyzeLocal,
+                        onAnalyzeAi = onAnalyzeAi,
+                        onClearSection = onClearSection,
+                        onCancelActive = onCancelActive,
+                        onUrlAutoFill = onUrlAutoFill,
+                        onPickScreenshot = onPickScreenshot,
+                        onCopy = onCopy,
+                        onDeleteRequest = { confirmDelete = true },
+                    )
+                }
+                SchemeBSecondaryButton(
+                    text = stringResource(R.string.job_analysis_new_job),
+                    onClick = createJobAndExpand,
+                    enabled = canCreateJob,
+                    irisTint = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
@@ -439,94 +472,8 @@ internal fun JobAnalysisScreen(
             }
         }
 
-        val job = state.selectedJob
-        if (job != null) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                JobAnalysisTab.entries.forEach { tab ->
-                    FilterChip(
-                        selected = state.tab == tab,
-                        onClick = { onTabChange(tab) },
-                        label = { Text(jobTabLabel(tab)) },
-                    )
-                }
-            }
-
-            if (state.isBusy) {
-                Text(
-                    text = stringResource(R.string.job_analysis_busy_edit_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                )
-            }
-
-            val running = state.runningSection
-            if (running != null) {
-                SchemeBCard(
-                    title = stringResource(R.string.job_analysis_ai_running) + " · " + jobSectionTitle(running),
-                ) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    if (state.streamingOutput.isNotBlank()) {
-                        Text(
-                            text = stringResource(R.string.job_analysis_streaming_title),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.inkSecondary,
-                        )
-                        JobResultBlock(state.streamingOutput)
-                    }
-                    SchemeBDangerButton(
-                        text = stringResource(R.string.job_analysis_cancel_active),
-                        onClick = onCancelActive,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            } else if (state.streamingOutput.isNotBlank() && state.tab != JobAnalysisTab.PROFILE) {
-                SchemeBCard(title = stringResource(R.string.job_analysis_streaming_title)) {
-                    JobResultBlock(state.streamingOutput)
-                }
-            }
-
-            if (state.tab == JobAnalysisTab.PROFILE) {
-                JobProfileTab(
-                    job = job,
-                    busy = state.isBusy,
-                    autoFill = state.autoFill,
-                    autoFillApplied = state.autoFillApplied,
-                    canUseAi = state.canUseAi,
-                    canImportSessionJd = canImportSessionJd,
-                    onTitleChange = onTitleChange,
-                    onCompanyChange = onCompanyChange,
-                    onJdChange = onJdChange,
-                    onStageChange = onStageChange,
-                    onNotesChange = onNotesChange,
-                    onImportSessionJd = onImportSessionJd,
-                    onSyncToSessionJd = onSyncToSessionJd,
-                    onUrlAutoFill = onUrlAutoFill,
-                    onPickScreenshot = onPickScreenshot,
-                    onCancelAutoFill = onCancelActive,
-                    canDelete = state.runningSection == null,
-                    onDelete = { confirmDelete = true },
-                )
-            } else {
-                val section = jobTabSection(state.tab)
-                if (section != null) {
-                    JobSectionTab(
-                        section = section,
-                        job = job,
-                        busy = state.isBusy,
-                        canUseAi = state.canUseAi,
-                        onAnalyzeLocal = { onAnalyzeLocal(section) },
-                        onAnalyzeAi = { onAnalyzeAi(section) },
-                        onClear = { onClearSection(section) },
-                        onCopy = onCopy,
-                    )
-                }
-            }
-        }
-        if (confirmDelete && job != null) {
+        val selectedJob = state.selectedJob
+        if (confirmDelete && selectedJob != null) {
             AlertDialog(
                 onDismissRequest = { confirmDelete = false },
                 title = { Text(stringResource(R.string.job_analysis_delete_confirm_title)) },
@@ -535,7 +482,8 @@ internal fun JobAnalysisScreen(
                     TextButton(
                         onClick = {
                             confirmDelete = false
-                            onDeleteJob(job.id)
+                            expandedJobId = nextExpandedJobAfterDelete(expandedJobId, selectedJob.id)
+                            onDeleteJob(selectedJob.id)
                         },
                     ) {
                         Text(stringResource(R.string.job_analysis_delete_confirm_ok))
@@ -569,6 +517,284 @@ internal fun JobAnalysisScreen(
                     }
                 },
             )
+        }
+    }
+}
+
+@Composable
+private fun JobAccordionCard(
+    job: JobTarget,
+    expanded: Boolean,
+    state: JobAnalysisUiState,
+    onHeaderClick: () -> Unit,
+    onTabChange: (JobAnalysisTab) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onCompanyChange: (CompanyProfile) -> Unit,
+    onJdChange: (String) -> Unit,
+    onStageChange: (JobStage) -> Unit,
+    onNotesChange: (String) -> Unit,
+    onImportSessionJd: () -> Unit,
+    canImportSessionJd: Boolean,
+    onSyncToSessionJd: () -> Unit,
+    onAnalyzeLocal: (JobAnalysisSection) -> Unit,
+    onAnalyzeAi: (JobAnalysisSection) -> Unit,
+    onClearSection: (JobAnalysisSection) -> Unit,
+    onCancelActive: () -> Unit,
+    onUrlAutoFill: (String) -> Unit,
+    onPickScreenshot: () -> Unit,
+    onCopy: (String) -> Unit,
+    onDeleteRequest: () -> Unit,
+) {
+    val palette = schemeBColors()
+    val displayTitle = job.title.ifBlank { stringResource(R.string.job_analysis_unnamed_job) }
+    val expandAction = stringResource(
+        if (expanded) R.string.job_analysis_job_collapse_action else R.string.job_analysis_job_expand_action,
+        displayTitle,
+    )
+    val expandState = stringResource(
+        if (expanded) R.string.job_analysis_job_expanded_state else R.string.job_analysis_job_collapsed_state,
+    )
+    val jdSummary = stringResource(R.string.job_analysis_job_jd_summary, job.jdText.length)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = palette.surfaceCard,
+        border = BorderStroke(1.dp, if (expanded) palette.accentIrisBorder else palette.borderHairline),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                onClick = onHeaderClick,
+                enabled = !state.isBusy,
+                color = palette.surfaceCard,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = expandAction
+                        stateDescription = expandState
+                    },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = displayTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (job.company.name.isNotBlank()) {
+                            Text(
+                                text = job.company.name,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.accentIrisSoft,
+                                border = BorderStroke(1.dp, palette.accentIrisBorder),
+                            ) {
+                                Text(
+                                    text = jobStageLabel(job.stage),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accentIris,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            Text(
+                                text = jdSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (expanded) "▴" else "▾",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.accentIris,
+                    )
+                }
+            }
+            if (expanded) {
+                HorizontalDivider(color = palette.borderHairline)
+                JobExpandedContent(
+                    job = job,
+                    state = state,
+                    onTabChange = onTabChange,
+                    onTitleChange = onTitleChange,
+                    onCompanyChange = onCompanyChange,
+                    onJdChange = onJdChange,
+                    onStageChange = onStageChange,
+                    onNotesChange = onNotesChange,
+                    onImportSessionJd = onImportSessionJd,
+                    canImportSessionJd = canImportSessionJd,
+                    onSyncToSessionJd = onSyncToSessionJd,
+                    onAnalyzeLocal = onAnalyzeLocal,
+                    onAnalyzeAi = onAnalyzeAi,
+                    onClearSection = onClearSection,
+                    onCancelActive = onCancelActive,
+                    onUrlAutoFill = onUrlAutoFill,
+                    onPickScreenshot = onPickScreenshot,
+                    onCopy = onCopy,
+                    onDeleteRequest = onDeleteRequest,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun JobExpandedContent(
+    job: JobTarget,
+    state: JobAnalysisUiState,
+    onTabChange: (JobAnalysisTab) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onCompanyChange: (CompanyProfile) -> Unit,
+    onJdChange: (String) -> Unit,
+    onStageChange: (JobStage) -> Unit,
+    onNotesChange: (String) -> Unit,
+    onImportSessionJd: () -> Unit,
+    canImportSessionJd: Boolean,
+    onSyncToSessionJd: () -> Unit,
+    onAnalyzeLocal: (JobAnalysisSection) -> Unit,
+    onAnalyzeAi: (JobAnalysisSection) -> Unit,
+    onClearSection: (JobAnalysisSection) -> Unit,
+    onCancelActive: () -> Unit,
+    onUrlAutoFill: (String) -> Unit,
+    onPickScreenshot: () -> Unit,
+    onCopy: (String) -> Unit,
+    onDeleteRequest: () -> Unit,
+) {
+    val palette = schemeBColors()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            JobAnalysisTab.entries.forEach { tab ->
+                FilterChip(
+                    selected = state.tab == tab,
+                    onClick = { onTabChange(tab) },
+                    label = { Text(jobTabLabel(tab)) },
+                )
+            }
+        }
+
+        if (state.isBusy) {
+            Text(
+                text = stringResource(R.string.job_analysis_busy_edit_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+            )
+        }
+
+        val running = state.runningSection
+        if (running != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.job_analysis_ai_running) + " · " + jobSectionTitle(running),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (state.streamingOutput.isNotBlank()) {
+                    Text(
+                        text = stringResource(R.string.job_analysis_streaming_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.inkSecondary,
+                    )
+                    JobResultBlock(state.streamingOutput)
+                }
+                SchemeBDangerButton(
+                    text = stringResource(R.string.job_analysis_cancel_active),
+                    onClick = onCancelActive,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else if (state.streamingOutput.isNotBlank() && state.tab != JobAnalysisTab.PROFILE) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.job_analysis_streaming_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                JobResultBlock(state.streamingOutput)
+            }
+        }
+
+        if (state.tab == JobAnalysisTab.PROFILE) {
+            JobProfileTab(
+                job = job,
+                busy = state.isBusy,
+                autoFill = state.autoFill,
+                autoFillApplied = state.autoFillApplied,
+                canUseAi = state.canUseAi,
+                canImportSessionJd = canImportSessionJd,
+                onTitleChange = onTitleChange,
+                onCompanyChange = onCompanyChange,
+                onJdChange = onJdChange,
+                onStageChange = onStageChange,
+                onNotesChange = onNotesChange,
+                onImportSessionJd = onImportSessionJd,
+                onSyncToSessionJd = onSyncToSessionJd,
+                onUrlAutoFill = onUrlAutoFill,
+                onPickScreenshot = onPickScreenshot,
+                onCancelAutoFill = onCancelActive,
+                canDelete = state.runningSection == null,
+                onDelete = onDeleteRequest,
+            )
+        } else {
+            val section = jobTabSection(state.tab)
+            if (section != null) {
+                JobSectionTab(
+                    section = section,
+                    job = job,
+                    busy = state.isBusy,
+                    canUseAi = state.canUseAi,
+                    onAnalyzeLocal = { onAnalyzeLocal(section) },
+                    onAnalyzeAi = { onAnalyzeAi(section) },
+                    onClear = { onClearSection(section) },
+                    onCopy = onCopy,
+                )
+            }
         }
     }
 }
@@ -637,7 +863,16 @@ private fun JobProfileTab(
         if (!editable) stageExpanded = false
     }
 
-    SchemeBCard(title = stringResource(R.string.job_analysis_unified_profile_title)) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.job_analysis_unified_profile_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
+        )
         Text(
             text = stringResource(R.string.job_analysis_autofill_title),
             style = MaterialTheme.typography.titleSmall,
@@ -957,10 +1192,21 @@ private fun JobSectionTab(
 ) {
     val palette = schemeBColors()
     val hasResult = job.hasResultFor(section)
-    SchemeBCard(
-        title = jobSectionTitle(section),
-        subtitle = jobSectionSubtitle(section),
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Text(
+            text = jobSectionTitle(section),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkPrimary,
+        )
+        Text(
+            text = jobSectionSubtitle(section),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+        )
         if (section == JobAnalysisSection.STAR) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -1002,96 +1248,95 @@ private fun JobSectionTab(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.inkSecondary,
             )
-            return@SchemeBCard
-        }
-
-        val copyText = jobSectionCopyText(section, job)
-        when (section) {
-            JobAnalysisSection.MATCH -> {
-                if (job.matchScore >= 0) {
+        } else {
+            val copyText = jobSectionCopyText(section, job)
+            when (section) {
+                JobAnalysisSection.MATCH -> {
+                    if (job.matchScore >= 0) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_match_score, job.matchScore),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.accentIris,
+                        )
+                    }
+                    if (job.matchSummary.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_match_summary),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        JobResultBlock(job.matchSummary)
+                    }
                     Text(
-                        text = stringResource(R.string.job_analysis_match_score, job.matchScore),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.accentIris,
-                    )
-                }
-                if (job.matchSummary.isNotBlank()) {
-                    Text(
-                        text = stringResource(R.string.job_analysis_match_summary),
+                        text = stringResource(R.string.job_analysis_matched_skills, job.matchedSkills.size),
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.inkPrimary,
                     )
-                    JobResultBlock(job.matchSummary)
-                }
-                Text(
-                    text = stringResource(R.string.job_analysis_matched_skills, job.matchedSkills.size),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.inkPrimary,
-                )
-                JobSkillChips(job.matchedSkills, warning = false)
-                Text(
-                    text = stringResource(R.string.job_analysis_gap_skills, job.gapSkills.size),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.inkPrimary,
-                )
-                JobSkillChips(job.gapSkills, warning = true)
-                if (job.skillGapReport.isNotBlank()) {
+                    JobSkillChips(job.matchedSkills, warning = false)
                     Text(
-                        text = stringResource(R.string.job_analysis_gap_report),
+                        text = stringResource(R.string.job_analysis_gap_skills, job.gapSkills.size),
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.inkPrimary,
                     )
-                    JobResultBlock(job.skillGapReport)
+                    JobSkillChips(job.gapSkills, warning = true)
+                    if (job.skillGapReport.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_gap_report),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        JobResultBlock(job.skillGapReport)
+                    }
                 }
+                JobAnalysisSection.QUESTIONS -> JobResultBlock(job.predictedQuestions)
+                JobAnalysisSection.INTRO -> {
+                    if (job.introShort.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_intro_short),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        JobResultBlock(job.introShort)
+                    }
+                    if (job.introMedium.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_intro_medium),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        JobResultBlock(job.introMedium)
+                    }
+                    if (job.introLong.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.job_analysis_intro_long),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        JobResultBlock(job.introLong)
+                    }
+                }
+                JobAnalysisSection.ASK -> JobResultBlock(job.askQuestions)
+                JobAnalysisSection.STAR -> JobResultBlock(job.starStories)
             }
-            JobAnalysisSection.QUESTIONS -> JobResultBlock(job.predictedQuestions)
-            JobAnalysisSection.INTRO -> {
-                if (job.introShort.isNotBlank()) {
-                    Text(
-                        text = stringResource(R.string.job_analysis_intro_short),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.inkPrimary,
-                    )
-                    JobResultBlock(job.introShort)
-                }
-                if (job.introMedium.isNotBlank()) {
-                    Text(
-                        text = stringResource(R.string.job_analysis_intro_medium),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.inkPrimary,
-                    )
-                    JobResultBlock(job.introMedium)
-                }
-                if (job.introLong.isNotBlank()) {
-                    Text(
-                        text = stringResource(R.string.job_analysis_intro_long),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.inkPrimary,
-                    )
-                    JobResultBlock(job.introLong)
-                }
-            }
-            JobAnalysisSection.ASK -> JobResultBlock(job.askQuestions)
-            JobAnalysisSection.STAR -> JobResultBlock(job.starStories)
-        }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SchemeBSecondaryButton(
-                text = stringResource(R.string.job_analysis_copy),
-                onClick = { onCopy(copyText) },
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                onClick = onClear,
-                enabled = !busy,
-                modifier = Modifier.heightIn(min = 48.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.job_analysis_clear_section))
+                SchemeBSecondaryButton(
+                    text = stringResource(R.string.job_analysis_copy),
+                    onClick = { onCopy(copyText) },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onClear,
+                    enabled = !busy,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.job_analysis_clear_section))
+                }
             }
         }
     }
