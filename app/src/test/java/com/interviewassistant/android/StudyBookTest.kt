@@ -11,6 +11,8 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.UUID
 
 class StudyBookTest {
@@ -589,6 +591,73 @@ class StudyBookTest {
         assertEquals(1, afterDelete.totalReviews)
         assertEquals(1, afterDelete.reviewedToday)
         assertTrue(controller.state.value.reviewLogs.none { it.questionId == "c-0" })
+    }
+
+    // STUDY-07 P2 regression: a 23h spring-forward local day ends at the next local midnight.
+    @Test
+    fun study07_statsUseNextLocalMidnightAcrossSpringForwardDst() {
+        val zone = ZoneId.of("America/New_York")
+        fun local(year: Int, month: Int, dayOfMonth: Int, hour: Int, minute: Int): Long =
+            ZonedDateTime.of(year, month, dayOfMonth, hour, minute, 0, 0, zone).toInstant().toEpochMilli()
+
+        var now = local(2026, 3, 8, 9, 0)
+        var id = 0
+        val controller = StudyBookController(
+            repository = InMemoryStudyBookRepository(),
+            clock = { now },
+            idFactory = { "dst-${id++}" },
+            zone = zone,
+        )
+        controller.addManual("Spring forward question one")
+        controller.addManual("Spring forward question two")
+        now = local(2026, 3, 8, 10, 0)
+        assertNotNull(controller.review("dst-0", StudyReviewRating.GOOD))
+        // 2026-03-09 00:30 local is after this local day's exclusive end (next local midnight),
+        // even though it is only 23.5h after 2026-03-08 00:00, a 23-hour local day.
+        now = local(2026, 3, 9, 0, 30)
+        assertNotNull(controller.review("dst-1", StudyReviewRating.GOOD))
+
+        val stats = controller.stats(local(2026, 3, 8, 23, 59))
+        assertEquals(2, stats.totalReviews)
+        assertEquals(1, stats.reviewedToday)
+        // Confirm the day is 23h and a fixed +24h bound would have wrongly included 00:30.
+        val dayStart = local(2026, 3, 8, 0, 0)
+        val nextMidnight = local(2026, 3, 9, 0, 0)
+        assertEquals(23L * 60 * 60 * 1000, nextMidnight - dayStart)
+        assertTrue(local(2026, 3, 9, 0, 30) < dayStart + StudyBookPolicy.DAY_MS)
+    }
+
+    // STUDY-07 P2 regression: a 25h fall-back local day includes its final hour.
+    @Test
+    fun study07_statsIncludeFinalHourAcrossFallBackDst() {
+        val zone = ZoneId.of("America/New_York")
+        fun local(year: Int, month: Int, dayOfMonth: Int, hour: Int, minute: Int): Long =
+            ZonedDateTime.of(year, month, dayOfMonth, hour, minute, 0, 0, zone).toInstant().toEpochMilli()
+
+        var now = local(2026, 11, 1, 9, 0)
+        var id = 0
+        val controller = StudyBookController(
+            repository = InMemoryStudyBookRepository(),
+            clock = { now },
+            idFactory = { "fall-${id++}" },
+            zone = zone,
+        )
+        controller.addManual("Fall back question one")
+        controller.addManual("Fall back question two")
+        now = local(2026, 11, 1, 10, 0)
+        assertNotNull(controller.review("fall-0", StudyReviewRating.GOOD))
+        // 23:30 local is in the final hour of the 25-hour fall-back day; a fixed +24h bound
+        // lands at 23:00 local and would wrongly drop it.
+        now = local(2026, 11, 1, 23, 30)
+        assertNotNull(controller.review("fall-1", StudyReviewRating.GOOD))
+
+        val stats = controller.stats(local(2026, 11, 1, 23, 59))
+        assertEquals(2, stats.totalReviews)
+        assertEquals(2, stats.reviewedToday)
+        val dayStart = local(2026, 11, 1, 0, 0)
+        val nextMidnight = local(2026, 11, 2, 0, 0)
+        assertEquals(25L * 60 * 60 * 1000, nextMidnight - dayStart)
+        assertTrue(local(2026, 11, 1, 23, 30) > dayStart + StudyBookPolicy.DAY_MS)
     }
 
     // STUDY-08: selected questions reuse the existing mock interview flow with validation and state passing.

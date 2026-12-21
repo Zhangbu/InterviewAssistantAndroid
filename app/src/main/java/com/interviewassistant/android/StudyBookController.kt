@@ -13,6 +13,7 @@ internal class StudyBookController(
     private val repository: StudyBookRepository,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val idFactory: () -> String = ::newStudyQuestionId,
+    private val zone: ZoneId = ZoneId.systemDefault(),
 ) {
     private val mutable = MutableStateFlow(StudyBookUiState())
     val state = mutable.asStateFlow()
@@ -102,13 +103,16 @@ internal class StudyBookController(
         StudyBookPolicy.dailyRecommendations(state.value.toSnapshot(), now, limit)
 
     fun stats(now: Long = clock()): StudyStats {
-        val zone = ZoneId.systemDefault()
-        val dayStart = Instant.ofEpochMilli(now).atZone(zone).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli()
+        // Use the next local midnight as the exclusive upper bound so DST transition days
+        // (23h spring-forward, 25h fall-back) count exactly the logs belonging to this local day.
+        val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        val dayStart = today.atStartOfDay(zone).toInstant().toEpochMilli()
+        val dayEnd = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         return StudyBookPolicy.stats(
             snapshot = state.value.toSnapshot(),
             now = now,
             dayStart = dayStart,
-            dayEnd = dayStart + StudyBookPolicy.DAY_MS,
+            dayEnd = dayEnd,
         )
     }
 
