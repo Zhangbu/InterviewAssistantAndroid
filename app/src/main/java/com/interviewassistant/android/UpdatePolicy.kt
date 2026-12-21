@@ -3,14 +3,24 @@ package com.interviewassistant.android
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import org.w3c.dom.Element
+import org.xml.sax.ErrorHandler
+import org.xml.sax.SAXException
+import org.xml.sax.SAXParseException
+import java.io.ByteArrayInputStream
+import java.time.OffsetDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
 
 internal data class UpdateAsset(val id: Long, val name: String, val bytes: Long, val sha256: String?, val url: HttpUrl)
 internal data class UpdateRelease(
     val id: Long, val tag: String, val prerelease: Boolean, val notes: String, val assets: List<UpdateAsset>,
+    val title: String = "", val publishedAt: String = "",
 ) {
     val version get() = tag.removePrefix("v")
     val page get() = "https://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/$tag"
@@ -31,6 +41,15 @@ internal data class StableBuildInfo(
     val apkName: String, val apkSha256: String,
 )
 
+internal data class OfficialBuildInfo(
+    val tag: String, val version: String, val versionCode: Long, val prerelease: Boolean,
+    val apkName: String, val apkSha256: String,
+)
+
+internal data class AtomReleaseEntry(
+    val tag: String, val title: String, val publishedAt: String, val notes: String,
+)
+
 internal object UpdatePolicy {
     const val REPOSITORY = "tokayye/InterviewAssistantAndroid"
     private const val REPOSITORY_ID = "1483237835"
@@ -38,6 +57,7 @@ internal object UpdatePolicy {
     const val RELEASES_PAGE = "https://github.com/$REPOSITORY/releases"
     const val MAX_APK_BYTES = 1024L * 1024 * 1024
     const val MAX_METADATA_BYTES = 32L * 1024
+    const val MAX_ATOM_BYTES = 512L * 1024
     const val DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000L
     const val MAX_RATE_LIMIT_BACKOFF_MS = 24L * 60 * 60 * 1000
     const val FALLBACK_RELEASE_ID_BASE = 8_000_000_000_000L
@@ -46,6 +66,9 @@ internal object UpdatePolicy {
     private val hex = Regex("[0-9a-fA-F]{64}")
     private val sumLine = Regex("([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]+)")
     private val assetUuid = Regex("[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+    private const val ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
+    private const val MAX_ATOM_ENTRIES = 100
+    private const val MAX_ATOM_NOTES_CHARS = 4_000
 
     private data class Version(val numbers: List<Int>, val prerelease: List<String>) : Comparable<Version> {
         override fun compareTo(other: Version): Int {
@@ -122,6 +145,146 @@ internal object UpdatePolicy {
     fun latestDownloadUrl(name: String): HttpUrl =
         "https://github.com/$REPOSITORY/releases/latest/download/$name".toHttpUrl()
 
+    fun latestReleaseUrl(): HttpUrl =
+        "https://github.com/$REPOSITORY/releases/latest".toHttpUrl()
+
+    fun releasesAtomUrl(): HttpUrl =
+        "https://github.com/$REPOSITORY/releases.atom".toHttpUrl()
+
+    fun releaseTagUrl(tag: String): HttpUrl =
+        "https://github.com/$REPOSITORY/releases/tag/$tag".toHttpUrl()
+
+    private fun releaseVersion(tag: String): Version? =
+        if (tag.length <= 82 && tag.startsWith('v')) version(tag.removePrefix("v")) else null
+
+    fun isPrereleaseTag(tag: String): Boolean? = releaseVersion(tag)?.let { it.prerelease.isNotEmpty() }
+
+    private fun officialRepositoryUrl(url: HttpUrl, path: List<String>): Boolean {
+        val owner = REPOSITORY.substringBefore('/')
+        val repo = REPOSITORY.substringAfter('/')
+        return url.isHttps && url.port == 443 && url.host == "github.com" &&
+            url.username.isEmpty() && url.password.isEmpty() && url.fragment == null && url.query == null &&
+            url.pathSegments == listOf(owner, repo) + path
+    }
+
+    /** Accepts only the canonical github.com release-tag URL of this repository. */
+    fun officialReleaseTag(url: HttpUrl): String? {
+        val segments = url.pathSegments
+        if (segments.size != 5) return null
+        val tag = segments[4]
+        if (!officialRepositoryUrl(url, listOf("releases", "tag", tag))) return null
+        if (releaseVersion(tag) == null) return null
+        if (url.toString() != releaseTagUrl(tag).toString()) return null
+        return tag
+    }
+
+    /** Strictly validates GitHub's latest -> releases/tag/{tag} redirect. */
+    fun latestReleaseTag(source: HttpUrl, target: HttpUrl): String? {
+        if (!officialRepositoryUrl(source, listOf("releases", "latest"))) return null
+        return officialReleaseTag(target)
+    }
+
+    /**
+     * Parses the official GitHub releases Atom feed defensively. DOCTYPE/ENTITY input is rejected
+     * before DOM parsing, external entities are disabled, and every entry must point at the exact
+     * official release-tag URL of this repository.
+     */
+    fun releasesAtom(xml: String): List<AtomReleaseEntry>? {
+        if (xml.isBlank() || xml.length > MAX_ATOM_BYTES * 2) return null
+        if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) return null
+        val document = try {
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isExpandEntityReferences = false
+                isXIncludeAware = false
+            }
+            runCatching { factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") }
+            runCatching { factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
+            val builder = factory.newDocumentBuilder()
+            builder.setEntityResolver { _, _ -> throw SAXException("外部实体被拒绝") }
+            builder.setErrorHandler(object : ErrorHandler {
+                override fun warning(exception: SAXParseException) = Unit
+                override fun error(exception: SAXParseException) = throw exception
+                override fun fatalError(exception: SAXParseException) = throw exception
+            })
+            builder.parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+        } catch (_: Exception) {
+            return null
+        }
+        val root = document.documentElement ?: return null
+        if (root.namespaceURI != ATOM_NAMESPACE || root.localName != "feed") return null
+        val entries = root.childElements().filter { it.namespaceURI == ATOM_NAMESPACE && it.localName == "entry" }
+        if (entries.size > MAX_ATOM_ENTRIES) return null
+        val seenTags = HashSet<String>()
+        val parsed = ArrayList<AtomReleaseEntry>(entries.size)
+        entries.forEach { entry ->
+            val children = entry.childElements().filter { it.namespaceURI == ATOM_NAMESPACE }
+            val title = children.singleOrNull { it.localName == "title" }?.textContent?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 500 } ?: return null
+            val links = children.filter { it.localName == "link" }
+            val link = links.singleOrNull() ?: return null
+            val rel = link.getAttribute("rel").ifBlank { "alternate" }
+            val type = link.getAttribute("type").ifBlank { "text/html" }
+            if (rel != "alternate" || type != "text/html") return null
+            val href = link.getAttribute("href").trim()
+            val tag = href.toHttpUrlOrNull()?.let(::officialReleaseTag) ?: return null
+            if (!seenTags.add(tag)) return null
+            val published = children.singleOrNull { it.localName == "published" }?.textContent?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: return null
+            if (runCatching { OffsetDateTime.parse(published) }.isFailure) return null
+            val contents = children.filter { it.localName == "content" }
+            if (contents.size > 1) return null
+            val content = contents.singleOrNull()
+            if (content != null && content.getAttribute("src").isNotBlank()) return null
+            val contentType = content?.getAttribute("type").orEmpty()
+            if (contentType.isNotBlank() && contentType !in setOf("html", "text", "xhtml")) return null
+            val notes = atomSummary(content?.textContent.orEmpty())
+            parsed += AtomReleaseEntry(tag, title, published, notes)
+        }
+        return parsed
+    }
+
+    private fun Element.childElements(): List<Element> {
+        val nodes = childNodes
+        val result = ArrayList<Element>(nodes.length)
+        for (index in 0 until nodes.length) {
+            (nodes.item(index) as? Element)?.let(result::add)
+        }
+        return result
+    }
+
+    private fun atomSummary(value: String): String {
+        val withBreaks = value
+            .replace(Regex("(?i)<br\\s*/?>"), "\n")
+            .replace(Regex("(?i)</(p|div|li|h[1-6]|tr)>"), "\n")
+        val stripped = withBreaks.replace(Regex("<[^>]*>"), "")
+        val named = mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "nbsp" to " ")
+        val decoded = Regex("&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);").replace(stripped) { match ->
+            val token = match.groupValues[1]
+            when {
+                token.startsWith("#x", ignoreCase = true) ->
+                    token.substring(2).toIntOrNull(16)?.let(::codePointText) ?: match.value
+                token.startsWith("#") -> token.substring(1).toIntOrNull()?.let(::codePointText) ?: match.value
+                else -> named[token.lowercase()] ?: match.value
+            }
+        }
+        return decoded.replace("\r\n", "\n").replace('\r', '\n')
+            .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]"), "")
+            .replace(Regex("[ \\t]+"), " ")
+            .replace(Regex(" *\\n *"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+            .take(MAX_ATOM_NOTES_CHARS)
+    }
+
+    private fun codePointText(value: Int): String? =
+        if (value in 0..0x10FFFF && value !in 0xD800..0xDFFF) String(Character.toChars(value)) else null
+
     fun assetRedirect(target: HttpUrl): Boolean = target.isHttps && target.port == 443 &&
         target.username.isEmpty() && target.password.isEmpty() && target.fragment == null &&
         target.host in setOf("release-assets.githubusercontent.com", "objects.githubusercontent.com") &&
@@ -193,6 +356,23 @@ internal object UpdatePolicy {
         if (versionCode > Long.MAX_VALUE - FALLBACK_RELEASE_ID_BASE) return null
         val apkSha256 = value("apk_sha256")?.takeIf { hex.matches(it) }?.lowercase() ?: return null
         return StableBuildInfo(tag, versionName, versionCode, apkName, apkSha256)
+    }
+
+    fun buildInfo(text: String, release: UpdateRelease): OfficialBuildInfo? {
+        fun value(key: String) = text.lineSequence().filter { it.startsWith("$key: ") }
+            .map { it.removePrefix("$key: ") }.toList().singleOrNull()
+        val versionName = value("version_name") ?: return null
+        val parsed = releaseVersion(release.tag) ?: return null
+        if (!release.prerelease && parsed.prerelease.isNotEmpty()) return null
+        if (versionName != release.version) return null
+        if (value("repository") != REPOSITORY || value("tag") != release.tag ||
+            value("prerelease") != release.prerelease.toString()) return null
+        val apkName = release.standardName
+        if (value("apk") != apkName) return null
+        val versionCode = value("version_code")?.takeIf { positiveCode.matches(it) }?.toLongOrNull() ?: return null
+        if (versionCode > Long.MAX_VALUE - FALLBACK_RELEASE_ID_BASE) return null
+        val apkSha256 = value("apk_sha256")?.takeIf { hex.matches(it) }?.lowercase() ?: return null
+        return OfficialBuildInfo(release.tag, versionName, versionCode, release.prerelease, apkName, apkSha256)
     }
 
     fun versionCode(text: String, release: UpdateRelease): Long? {

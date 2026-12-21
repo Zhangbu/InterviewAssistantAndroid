@@ -26,7 +26,13 @@ internal class UpdateFailure(
     val status: Int? = null,
 ) : Exception(message)
 
-internal data class UpdateCheckResult(val offer: UpdateOffer?, val usedStableFallback: Boolean = false)
+internal data class UpdateCheckResult(
+    val offer: UpdateOffer?,
+    val usedStableFallback: Boolean = false,
+    val usedAllChannelsFallback: Boolean = false,
+) {
+    val usedOfficialFallback get() = usedStableFallback || usedAllChannelsFallback
+}
 
 internal interface UpdateCooldownStore {
     fun apiRetryAt(): Long
@@ -135,14 +141,11 @@ internal class GitHubUpdates(
                 val releases = try {
                     fetchReleases(includeTests, request, batch)
                 } catch (failure: UpdateFailure) {
-                    if (failure.kind == UpdateFailureKind.API_RATE_LIMIT) {
-                        if (!includeTests) return fallbackStable(installed, request, batch).also {
+                    if (failure.kind == UpdateFailureKind.API_RATE_LIMIT ||
+                        (failure.kind == UpdateFailureKind.FORBIDDEN && failure.status == 403)) {
+                        return fallbackOfficial(installed, includeTests, request, batch).also {
                             commit(batch, request)
                         }
-                        throw UpdateFailure(
-                            "GitHub API 已限流，暂时无法核对预发布版本，请稍后重试或打开官方 Release 页面",
-                            UpdateFailureKind.API_RATE_LIMIT, failure.retryAt,
-                        )
                     }
                     throw failure
                 }
@@ -219,14 +222,49 @@ internal class GitHubUpdates(
         }
     }
 
-    private fun fallbackStable(installed: UpdateApkIdentity, request: UpdateRequest, batch: CacheBatch): UpdateCheckResult {
+    private fun fallbackOfficial(
+        installed: UpdateApkIdentity, includeTests: Boolean, request: UpdateRequest, batch: CacheBatch,
+    ): UpdateCheckResult {
         request.checkpoint()
+        val latestStableTag = fetchLatestTag(request)
+        if (!includeTests && latestStableTag == null) throw fallbackInvalid()
+        if (latestStableTag != null && UpdatePolicy.isPrereleaseTag(latestStableTag) != false) throw fallbackInvalid()
+        val atomXml = metadataText(
+            UpdatePolicy.releasesAtomUrl(), request, UpdatePolicy.MAX_ATOM_BYTES,
+            exactBytes = null, expectedSha = null, expectedName = "releases.atom", batch = batch,
+        )
+        val entries = UpdatePolicy.releasesAtom(atomXml) ?: throw fallbackInvalid()
+        if (entries.isEmpty()) throw fallbackInvalid()
+        val entry: AtomReleaseEntry
+        val prerelease: Boolean
+        if (!includeTests) {
+            val stableTag = latestStableTag ?: throw fallbackInvalid()
+            entry = entries.singleOrNull { it.tag == stableTag } ?: throw fallbackInvalid()
+            prerelease = false
+        } else {
+            entry = entries.first()
+            prerelease = if (latestStableTag == null) {
+                if (UpdatePolicy.isPrereleaseTag(entry.tag) != true) throw fallbackInvalid()
+                true
+            } else if (entry.tag == latestStableTag) {
+                if (UpdatePolicy.isPrereleaseTag(entry.tag) != false) throw fallbackInvalid()
+                false
+            } else true
+        }
+        val atomRelease = UpdateRelease(
+            id = 0, tag = entry.tag, prerelease = prerelease, notes = entry.notes,
+            assets = emptyList(), title = entry.title, publishedAt = entry.publishedAt,
+        )
         val buildInfoText = metadataText(
-            UpdatePolicy.latestDownloadUrl("build-info.txt"), request,
+            UpdatePolicy.releaseDownloadUrl(entry.tag, "build-info.txt"), request,
             UpdatePolicy.MAX_METADATA_BYTES, exactBytes = null, expectedSha = null, expectedName = "build-info.txt", batch = batch,
         )
-        val info = UpdatePolicy.stableBuildInfo(buildInfoText) ?: throw fallbackInvalid()
-        if (info.versionCode <= installed.versionCode) return UpdateCheckResult(null, usedStableFallback = true)
+        val info = UpdatePolicy.buildInfo(buildInfoText, atomRelease) ?: throw fallbackInvalid()
+        val stableFlag = !includeTests
+        val allFlag = includeTests
+        if (info.versionCode <= installed.versionCode) {
+            return UpdateCheckResult(null, usedStableFallback = stableFlag, usedAllChannelsFallback = allFlag)
+        }
         val sumsText = metadataText(
             UpdatePolicy.releaseDownloadUrl(info.tag, "SHA256SUMS.txt"), request,
             UpdatePolicy.MAX_METADATA_BYTES, exactBytes = null, expectedSha = null, expectedName = "SHA256SUMS.txt", batch = batch,
@@ -244,15 +282,49 @@ internal class GitHubUpdates(
             }
         } else null
         val assets = listOfNotNull(standard, full)
-        val release = UpdateRelease(
+        val release = atomRelease.copy(
             id = UpdatePolicy.FALLBACK_RELEASE_ID_BASE + info.versionCode,
-            tag = info.tag, prerelease = false, notes = "", assets = assets,
+            assets = assets,
         )
-        return UpdateCheckResult(UpdateOffer(release, info.versionCode, assets), usedStableFallback = true)
+        return UpdateCheckResult(
+            UpdateOffer(release, info.versionCode, assets),
+            usedStableFallback = stableFlag, usedAllChannelsFallback = allFlag,
+        )
+    }
+
+    private fun fetchLatestTag(request: UpdateRequest): String? {
+        request.checkCheckDeadline()
+        val retryAt = assetLimitedUntil
+        if (now() < retryAt) {
+            throw UpdateFailure("GitHub 附件请求已限流，请稍后重试", UpdateFailureKind.ASSET_RATE_LIMIT, retryAt)
+        }
+        val source = UpdatePolicy.latestReleaseUrl()
+        val builder = Request.Builder().url(source).header("User-Agent", "InterviewAssistantAndroid-Updates")
+            .header("Accept-Encoding", "identity").get()
+        val call = calls.newCall(builder.build())
+        call.timeout().timeout(25, TimeUnit.SECONDS)
+        val tag = request.run(call) { response ->
+            when (response.code) {
+                302 -> {
+                    val location = response.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: throw fallbackUntrusted()
+                    val target = source.resolve(location) ?: throw fallbackUntrusted()
+                    UpdatePolicy.latestReleaseTag(source, target) ?: throw fallbackUntrusted()
+                }
+                404 -> null
+                429, 403 -> throw httpFailure(response, githubApi = false)
+                else -> throw fallbackInvalid()
+            }
+        }
+        request.checkpoint()
+        return tag
     }
 
     private fun fallbackInvalid() =
-        UpdateFailure("官方最新稳定版信息校验失败，请打开官方 Release 页面", UpdateFailureKind.FALLBACK_INVALID)
+        UpdateFailure("官方 Release 信息校验失败，请打开官方 Release 页面", UpdateFailureKind.FALLBACK_INVALID)
+
+    private fun fallbackUntrusted() =
+        UpdateFailure("官方 Release 跳转地址不受信任，请打开官方 Release 页面", UpdateFailureKind.FALLBACK_INVALID)
 
     private fun fallbackAsset(tag: String, name: String, sha: String, request: UpdateRequest, batch: CacheBatch): UpdateAsset {
         val url = UpdatePolicy.releaseDownloadUrl(tag, name)
@@ -270,7 +342,7 @@ internal class GitHubUpdates(
         val size = read(url, request, method = "HEAD", expectedName = name) { response ->
             val raw = response.header("Content-Length")?.trim()?.toLongOrNull()
             if (raw == null || raw !in 1..UpdatePolicy.MAX_APK_BYTES) {
-                throw UpdateFailure("官方最新稳定版附件大小无效，请打开官方 Release 页面", UpdateFailureKind.FALLBACK_INVALID)
+                throw UpdateFailure("官方发布附件大小无效，请打开官方 Release 页面", UpdateFailureKind.FALLBACK_INVALID)
             }
             raw
         }

@@ -6,6 +6,7 @@
     <string name="study_book_back">返回</string>
 
     <string name="study_book_privacy_title">本机学习记录</string>
+    <string name="study_book_privacy_collapsed_hint">仅保存在本机应用私有目录；只有发起 AI 评估的模拟面试时才发送所选题目。</string>
     <string name="study_book_privacy_body">错题、答案、来源、掌握度与学习记录仅保存在本机应用私有目录，不会上传。收藏、调整掌握度或打开本页都不会调用任何模型或服务器。只有你明确使用错题本发起模拟面试并请求 AI 评估时，现有模拟面试流程才会把所选题目和作答发送给你配置的文字模型。</string>
 
     <string name="study_book_stats_title">学习概览</string>
@@ -21,6 +22,7 @@
     <string name="study_book_recommendation_reason_new">新错题</string>
 
     <string name="study_book_manual_title">手动添加错题</string>
+    <string name="study_book_manual_collapsed_hint">填写题目与可选参考答案</string>
     <string name="study_book_manual_question_label">题目</string>
     <string name="study_book_manual_answer_label">参考答案或备注（可选）</string>
     <string name="study_book_manual_question_placeholder">例如：Redis 持久化原理是什么？</string>
@@ -29,6 +31,7 @@
     <string name="study_book_manual_empty_error">请先填写题目。</string>
 
     <string name="study_book_filter_title">按技术方向筛选</string>
+    <string name="study_book_filter_summary">方向：%1$s · 掌握度：%2$s</string>
     <string name="study_book_filter_all">全部</string>
     <string name="study_book_filter_mastery_all">全部掌握度</string>
     <string name="study_book_filter_mastery_new">未掌握</string>
@@ -65,6 +68,8 @@
 
     <string name="study_book_question_sources_title">来源（%1$d）</string>
     <string name="study_book_question_no_answer">暂未保存答案。</string>
+    <string name="study_book_question_expand_action">答案与掌握度</string>
+    <string name="study_book_question_collapse_action">收起答案与掌握度</string>
     <string name="study_book_action_change_category">调整方向</string>
     <string name="study_book_action_delete">删除</string>
     <string name="study_book_delete_title">删除这道错题？</string>

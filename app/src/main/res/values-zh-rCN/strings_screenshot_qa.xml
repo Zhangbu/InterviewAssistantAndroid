@@ -6,6 +6,7 @@
     <string name="screenshot_qa_back">返回</string>
 
     <string name="screenshot_qa_privacy_title">隐私与外发范围</string>
+    <string name="screenshot_qa_privacy_summary">服务商与上传规则</string>
     <string name="screenshot_qa_privacy_body">本机 OCR 只在本机识别，从不上传截图。文字分析仅把识别出的文字发送给文字模型。视觉分析只有在您确认服务商、模型、目标地址与图片张数/顺序后，才会按确认顺序上传所选截图。在线请求可能产生服务商费用。</string>
     <string name="screenshot_qa_provider_text">文字模型：%1$s</string>
     <string name="screenshot_qa_provider_vision">视觉模型：%1$s</string>

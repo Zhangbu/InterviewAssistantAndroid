@@ -6,6 +6,8 @@
     <string name="action_done">Done</string>
     <string name="action_close">Close</string>
     <string name="action_cancel">Cancel</string>
+    <string name="ui_section_state_expanded">Expanded. Tap to collapse.</string>
+    <string name="ui_section_state_collapsed">Collapsed. Tap to expand.</string>
     <string name="action_save">Save</string>
     <string name="action_edit">Edit</string>
     <string name="action_delete">Delete</string>
@@ -358,6 +360,7 @@
     <string name="settings_tencent_asr_engine_model_label">Engine model (optional: 16k_zh / 16k_en / 16k_zh_en)</string>
     <string name="settings_local_asr_privacy">The model runs on-device only. Audio stays local in offline mode.</string>
     <string name="speech_route_title">Speech recognition route</string>
+    <string name="speech_route_privacy_title">Privacy &amp; billing</string>
     <string name="speech_route_local">Local only</string>
     <string name="speech_route_online">Online only</string>
     <string name="speech_route_smart">Smart collaboration</string>
@@ -373,6 +376,7 @@
     <string name="diag_rec_start">Start diagnostics</string>
     <string name="diag_rec_stop">Stop diagnostics</string>
     <string name="diag_rec_active">Recording diagnostics (local only)</string>
+    <string name="diag_rec_collapsed_hint">Local-only · Default off · Bounded</string>
     <string name="diag_rec_start_confirm_title">Start local diagnostics?</string>
     <string name="diag_rec_start_confirm_body">This records the current recognition audio locally and is limited by time and size. Capture must already be running. Continue?</string>
     <string name="diag_rec_delete_confirm_title">Delete diagnostic records?</string>
@@ -616,11 +620,15 @@
     <string name="ui_b_materials_sample_action">Sample</string>
     <string name="ui_b_materials_local_banner">Stored on device only · OCR and AI results require preview confirmation before replacing JD</string>
     <string name="ui_b_materials_resume_card_title">Session Resume</string>
+    <string name="ui_b_materials_resume_summary">Current: %1$s · %2$d saved</string>
+    <string name="ui_b_materials_resume_empty_summary">No resume imported yet · Tap to expand</string>
     <string name="ui_b_materials_resume_formats_badge">PDF / DOCX / TXT / MD</string>
     <string name="ui_b_materials_resume_active_meta">Active for session · Raw text preserved</string>
     <string name="ui_b_materials_resume_has_summary">Summary ready</string>
     <string name="ui_b_materials_import_resume_cta">+ Import resume file (keeps raw text)</string>
     <string name="ui_b_materials_jd_card_title">Job Description (JD)</string>
+    <string name="ui_b_materials_jd_summary_empty">Not filled · Tap to edit or recognize screenshots</string>
+    <string name="ui_b_materials_jd_summary_filled">%1$d characters</string>
     <string name="ui_b_materials_jd_offline_badge">Local offline OCR</string>
     <string name="ui_b_materials_jd_keep_old_hint">Editable directly · Cancel or failure always preserves your current JD</string>
     <string name="ui_b_materials_jd_ocr_hint">Long screenshots are sliced automatically; preview and confirm before filling or replacing JD.</string>
@@ -649,6 +657,7 @@
 
     <string name="ui_b_diag_page_title">Permissions · ADB · Model</string>
     <string name="ui_b_diag_permissions_title">1. System Permissions (Manual approval required)</string>
+    <string name="ui_b_diag_permissions_summary">%1$d of %2$d granted</string>
     <string name="ui_b_diag_permissions_note">Android requires manual user authorization. This app cannot bypass system permissions or auto-enable Wireless Debugging.</string>
     <string name="ui_b_perm_mic_title">Microphone permission</string>
     <string name="ui_b_perm_notif_title">Notifications &amp; pairing reply</string>
@@ -684,6 +693,8 @@
     <string name="ui_b_model_vision_picker_title">1. Vision Model Selection (7 provider families)</string>
     <string name="ui_b_model_vision_edit_creds">Edit Vision Provider Key &amp; HTTPS URL</string>
     <string name="ui_b_model_vision_declare_title">2. Vision Declaration, Upload Notice &amp; Fallback</string>
+    <string name="ui_b_model_vision_declare_summary_on">Images declared supported</string>
+    <string name="ui_b_model_vision_declare_summary_off">Images not declared</string>
     <string name="ui_b_model_vision_declare_label">I declare this model supports image input</string>
     <string name="ui_b_model_vision_declare_honest">User declaration only — not automatically verified by the app.</string>
     <string name="ui_b_model_vision_upload_title">Explicit notice before upload</string>
@@ -711,6 +722,9 @@
     <string name="ui_b_model_asr_switch_note">You can switch back to Local Offline ASR anytime without deleting resumes, JDs, or history.</string>
     <string name="ui_b_model_asr_save_cta">Save Voice ASR Config</string>
     <string name="ui_b_settings_general_title">App Language, Question Bank &amp; Updates</string>
+    <string name="ui_b_settings_general_summary">%1$s · Remote library: %2$s</string>
+    <string name="ui_b_settings_remote_on">On</string>
+    <string name="ui_b_settings_remote_off">Off</string>
     <string name="ui_b_settings_saved_notice">Configuration saved</string>
     <string name="bil_section_short_english_answer">Spoken short answer (English)</string>
     <string name="bil_section_full_english_answer">Full answer (English)</string>
@@ -745,7 +759,7 @@
 <string name="overlay_mic_consented_inactive">Local mic: authorized, not running · Tap to turn off</string>
     <!-- v0.0.12 encrypted configuration migration -->
     <string name="config_migration_title">Encrypted Config Migration</string>
-    <string name="config_migration_subtitle">Move text, vision, and speech service configuration between devices with a passphrase-protected file.</string>
+    <string name="config_migration_collapsed_hint">Encrypted export / import</string>
     <string name="config_migration_scope_note">Exports model providers, endpoints, model lists, selections, speech routes, and online ASR service settings. Device keys, pairing identities, interview sessions, resumes, and personal profile data are never included.</string>
     <string name="config_migration_export_heading">Export encrypted config</string>
     <string name="config_migration_export_saved_note">Exports use the configuration already saved on this device. Save pending edits first.</string>

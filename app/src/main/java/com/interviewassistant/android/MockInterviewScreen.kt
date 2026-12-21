@@ -1,6 +1,7 @@
 package com.interviewassistant.android
 
 import android.text.format.DateUtils
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -617,6 +618,12 @@ private fun MockInterviewSetupContent(
 ) {
     val settings = state.settings
     val editable = !state.isSubmitting
+    var materialsExpanded by rememberSaveable { mutableStateOf(false) }
+    var styleExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = materialsExpanded || styleExpanded) {
+        materialsExpanded = false
+        styleExpanded = false
+    }
 
     MockSectionCard(
         title = stringResource(R.string.mock_interview_setup_role_section),
@@ -679,10 +686,17 @@ private fun MockInterviewSetupContent(
         }
     }
 
-    MockSectionCard(
+    MockCollapsibleSectionCard(
         title = stringResource(R.string.mock_interview_setup_materials_section),
-        subtitle = stringResource(R.string.mock_interview_setup_materials_subtitle),
+        subtitle = stringResource(R.string.mock_interview_setup_materials_collapsed_hint),
+        expanded = materialsExpanded,
+        onToggle = { materialsExpanded = !materialsExpanded },
     ) {
+        Text(
+            text = stringResource(R.string.mock_interview_setup_materials_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(
             text = stringResource(R.string.mock_interview_label_resume_picker),
             style = MaterialTheme.typography.labelLarge,
@@ -787,10 +801,17 @@ private fun MockInterviewSetupContent(
         }
     }
 
-    MockSectionCard(
+    MockCollapsibleSectionCard(
         title = stringResource(R.string.mock_interview_setup_style_section),
-        subtitle = stringResource(R.string.mock_interview_setup_style_subtitle),
+        subtitle = stringResource(R.string.mock_interview_setup_style_collapsed_hint),
+        expanded = styleExpanded,
+        onToggle = { styleExpanded = !styleExpanded },
     ) {
+        Text(
+            text = stringResource(R.string.mock_interview_setup_style_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = stringResource(R.string.mock_interview_label_interviewer_role),
@@ -1808,6 +1829,14 @@ private fun MockInterviewReportContent(
 
     val palette = mockSemanticColors()
     val scoreTone = scoreColors(report.overallScore, palette)
+    var dimensionsExpanded by rememberSaveable { mutableStateOf(false) }
+    var weaknessesExpanded by rememberSaveable { mutableStateOf(false) }
+    var strengthsExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = dimensionsExpanded || weaknessesExpanded || strengthsExpanded) {
+        dimensionsExpanded = false
+        weaknessesExpanded = false
+        strengthsExpanded = false
+    }
 
     // Overall score & summary card
     Card(
@@ -1893,9 +1922,11 @@ private fun MockInterviewReportContent(
     }
 
     report.dimensions?.let { dimensions ->
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_dimensions_title),
             subtitle = "",
+            expanded = dimensionsExpanded,
+            onToggle = { dimensionsExpanded = !dimensionsExpanded },
         ) {
             DimensionScoreRow(stringResource(R.string.mock_interview_dimension_technical), dimensions.technical)
             DimensionScoreRow(stringResource(R.string.mock_interview_dimension_logic), dimensions.logic)
@@ -1905,9 +1936,11 @@ private fun MockInterviewReportContent(
     }
 
     if (report.weaknesses.isNotEmpty()) {
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_weaknesses_title),
             subtitle = "",
+            expanded = weaknessesExpanded,
+            onToggle = { weaknessesExpanded = !weaknessesExpanded },
         ) {
             report.weaknesses.forEach { weakness ->
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1938,9 +1971,11 @@ private fun MockInterviewReportContent(
 
     // Strengths & Improvements card
     if (report.strengths.isNotEmpty() || report.improvements.isNotEmpty()) {
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_strengths_title),
             subtitle = "",
+            expanded = strengthsExpanded,
+            onToggle = { strengthsExpanded = !strengthsExpanded },
         ) {
             report.strengths.forEach { item ->
                 BulletRow(text = item, dotColor = palette.successAccent)
@@ -1972,7 +2007,7 @@ private fun MockInterviewReportContent(
     state.questions.forEachIndexed { index, question ->
         val itemReport = report.answerFor(question.id)
         val userAnswer = state.answerDrafts[question.id].orEmpty()
-        var expanded by rememberSaveable(question.id) { mutableStateOf(index == 0) }
+        var expanded by rememberSaveable(question.id) { mutableStateOf(false) }
         val itemScoreTone = itemReport?.let { scoreColors(it.score, palette) }
 
         Card(
@@ -2510,6 +2545,24 @@ private fun MockSectionCard(
     SchemeBCard(
         title = title,
         subtitle = subtitle,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun MockCollapsibleSectionCard(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    SchemeBCollapsibleCard(
+        title = title,
+        subtitle = subtitle,
+        expanded = expanded,
+        onToggle = onToggle,
     ) {
         content()
     }

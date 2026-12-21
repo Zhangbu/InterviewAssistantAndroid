@@ -64,6 +64,7 @@
 
     <string name="mock_interview_setup_materials_section">Materials &amp; job description</string>
     <string name="mock_interview_setup_materials_subtitle">Select existing resumes or project files, or paste a JD. Original materials stay unchanged.</string>
+    <string name="mock_interview_setup_materials_collapsed_hint">Resume, projects and JD (optional)</string>
     <string name="mock_interview_label_resume_picker">Resume</string>
     <string name="mock_interview_option_no_resume">None selected</string>
     <string name="mock_interview_action_import_resume">Import resume</string>
@@ -203,6 +204,7 @@
     <!-- Interviewer role / difficulty / pressure / voice settings -->
     <string name="mock_interview_setup_style_section">Interviewer &amp; Difficulty</string>
     <string name="mock_interview_setup_style_subtitle">Choose the interviewer perspective, difficulty, pressure style and voice reading.</string>
+    <string name="mock_interview_setup_style_collapsed_hint">Interviewer, difficulty, pressure and voice</string>
     <string name="mock_interview_label_interviewer_role">Interviewer role</string>
     <string name="mock_interview_role_technical">Technical interviewer</string>
     <string name="mock_interview_role_hr">HR interviewer</string>

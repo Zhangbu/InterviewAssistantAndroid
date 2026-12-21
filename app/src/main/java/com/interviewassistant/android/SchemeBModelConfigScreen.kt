@@ -100,6 +100,19 @@ internal fun SchemeBModelConfigScreen(
     var remoteBaseUrl by remember { mutableStateOf(session.remoteQuestionBaseUrl) }
     var error by remember { mutableStateOf("") }
     var savedNotice by remember { mutableStateOf("") }
+    var textCredentialsExpanded by rememberSaveable { mutableStateOf(false) }
+    var visionDeclarationExpanded by rememberSaveable { mutableStateOf(false) }
+    var speechPrivacyExpanded by rememberSaveable { mutableStateOf(false) }
+    var generalSettingsExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(
+        enabled = textCredentialsExpanded || visionDeclarationExpanded ||
+            speechPrivacyExpanded || generalSettingsExpanded,
+    ) {
+        textCredentialsExpanded = false
+        visionDeclarationExpanded = false
+        speechPrivacyExpanded = false
+        generalSettingsExpanded = false
+    }
 
     // Inline dynamic searchable dropdown state (shared structure, domain-isolated rendering)
     var textDropdownExpanded by remember { mutableStateOf(false) }
@@ -223,6 +236,10 @@ internal fun SchemeBModelConfigScreen(
                     searchQuery = ""
                     error = ""
                     savedNotice = ""
+                    textCredentialsExpanded = false
+                    visionDeclarationExpanded = false
+                    speechPrivacyExpanded = false
+                    generalSettingsExpanded = false
                 },
             )
 
@@ -318,13 +335,25 @@ internal fun SchemeBModelConfigScreen(
                             )
                         }
 
-                        SchemeBCard(
+                        SchemeBCollapsibleCard(
                             title = stringResource(R.string.ui_b_model_text_credentials_title),
-                            subtitle = stringResource(
-                                R.string.ui_b_model_text_trusted_origin,
-                                activeBaseUrl.ifBlank { "—" },
-                            ),
+                            subtitle = "$activeProviderName · ${
+                                stringResource(
+                                    if (activeConfigured) R.string.status_configured
+                                    else R.string.status_key_required,
+                                )
+                            }",
+                            expanded = textCredentialsExpanded,
+                            onToggle = { textCredentialsExpanded = !textCredentialsExpanded },
                         ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.ui_b_model_text_trusted_origin,
+                                    activeBaseUrl.ifBlank { "—" },
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                            )
                             Text(
                                 text = stringResource(R.string.ui_b_model_text_domain_isolation_note),
                                 style = MaterialTheme.typography.bodySmall,
@@ -439,7 +468,15 @@ internal fun SchemeBModelConfigScreen(
                             )
                         }
 
-                        SchemeBCard(title = stringResource(R.string.ui_b_model_vision_declare_title)) {
+                        SchemeBCollapsibleCard(
+                            title = stringResource(R.string.ui_b_model_vision_declare_title),
+                            subtitle = stringResource(
+                                if (visionSupportsImages) R.string.ui_b_model_vision_declare_summary_on
+                                else R.string.ui_b_model_vision_declare_summary_off,
+                            ),
+                            expanded = visionDeclarationExpanded,
+                            onToggle = { visionDeclarationExpanded = !visionDeclarationExpanded },
+                        ) {
                             val canToggleVision = if (isDeepSeekVisionActive) supportsDeepSeekVision(visionModel)
                                 else visionProfile != null && visionConfigured
                             Surface(
@@ -583,11 +620,40 @@ internal fun SchemeBModelConfigScreen(
                                     )
                                 }
                             }
-                            Text(
-                                text = stringResource(R.string.speech_route_privacy_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.inkSecondary,
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { speechPrivacyExpanded = !speechPrivacyExpanded }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.speech_route_privacy_title),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.inkSecondary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SchemeBChevronDownIcon(
+                                    tint = palette.inkMuted,
+                                    size = 18.dp,
+                                    expanded = speechPrivacyExpanded,
+                                )
+                            }
+                            if (speechPrivacyExpanded) {
+                                Text(
+                                    text = stringResource(R.string.speech_route_privacy_note),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.ui_b_model_asr_switch_note),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
                             if ((routeMode == SpeechRouteMode.SMART_HYBRID || routeMode == SpeechRouteMode.DUAL_COMPARE) &&
                                 onlineAsrConfigurationError(credentials) != null) {
                                 Text(
@@ -636,37 +702,37 @@ internal fun SchemeBModelConfigScreen(
                                 )
                             }
 
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (offlineModel.installed) palette.semanticSuccessBg else palette.semanticWarningBg,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (offlineModel.installed) palette.semanticSuccessBorder else palette.semanticWarningBorder,
-                                ),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    if (offlineModel.installed) {
-                                        SchemeBCheckIcon(tint = palette.semanticSuccess, size = 15.dp)
-                                    } else {
-                                        SchemeBAlertTriangleIcon(tint = palette.semanticWarning, size = 15.dp)
-                                    }
-                                    Text(
-                                        text = stringResource(
-                                            if (offlineModel.installed) R.string.ui_b_model_asr_local_ready
-                                            else R.string.ui_b_model_asr_local_missing,
-                                        ),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (offlineModel.installed) palette.semanticSuccess else palette.semanticWarning,
-                                    )
-                                }
-                            }
-
                             if (isLocal) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (offlineModel.installed) palette.semanticSuccessBg else palette.semanticWarningBg,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (offlineModel.installed) palette.semanticSuccessBorder else palette.semanticWarningBorder,
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (offlineModel.installed) {
+                                            SchemeBCheckIcon(tint = palette.semanticSuccess, size = 15.dp)
+                                        } else {
+                                            SchemeBAlertTriangleIcon(tint = palette.semanticWarning, size = 15.dp)
+                                        }
+                                        Text(
+                                            text = stringResource(
+                                                if (offlineModel.installed) R.string.ui_b_model_asr_local_ready
+                                                else R.string.ui_b_model_asr_local_missing,
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (offlineModel.installed) palette.semanticSuccess else palette.semanticWarning,
+                                        )
+                                    }
+                                }
+
                                 Text(
                                     text = stringResource(R.string.ui_b_model_asr_lang_label),
                                     style = MaterialTheme.typography.labelMedium,
@@ -739,18 +805,22 @@ internal fun SchemeBModelConfigScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.ui_b_model_asr_doubao_desc),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                    )
+                                    if (isDoubao) {
+                                        Text(
+                                            text = stringResource(R.string.ui_b_model_asr_doubao_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = stringResource(if (doubaoReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (doubaoReady) palette.semanticSuccess else palette.inkSecondary,
-                            )
+                            if (isDoubao) {
+                                Text(
+                                    text = stringResource(if (doubaoReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (doubaoReady) palette.semanticSuccess else palette.inkSecondary,
+                                )
+                            }
                             if (isDoubao) {
                                 SchemeBSecondaryButton(
                                     text = stringResource(if (doubaoReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
@@ -791,18 +861,22 @@ internal fun SchemeBModelConfigScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.ui_b_model_asr_deepseek_desc),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                    )
+                                    if (isDeepSeekAsr) {
+                                        Text(
+                                            text = stringResource(R.string.ui_b_model_asr_deepseek_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = stringResource(if (deepSeekAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (deepSeekAsrReady) palette.semanticSuccess else palette.inkSecondary,
-                            )
+                            if (isDeepSeekAsr) {
+                                Text(
+                                    text = stringResource(if (deepSeekAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (deepSeekAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                                )
+                            }
                             if (isDeepSeekAsr) {
                                 SchemeBSecondaryButton(
                                     text = stringResource(if (deepSeekAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
@@ -844,18 +918,22 @@ internal fun SchemeBModelConfigScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.ui_b_model_asr_qwen_desc),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                    )
+                                    if (isQwenAsr) {
+                                        Text(
+                                            text = stringResource(R.string.ui_b_model_asr_qwen_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = stringResource(if (qwenAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (qwenAsrReady) palette.semanticSuccess else palette.inkSecondary,
-                            )
+                            if (isQwenAsr) {
+                                Text(
+                                    text = stringResource(if (qwenAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (qwenAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                                )
+                            }
                             if (isQwenAsr) {
                                 SchemeBSecondaryButton(
                                     text = stringResource(if (qwenAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
@@ -897,18 +975,22 @@ internal fun SchemeBModelConfigScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.ui_b_model_asr_fun_desc),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                    )
+                                    if (isFunAsr) {
+                                        Text(
+                                            text = stringResource(R.string.ui_b_model_asr_fun_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = stringResource(if (funAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (funAsrReady) palette.semanticSuccess else palette.inkSecondary,
-                            )
+                            if (isFunAsr) {
+                                Text(
+                                    text = stringResource(if (funAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (funAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                                )
+                            }
                             if (isFunAsr) {
                                 SchemeBSecondaryButton(
                                     text = stringResource(if (funAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
@@ -949,18 +1031,22 @@ internal fun SchemeBModelConfigScreen(
                                         fontWeight = FontWeight.Bold,
                                         color = palette.inkPrimary,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.ui_b_model_asr_tencent_desc),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                    )
+                                    if (isTencentAsr) {
+                                        Text(
+                                            text = stringResource(R.string.ui_b_model_asr_tencent_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary,
+                                        )
+                                    }
                                 }
                             }
-                            Text(
-                                text = stringResource(if (tencentAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (tencentAsrReady) palette.semanticSuccess else palette.inkSecondary,
-                            )
+                            if (isTencentAsr) {
+                                Text(
+                                    text = stringResource(if (tencentAsrReady) R.string.ui_b_model_asr_cred_ready else R.string.ui_b_model_asr_cred_missing),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (tencentAsrReady) palette.semanticSuccess else palette.inkSecondary,
+                                )
+                            }
                             if (isTencentAsr) {
                                 SchemeBSecondaryButton(
                                     text = stringResource(if (tencentAsrReady) R.string.action_edit_asr_credentials_configured else R.string.action_configure_asr_credentials),
@@ -1006,12 +1092,6 @@ internal fun SchemeBModelConfigScreen(
                             meetingCaptureActive = { PlaybackCaptureService.state.value.running },
                         )
 
-                        Text(
-                            text = stringResource(R.string.ui_b_model_asr_switch_note),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.inkSecondary,
-                        )
-
                         SchemeBPrimaryButton(
                             text = stringResource(R.string.ui_b_model_asr_save_cta),
                             enabled = !session.generating && session.resumeAiId == null,
@@ -1030,7 +1110,30 @@ internal fun SchemeBModelConfigScreen(
                 )
 
                 // General App Settings card (App Language, Remote Question Library, App Updates)
-                SchemeBCard(title = stringResource(R.string.ui_b_settings_general_title)) {
+                val currentLanguageLabel = stringResource(
+                    when (uiLanguage) {
+                        AppLanguage.SYSTEM -> R.string.ui_language_system
+                        AppLanguage.ZH_CN -> R.string.ui_language_zh_cn
+                        AppLanguage.EN -> R.string.ui_language_en
+                    },
+                )
+                val remoteSummary = stringResource(
+                    if (remoteEnabled && RemoteQuestionLibrary.isValidBaseUrl(remoteBaseUrl)) {
+                        R.string.ui_b_settings_remote_on
+                    } else {
+                        R.string.ui_b_settings_remote_off
+                    },
+                )
+                SchemeBCollapsibleCard(
+                    title = stringResource(R.string.ui_b_settings_general_title),
+                    subtitle = stringResource(
+                        R.string.ui_b_settings_general_summary,
+                        currentLanguageLabel,
+                        remoteSummary,
+                    ),
+                    expanded = generalSettingsExpanded,
+                    onToggle = { generalSettingsExpanded = !generalSettingsExpanded },
+                ) {
                     Text(
                         text = stringResource(R.string.ui_language_title),
                         style = MaterialTheme.typography.labelLarge,

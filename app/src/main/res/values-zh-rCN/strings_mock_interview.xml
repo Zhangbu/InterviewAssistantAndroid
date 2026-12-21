@@ -64,6 +64,7 @@
 
     <string name="mock_interview_setup_materials_section">面试资料与岗位描述</string>
     <string name="mock_interview_setup_materials_subtitle">可选择已有简历与项目资料，或粘贴岗位 JD；原资料不会被改动。</string>
+    <string name="mock_interview_setup_materials_collapsed_hint">简历、项目与 JD（可选）</string>
     <string name="mock_interview_label_resume_picker">简历</string>
     <string name="mock_interview_option_no_resume">暂不选用</string>
     <string name="mock_interview_action_import_resume">导入简历</string>
@@ -203,6 +204,7 @@
     <!-- 面试官角色 / 难度 / 压力模式 / 语音设置 -->
     <string name="mock_interview_setup_style_section">面试官与难度</string>
     <string name="mock_interview_setup_style_subtitle">选择面试官视角、题目难度、压力模式和朗读方式。</string>
+    <string name="mock_interview_setup_style_collapsed_hint">面试官、难度、压力与语音</string>
     <string name="mock_interview_label_interviewer_role">面试官角色</string>
     <string name="mock_interview_role_technical">技术面试官</string>
     <string name="mock_interview_role_hr">HR 面试官</string>

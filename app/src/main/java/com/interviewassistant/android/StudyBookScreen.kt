@@ -4,6 +4,7 @@ package com.interviewassistant.android
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,7 +42,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -178,10 +181,27 @@ internal fun StudyBookScreen(
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
-    BackHandler(enabled = true, onBack = onBack)
     val state by controller.state.collectAsState()
     var selectedCategoryWire by rememberSaveable { mutableStateOf<String?>(null) }
     var masteryFilter by rememberSaveable { mutableStateOf("all") }
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    var recommendationsExpanded by rememberSaveable { mutableStateOf(false) }
+    var manualExpanded by rememberSaveable { mutableStateOf(false) }
+    var filterExpanded by rememberSaveable { mutableStateOf(false) }
+    var expandedQuestionId by rememberSaveable { mutableStateOf("") }
+    val anySectionExpanded = privacyExpanded ||
+        recommendationsExpanded ||
+        manualExpanded ||
+        filterExpanded ||
+        expandedQuestionId.isNotBlank()
+    BackHandler(enabled = anySectionExpanded) {
+        privacyExpanded = false
+        recommendationsExpanded = false
+        manualExpanded = false
+        filterExpanded = false
+        expandedQuestionId = ""
+    }
+    BackHandler(enabled = !anySectionExpanded, onBack = onBack)
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var manualQuestion by rememberSaveable { mutableStateOf("") }
     var manualAnswer by rememberSaveable { mutableStateOf("") }
@@ -253,7 +273,12 @@ internal fun StudyBookScreen(
             onBack = onBack,
         )
 
-        SchemeBCard(title = stringResource(R.string.study_book_privacy_title)) {
+        SchemeBCollapsibleCard(
+            title = stringResource(R.string.study_book_privacy_title),
+            subtitle = stringResource(R.string.study_book_privacy_collapsed_hint),
+            expanded = privacyExpanded,
+            onToggle = { privacyExpanded = !privacyExpanded },
+        ) {
             Text(
                 text = stringResource(R.string.study_book_privacy_body),
                 style = MaterialTheme.typography.bodySmall,
@@ -317,9 +342,11 @@ internal fun StudyBookScreen(
             }
         }
 
-        SchemeBCard(
+        SchemeBCollapsibleCard(
             title = stringResource(R.string.study_book_recommendations_title),
             subtitle = stringResource(R.string.study_book_recommendations_subtitle),
+            expanded = recommendationsExpanded,
+            onToggle = { recommendationsExpanded = !recommendationsExpanded },
         ) {
             if (recommendations.isEmpty()) {
                 Text(
@@ -422,7 +449,12 @@ internal fun StudyBookScreen(
             }
         }
 
-        SchemeBCard(title = stringResource(R.string.study_book_manual_title)) {
+        SchemeBCollapsibleCard(
+            title = stringResource(R.string.study_book_manual_title),
+            subtitle = stringResource(R.string.study_book_manual_collapsed_hint),
+            expanded = manualExpanded,
+            onToggle = { manualExpanded = !manualExpanded },
+        ) {
             OutlinedTextField(
                 value = manualQuestion,
                 onValueChange = {
@@ -476,7 +508,26 @@ internal fun StudyBookScreen(
             }
         }
 
-        SchemeBCard(title = stringResource(R.string.study_book_filter_title)) {
+        val activeFilterCategoryLabel = selectedCategoryWire
+            ?.let(StudyCategory::fromWire)
+            ?.let { studyCategoryLabel(it) }
+            ?: stringResource(R.string.study_book_filter_all)
+        val activeFilterMasteryLabel = when (masteryFilter) {
+            StudyMastery.NEW.wire -> stringResource(R.string.study_book_filter_mastery_new)
+            StudyMastery.LEARNING.wire -> stringResource(R.string.study_book_filter_mastery_learning)
+            StudyMastery.MASTERED.wire -> stringResource(R.string.study_book_filter_mastery_mastered)
+            else -> stringResource(R.string.study_book_filter_mastery_all)
+        }
+        SchemeBCollapsibleCard(
+            title = stringResource(R.string.study_book_filter_title),
+            subtitle = stringResource(
+                R.string.study_book_filter_summary,
+                activeFilterCategoryLabel,
+                activeFilterMasteryLabel,
+            ),
+            expanded = filterExpanded,
+            onToggle = { filterExpanded = !filterExpanded },
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -592,6 +643,7 @@ internal fun StudyBookScreen(
 
         filtered.forEach { question ->
             val selected = question.id in validSelection
+            val questionExpanded = expandedQuestionId == question.id
             var categoryMenuOpen by remember(question.id) { mutableStateOf(false) }
             SchemeBCard {
                 Row(
@@ -633,6 +685,35 @@ internal fun StudyBookScreen(
                     }
                 }
 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) {
+                            expandedQuestionId = if (questionExpanded) "" else question.id
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (questionExpanded) R.string.study_book_question_collapse_action
+                            else R.string.study_book_question_expand_action,
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentIris,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SchemeBChevronDownIcon(
+                        tint = palette.accentIris,
+                        size = 20.dp,
+                        expanded = questionExpanded,
+                    )
+                }
+
+                if (questionExpanded) {
                 if (question.answer.isNotBlank()) {
                     Text(
                         text = question.answer,
@@ -749,6 +830,7 @@ internal fun StudyBookScreen(
                             color = palette.semanticDangerInk,
                         )
                     }
+                }
                 }
             }
         }

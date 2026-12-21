@@ -6,6 +6,7 @@
     <string name="screenshot_qa_back">Back</string>
 
     <string name="screenshot_qa_privacy_title">Privacy &amp; data flow</string>
+    <string name="screenshot_qa_privacy_summary">Providers and upload rules</string>
     <string name="screenshot_qa_privacy_body">Local OCR runs on this device and never uploads screenshots. Text analysis sends only the recognized text to the text model. Vision analysis uploads the selected screenshots only after you confirm the provider, model, target endpoint and image count/order. Online requests may incur provider fees.</string>
     <string name="screenshot_qa_provider_text">Text model: %1$s</string>
     <string name="screenshot_qa_provider_vision">Vision model: %1$s</string>

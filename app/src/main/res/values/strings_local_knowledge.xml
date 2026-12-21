@@ -6,6 +6,12 @@
     <string name="local_kb_live_sources_title">Local knowledge sources</string>
     <string name="local_kb_page_title">Local Knowledge Base</string>
     <string name="local_kb_local_only_banner">Local import and retrieval run on-device; documents are never uploaded silently, and only enabled libraries selected for this session are searched. When local material is cited for an answer, the matched snippets, source names/paths and URLs are sent as reference to the currently selected text model service. No OCR is used.</string>
+    <string name="local_kb_local_only_banner_title">On-device storage &amp; retrieval scope</string>
+    <string name="local_kb_library_expand_action">Documents &amp; management</string>
+    <string name="local_kb_library_collapse_action">Hide documents &amp; management</string>
+    <string name="local_kb_import_collapsed_hint">Local file · GitHub repository · Web page</string>
+    <string name="local_kb_search_collapsed_hint">Query enabled libraries selected for this session</string>
+    <string name="local_kb_remote_sync_collapsed_hint">Pull exported remote content on demand</string>
     <string name="local_kb_importing">Importing…</string>
     <string name="local_kb_libraries_title">Knowledge libraries</string>
     <string name="local_kb_libraries_summary" tools:ignore="PluralsCandidate">%1$d libraries · %2$d documents · %3$d chunks</string>

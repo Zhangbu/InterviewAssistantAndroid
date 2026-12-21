@@ -6,6 +6,8 @@
     <!-- Top bar & summary -->
     <string name="tech_vocab_page_title">Technical Vocabulary</string>
     <string name="tech_vocab_back">Back</string>
+    <string name="tech_vocab_more_tools_title">More tools</string>
+    <string name="tech_vocab_more_tools_hint">Import, export, calibration and match preview</string>
     <string name="tech_vocab_subtitle">Built-in standard terms, local custom terms, and user-confirmed post-ASR aliases. Original transcripts are always preserved.</string>
     <string name="tech_vocab_local_notice">Local post-ASR vocabulary only — not SenseVoice model hotword injection, no LLM calls, and no uploads.</string>
     <string name="tech_vocab_stats_builtin">Built-in active: %1$d</string>
@@ -64,6 +66,7 @@
     <!-- Pending candidates section -->
     <string name="tech_vocab_pending_title">Material candidates (inactive until confirmed)</string>
     <string name="tech_vocab_pending_subtitle">Extracted locally from passed-in resume, JD, or project text. Nothing is enabled automatically.</string>
+    <string name="tech_vocab_pending_summary">%1$d pending candidates · Tap to review</string>
     <string name="tech_vocab_extract_dialog_title">Extract candidates locally</string>
     <string name="tech_vocab_extract_dialog_hint">Runs on-device only. Material text is never uploaded or written to logs. Extracted terms stay pending until you confirm them.</string>
     <string name="tech_vocab_extract_input_label">Session material text (optional paste)</string>
@@ -109,6 +112,7 @@
 
     <!-- Provenance footer -->
     <string name="tech_vocab_provenance_title">Seed scope &amp; boundaries</string>
+    <string name="tech_vocab_provenance_collapsed_hint">Seed sources and local-only boundaries</string>
 
     <!-- ASR-01/02/03 Live raw transcript inspection & correction diffs -->
     <string name="asr_view_raw_transcript">Context corrected · View raw transcript</string>

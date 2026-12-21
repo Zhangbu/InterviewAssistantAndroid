@@ -6,6 +6,7 @@
     <string name="study_book_back">Back</string>
 
     <string name="study_book_privacy_title">Local-only study records</string>
+    <string name="study_book_privacy_collapsed_hint">Stored only in the app-private directory on this device; nothing is uploaded unless you start an AI-evaluated mock interview.</string>
     <string name="study_book_privacy_body">Wrong questions, answers, sources, mastery and study records are stored only in the app-private directory on this device. Saving a question, changing mastery or opening this page sends nothing to any model or server. Only when you explicitly start a mock interview and request AI evaluation does the existing mock-interview flow send the selected questions and answers to your configured text model.</string>
 
     <string name="study_book_stats_title">Learning overview</string>
@@ -21,6 +22,7 @@
     <string name="study_book_recommendation_reason_new">New question</string>
 
     <string name="study_book_manual_title">Add a wrong question manually</string>
+    <string name="study_book_manual_collapsed_hint">Question + optional reference answer</string>
     <string name="study_book_manual_question_label">Question</string>
     <string name="study_book_manual_answer_label">Reference answer or note (optional)</string>
     <string name="study_book_manual_question_placeholder">e.g. How does Redis persistence work?</string>
@@ -29,6 +31,7 @@
     <string name="study_book_manual_empty_error">Enter a question first.</string>
 
     <string name="study_book_filter_title">Filter by technical direction</string>
+    <string name="study_book_filter_summary">Direction: %1$s · Mastery: %2$s</string>
     <string name="study_book_filter_all">All</string>
     <string name="study_book_filter_mastery_all">All mastery</string>
     <string name="study_book_filter_mastery_new">Not mastered</string>
@@ -65,6 +68,8 @@
 
     <string name="study_book_question_sources_title">Sources (%1$d)</string>
     <string name="study_book_question_no_answer">No answer saved yet.</string>
+    <string name="study_book_question_expand_action">Answer &amp; mastery</string>
+    <string name="study_book_question_collapse_action">Hide answer &amp; mastery</string>
     <string name="study_book_action_change_category">Change direction</string>
     <string name="study_book_action_delete">Delete</string>
     <string name="study_book_delete_title">Delete this wrong question?</string>

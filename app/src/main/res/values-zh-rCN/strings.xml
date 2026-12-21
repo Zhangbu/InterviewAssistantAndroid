@@ -6,6 +6,8 @@
     <string name="action_done">完成</string>
     <string name="action_close">关闭</string>
     <string name="action_cancel">取消</string>
+    <string name="ui_section_state_expanded">已展开，点击收起。</string>
+    <string name="ui_section_state_collapsed">已收起，点击展开。</string>
     <string name="action_save">保存</string>
     <string name="action_edit">编辑</string>
     <string name="action_delete">删除</string>
@@ -358,6 +360,7 @@
     <string name="settings_tencent_asr_engine_model_label">引擎模型（可选：16k_zh / 16k_en / 16k_zh_en）</string>
     <string name="settings_local_asr_privacy">模型只在本机运行。使用本地模式时，音频仅在本机转写。</string>
     <string name="speech_route_title">语音识别协同方式</string>
+    <string name="speech_route_privacy_title">隐私与计费说明</string>
     <string name="speech_route_local">仅本地</string>
     <string name="speech_route_online">仅在线</string>
     <string name="speech_route_smart">智能协同</string>
@@ -373,6 +376,7 @@
     <string name="diag_rec_start">开始诊断录音</string>
     <string name="diag_rec_stop">停止诊断录音</string>
     <string name="diag_rec_active">诊断录音中（仅本机）</string>
+    <string name="diag_rec_collapsed_hint">仅本机 · 默认关闭 · 有上限</string>
     <string name="diag_rec_start_confirm_title">开始本地诊断录音？</string>
     <string name="diag_rec_start_confirm_body">将只在本机记录当前识别音频，并受时长与体积上限限制；需先开始音频采集与转写。确认继续？</string>
     <string name="diag_rec_delete_confirm_title">删除诊断记录？</string>
@@ -616,11 +620,15 @@
     <string name="ui_b_materials_sample_action">示例资料</string>
     <string name="ui_b_materials_local_banner">资料仅存本机 · OCR/AI 结果须预览确认后才替换</string>
     <string name="ui_b_materials_resume_card_title">本场简历</string>
+    <string name="ui_b_materials_resume_summary">当前：%1$s · 共 %2$d 份</string>
+    <string name="ui_b_materials_resume_empty_summary">尚未导入简历 · 点击展开</string>
     <string name="ui_b_materials_resume_formats_badge">PDF / DOCX / TXT / MD</string>
     <string name="ui_b_materials_resume_active_meta">本场使用 · 保留真实原文</string>
     <string name="ui_b_materials_resume_has_summary">已有摘要</string>
     <string name="ui_b_materials_import_resume_cta">+ 导入简历文件（保留原文）</string>
     <string name="ui_b_materials_jd_card_title">岗位描述 (JD)</string>
+    <string name="ui_b_materials_jd_summary_empty">未填写 · 点击展开编辑或截图识别</string>
+    <string name="ui_b_materials_jd_summary_filled">已填写 %1$d 字</string>
     <string name="ui_b_materials_jd_offline_badge">支持本机离线 OCR</string>
     <string name="ui_b_materials_jd_keep_old_hint">可直接编辑 · 取消或识别失败均保留当前 JD</string>
     <string name="ui_b_materials_jd_ocr_hint">长图自动分段识别；预览确认后才填入或替换原 JD。</string>
@@ -649,6 +657,7 @@
 
     <string name="ui_b_diag_page_title">权限 · ADB 诊断 · 离线模型</string>
     <string name="ui_b_diag_permissions_title">1. 系统权限（须由用户手动授权）</string>
+    <string name="ui_b_diag_permissions_summary">已授权 %1$d/%2$d 项</string>
     <string name="ui_b_diag_permissions_note">说明：应用无法绕过 Android 系统权限，亦不会自动解除系统无线调试限制。</string>
     <string name="ui_b_perm_mic_title">录音权限</string>
     <string name="ui_b_perm_notif_title">通知渠道与配对回复</string>
@@ -684,6 +693,8 @@
     <string name="ui_b_model_vision_picker_title">1. 视觉模型选择（支持 7 类供应商）</string>
     <string name="ui_b_model_vision_edit_creds">编辑视觉供应商 Key 与 HTTPS 地址</string>
     <string name="ui_b_model_vision_declare_title">2. 视觉声明、上传提示与失败恢复</string>
+    <string name="ui_b_model_vision_declare_summary_on">已声明支持图片输入</string>
+    <string name="ui_b_model_vision_declare_summary_off">未声明支持图片输入</string>
     <string name="ui_b_model_vision_declare_label">我声明该模型支持图片输入</string>
     <string name="ui_b_model_vision_declare_honest">仅为用户声明，不冒称系统已验证通过。</string>
     <string name="ui_b_model_vision_upload_title">上传前明确提示</string>
@@ -711,6 +722,9 @@
     <string name="ui_b_model_asr_switch_note">在线转写异常时可随时切回本地离线模式，切换设置不会删除已有简历、JD 或会话历史。</string>
     <string name="ui_b_model_asr_save_cta">保存语音转写配置</string>
     <string name="ui_b_settings_general_title">界面语言、远端题库与更新</string>
+    <string name="ui_b_settings_general_summary">%1$s · 远端题库：%2$s</string>
+    <string name="ui_b_settings_remote_on">已开启</string>
+    <string name="ui_b_settings_remote_off">未开启</string>
     <string name="ui_b_settings_saved_notice">配置已保存</string>
     <string name="bil_section_short_english_answer">口语简答（英文）</string>
     <string name="bil_section_full_english_answer">完整回答（英文）</string>
@@ -745,7 +759,7 @@
 <string name="overlay_mic_consented_inactive">本地麦克风：已授权但未运行 · 点按关闭</string>
     <!-- v0.0.12 加密配置迁移 -->
     <string name="config_migration_title">加密配置迁移</string>
-    <string name="config_migration_subtitle">使用口令保护的加密文件，在设备间迁移文本、视觉与语音服务配置。</string>
+    <string name="config_migration_collapsed_hint">加密导出 / 导入</string>
     <string name="config_migration_scope_note">导出范围包括模型服务商、服务地址、模型列表与当前选择、语音路由和在线 ASR 服务配置；不包含设备密钥、配对身份、面试会话、简历和个人资料。</string>
     <string name="config_migration_export_heading">导出加密配置</string>
     <string name="config_migration_export_saved_note">导出使用本机已保存的配置；如有未保存的修改，请先保存。</string>

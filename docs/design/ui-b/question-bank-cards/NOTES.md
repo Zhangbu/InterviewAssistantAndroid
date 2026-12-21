@@ -56,3 +56,13 @@ category capsules, rounded cards with 1–2 concise match tags and expandable re
 an HTML-rendered visual reference using synthetic data, not a real Compose or real-device screenshot;
 the Compose implementation follows the same Scheme B tokens, shared mastery colors, and 12sp typography
 floor. Real-device visual verification remains pending the acceptance flow.
+
+The v0.0.14 UI compaction pass is implemented in Compose on top of these frames: the Local Knowledge
+Base home library list, document management and import/search/remote-sync forms, Wrong-Question Book
+privacy/recommendation/manual-add/filter sections and per-question answers, History search/settings
+cards, Mock Interview setup/report/per-question sections, Materials/Diagnostics/Model settings/
+Screenshot Q&A/Technical Vocabulary secondary cards all default to compact summary headers with an
+expand/collapse chevron, saved expansion state, and back-key collapse while keeping every original
+action reachable after expanding. This HTML file is retained as the visual reference for the
+flashcard and recommended-question frames and was not re-rendered to add separate compaction frames;
+it remains a synthetic HTML reference rather than a real Compose screenshot.

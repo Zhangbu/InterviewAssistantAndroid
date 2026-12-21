@@ -1,4 +1,4 @@
-package com.interviewassistant.android
+﻿package com.interviewassistant.android
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
@@ -115,8 +115,6 @@ internal fun LocalKnowledgeScreen(
         )
         return
     }
-    BackHandler(onBack = onBack)
-
     var targetLibraryId by rememberSaveable { mutableStateOf("") }
     val targetLibrary = state.libraries.firstOrNull { it.id == targetLibraryId } ?: state.libraries.firstOrNull()
     var createDialogVisible by rememberSaveable { mutableStateOf(false) }
@@ -130,6 +128,24 @@ internal fun LocalKnowledgeScreen(
     var searchOutcome by remember { mutableStateOf<KnowledgeRetrievalOutcome?>(null) }
     var showGithubInput by rememberSaveable { mutableStateOf(false) }
     var showWebInput by rememberSaveable { mutableStateOf(false) }
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    var expandedLibraryId by rememberSaveable { mutableStateOf("") }
+    var importExpanded by rememberSaveable { mutableStateOf(false) }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var remoteSyncExpanded by rememberSaveable { mutableStateOf(false) }
+    val anySectionExpanded = privacyExpanded ||
+        expandedLibraryId.isNotBlank() ||
+        importExpanded ||
+        searchExpanded ||
+        remoteSyncExpanded
+    BackHandler(onBack = onBack)
+    BackHandler(enabled = anySectionExpanded) {
+        privacyExpanded = false
+        expandedLibraryId = ""
+        importExpanded = false
+        searchExpanded = false
+        remoteSyncExpanded = false
+    }
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
     var pendingImportLibraryId by rememberSaveable { mutableStateOf("") }
     var reimportingRecommended by remember { mutableStateOf(false) }
@@ -330,17 +346,17 @@ internal fun LocalKnowledgeScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = palette.accentIrisSoft,
-                border = BorderStroke(1.dp, palette.accentIrisBorder),
+            SchemeBCollapsibleCard(
+                title = stringResource(R.string.local_kb_local_only_banner_title),
+                expanded = privacyExpanded,
+                onToggle = { privacyExpanded = !privacyExpanded },
+                containerColor = palette.accentIrisSoft,
+                borderColor = palette.accentIrisBorder,
             ) {
                 Text(
                     text = stringResource(R.string.local_kb_local_only_banner),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.accentIris,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
 
@@ -409,6 +425,7 @@ internal fun LocalKnowledgeScreen(
                 state.libraries.forEach { library ->
                     val isTarget = targetLibrary?.id == library.id
                     val isSelectedForSession = state.selectedLibraryIds.contains(library.id)
+                    val expanded = expandedLibraryId == library.id
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
@@ -419,14 +436,19 @@ internal fun LocalKnowledgeScreen(
                         ),
                     ) {
                         Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Text(
                                         text = library.name,
@@ -435,59 +457,39 @@ internal fun LocalKnowledgeScreen(
                                         color = palette.inkPrimary,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
                                     )
-                                    SchemeBStatusPill(
-                                        label = if (library.enabled) {
-                                            stringResource(R.string.local_kb_status_enabled)
-                                        } else {
-                                            stringResource(R.string.local_kb_status_disabled)
-                                        },
-                                        tone = if (library.enabled) {
-                                            SchemeBStatusTone.SUCCESS
-                                        } else {
-                                            SchemeBStatusTone.MUTED_DASHED
-                                        },
-                                    )
-                                }
-                                if (library.description.isNotBlank()) {
                                     Text(
-                                        text = library.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
+                                        text = stringResource(
+                                            R.string.local_kb_library_meta,
+                                            library.documentCount,
+                                            library.chunkCount,
+                                            if (library.enabled) {
+                                                stringResource(R.string.local_kb_status_enabled)
+                                            } else {
+                                                stringResource(R.string.local_kb_status_disabled)
+                                            },
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.inkMuted,
                                     )
                                 }
-                                Text(
-                                    text = stringResource(
-                                        R.string.local_kb_library_meta,
-                                        library.documentCount,
-                                        library.chunkCount,
-                                        if (library.enabled) {
-                                            stringResource(R.string.local_kb_status_enabled)
-                                        } else {
-                                            stringResource(R.string.local_kb_status_disabled)
-                                        },
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.inkMuted,
+                                SchemeBStatusPill(
+                                    label = if (library.enabled) {
+                                        stringResource(R.string.local_kb_status_enabled)
+                                    } else {
+                                        stringResource(R.string.local_kb_status_disabled)
+                                    },
+                                    tone = if (library.enabled) {
+                                        SchemeBStatusTone.SUCCESS
+                                    } else {
+                                        SchemeBStatusTone.MUTED_DASHED
+                                    },
                                 )
-                                if (RecommendedKnowledgeBank.isRecommendedLibrary(library)) {
-                                    TextButton(
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                        onClick = { openRepositorySource() },
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.local_kb_recommended_source_short),
-                                            color = palette.accentIris,
-                                        )
-                                    }
-                                }
                             }
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -504,8 +506,76 @@ internal fun LocalKnowledgeScreen(
                                         text = stringResource(R.string.local_kb_action_select_session),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.inkSecondary,
-                                        modifier = Modifier.padding(end = 4.dp),
                                     )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Checkbox(
+                                        checked = isTarget,
+                                        enabled = !state.recoveryBlocked && !isTarget,
+                                        onCheckedChange = { checked ->
+                                            if (checked) targetLibraryId = library.id
+                                        },
+                                    )
+                                    Text(
+                                        text = if (isTarget) {
+                                            stringResource(R.string.local_kb_target_current)
+                                        } else {
+                                            stringResource(R.string.local_kb_action_use_for_import)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(role = Role.Button) {
+                                        expandedLibraryId = if (expanded) "" else library.id
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (expanded) R.string.local_kb_library_collapse_action
+                                        else R.string.local_kb_library_expand_action,
+                                    ),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accentIris,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SchemeBChevronDownIcon(
+                                    tint = palette.accentIris,
+                                    size = 20.dp,
+                                    expanded = expanded,
+                                )
+                            }
+                            if (expanded) {
+                                HorizontalDivider(color = palette.borderHairline)
+                                if (library.description.isNotBlank()) {
+                                    Text(
+                                        text = library.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary,
+                                    )
+                                }
+                                if (RecommendedKnowledgeBank.isRecommendedLibrary(library)) {
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        onClick = { openRepositorySource() },
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.local_kb_recommended_source_short),
+                                            color = palette.accentIris,
+                                        )
+                                    }
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -522,106 +592,94 @@ internal fun LocalKnowledgeScreen(
                                         text = stringResource(R.string.local_kb_action_select_default),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.inkSecondary,
-                                        modifier = Modifier.padding(end = 4.dp),
                                     )
                                 }
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalArrangement = Arrangement.spacedBy(0.dp),
-                            ) {
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    onClick = { targetLibraryId = library.id },
-                                    enabled = !isTarget,
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalArrangement = Arrangement.spacedBy(0.dp),
                                 ) {
-                                    Text(
-                                        if (isTarget) stringResource(R.string.local_kb_target_current)
-                                        else stringResource(R.string.local_kb_action_use_for_import),
-                                    )
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        enabled = !state.recoveryBlocked,
+                                        onClick = { controller.setLibraryEnabled(library.id, !library.enabled) },
+                                    ) {
+                                        Text(
+                                            if (library.enabled) stringResource(R.string.local_kb_action_disable)
+                                            else stringResource(R.string.local_kb_action_enable),
+                                        )
+                                    }
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        enabled = !state.recoveryBlocked,
+                                        onClick = { editLibraryId = library.id },
+                                    ) { Text(stringResource(R.string.local_kb_action_edit)) }
+                                    TextButton(
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        enabled = !state.recoveryBlocked,
+                                        onClick = { deleteLibraryId = library.id },
+                                    ) { Text(stringResource(R.string.local_kb_action_delete), color = palette.semanticDangerInk) }
                                 }
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    enabled = !state.recoveryBlocked,
-                                    onClick = { controller.setLibraryEnabled(library.id, !library.enabled) },
-                                ) {
+                                if (library.documents.isEmpty()) {
                                     Text(
-                                        if (library.enabled) stringResource(R.string.local_kb_action_disable)
-                                        else stringResource(R.string.local_kb_action_enable),
+                                        text = stringResource(R.string.local_kb_empty_documents),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkMuted,
                                     )
-                                }
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    enabled = !state.recoveryBlocked,
-                                    onClick = { editLibraryId = library.id },
-                                ) { Text(stringResource(R.string.local_kb_action_edit)) }
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    enabled = !state.recoveryBlocked,
-                                    onClick = { deleteLibraryId = library.id },
-                                ) { Text(stringResource(R.string.local_kb_action_delete), color = palette.semanticDangerInk) }
-                            }
-                            if (library.documents.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.local_kb_empty_documents),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.inkMuted,
-                                )
-                            } else {
-                                HorizontalDivider(color = palette.borderHairline)
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    library.documents.forEach { document ->
-                                        Surface(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = palette.surfaceSubtle,
-                                            border = BorderStroke(1.dp, palette.borderHairline),
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        library.documents.forEach { document ->
+                                            Surface(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = palette.surfaceSubtle,
+                                                border = BorderStroke(1.dp, palette.borderHairline),
                                             ) {
-                                                Text(
-                                                    text = document.title,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = palette.inkPrimary,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    text = buildString {
-                                                        append(document.sourceType.wire)
-                                                        append(" · ")
-                                                        append(
-                                                            stringResource(
-                                                                R.string.local_kb_chunk_count,
-                                                                document.chunkCount,
-                                                            ),
-                                                        )
-                                                        val origin = document.sourceUri.ifBlank { document.sourcePath }
-                                                        if (origin.isNotBlank()) append(" · ").append(origin.take(120))
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = palette.inkMuted,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                    TextButton(
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                        enabled = !state.recoveryBlocked,
-                                                        onClick = { detailDocumentId = document.id },
-                                                    ) { Text(stringResource(R.string.local_kb_action_details)) }
-                                                    TextButton(
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                        enabled = !state.recoveryBlocked,
-                                                        onClick = { controller.removeDocument(library.id, document.id) },
-                                                    ) {
-                                                        Text(
-                                                            stringResource(R.string.local_kb_action_delete),
-                                                            color = palette.semanticDangerInk,
-                                                        )
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = document.title,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = palette.inkPrimary,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = buildString {
+                                                            append(document.sourceType.wire)
+                                                            append(" · ")
+                                                            append(
+                                                                stringResource(
+                                                                    R.string.local_kb_chunk_count,
+                                                                    document.chunkCount,
+                                                                ),
+                                                            )
+                                                            val origin = document.sourceUri.ifBlank { document.sourcePath }
+                                                            if (origin.isNotBlank()) append(" · ").append(origin.take(120))
+                                                        },
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = palette.inkMuted,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        TextButton(
+                                                            modifier = Modifier.heightIn(min = 48.dp),
+                                                            enabled = !state.recoveryBlocked,
+                                                            onClick = { detailDocumentId = document.id },
+                                                        ) { Text(stringResource(R.string.local_kb_action_details)) }
+                                                        TextButton(
+                                                            modifier = Modifier.heightIn(min = 48.dp),
+                                                            enabled = !state.recoveryBlocked,
+                                                            onClick = { controller.removeDocument(library.id, document.id) },
+                                                        ) {
+                                                            Text(
+                                                                stringResource(R.string.local_kb_action_delete),
+                                                                color = palette.semanticDangerInk,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -643,13 +701,16 @@ internal fun LocalKnowledgeScreen(
                 }
             }
 
-            SchemeBCard(
+            val importTargetSummary = if (targetLibrary != null) {
+                stringResource(R.string.local_kb_import_target, targetLibrary.name)
+            } else {
+                stringResource(R.string.local_kb_import_no_target)
+            }
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.local_kb_import_title),
-                subtitle = if (targetLibrary != null) {
-                    stringResource(R.string.local_kb_import_target, targetLibrary.name)
-                } else {
-                    stringResource(R.string.local_kb_import_no_target)
-                },
+                subtitle = "$importTargetSummary · ${stringResource(R.string.local_kb_import_collapsed_hint)}",
+                expanded = importExpanded,
+                onToggle = { importExpanded = !importExpanded },
             ) {
                 val enabledForImport = targetLibrary != null && !state.importing && !state.recoveryBlocked
                 Text(
@@ -738,10 +799,17 @@ internal fun LocalKnowledgeScreen(
                 }
             }
 
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.local_kb_search_title),
-                subtitle = stringResource(R.string.local_kb_search_subtitle),
+                subtitle = stringResource(R.string.local_kb_search_collapsed_hint),
+                expanded = searchExpanded,
+                onToggle = { searchExpanded = !searchExpanded },
             ) {
+                Text(
+                    text = stringResource(R.string.local_kb_search_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -861,10 +929,17 @@ internal fun LocalKnowledgeScreen(
                 }
             }
 
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.local_kb_remote_sync_title),
-                subtitle = stringResource(R.string.local_kb_remote_sync_subtitle),
+                subtitle = stringResource(R.string.local_kb_remote_sync_collapsed_hint),
+                expanded = remoteSyncExpanded,
+                onToggle = { remoteSyncExpanded = !remoteSyncExpanded },
             ) {
+                Text(
+                    text = stringResource(R.string.local_kb_remote_sync_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
                 val normalizedRemoteBaseUrl = RemoteQuestionLibrary.normalizeBaseUrl(remoteBaseUrl)
                 if (normalizedRemoteBaseUrl == null) {
                     Text(

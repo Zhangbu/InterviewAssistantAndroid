@@ -2,6 +2,7 @@ package com.interviewassistant.android
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -101,7 +102,15 @@ internal fun TechnicalVocabularyScreen(
     var showExportDialog by rememberSaveable { mutableStateOf(false) }
     var showImportDialog by rememberSaveable { mutableStateOf(false) }
     var showTesterCard by rememberSaveable { mutableStateOf(false) }
+    var moreToolsExpanded by rememberSaveable { mutableStateOf(false) }
+    var pendingExpanded by rememberSaveable { mutableStateOf(false) }
+    var provenanceExpanded by rememberSaveable { mutableStateOf(false) }
     var localBannerMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    BackHandler(enabled = moreToolsExpanded || pendingExpanded || provenanceExpanded) {
+        moreToolsExpanded = false
+        pendingExpanded = false
+        provenanceExpanded = false
+    }
 
     LaunchedEffect(sessionMaterialText) {
         if (sessionMaterialText.isNotBlank()) {
@@ -340,56 +349,92 @@ internal fun TechnicalVocabularyScreen(
                         }
                     }
 
-                    SchemeBResponsiveTwoButtons(
-                        first = { mod ->
-                            SchemeBPrimaryButton(
-                                text = stringResource(R.string.tech_vocab_action_add),
-                                onClick = { showAddDialog = true },
-                                modifier = mod,
-                            )
-                        },
-                        second = { mod ->
-                            SchemeBSecondaryButton(
-                                text = stringResource(R.string.tech_vocab_action_extract_materials),
-                                onClick = { showExtractDialog = true },
-                                irisTint = true,
-                                modifier = mod,
-                            )
-                        },
+                    SchemeBPrimaryButton(
+                        text = stringResource(R.string.tech_vocab_action_add),
+                        onClick = { showAddDialog = true },
                     )
 
-                    SchemeBResponsiveTwoButtons(
-                        first = { mod ->
-                            SchemeBSecondaryButton(
-                                text = stringResource(R.string.tech_vocab_action_import),
-                                onClick = { showImportDialog = true },
-                                modifier = mod,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { moreToolsExpanded = !moreToolsExpanded }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.tech_vocab_more_tools_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.inkPrimary,
                             )
-                        },
-                        second = { mod ->
-                            SchemeBSecondaryButton(
-                                text = stringResource(R.string.tech_vocab_action_export),
-                                onClick = { showExportDialog = true },
-                                modifier = mod,
-                            )
-                        },
-                    )
+                            if (!moreToolsExpanded) {
+                                Text(
+                                    text = stringResource(R.string.tech_vocab_more_tools_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                        }
+                        SchemeBChevronDownIcon(
+                            tint = palette.inkMuted,
+                            size = 18.dp,
+                            expanded = moreToolsExpanded,
+                        )
+                    }
 
-                    SchemeBSecondaryButton(
-                        text = stringResource(R.string.asr_calibration_entry_button),
-                        onClick = { showCalibrationScreen = true },
-                        irisTint = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (moreToolsExpanded) {
+                        SchemeBResponsiveTwoButtons(
+                            first = { mod ->
+                                SchemeBSecondaryButton(
+                                    text = stringResource(R.string.tech_vocab_action_extract_materials),
+                                    onClick = { showExtractDialog = true },
+                                    irisTint = true,
+                                    modifier = mod,
+                                )
+                            },
+                            second = { mod ->
+                                SchemeBSecondaryButton(
+                                    text = stringResource(R.string.tech_vocab_action_import),
+                                    onClick = { showImportDialog = true },
+                                    modifier = mod,
+                                )
+                            },
+                        )
 
-                    SchemeBSecondaryButton(
-                        text = stringResource(
-                            if (showTesterCard) R.string.tech_vocab_action_hide_test_preview
-                            else R.string.tech_vocab_action_test_preview,
-                        ),
-                        onClick = { showTesterCard = !showTesterCard },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        SchemeBResponsiveTwoButtons(
+                            first = { mod ->
+                                SchemeBSecondaryButton(
+                                    text = stringResource(R.string.tech_vocab_action_export),
+                                    onClick = { showExportDialog = true },
+                                    modifier = mod,
+                                )
+                            },
+                            second = { mod ->
+                                SchemeBSecondaryButton(
+                                    text = stringResource(
+                                        if (showTesterCard) R.string.tech_vocab_action_hide_test_preview
+                                        else R.string.tech_vocab_action_test_preview,
+                                    ),
+                                    onClick = { showTesterCard = !showTesterCard },
+                                    modifier = mod,
+                                )
+                            },
+                        )
+
+                        SchemeBSecondaryButton(
+                            text = stringResource(R.string.asr_calibration_entry_button),
+                            onClick = { showCalibrationScreen = true },
+                            irisTint = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
 
@@ -439,26 +484,37 @@ internal fun TechnicalVocabularyScreen(
 
             if (state.pendingCandidates.isNotEmpty()) {
                 item(key = "pending_candidates") {
-                    SchemeBCard(
+                    SchemeBCollapsibleCard(
                         title = stringResource(R.string.tech_vocab_pending_title),
-                        subtitle = stringResource(R.string.tech_vocab_pending_subtitle),
-                        trailing = {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    onClick = { controller.confirmAllPendingCandidates() },
-                                ) {
-                                    Text(stringResource(R.string.tech_vocab_action_confirm_all))
-                                }
-                                TextButton(
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                    onClick = { controller.clearPendingCandidates() },
-                                ) {
-                                    Text(stringResource(R.string.tech_vocab_action_clear_pending))
-                                }
-                            }
-                        },
+                        subtitle = stringResource(
+                            R.string.tech_vocab_pending_summary,
+                            state.pendingCandidates.size,
+                        ),
+                        expanded = pendingExpanded,
+                        onToggle = { pendingExpanded = !pendingExpanded },
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        ) {
+                            TextButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                onClick = { controller.confirmAllPendingCandidates() },
+                            ) {
+                                Text(stringResource(R.string.tech_vocab_action_confirm_all))
+                            }
+                            TextButton(
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                onClick = { controller.clearPendingCandidates() },
+                            ) {
+                                Text(stringResource(R.string.tech_vocab_action_clear_pending))
+                            }
+                        }
+                        Text(
+                            text = stringResource(R.string.tech_vocab_pending_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
                         state.pendingCandidates.forEachIndexed { idx, candidate ->
                             if (idx > 0) {
                                 HorizontalDivider(color = palette.borderHairline, thickness = 1.dp)
@@ -578,7 +634,12 @@ internal fun TechnicalVocabularyScreen(
 
             if (state.seedVerificationNote.isNotBlank()) {
                 item(key = "provenance") {
-                    SchemeBCard(title = stringResource(R.string.tech_vocab_provenance_title)) {
+                    SchemeBCollapsibleCard(
+                        title = stringResource(R.string.tech_vocab_provenance_title),
+                        subtitle = stringResource(R.string.tech_vocab_provenance_collapsed_hint),
+                        expanded = provenanceExpanded,
+                        onToggle = { provenanceExpanded = !provenanceExpanded },
+                    ) {
                         Text(
                             text = state.seedVerificationNote,
                             style = MaterialTheme.typography.bodySmall,
@@ -645,29 +706,20 @@ private fun TechnicalVocabularyEntryCard(
     onDelete: (() -> Unit)?,
 ) {
     val palette = schemeBColors()
-    SchemeBCard(
+    var expanded by rememberSaveable(entry.id) { mutableStateOf(false) }
+    BackHandler(enabled = expanded) { expanded = false }
+    val subtitle = buildList {
+        add(categoryDisplayName(entry.category))
+        if (entry.isDisabled) add(stringResource(R.string.tech_vocab_badge_disabled))
+        if (inMaterial) add(stringResource(R.string.tech_vocab_badge_in_material))
+    }.joinToString(" · ")
+    SchemeBCollapsibleCard(
+        title = entry.term,
+        subtitle = subtitle,
+        expanded = expanded,
+        onToggle = { expanded = !expanded },
         containerColor = if (entry.isDisabled) palette.surfaceSubtle else palette.surfaceCard,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = entry.term,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = if (entry.isDisabled) palette.inkMuted else palette.inkPrimary,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            SchemeBStatusPill(
-                label = categoryDisplayName(entry.category),
-                tone = SchemeBStatusTone.IRIS,
-            )
-        }
-
         Row(
             modifier = Modifier
                 .fillMaxWidth()

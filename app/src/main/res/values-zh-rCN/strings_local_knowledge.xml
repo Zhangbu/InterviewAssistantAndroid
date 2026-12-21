@@ -6,6 +6,12 @@
     <string name="local_kb_live_sources_title">本地知识库来源</string>
     <string name="local_kb_page_title">本地知识库</string>
     <string name="local_kb_local_only_banner">本地导入与检索均在设备端完成，不会静默上传文档；仅本场选中的启用知识库参与检索。引用本地资料回答时，命中的片段正文、来源名称/路径与 URL 会作为参考发送给您当前选择的文本模型服务；不调用 OCR。</string>
+    <string name="local_kb_local_only_banner_title">本机存储与检索范围</string>
+    <string name="local_kb_library_expand_action">文档与管理</string>
+    <string name="local_kb_library_collapse_action">收起文档与管理</string>
+    <string name="local_kb_import_collapsed_hint">本地文件 · GitHub 仓库 · 网页正文</string>
+    <string name="local_kb_search_collapsed_hint">检索本场选中的已启用知识库</string>
+    <string name="local_kb_remote_sync_collapsed_hint">按需拉取远程导出的正文</string>
     <string name="local_kb_importing">正在导入…</string>
     <string name="local_kb_libraries_title">知识库列表</string>
     <string name="local_kb_libraries_summary">%1$d 个库 · %2$d 份文档 · %3$d 个片段</string>
