@@ -829,6 +829,7 @@ class MainActivity : ComponentActivity() {
                          },
                          vocabularyController = (application as InterviewApplication).technicalVocabularyController,
                          localKnowledgeController = (application as InterviewApplication).localKnowledgeController,
+                         questionBankCardController = (application as InterviewApplication).questionBankCardController,
                          historyController = historyController,
                          pendingRestorePreview = pendingRestorePreview,
                          historyBackupFeedback = historyBackupFeedback,

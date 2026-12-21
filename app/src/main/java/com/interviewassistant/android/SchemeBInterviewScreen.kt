@@ -134,6 +134,7 @@ internal fun InterviewScreen(
     localKnowledgeController: LocalKnowledgeController? = null,
     historyController: InterviewHistoryController? = null,
     studyBookController: StudyBookController? = null,
+    questionBankCardController: QuestionBankCardController? = null,
     pendingRestorePreview: HistoryBackupPreview? = null,
     historyBackupFeedback: String? = null,
     historyRestoreInProgress: Boolean = false,
@@ -405,6 +406,7 @@ internal fun InterviewScreen(
                         remoteBaseUrl = session.remoteQuestionBaseUrl,
                         resumeText = session.resume,
                         jdText = session.jd,
+                        questionBankCardController = questionBankCardController,
                     )
                     return
                 }

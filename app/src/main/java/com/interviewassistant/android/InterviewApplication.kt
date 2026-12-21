@@ -51,6 +51,11 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
     internal val studyBookController by lazy {
         StudyBookController(StudyBookStore(this))
     }
+
+    /** Local-only mastery for question-bank card browsing; separate from study book and history. */
+    internal val questionBankCardController by lazy {
+        QuestionBankCardController(QuestionBankCardStore(this))
+    }
 }
 
 internal val Context.interviewSession: InterviewViewModel

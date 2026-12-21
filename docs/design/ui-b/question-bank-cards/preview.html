@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Question Bank Cards — Main Flow Preview (Synthetic Data)</title>
+<style>
+  :root {
+    --bg: #F6F4EF; --card: #FFFEFC; --subtle: #FAF8F4; --track: #EAE6DD;
+    --hairline: #E3DED4; --cta: #22232A; --onCta: #FFFEFC;
+    --iris: #625492; --irisSoft: #F5F2FA; --irisSoftAlt: #EFEBF7; --irisBorder: #D7CEE8;
+    --ink: #1C1D22; --ink2: #52505A; --muted: #716E78;
+    --success: #1E563E; --successBg: #E8F3EE; --successBorder: #A6D4BD;
+    --warning: #83490E; --warningBg: #FBF5EC; --warningBorder: #E7CEA8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px; background: #ECE8E0; color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", sans-serif;
+  }
+  .sheet-head { max-width: 2400px; margin: 0 auto 20px; }
+  .sheet-head h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
+  .sheet-head p { margin: 0; font-size: 13px; color: var(--ink2); line-height: 1.5; }
+  .badge { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: var(--irisSoft); color: var(--iris); font-size: 11px; font-weight: 700; border: 1px solid var(--irisBorder); vertical-align: middle; }
+  .frames { display: flex; flex-wrap: wrap; gap: 24px; max-width: 2400px; margin: 0 auto; align-items: flex-start; }
+  .frame-wrap { width: 390px; }
+  .frame-wrap.narrow { width: 320px; }
+  .frame-label { margin: 0 0 8px; font-size: 12px; font-weight: 700; color: var(--ink2); letter-spacing: .02em; }
+  .phone {
+    width: 390px; min-height: 844px; background: var(--bg); border-radius: 28px; padding: 14px 16px 20px;
+    box-shadow: 0 10px 30px rgba(44,38,30,.12); border: 1px solid #DDD7CC; display: flex; flex-direction: column; gap: 12px;
+  }
+  .frame-wrap.narrow .phone { width: 320px; min-height: 760px; padding: 12px 12px 18px; }
+  .status { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; padding: 2px 4px 0; }
+  .topbar { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 2px 0; }
+  .topbar .back { color: var(--iris); font-size: 14px; font-weight: 600; min-width: 64px; display: flex; align-items: center; gap: 2px; }
+  .topbar .title { flex: 1; text-align: center; font-size: 16px; font-weight: 700; }
+  .topbar .trail { color: var(--iris); font-size: 13px; font-weight: 600; min-width: 64px; text-align: right; }
+  .card { background: var(--card); border: 1px solid var(--hairline); border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .card h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .card .sub { margin: 0; font-size: 12px; color: var(--ink2); line-height: 1.45; }
+  .banner { background: var(--irisSoft); border: 1px solid var(--irisBorder); border-radius: 12px; padding: 10px 12px; color: var(--iris); font-size: 12px; line-height: 1.45; }
+  .bank-row { background: var(--subtle); border: 1px solid var(--hairline); border-radius: 14px; padding: 12px; display: flex; align-items: center; gap: 10px; }
+  .bank-row .main { flex: 1; min-width: 0; }
+  .bank-row .name { font-size: 15px; font-weight: 700; }
+  .bank-row .meta { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  .chev { color: var(--muted); font-size: 18px; }
+  .progress-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--ink2); }
+  .progress-head strong { font-size: 13px; color: var(--ink); }
+  .bar { height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--iris); border-radius: 999px; }
+  .q-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill { display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid var(--hairline); background: var(--subtle); color: var(--ink2); }
+  .pill.iris { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .pill.success { background: var(--successBg); border-color: var(--successBorder); color: var(--success); }
+  .pill.warning { background: var(--warningBg); border-color: var(--warningBorder); color: var(--warning); }
+  .question { font-size: 20px; line-height: 1.42; font-weight: 700; letter-spacing: -.01em; }
+  .question.long { font-size: 18px; }
+  .answer-box { background: var(--subtle); border: 1px solid var(--hairline); border-radius: 12px; padding: 12px; font-size: 13px; line-height: 1.65; color: var(--ink); }
+  .answer-box .label { font-size: 12px; font-weight: 700; color: var(--iris); margin-bottom: 6px; }
+  .empty-answer { background: var(--subtle); border: 1px dashed var(--hairline); border-radius: 12px; padding: 12px; font-size: 13px; color: var(--muted); }
+  .btn { min-height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; padding: 10px 14px; }
+  .btn.secondary { background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); }
+  .btn.outline { background: var(--card); border: 1px solid var(--hairline); color: var(--ink); }
+  .btn.primary { background: var(--cta); color: var(--onCta); min-height: 52px; border-radius: 14px; }
+  .btn.disabled { background: var(--subtle); border: 1px solid var(--hairline); color: var(--muted); }
+  .text-link { color: var(--iris); font-size: 13px; font-weight: 700; padding: 8px 0 0; }
+  .section-label { font-size: 13px; font-weight: 700; color: var(--ink); }
+  .section-hint { font-size: 12px; color: var(--ink2); line-height: 1.45; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { min-height: 40px; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--hairline); background: var(--subtle); color: var(--ink2); font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  .chip.selected { background: var(--irisSoftAlt); border-color: var(--iris); color: var(--iris); font-weight: 700; }
+  .chip.selected .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--iris); }
+  .nav-row { display: flex; gap: 10px; }
+  .nav-row .btn { flex: 1; }
+  .nav-stack { display: flex; flex-direction: column; gap: 8px; }
+  .foot-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .spacer { flex: 1; }
+</style>
+</head>
+<body>
+  <div class="sheet-head">
+    <h1>题库卡片 · 主流程预览 <span class="badge">模拟数据 · Scheme B</span></h1>
+    <p>设计预览（实现前草图，非真机截图）：入口位于「本地知识库」页顶部卡片 → 选择题库 → 题目卡默认只显示题目 → 按需展开参考答案 → 三档掌握度即时切换并保存 → 上一题/下一题。使用与现有 Compose Scheme B 相同的暖白/石墨/低饱和鸢尾紫令牌与 12sp 字号下限。</p>
+  </div>
+  <div class="frames">
+    <!-- Frame 1: bank picker -->
+    <div class="frame-wrap">
+      <p class="frame-label">1 · 选择题库（从本地知识库页进入）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar"><div class="back">‹ 返回</div><div class="title">题库卡片</div><div class="trail"></div></div>
+        <div class="card">
+          <div>
+            <h2>选择题库</h2>
+            <p class="sub">选择后逐题浏览：先看题目，再按需展开参考答案。</p>
+          </div>
+          <div class="bank-row">
+            <div class="main">
+              <div class="name">Java 核心与并发</div>
+              <div class="meta">面试题库（内置推荐） · 49 题 · 已掌握 12</div>
+            </div>
+            <div class="chev">›</div>
+          </div>
+          <div class="bank-row">
+            <div class="main">
+              <div class="name">并发编程</div>
+              <div class="meta">面试题库（内置推荐） · 49 题 · 已掌握 3</div>
+            </div>
+            <div class="chev">›</div>
+          </div>
+          <div class="bank-row">
+            <div class="main">
+              <div class="name">计算机网络</div>
+              <div class="meta">面试题库（内置推荐） · 26 题</div>
+            </div>
+            <div class="chev">›</div>
+          </div>
+          <div class="bank-row">
+            <div class="main">
+              <div class="name">Android 自建题库</div>
+              <div class="meta">我的知识库 · 18 题</div>
+            </div>
+            <div class="chev">›</div>
+          </div>
+        </div>
+        <div class="banner">掌握度仅保存在本机，不写入正式模拟面试记录，也不会自动加入错题本。</div>
+      </div>
+    </div>
+
+    <!-- Frame 2: question collapsed -->
+    <div class="frame-wrap">
+      <p class="frame-label">2 · 题目卡默认状态（答案收起）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar"><div class="back">‹ 题库列表</div><div class="title">Java 核心与并发</div><div class="trail">更换题库</div></div>
+        <div class="card" style="gap:8px; padding:12px 16px;">
+          <div class="progress-head"><span>第 <strong>1</strong> / 49 题</span><span>已掌握 12 · 学习中 5</span></div>
+          <div class="bar"><i style="width:2%"></i></div>
+        </div>
+        <div class="card">
+          <div class="q-meta">
+            <span class="pill iris">第 1 题</span>
+            <span class="pill">medium</span>
+            <span class="pill">hashmap</span>
+          </div>
+          <div class="question">HashMap 的底层结构和扩容机制是什么？</div>
+          <div class="btn secondary">查看参考答案</div>
+          <div style="height:1px;background:var(--hairline);"></div>
+          <div class="section-label">掌握度</div>
+          <div class="chips">
+            <span class="chip selected"><span class="dot"></span>未掌握</span>
+            <span class="chip">学习中</span>
+            <span class="chip">已掌握</span>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="nav-row">
+          <div class="btn disabled">上一题</div>
+          <div class="btn primary">下一题</div>
+        </div>
+        <div class="foot-note">仅练习模式：不评分、不调度，不影响正式模拟面试。</div>
+      </div>
+    </div>
+
+    <!-- Frame 3: answer expanded + mastery -->
+    <div class="frame-wrap">
+      <p class="frame-label">3 · 展开参考答案 + 切换掌握度</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar"><div class="back">‹ 题库列表</div><div class="title">Java 核心与并发</div><div class="trail">更换题库</div></div>
+        <div class="card" style="gap:8px; padding:12px 16px;">
+          <div class="progress-head"><span>第 <strong>2</strong> / 49 题</span><span>已掌握 12 · 学习中 6</span></div>
+          <div class="bar"><i style="width:4%"></i></div>
+        </div>
+        <div class="card">
+          <div class="q-meta">
+            <span class="pill iris">第 2 题</span>
+            <span class="pill">hard</span>
+            <span class="pill">concurrency</span>
+          </div>
+          <div class="question">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
+          <div class="answer-box">
+            <div class="label">参考答案</div>
+            Java 8 取消了分段锁，改为 CAS + synchronized 锁定桶的头节点；读操作大多无锁，扩容时通过 ForwardingNode 协助迁移，从而降低锁竞争。
+          </div>
+          <div class="text-link">收起答案</div>
+          <div style="height:1px;background:var(--hairline);"></div>
+          <div class="section-label">掌握度</div>
+          <div class="chips">
+            <span class="chip">未掌握</span>
+            <span class="chip selected"><span class="dot"></span>学习中</span>
+            <span class="chip">已掌握</span>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="nav-row">
+          <div class="btn outline">上一题</div>
+          <div class="btn primary">下一题</div>
+        </div>
+        <div class="foot-note">切换后立即写入本机；退出重进或重启应用后恢复。</div>
+      </div>
+    </div>
+
+    <!-- Frame 4: no answer -->
+    <div class="frame-wrap">
+      <p class="frame-label">4 · 无参考答案空态（简洁）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar"><div class="back">‹ 题库列表</div><div class="title">计算机网络</div><div class="trail">更换题库</div></div>
+        <div class="card" style="gap:8px; padding:12px 16px;">
+          <div class="progress-head"><span>第 <strong>3</strong> / 26 题</span><span>已掌握 0 · 学习中 1</span></div>
+          <div class="bar"><i style="width:8%"></i></div>
+        </div>
+        <div class="card">
+          <div class="q-meta">
+            <span class="pill iris">第 3 题</span>
+            <span class="pill">medium</span>
+          </div>
+          <div class="question">TCP 三次握手为什么需要第三次？</div>
+          <div class="empty-answer">暂无参考答案</div>
+          <div style="height:1px;background:var(--hairline);"></div>
+          <div class="section-label">掌握度</div>
+          <div class="chips">
+            <span class="chip">未掌握</span>
+            <span class="chip selected"><span class="dot"></span>学习中</span>
+            <span class="chip">已掌握</span>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="nav-row">
+          <div class="btn outline">上一题</div>
+          <div class="btn primary">下一题</div>
+        </div>
+        <div class="foot-note">无答案时不显示无意义的展开按钮，仅保留简洁提示。</div>
+      </div>
+    </div>
+
+    <!-- Frame 5: narrow + long English -->
+    <div class="frame-wrap narrow">
+      <p class="frame-label">5 · 窄屏 320dp / 英文 / 长题目</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar"><div class="back">‹ Decks</div><div class="title">Concurrency</div><div class="trail">Switch</div></div>
+        <div class="card" style="gap:8px; padding:10px 12px;">
+          <div class="progress-head"><span>Question <strong>12</strong> / 49</span><span>Learning 6</span></div>
+          <div class="bar"><i style="width:24%"></i></div>
+        </div>
+        <div class="card">
+          <div class="q-meta"><span class="pill iris">Question 12</span><span class="pill">hard</span></div>
+          <div class="question long">How does ConcurrentHashMap in Java 8 reduce lock granularity while keeping iteration weakly consistent during concurrent resizing?</div>
+          <div class="btn secondary">Show reference answer</div>
+          <div style="height:1px;background:var(--hairline);"></div>
+          <div class="section-label">Mastery</div>
+          <div class="chips">
+            <span class="chip">Not mastered</span>
+            <span class="chip selected"><span class="dot"></span>Learning</span>
+            <span class="chip">Mastered</span>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="nav-stack">
+          <div class="btn outline">Previous</div>
+          <div class="btn primary">Next</div>
+        </div>
+        <div class="foot-note">Narrow width stacks navigation and wraps chips; no rating or scheduling controls.</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -74,12 +74,22 @@ internal fun LocalKnowledgeScreen(
     remoteBaseUrl: String = RemoteQuestionLibrary.configuredBaseUrl,
     resumeText: String = "",
     jdText: String = "",
+    questionBankCardController: QuestionBankCardController? = null,
 ) {
-    BackHandler(onBack = onBack)
     val palette = schemeBColors()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by controller.state.collectAsState()
+    var showQuestionBankCards by rememberSaveable { mutableStateOf(false) }
+    if (showQuestionBankCards && questionBankCardController != null) {
+        QuestionBankCardScreen(
+            libraries = state.libraries,
+            controller = questionBankCardController,
+            onBack = { showQuestionBankCards = false },
+        )
+        return
+    }
+    BackHandler(onBack = onBack)
 
     var targetLibraryId by rememberSaveable { mutableStateOf("") }
     val targetLibrary = state.libraries.firstOrNull { it.id == targetLibraryId } ?: state.libraries.firstOrNull()
@@ -289,6 +299,14 @@ internal fun LocalKnowledgeScreen(
 
             if (state.loadWarning.isNotBlank()) {
                 KnowledgeNotice(state.loadWarning, isError = state.recoveryBlocked)
+            }
+
+            questionBankCardController?.let { cardController ->
+                QuestionBankCardEntryCard(
+                    libraries = state.libraries,
+                    controller = cardController,
+                    onOpen = { showQuestionBankCards = true },
+                )
             }
 
             ResumeJdRecommendationCard(

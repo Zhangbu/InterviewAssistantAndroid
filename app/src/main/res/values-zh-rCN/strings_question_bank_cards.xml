@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="question_bank_cards_entry_title">题库卡片</string>
+    <string name="question_bank_cards_entry_subtitle">选择题库逐题浏览，先看题目，按需展开参考答案；三档掌握度保存在本机。</string>
+    <string name="question_bank_cards_entry_summary" tools:ignore="PluralsCandidate">%1$d 个题库 · %2$d 道题 · 已掌握 %3$d</string>
+    <string name="question_bank_cards_entry_empty">暂无可浏览的题库，请先在本地知识库导入 JSON 题库。</string>
+    <string name="question_bank_cards_entry_action">进入题库卡片</string>
+
+    <string name="question_bank_cards_title">题库卡片</string>
+    <string name="question_bank_cards_back">返回</string>
+    <string name="question_bank_cards_back_to_banks">题库列表</string>
+    <string name="question_bank_cards_picker_title">选择题库</string>
+    <string name="question_bank_cards_picker_subtitle">选择后逐题浏览：先看题目，再按需展开参考答案。</string>
+    <string name="question_bank_cards_picker_empty_title">暂无可浏览的题库</string>
+    <string name="question_bank_cards_picker_empty_body">请先在「本地知识库」导入 JSON 题库，再回到这里逐题浏览。</string>
+    <string name="question_bank_cards_picker_privacy">掌握度仅保存在本机，不写入正式模拟面试记录，也不会自动加入错题本；不同题库的掌握度分别保存。</string>
+    <string name="question_bank_cards_bank_meta" tools:ignore="PluralsCandidate">%1$s · %2$d 题 · 已掌握 %3$d</string>
+
+    <string name="question_bank_cards_question_position">第 %1$d / %2$d 题</string>
+    <string name="question_bank_cards_progress_summary">已掌握 %1$d · 学习中 %2$d</string>
+    <string name="question_bank_cards_question_number_pill">第 %1$d 题</string>
+    <string name="question_bank_cards_difficulty_easy">简单</string>
+    <string name="question_bank_cards_difficulty_medium">中等</string>
+    <string name="question_bank_cards_difficulty_hard">困难</string>
+    <string name="question_bank_cards_show_answer">查看参考答案</string>
+    <string name="question_bank_cards_hide_answer">收起答案</string>
+    <string name="question_bank_cards_answer_label">参考答案</string>
+    <string name="question_bank_cards_no_answer">暂无参考答案</string>
+    <string name="question_bank_cards_mastery_title">掌握度</string>
+    <string name="question_bank_cards_mastery_new">未掌握</string>
+    <string name="question_bank_cards_mastery_learning">学习中</string>
+    <string name="question_bank_cards_mastery_mastered">已掌握</string>
+    <string name="question_bank_cards_previous">上一题</string>
+    <string name="question_bank_cards_next">下一题</string>
+    <string name="question_bank_cards_practice_note">仅用于自主练习：不评分、不调度，不影响正式模拟面试。</string>
+    <string name="question_bank_cards_error">题库卡片错误：%1$s</string>
+    <string name="question_bank_cards_storage_corrupted">本机题库卡片掌握度文件无法读取，原有数据未被覆盖；当前已暂停写入。</string>
+    <string name="question_bank_cards_action_reset_storage">重置本机卡片掌握度存储</string>
+    <string name="question_bank_cards_empty_questions">该题库暂无题目。</string>
+</resources>
