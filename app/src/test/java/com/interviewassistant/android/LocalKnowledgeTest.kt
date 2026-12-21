@@ -3640,6 +3640,165 @@ class LocalKnowledgeTest {
         }
     }
 
+    // Bug regression: devices with a system HTTP proxy (for example Clash/VPN HTTP proxy) must
+    // still be able to check the built-in recommended bank, but only for the exact official HTTPS
+    // GitHub endpoints. Every other host, scheme, path, query or SOCKS proxy stays fail-closed.
+    @Test
+    fun p1_officialRecommendedBankAllowsSystemHttpProxyOnlyForFixedOfficialHttpsEndpoints() = runBlocking {
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 43269))
+        val selectedUris = Collections.synchronizedList(mutableListOf<String>())
+        val proxySelector = object : ProxySelector() {
+            override fun select(uri: URI?): List<Proxy> {
+                selectedUris.add(uri?.toString().orEmpty())
+                return listOf(proxy)
+            }
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+        }
+        val officialCommit = "a".repeat(40)
+        val officialTree = "b".repeat(40)
+        val apiBase = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+        val rawBase = "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+        val files = linkedMapOf(
+            "LICENSE" to remoteMitLicenseText(),
+            "docs/data-format.md" to remoteFormatDoc(),
+            "data/redis-zh-cn.json" to questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"),
+            "data/java-zh-cn.json" to questionBankJson(
+                bankId = "java-zh-cn",
+                title = "Java 面试题库",
+                question = "HashMap 如何扩容？",
+            ),
+        )
+        val treeEntries = JSONArray()
+        files.forEach { (path, text) ->
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            treeEntries.put(
+                JSONObject()
+                    .put("mode", "100644")
+                    .put("type", "blob")
+                    .put("sha", RecommendedKnowledgeSnapshotParser.gitBlobSha1Hex(bytes))
+                    .put("size", bytes.size.toLong())
+                    .put("path", path),
+            )
+        }
+        val commitJson = JSONObject()
+            .put("sha", officialCommit)
+            .put("commit", JSONObject().put("tree", JSONObject().put("sha", officialTree)))
+            .toString()
+        val treeJson = JSONObject()
+            .put("sha", officialTree)
+            .put("truncated", false)
+            .put("tree", treeEntries)
+            .toString()
+        val requestedUrls = Collections.synchronizedList(mutableListOf<String>())
+        val base = InterviewNetwork.client.newBuilder()
+            .proxySelector(proxySelector)
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                requestedUrls.add(url)
+                val body = when {
+                    url == "$apiBase/commits/main" -> JSONObject().put("sha", officialCommit).toString()
+                    url == "$apiBase/commits/$officialCommit" -> commitJson
+                    url == "$apiBase/git/trees/$officialTree?recursive=1" -> treeJson
+                    url.startsWith("$rawBase/$officialCommit/") -> {
+                        val path = URLDecoder.decode(
+                            url.substringAfter("$rawBase/$officialCommit/"),
+                            "UTF-8",
+                        )
+                        files[path] ?: error("unexpected raw fixture request: $url")
+                    }
+                    else -> error("unexpected proxied request: $url")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/json")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base).build()
+        val http = OkHttpKnowledgeHttpClient(client)
+        val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
+
+        assertEquals(officialCommit, fetcher.fetchLatestCommitSha())
+        val snapshot = fetcher.fetchSnapshot(officialCommit)
+        assertEquals(officialCommit, snapshot.commitSha)
+        assertEquals("git-${officialCommit.take(12)}", snapshot.snapshotVersion)
+        assertEquals(2, snapshot.documents.size)
+        assertEquals(2, snapshot.questionCount)
+        assertEquals(
+            listOf(
+                "$apiBase/commits/main",
+                "$apiBase/commits/$officialCommit",
+                "$apiBase/git/trees/$officialTree?recursive=1",
+                "$rawBase/$officialCommit/LICENSE",
+                "$rawBase/$officialCommit/docs/data-format.md",
+                "$rawBase/$officialCommit/data/java-zh-cn.json",
+                "$rawBase/$officialCommit/data/redis-zh-cn.json",
+            ),
+            requestedUrls,
+        )
+        assertTrue(
+            selectedUris.any {
+                it == "$apiBase/commits/main"
+            },
+        )
+
+        // The exact official allowlist must not become a general proxy bypass.
+        val refusedUrls = listOf(
+            "https://api.github.com/repos/other/repo/commits/main",
+            "http://api.github.com/repos/tokayye/interview-assistant-question-bank/commits/main",
+            "https://example.com/repos/tokayye/interview-assistant-question-bank/commits/main",
+            "$apiBase",
+            "$apiBase/issues",
+            "$apiBase/commits/main?x=1",
+            "$apiBase/git/trees/$officialTree?recursive=0",
+            "$rawBase/tokayye/other-repo/$officialCommit/LICENSE",
+            "$rawBase/$officialCommit/README.md",
+            "$rawBase/$officialCommit/data/example.json",
+        )
+        for (refusedUrl in refusedUrls) {
+            val result = http.get(refusedUrl, 1_000)
+            assertEquals(
+                "expected proxy refusal for $refusedUrl",
+                KnowledgeImportFailure.PROXY_UNVERIFIABLE,
+                (result as KnowledgeHttpResult.Failure).reason,
+            )
+        }
+        assertEquals(7, requestedUrls.size)
+
+        val socksRequests = AtomicInteger()
+        val socksSelector = object : ProxySelector() {
+            override fun select(uri: URI?): List<Proxy> =
+                listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 43269)))
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+        }
+        val socksBase = InterviewNetwork.client.newBuilder()
+            .proxySelector(socksSelector)
+            .addInterceptor { chain ->
+                socksRequests.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val socksClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(socksBase).build()
+        val socksResult = OkHttpKnowledgeHttpClient(socksClient).get("$apiBase/commits/main", 1_000)
+        assertEquals(
+            KnowledgeImportFailure.PROXY_UNVERIFIABLE,
+            (socksResult as KnowledgeHttpResult.Failure).reason,
+        )
+        assertEquals(0, socksRequests.get())
+    }
+
     // P2 KB-01/13: a v1 file missing any mandatory collection (top-level libraries, library
     // documents, document chunks) must fail decoding into read-only recovery, never be treated as
     // empty data that overwrites the original file.
@@ -6403,5 +6562,75 @@ class LocalKnowledgeTest {
         val readerSource = readerFile.readText()
         assertTrue(readerSource.contains("resolver.getType(uri)"))
         assertTrue(readerSource.contains("resolveLocalImportFileName("))
+    }
+
+    // UI refactor guard: the recommended-bank main card keeps bank identity, MIT/source micro
+    // badges, stat capsules, update times, primary flashcard/check-update actions with explicit
+    // loading/latest/error+retry states, tucked secondary actions, and modern question browsing.
+    @Test
+    fun recommendedBankUi_refactoredCardBrowsingAndBilingualStringsKeepBehavior() {
+        val screenFile = listOf(
+            File("src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+            File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeScreen.kt"),
+        ).firstOrNull { it.isFile } ?: error("LocalKnowledgeScreen.kt not found")
+        val screenSource = screenFile.readText()
+        listOf(
+            "RecommendedBankCard(",
+            "SchemeBResponsiveTwoButtons(",
+            "SchemeBStatusPill(",
+            "SchemeBSpinnerArcIcon(",
+            "R.string.local_kb_recommended_license_badge",
+            "R.string.local_kb_recommended_source_badge",
+            "R.string.local_kb_recommended_stat_questions",
+            "R.string.local_kb_recommended_stat_categories",
+            "R.string.local_kb_recommended_last_success",
+            "R.string.local_kb_recommended_last_checked",
+            "R.string.local_kb_recommended_action_start_flashcards",
+            "R.string.local_kb_recommended_action_refresh",
+            "R.string.local_kb_recommended_action_retry",
+            "R.string.local_kb_recommended_action_refreshing",
+            "R.string.local_kb_recommended_update_failed",
+            "R.string.local_kb_recommended_status_latest",
+            "R.string.local_kb_recommended_status_updated",
+            "onStartFlashcards = { showQuestionBankCards = true }",
+            "controller.setLibraryDefaultSelected",
+            "R.string.local_kb_recommend_chip_count",
+            "R.string.local_kb_recommend_score_badge",
+            "R.string.local_kb_recommend_questions_count",
+            "maxLines = if (expanded) Int.MAX_VALUE else 3",
+            "maxLines = if (expanded) Int.MAX_VALUE else 2",
+            "role = Role.Button",
+        ).forEach { marker ->
+            assertTrue("LocalKnowledgeScreen.kt missing refactor marker: $marker", screenSource.contains(marker))
+        }
+        val enFile = listOf(
+            File("src/main/res/values/strings_local_knowledge.xml"),
+            File("app/src/main/res/values/strings_local_knowledge.xml"),
+        ).firstOrNull { it.isFile } ?: error("English strings_local_knowledge.xml not found")
+        val zhFile = listOf(
+            File("src/main/res/values-zh-rCN/strings_local_knowledge.xml"),
+            File("app/src/main/res/values-zh-rCN/strings_local_knowledge.xml"),
+        ).firstOrNull { it.isFile } ?: error("Chinese strings_local_knowledge.xml not found")
+        val keyRegex = Regex("<string name=\"([^\"]+)\"")
+        val enKeys = keyRegex.findAll(enFile.readText()).map { it.groupValues[1] }.toSet()
+        val zhKeys = keyRegex.findAll(zhFile.readText()).map { it.groupValues[1] }.toSet()
+        assertEquals(enKeys, zhKeys)
+        listOf(
+            "local_kb_recommended_license_badge",
+            "local_kb_recommended_source_badge",
+            "local_kb_recommended_stat_questions",
+            "local_kb_recommended_stat_categories",
+            "local_kb_recommended_last_checked",
+            "local_kb_recommended_never_checked",
+            "local_kb_recommended_status_latest",
+            "local_kb_recommended_status_updated",
+            "local_kb_recommended_action_retry",
+            "local_kb_recommended_action_start_flashcards",
+            "local_kb_recommend_chip_count",
+            "local_kb_recommend_questions_count",
+            "local_kb_recommend_score_badge",
+        ).forEach { key ->
+            assertTrue("English strings missing $key", enKeys.contains(key))
+        }
     }
 }

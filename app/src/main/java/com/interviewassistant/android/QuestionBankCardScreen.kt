@@ -106,27 +106,52 @@ internal fun QuestionBankCardEntryCard(
     SchemeBCard(
         modifier = modifier,
         title = stringResource(R.string.question_bank_cards_entry_title),
-        subtitle = stringResource(R.string.question_bank_cards_entry_subtitle),
     ) {
-        Text(
-            text = if (banks.isEmpty()) {
-                stringResource(R.string.question_bank_cards_entry_empty)
-            } else {
-                stringResource(
-                    R.string.question_bank_cards_entry_summary,
-                    banks.size,
-                    totalQuestions,
-                    masteredCount,
+        if (banks.isEmpty()) {
+            Text(
+                text = stringResource(R.string.question_bank_cards_entry_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.inkSecondary,
+            )
+        } else {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuestionBankEntryCapsule(
+                    text = stringResource(R.string.question_bank_cards_entry_stat_banks, banks.size),
                 )
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = palette.inkSecondary,
-        )
+                QuestionBankEntryCapsule(
+                    text = stringResource(R.string.question_bank_cards_entry_stat_questions, totalQuestions),
+                )
+                QuestionBankEntryCapsule(
+                    text = stringResource(R.string.question_bank_cards_entry_stat_mastered, masteredCount),
+                )
+            }
+        }
         SchemeBSecondaryButton(
             text = stringResource(R.string.question_bank_cards_entry_action),
             onClick = onOpen,
             irisTint = true,
             modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun QuestionBankEntryCapsule(text: String) {
+    val palette = schemeBColors()
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = palette.surfaceSubtle,
+        border = BorderStroke(1.dp, palette.borderHairline),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.inkSecondary,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
 }

@@ -1,15 +1,16 @@
-# Question-bank cards — flashcard flow preview
+# Question-bank cards — flashcard flow and recommended-bank UI preview
 
-This folder contains the high-fidelity visual reference for the v0.0.14 flashcard rework. It was
-rendered from local HTML with synthetic data before the Compose implementation and is **not** a
-real Compose or real-device screenshot.
+This folder contains the high-fidelity visual reference for the v0.0.14 flashcard rework and the
+appended recommended-bank / recommended-question UI refactor. It was rendered from local HTML with
+synthetic data before/alongside the Compose implementation and is **not** a real Compose or
+real-device screenshot; real-device visual verification is still pending.
 
-- `preview.html` — source for the six-frame flashcard flow.
-- `preview.png` — rendered at 2500×1000 with headless Chrome from the local HTML file.
+- `preview.html` — source for the nine-frame flow (six flashcard frames + three recommended-bank UI frames).
+- `preview.png` — rendered with headless Chrome from the local HTML file at 2500px wide.
 
 ## Synthetic data
 
-All titles, questions, answers, tags, and mastery counts are synthetic and exist only for the
+All titles, questions, answers, tags, update times, counts, and mastery counts are synthetic and exist only for the
 preview. No user data, imported bank content, or credentials are included.
 
 ## Frames covered
@@ -28,12 +29,22 @@ preview. No user data, imported bank content, or credentials are included.
    the same flashcard structure.
 6. Mock Interview setup question-bank area with the direct **Question-bank cards** entry, noting that
    returning restores the original mock-interview page with session, drafts, and flow preserved.
+7. Refactored built-in recommended-bank main card in the up-to-date state: bank name, MIT/source
+   micro-badges, question/category stat capsules, last-check/update times, primary **Start flashcards**
+   and secondary **Check for updates** actions, and tucked default-retrieval/source/re-import controls.
+8. Recommended-bank main card failure/loading state: clear loading indicator, understandable failure
+   message and **Retry** entry, preserving the same card hierarchy and secondary controls.
+9. Recommended-question browsing area: profile stat capsules, category filter capsules, readable
+   question cards with category/score tags, concise title/preview text, matched-term capsules, and
+   expanded answer state.
 
 ## Coverage and limitation
 
 The preview covers the flashcard layout, left/right pager affordance, tap-to-reveal/hide answer,
 three-level mastery dock order and colors, immediate badge/progress refresh, no-answer empty state,
-bilingual labels, narrow-screen layout, and the Mock Interview direct entry. It is an HTML-rendered
-visual reference, not a real Compose screenshot; the Compose implementation follows the same Scheme B
-tokens, shared mastery colors, and 12sp typography floor. Real-device or Compose-rendered screenshots
-remain pending the acceptance flow with a rendering environment.
+bilingual labels, narrow-screen layout, the Mock Interview direct entry, the refactored recommended-bank
+main card (badges, stat capsules, update times, primary/secondary actions, loading/latest/error+retry
+states), and the recommended-question card browser (filter capsules, concise previews, expandable
+answers). It is an HTML-rendered visual reference using synthetic data, not a real Compose or
+real-device screenshot; the Compose implementation follows the same Scheme B tokens, shared mastery
+colors, and 12sp typography floor. Real-device visual verification remains pending the acceptance flow.

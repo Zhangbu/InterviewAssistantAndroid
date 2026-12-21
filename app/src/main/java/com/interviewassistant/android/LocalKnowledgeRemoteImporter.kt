@@ -230,8 +230,13 @@ internal class KnowledgeProxyBlockedException(message: String) : InterruptedIOEx
 
 /**
  * Wraps the ambient/system proxy policy without overriding it. Direct selections remain direct;
- * any configured proxy (or an empty/undecidable selection) fails closed before connecting, because
- * a proxy resolves and reaches the target itself and the client cannot verify its actual IP is public.
+ * any configured proxy fails closed before connecting because a proxy resolves and reaches the
+ * target itself and the client cannot verify its actual IP is public. The single exception is the
+ * fixed official recommended question-bank repository over HTTPS (see
+ * [KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl]): its host and repository path are
+ * compile-time constants, TLS still authenticates the official host, and no user-controlled host
+ * or non-official repository path can reach the proxy. Generic imports and redirect hops remain
+ * fail-closed.
  */
 internal class DirectOnlyKnowledgeProxySelector(
     private val delegate: ProxySelector,
@@ -245,10 +250,18 @@ internal class DirectOnlyKnowledgeProxySelector(
         } catch (_: Exception) {
             throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
         }
-        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+        if (selected.isNullOrEmpty()) {
             throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
         }
-        return listOf(Proxy.NO_PROXY)
+        if (selected.all { it.type() == Proxy.Type.DIRECT }) {
+            return listOf(Proxy.NO_PROXY)
+        }
+        val officialRecommendedHttps = uri.toHttpUrlOrNull()
+            ?.let(KnowledgeProxyPolicy::isOfficialRecommendedUpdateUrl) == true
+        if (officialRecommendedHttps && selected.all { it.type() == Proxy.Type.HTTP }) {
+            return selected
+        }
+        throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
     }
 
     override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
@@ -261,6 +274,58 @@ internal class DirectOnlyKnowledgeProxySelector(
 }
 
 internal object KnowledgeProxyPolicy {
+    private val officialCommitPattern = Regex("[0-9a-f]{40}")
+
+    /**
+     * Fixed compile-time allowlist for the built-in recommended question bank. Only the exact
+     * HTTPS endpoints used by [GitHubRecommendedKnowledgeRemoteFetcher] (GitHub API commit/tree
+     * reads and raw LICENSE/docs/data files of the official repository) may use the ambient system
+     * HTTP proxy. No user-controlled host, repository path or API endpoint can reach the proxy, and
+     * TLS certificate validation still authenticates the official GitHub hostname.
+     */
+    fun isOfficialRecommendedUpdateUrl(url: HttpUrl): Boolean {
+        if (url.scheme != "https" || url.port != 443) return false
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null) return false
+        val repo = RecommendedKnowledgeBank.REPOSITORY_FULL_NAME
+        val apiBase = "/repos/$repo"
+        return when (url.host) {
+            "api.github.com" -> {
+                val path = url.encodedPath
+                when {
+                    path == "$apiBase/commits/main" -> url.encodedQuery == null
+                    path.startsWith("$apiBase/commits/") ->
+                        url.encodedQuery == null &&
+                            officialCommitPattern.matches(path.removePrefix("$apiBase/commits/"))
+                    path.startsWith("$apiBase/git/trees/") ->
+                        url.encodedQuery == "recursive=1" &&
+                            officialCommitPattern.matches(path.removePrefix("$apiBase/git/trees/"))
+                    else -> false
+                }
+            }
+            "raw.githubusercontent.com" -> {
+                val rawPrefix = "/$repo/"
+                if (!url.encodedPath.startsWith(rawPrefix) || url.encodedQuery != null) {
+                    false
+                } else {
+                    val rest = url.encodedPath.removePrefix(rawPrefix)
+                    val slash = rest.indexOf('/')
+                    if (slash != 40) {
+                        false
+                    } else {
+                        val commit = rest.substring(0, slash)
+                        val path = rest.substring(slash + 1)
+                        officialCommitPattern.matches(commit) && (
+                            path == "LICENSE" ||
+                                path == "docs/data-format.md" ||
+                                RecommendedKnowledgeSnapshotParser.isFormalDataPath(path)
+                            )
+                    }
+                }
+            }
+            else -> false
+        }
+    }
+
     /** Returns an explicit refusal reason when the ambient proxy route cannot be verified. */
     fun blockMessage(client: OkHttpClient, url: HttpUrl): String? {
         val explicitProxy = client.proxy
@@ -279,10 +344,16 @@ internal object KnowledgeProxyPolicy {
         } catch (_: Exception) {
             return PROXY_UNVERIFIABLE_MESSAGE
         }
-        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+        if (selected.isNullOrEmpty()) {
             return PROXY_UNVERIFIABLE_MESSAGE
         }
-        return null
+        if (selected.all { it.type() == Proxy.Type.DIRECT }) {
+            return null
+        }
+        if (isOfficialRecommendedUpdateUrl(url) && selected.all { it.type() == Proxy.Type.HTTP }) {
+            return null
+        }
+        return PROXY_UNVERIFIABLE_MESSAGE
     }
 
     private fun Throwable?.isKnowledgeProxyBlocked(): Boolean {
@@ -392,8 +463,8 @@ internal class OkHttpKnowledgeHttpClient(
             base: OkHttpClient = InterviewNetwork.client,
         ): OkHttpClient.Builder = base.newBuilder()
             // Respect the ambient/system proxy policy instead of overriding it with Proxy.NO_PROXY.
-            // When a proxy is configured we cannot verify the proxy's actual target address, so the
-            // wrapped selector fails closed before opening any connection (and preflight reports it).
+            // Generic targets fail closed when a proxy is configured; only the fixed official
+            // recommended-bank HTTPS endpoints are allowed through the system HTTP proxy.
             .proxySelector(DirectOnlyKnowledgeProxySelector(base.proxySelector))
             // Redirects are resolved explicitly so every hop is validated as a public URL and
             // re-checks the ambient proxy policy.

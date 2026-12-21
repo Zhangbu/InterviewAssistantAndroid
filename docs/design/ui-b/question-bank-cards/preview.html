@@ -105,12 +105,44 @@
   .section-label { font-size: 13px; font-weight: 700; color: var(--ink); }
   .section-hint { font-size: 12px; color: var(--ink2); line-height: 1.5; }
   .spacer { flex: 1; }
+  .frames + .frames { margin-top: 26px; }
+  .rec-head { display: flex; align-items: center; gap: 8px; }
+  .rec-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; }
+  .mit-pill { padding: 5px 10px; border-radius: 999px; background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); font-size: 12px; font-weight: 700; flex: none; }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .stat-cap { padding: 6px 10px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); }
+  .stat-cap.source { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .time-meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .actions { display: flex; gap: 8px; }
+  .actions .btn { flex: 1; }
+  .btn.iris { background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); }
+  .btn.disabled { opacity: .55; }
+  .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid; }
+  .status-pill.ok { background: var(--mastered-soft); border-color: var(--mastered-border); color: var(--mastered-ink); }
+  .status-pill.loading { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .error-box { background: var(--new-soft); border: 1px solid var(--new-border); border-radius: 14px; padding: 10px 12px; color: var(--new-ink); font-size: 12px; line-height: 1.5; }
+  .error-box .retry { margin-top: 6px; font-weight: 700; color: var(--new-ink); }
+  .rec-secondary { border-top: 1px solid var(--hairline); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .rec-secondary .row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink2); }
+  .checkbox { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--muted); background: var(--card); flex: none; }
+  .checkbox.checked { background: var(--iris); border-color: var(--iris); }
+  .secondary-links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; font-weight: 700; color: var(--iris); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); }
+  .chip.selected { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .q-card { background: var(--card); border: 1px solid var(--hairline); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 2px 8px rgba(44,38,30,.05); }
+  .q-card.expanded { border-color: var(--irisBorder); }
+  .q-title { font-size: 14px; font-weight: 700; line-height: 1.45; }
+  .q-preview { font-size: 12px; line-height: 1.55; color: var(--ink2); }
+  .q-action { font-size: 12px; font-weight: 700; color: var(--iris); display: flex; align-items: center; gap: 4px; }
+  .tag { display: inline-flex; align-items: center; padding: 5px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--hairline); background: var(--subtle); color: var(--ink2); }
+  .tag.iris { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
 </style>
 </head>
 <body>
   <div class="sheet-head">
     <h1>题库卡片 · 闪卡体验预览 <span class="badge">合成数据 · Scheme B · HTML 预览（非真机截图）</span></h1>
-    <p>高保真设计预览（合成数据，仅用于对齐视觉与交互，不是真实 Compose 截图）：极简顶栏（返回、可切换题库标题、紧凑进度与 3dp 细进度条）→ 居中大圆角 24dp 闪卡 → 左右滑动切题（HorizontalPager，边界回弹）→ 点击卡片原地平滑显隐参考答案（展开态卡内垂直滚动）→ 底部拇指区三档掌握度 Dock（左：未掌握珊瑚红 / 中：学习中琥珀 / 右：已掌握翠绿，已选高亮填充、未选浅底描边，点击即时保存并刷新徽章与统计，卡片不消失）→ 错题本三档掌握度胶囊同步使用同一套配色与顺序。</p>
+    <p>高保真设计预览（合成数据，仅用于对齐视觉与交互，不是真实 Compose 截图，仍待真机视觉核验）：上排为极简顶栏（返回、可切换题库标题、紧凑进度与 3dp 细进度条）→ 居中大圆角 24dp 闪卡 → 左右滑动切题（HorizontalPager，边界回弹）→ 点击卡片原地平滑显隐参考答案（展开态卡内垂直滚动）→ 底部拇指区三档掌握度 Dock（左：未掌握珊瑚红 / 中：学习中琥珀 / 右：已掌握翠绿，已选高亮填充、未选浅底描边，点击即时保存并刷新徽章与统计，卡片不消失）→ 错题本三档掌握度胶囊同步使用同一套配色与顺序。下排为 v0.0.14 追加重构：内置推荐题库主卡（MIT/来源微标、题目/分类统计胶囊、最后检查/更新时间、「开始闪卡刷题」+「检查更新」主操作、检查更新加载/已是最新/失败+重试状态、收口的默认检索/来源/重导次要操作）与推荐题目卡片浏览区（分类筛选胶囊、简洁题目标题/摘要预览、匹配词胶囊与展开答案）。</p>
   </div>
   <div class="frames">
     <!-- Frame 1: bank picker -->
@@ -340,6 +372,136 @@
           <div class="btn primary">生成 10 道题</div>
         </div>
         <p class="foot-note">从本页直达同一题库卡片页面；返回后回到原模拟面试页面，本场设置、题目、回答草稿与会话状态保持不变。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Second row: recommended-bank card and recommended-question browsing refactor (synthetic) -->
+  <div class="frames">
+    <!-- Frame 7: recommended bank main card, up-to-date state -->
+    <div class="frame-wrap">
+      <p class="frame-label">7 · 本地知识库 · 推荐题库主卡（已是最新态）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+        </div>
+        <div class="banner">本地导入与检索在设备端完成；仅本场选中的启用知识库参与检索。</div>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">面试题库（内置推荐）</div>
+            <span class="mit-pill">MIT</span>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">544 题</span>
+            <span class="stat-cap">21 个分类</span>
+            <span class="stat-cap source">GitHub 来源</span>
+          </div>
+          <div class="time-meta">最后成功更新：2026-12-21 18:05<br>最后检查：2026-12-21 18:05</div>
+          <span class="status-pill ok"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>已是最新版本</span>
+          <div class="actions">
+            <div class="btn primary">开始闪卡刷题</div>
+            <div class="btn iris">检查更新</div>
+          </div>
+          <div class="rec-secondary">
+            <div class="row"><span class="checkbox"></span>设为每场默认检索</div>
+            <div class="secondary-links"><span>查看仓库来源（MIT）</span><span>重新导入内置推荐题库</span></div>
+          </div>
+        </div>
+        <p class="foot-note">合成数据预览：主卡清晰呈现题库名、MIT/来源微标、统计胶囊与更新时间；主操作一目了然，次要操作收口在底部。</p>
+      </div>
+    </div>
+
+    <!-- Frame 8: recommended bank update error + retry -->
+    <div class="frame-wrap">
+      <p class="frame-label">8 · 推荐题库主卡 · 检查更新失败态与重试入口</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+        </div>
+        <div class="banner">本地导入与检索在设备端完成；仅本场选中的启用知识库参与检索。</div>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">面试题库（内置推荐）</div>
+            <span class="mit-pill">MIT</span>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">544 题</span>
+            <span class="stat-cap">21 个分类</span>
+            <span class="stat-cap source">GitHub 来源</span>
+          </div>
+          <div class="time-meta">最后成功更新：2026-12-16 09:20<br>最后检查：2026-12-21 18:05</div>
+          <div class="error-box">
+            最近更新失败：网络不可用或请求超时，请检查网络后重试。
+            <div class="retry">重试</div>
+          </div>
+          <div class="actions">
+            <div class="btn primary">开始闪卡刷题</div>
+            <div class="btn iris disabled">正在检查…</div>
+          </div>
+          <span class="status-pill loading"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 4a8 8 0 1 1-6.9 4"/></svg>正在检查推荐题库更新…</span>
+          <div class="rec-secondary">
+            <div class="row"><span class="checkbox checked"></span>设为每场默认检索</div>
+            <div class="secondary-links"><span>查看仓库来源（MIT）</span><span>重新导入内置推荐题库</span></div>
+          </div>
+        </div>
+        <p class="foot-note">合成数据预览：加载态（按钮与状态行）与可理解的错误提示 + 「重试」入口；更新成功时显示「已是最新版本」或「已更新 · 新增 X 题 · 更新 Y 题」。</p>
+      </div>
+    </div>
+
+    <!-- Frame 9: recommended questions browsing -->
+    <div class="frame-wrap">
+      <p class="frame-label">9 · 推荐题目浏览区 · 分类筛选胶囊 + 题目卡片</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+        </div>
+        <div class="card">
+          <div>
+            <h2>按简历与 JD 推荐</h2>
+            <p class="sub">离线匹配已启用的题库 · 无需联网</p>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">命中 JD 关键词 4 个、简历关键词 2 个</span>
+            <span class="stat-cap">20 题</span>
+          </div>
+          <div class="section-label">匹配分类</div>
+          <div class="chip-row">
+            <span class="chip selected">全部</span>
+            <span class="chip">Java 核心与并发 · 12</span>
+            <span class="chip">MySQL · 8</span>
+            <span class="chip">Redis · 6</span>
+          </div>
+          <div class="q-card">
+            <div class="chip-row">
+              <span class="tag iris">Java 核心与并发</span>
+              <span class="tag">匹配分 9.50</span>
+            </div>
+            <div class="q-title">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
+            <div class="q-preview">结合 Node 数组、CAS 与 synchronized 头节点说明 put 过程。</div>
+            <div class="chip-row">
+              <span class="tag iris">JD：ConcurrentHashMap</span>
+              <span class="tag">简历：Java</span>
+            </div>
+            <div class="q-action">查看答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+          </div>
+          <div class="q-card expanded">
+            <div class="chip-row">
+              <span class="tag iris">MySQL</span>
+              <span class="tag">匹配分 8.20</span>
+            </div>
+            <div class="q-title">InnoDB 为什么使用 B+ 树作为索引结构？</div>
+            <div class="divider"></div>
+            <div class="q-preview" style="color:var(--ink);">B+ 树高度低、磁盘页利用率高，叶子节点双向链表便于范围扫描，且所有数据都在叶子节点，查询路径稳定。</div>
+            <div class="q-action">收起答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+          </div>
+        </div>
+        <p class="foot-note">合成数据预览：分类筛选胶囊与题目卡片均保证充足触摸热区；长标题/摘要折叠显示省略号，展开后阅读完整答案，适配窄屏与中英双语。</p>
       </div>
     </div>
   </div>

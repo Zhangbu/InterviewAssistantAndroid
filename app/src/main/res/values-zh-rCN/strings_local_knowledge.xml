@@ -77,6 +77,16 @@
     <string name="local_kb_dialog_delete_library_title">删除知识库“%1$s”？</string>
     <string name="local_kb_dialog_delete_library_body">其中的文档和片段会一并删除，后续检索不再召回。</string>
     <string name="local_kb_recommended_title">内置推荐题库</string>
+    <string name="local_kb_recommended_license_badge">MIT</string>
+    <string name="local_kb_recommended_source_badge">GitHub 来源</string>
+    <string name="local_kb_recommended_stat_questions">%1$d 题</string>
+    <string name="local_kb_recommended_stat_categories">%1$d 个分类</string>
+    <string name="local_kb_recommended_last_checked">最后检查：%1$s</string>
+    <string name="local_kb_recommended_never_checked">尚未检查更新</string>
+    <string name="local_kb_recommended_status_latest">已是最新版本</string>
+    <string name="local_kb_recommended_status_updated">已更新 · 新增 %1$d 题 · 更新 %2$d 题</string>
+    <string name="local_kb_recommended_action_retry">重试</string>
+    <string name="local_kb_recommended_action_start_flashcards">开始闪卡刷题</string>
     <string name="local_kb_recommended_subtitle">随包内置快照 · 无需粘贴或联网</string>
     <string name="local_kb_recommended_description">开源面试题库：%1$s（MIT 许可）。仅内置正式 data 题目文件；删除后不会自动恢复，可在此手动重新导入。</string>
     <string name="local_kb_recommended_meta">来源提交：%1$s · 许可：MIT · 内置快照</string>
@@ -100,6 +110,9 @@
     <string name="local_kb_recommend_categories_title">匹配分类</string>
     <string name="local_kb_recommend_questions_title">推荐题目</string>
     <string name="local_kb_recommend_all_categories">全部</string>
+    <string name="local_kb_recommend_chip_count">%1$s · %2$d</string>
+    <string name="local_kb_recommend_questions_count">%1$d 题</string>
+    <string name="local_kb_recommend_score_badge">匹配分 %1$s</string>
     <string name="local_kb_recommend_category_meta">%1$d 题 · 匹配分 %2$s</string>
     <string name="local_kb_recommend_question_meta">%1$s · 匹配分 %2$s</string>
     <string name="local_kb_recommend_jd_badge">JD：%1$s</string>

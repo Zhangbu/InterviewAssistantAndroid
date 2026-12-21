@@ -77,6 +77,16 @@
     <string name="local_kb_dialog_delete_library_title">Delete library “%1$s”?</string>
     <string name="local_kb_dialog_delete_library_body">Its documents and chunks will be removed and no longer retrieved.</string>
     <string name="local_kb_recommended_title">Built-in recommended question bank</string>
+    <string name="local_kb_recommended_license_badge">MIT</string>
+    <string name="local_kb_recommended_source_badge">GitHub source</string>
+    <string name="local_kb_recommended_stat_questions" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="local_kb_recommended_stat_categories" tools:ignore="PluralsCandidate">%1$d categories</string>
+    <string name="local_kb_recommended_last_checked">Last checked: %1$s</string>
+    <string name="local_kb_recommended_never_checked">Not checked yet</string>
+    <string name="local_kb_recommended_status_latest">Already up to date</string>
+    <string name="local_kb_recommended_status_updated" tools:ignore="PluralsCandidate">Updated · %1$d new · %2$d revised</string>
+    <string name="local_kb_recommended_action_retry">Retry</string>
+    <string name="local_kb_recommended_action_start_flashcards">Start flashcards</string>
     <string name="local_kb_recommended_subtitle">Bundled snapshot · no paste or network needed</string>
     <string name="local_kb_recommended_description">Open-source question bank: %1$s (MIT License). Only formal data files are bundled. Deleting it will not restore it automatically; you can re-import it manually here.</string>
     <string name="local_kb_recommended_meta">Source commit: %1$s · License: MIT · Built-in snapshot</string>
@@ -100,6 +110,9 @@
     <string name="local_kb_recommend_categories_title">Matched categories</string>
     <string name="local_kb_recommend_questions_title">Recommended questions</string>
     <string name="local_kb_recommend_all_categories">All</string>
+    <string name="local_kb_recommend_chip_count">%1$s · %2$d</string>
+    <string name="local_kb_recommend_questions_count" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="local_kb_recommend_score_badge">Match %1$s</string>
     <string name="local_kb_recommend_category_meta" tools:ignore="PluralsCandidate">%1$d questions · score %2$s</string>
     <string name="local_kb_recommend_question_meta">%1$s · score %2$s</string>
     <string name="local_kb_recommend_jd_badge">JD: %1$s</string>

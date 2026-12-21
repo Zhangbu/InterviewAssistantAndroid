@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="question_bank_cards_entry_title">题库卡片</string>
-    <string name="question_bank_cards_entry_subtitle">选择题库，像闪卡一样逐题刷题：左右滑动切题，点击卡片显隐参考答案，底部单手选择三档掌握度并保存在本机。</string>
+    <string name="question_bank_cards_entry_stat_banks" tools:ignore="PluralsCandidate">%1$d 个题库</string>
+    <string name="question_bank_cards_entry_stat_questions" tools:ignore="PluralsCandidate">%1$d 道题</string>
+    <string name="question_bank_cards_entry_stat_mastered" tools:ignore="PluralsCandidate">已掌握 %1$d</string>
+    <string name="question_bank_cards_entry_subtitle">选择题库，逐题闪卡刷题：左右滑动切题，点击卡片显隐参考答案，底部选择三档掌握度。</string>
     <string name="question_bank_cards_entry_summary" tools:ignore="PluralsCandidate">%1$d 个题库 · %2$d 道题 · 已掌握 %3$d</string>
     <string name="question_bank_cards_entry_empty">暂无可浏览的题库，请先在本地知识库导入 JSON 题库。</string>
     <string name="question_bank_cards_entry_action">进入题库卡片</string>

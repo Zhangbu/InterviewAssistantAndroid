@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
     <string name="question_bank_cards_entry_title">Question-bank cards</string>
-    <string name="question_bank_cards_entry_subtitle">Pick a question bank and study one flashcard at a time: swipe left or right to switch questions, tap the card to reveal the reference answer, and mark three-level mastery from the bottom dock.</string>
+    <string name="question_bank_cards_entry_stat_banks" tools:ignore="PluralsCandidate">%1$d banks</string>
+    <string name="question_bank_cards_entry_stat_questions" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="question_bank_cards_entry_stat_mastered" tools:ignore="PluralsCandidate">%1$d mastered</string>
+    <string name="question_bank_cards_entry_subtitle">Pick a bank and study one flashcard at a time: swipe left or right to switch questions, tap the card to reveal the reference answer, and mark three-level mastery from the bottom dock.</string>
     <string name="question_bank_cards_entry_summary" tools:ignore="PluralsCandidate">%1$d banks · %2$d questions · %3$d mastered</string>
     <string name="question_bank_cards_entry_empty">No question banks to browse yet. Import a JSON question bank in Local Knowledge Base first.</string>
     <string name="question_bank_cards_entry_action">Open question-bank cards</string>
