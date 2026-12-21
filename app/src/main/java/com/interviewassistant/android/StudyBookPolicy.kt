@@ -11,8 +11,6 @@ import kotlin.math.min
  */
 internal object StudyBookPolicy {
     const val NEAR_DUPLICATE_THRESHOLD: Float = 0.72f
-    const val DAY_MS: Long = 24L * 60L * 60L * 1000L
-    const val AGAIN_INTERVAL_MS: Long = 10L * 60L * 1000L
     const val MAX_MOCK_QUESTIONS: Int = 60
 
     private val whitespace = Regex("\\s+")
@@ -246,7 +244,6 @@ internal object StudyBookPolicy {
             sources = listOf(source),
             createdAt = now,
             updatedAt = now,
-            nextReviewAt = now,
         )
         return snapshot.copy(questions = snapshot.questions + created) to StudyAddOutcome.Added(created.id)
     }
@@ -270,9 +267,8 @@ internal object StudyBookPolicy {
     ): StudyBookSnapshot = snapshot.copy(
         questions = snapshot.questions.map { item ->
             if (item.id != questionId) return@map item
-            // Manual mastery is a label for filtering and stats only. Review ratings own the
-            // review schedule and consecutive-correct streak so the two rows never overwrite
-            // each other's state.
+            // Mastery is the only learning state in the current flow. Changing it must preserve
+            // all other fields, including legacy schedule/log data from older versions.
             item.copy(
                 mastery = mastery,
                 updatedAt = now,
@@ -280,242 +276,30 @@ internal object StudyBookPolicy {
         },
     )
 
-    private data class ScheduledReview(
-        val mastery: StudyMastery,
-        val consecutiveGood: Int,
-        val nextReviewAt: Long,
-    )
-
-    private data class PreviousReviewState(
-        val mastery: StudyMastery,
-        val nextReviewAt: Long,
-        val lastReviewedAt: Long?,
-        val consecutiveGood: Int,
-        val reviewCount: Int,
-    )
-
-    private fun previousInterval(lastReviewedAt: Long?, nextReviewAt: Long): Long =
-        lastReviewedAt?.let { last ->
-            if (nextReviewAt > last) nextReviewAt - last else 0L
-        } ?: 0L
-
-    private fun scheduleReview(
-        previousInterval: Long,
-        previousConsecutiveGood: Int,
-        rating: StudyReviewRating,
-        reviewedAt: Long,
-    ): ScheduledReview {
-        val nextMastery: StudyMastery
-        val nextStreak: Int
-        val interval: Long
-        when (rating) {
-            StudyReviewRating.AGAIN -> {
-                nextMastery = StudyMastery.LEARNING
-                nextStreak = 0
-                interval = AGAIN_INTERVAL_MS
-            }
-            StudyReviewRating.HARD -> {
-                nextMastery = StudyMastery.LEARNING
-                nextStreak = 0
-                interval = max(DAY_MS, previousInterval + previousInterval / 5L)
-            }
-            StudyReviewRating.GOOD -> {
-                nextStreak = previousConsecutiveGood + 1
-                nextMastery = if (nextStreak >= 3) StudyMastery.MASTERED else StudyMastery.LEARNING
-                interval = if (previousInterval <= 0L) DAY_MS else min(previousInterval * 2L, 60L * DAY_MS)
-            }
-            StudyReviewRating.EASY -> {
-                nextStreak = previousConsecutiveGood + 1
-                nextMastery = StudyMastery.MASTERED
-                interval = max(4L * DAY_MS, previousInterval * 3L)
-            }
-        }
-        return ScheduledReview(
-            mastery = nextMastery,
-            consecutiveGood = nextStreak,
-            nextReviewAt = reviewedAt + interval,
-        )
-    }
-
-    private fun previousReviewState(
-        snapshot: StudyBookSnapshot,
-        question: StudyQuestion,
-        latestIndex: Int,
-        latest: StudyReviewLog,
-    ): PreviousReviewState {
-        val earlierLogs = snapshot.reviewLogs.subList(0, latestIndex).filter { it.questionId == question.id }
-        var replayedStreak = 0
-        for (log in earlierLogs) {
-            replayedStreak = when (log.rating) {
-                StudyReviewRating.AGAIN, StudyReviewRating.HARD -> 0
-                StudyReviewRating.GOOD, StudyReviewRating.EASY -> replayedStreak + 1
-            }
-        }
-        val fallbackLastReviewedAt = earlierLogs.lastOrNull()?.reviewedAt
-        return PreviousReviewState(
-            mastery = latest.masteryBefore,
-            nextReviewAt = latest.nextReviewAtBefore
-                ?: earlierLogs.lastOrNull()?.nextReviewAt
-                ?: question.createdAt,
-            lastReviewedAt = latest.lastReviewedAtBefore ?: fallbackLastReviewedAt,
-            consecutiveGood = latest.consecutiveGoodBefore ?: replayedStreak,
-            reviewCount = latest.reviewCountBefore ?: max(0, question.reviewCount - 1),
-        )
-    }
-
-    fun review(
-        snapshot: StudyBookSnapshot,
-        questionId: String,
-        rating: StudyReviewRating,
-        now: Long,
-    ): Pair<StudyBookSnapshot, StudyQuestion?> {
-        val current = snapshot.questions.firstOrNull { it.id == questionId } ?: return snapshot to null
-        val previousInterval = previousInterval(current.lastReviewedAt, current.nextReviewAt)
-        val scheduled = scheduleReview(previousInterval, current.consecutiveGood, rating, now)
-        val updated = current.copy(
-            mastery = scheduled.mastery,
-            nextReviewAt = scheduled.nextReviewAt,
-            lastReviewedAt = now,
-            reviewCount = current.reviewCount + 1,
-            consecutiveGood = scheduled.consecutiveGood,
-            updatedAt = now,
-        )
-        val log = StudyReviewLog(
-            id = "review-${snapshot.reviewLogs.size + 1}-${current.id.take(16)}-$now",
-            questionId = current.id,
-            reviewedAt = now,
-            rating = rating,
-            nextReviewAt = scheduled.nextReviewAt,
-            masteryBefore = current.mastery,
-            masteryAfter = scheduled.mastery,
-            consecutiveGoodBefore = current.consecutiveGood,
-            nextReviewAtBefore = current.nextReviewAt,
-            lastReviewedAtBefore = current.lastReviewedAt,
-            reviewCountBefore = current.reviewCount,
-        )
-        val next = snapshot.copy(
-            questions = snapshot.questions.map { if (it.id == current.id) updated else it },
-            reviewLogs = snapshot.reviewLogs + log,
-        )
-        return next to updated
-    }
-
-    /**
-     * Corrects the latest review rating in place without appending a new log or incrementing
-     * reviewCount, recomputing the question schedule/streak/mastery from the pre-review state.
-     */
-    fun correctLatestReview(
-        snapshot: StudyBookSnapshot,
-        questionId: String,
-        rating: StudyReviewRating,
-        now: Long,
-    ): Pair<StudyBookSnapshot, StudyQuestion?> {
-        val current = snapshot.questions.firstOrNull { it.id == questionId } ?: return snapshot to null
-        val latestIndex = snapshot.reviewLogs.indexOfLast { it.questionId == questionId }
-        if (latestIndex < 0) return snapshot to null
-        val latest = snapshot.reviewLogs[latestIndex]
-        if (latest.rating == rating) return snapshot to current
-        val previous = previousReviewState(snapshot, current, latestIndex, latest)
-        val scheduled = scheduleReview(
-            previousInterval = previousInterval(previous.lastReviewedAt, previous.nextReviewAt),
-            previousConsecutiveGood = previous.consecutiveGood,
-            rating = rating,
-            reviewedAt = latest.reviewedAt,
-        )
-        val updated = current.copy(
-            mastery = scheduled.mastery,
-            nextReviewAt = scheduled.nextReviewAt,
-            lastReviewedAt = latest.reviewedAt,
-            reviewCount = previous.reviewCount + 1,
-            consecutiveGood = scheduled.consecutiveGood,
-            updatedAt = now,
-        )
-        val correctedLog = latest.copy(
-            rating = rating,
-            nextReviewAt = scheduled.nextReviewAt,
-            masteryBefore = previous.mastery,
-            masteryAfter = scheduled.mastery,
-        )
-        val nextLogs = snapshot.reviewLogs.toMutableList().also { it[latestIndex] = correctedLog }
-        val next = snapshot.copy(
-            questions = snapshot.questions.map { if (it.id == questionId) updated else it },
-            reviewLogs = nextLogs,
-        )
-        return next to updated
-    }
-
-    /**
-     * Undoes the latest review for a question, restoring the pre-review mastery, next review
-     * time, last review time, consecutive-correct count and review count and removing its log.
-     */
-    fun undoLatestReview(
-        snapshot: StudyBookSnapshot,
-        questionId: String,
-        now: Long,
-    ): Pair<StudyBookSnapshot, StudyQuestion?> {
-        val current = snapshot.questions.firstOrNull { it.id == questionId } ?: return snapshot to null
-        val latestIndex = snapshot.reviewLogs.indexOfLast { it.questionId == questionId }
-        if (latestIndex < 0) return snapshot to null
-        val latest = snapshot.reviewLogs[latestIndex]
-        val previous = previousReviewState(snapshot, current, latestIndex, latest)
-        val updated = current.copy(
-            mastery = previous.mastery,
-            nextReviewAt = previous.nextReviewAt,
-            lastReviewedAt = previous.lastReviewedAt,
-            reviewCount = previous.reviewCount,
-            consecutiveGood = previous.consecutiveGood,
-            updatedAt = now,
-        )
-        val nextLogs = snapshot.reviewLogs.toMutableList().also { it.removeAt(latestIndex) }
-        val next = snapshot.copy(
-            questions = snapshot.questions.map { if (it.id == questionId) updated else it },
-            reviewLogs = nextLogs,
-        )
-        return next to updated
-    }
-
     fun deleteQuestion(snapshot: StudyBookSnapshot, questionId: String): StudyBookSnapshot =
         snapshot.copy(
             questions = snapshot.questions.filterNot { it.id == questionId },
             reviewLogs = snapshot.reviewLogs.filterNot { it.questionId == questionId },
         )
 
-    fun isDue(question: StudyQuestion, now: Long): Boolean =
-        question.nextReviewAt <= now &&
-            (question.reviewCount > 0 || question.mastery == StudyMastery.LEARNING)
-
-    fun dueQuestions(snapshot: StudyBookSnapshot, now: Long): List<StudyQuestion> =
-        snapshot.questions.filter { isDue(it, now) }.sortedWith(
-            compareBy<StudyQuestion> { it.nextReviewAt }.thenBy { it.mastery.ordinal },
-        )
-
     fun filterQuestions(
         questions: List<StudyQuestion>,
         category: StudyCategory? = null,
         mastery: StudyMastery? = null,
-        dueOnly: Boolean = false,
-        now: Long = 0L,
     ): List<StudyQuestion> = questions.filter { question ->
         (category == null || question.category == category) &&
-            (mastery == null || question.mastery == mastery) &&
-            (!dueOnly || isDue(question, now))
+            (mastery == null || question.mastery == mastery)
     }
 
     fun dailyRecommendations(
         snapshot: StudyBookSnapshot,
-        now: Long,
         limit: Int = 5,
     ): List<StudyRecommendation> {
         if (limit <= 0 || snapshot.questions.isEmpty()) return emptyList()
         val result = mutableListOf<StudyRecommendation>()
         val used = mutableSetOf<String>()
-        dueQuestions(snapshot, now).forEach { question ->
-            if (result.size < limit && used.add(question.id)) {
-                result += StudyRecommendation(question, StudyRecommendationReason.DUE)
-            }
-        }
         snapshot.questions
-            .filter { it.mastery == StudyMastery.LEARNING && !isDue(it, now) && it.id !in used }
+            .filter { it.mastery == StudyMastery.LEARNING }
             .sortedBy { it.updatedAt }
             .forEach { question ->
                 if (result.size < limit && used.add(question.id)) {
@@ -533,25 +317,13 @@ internal object StudyBookPolicy {
         return result
     }
 
-    fun stats(
-        snapshot: StudyBookSnapshot,
-        now: Long,
-        dayStart: Long,
-        dayEnd: Long,
-    ): StudyStats {
-        val categoryCounts = snapshot.questions.groupingBy { it.category }.eachCount()
-        return StudyStats(
-            total = snapshot.questions.size,
-            newCount = snapshot.questions.count { it.mastery == StudyMastery.NEW },
-            learningCount = snapshot.questions.count { it.mastery == StudyMastery.LEARNING },
-            masteredCount = snapshot.questions.count { it.mastery == StudyMastery.MASTERED },
-            dueCount = snapshot.questions.count { isDue(it, now) },
-            reviewedToday = snapshot.reviewLogs.count { it.reviewedAt in dayStart until dayEnd },
-            totalReviews = snapshot.reviewLogs.size,
-            reviewedQuestionCount = snapshot.questions.count { it.reviewCount > 0 },
-            categoryCounts = categoryCounts,
-        )
-    }
+    fun stats(snapshot: StudyBookSnapshot): StudyStats = StudyStats(
+        total = snapshot.questions.size,
+        newCount = snapshot.questions.count { it.mastery == StudyMastery.NEW },
+        learningCount = snapshot.questions.count { it.mastery == StudyMastery.LEARNING },
+        masteredCount = snapshot.questions.count { it.mastery == StudyMastery.MASTERED },
+        categoryCounts = snapshot.questions.groupingBy { it.category }.eachCount(),
+    )
 
     fun selectForMockInterview(
         questions: List<StudyQuestion>,

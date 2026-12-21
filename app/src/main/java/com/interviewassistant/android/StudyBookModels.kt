@@ -49,6 +49,7 @@ internal enum class StudyCategory(val wire: String) {
     }
 }
 
+/** Retained only to read and round-trip legacy review logs; the current UI records mastery only. */
 internal enum class StudyReviewRating(val wire: String) {
     AGAIN("again"),
     HARD("hard"),
@@ -80,6 +81,8 @@ internal data class StudyQuestion(
     val sources: List<StudyQuestionSource> = emptyList(),
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    // Legacy scheduling fields are kept only for reading and preserving older data; the current
+    // mastery-only flow does not read, display or rewrite them.
     val lastReviewedAt: Long? = null,
     val nextReviewAt: Long = 0L,
     val reviewCount: Int = 0,
@@ -133,7 +136,6 @@ internal sealed interface StudyAddOutcome {
 }
 
 internal enum class StudyRecommendationReason {
-    DUE,
     LEARNING,
     NEW,
 }
@@ -148,10 +150,6 @@ internal data class StudyStats(
     val newCount: Int = 0,
     val learningCount: Int = 0,
     val masteredCount: Int = 0,
-    val dueCount: Int = 0,
-    val reviewedToday: Int = 0,
-    val totalReviews: Int = 0,
-    val reviewedQuestionCount: Int = 0,
     val categoryCounts: Map<StudyCategory, Int> = emptyMap(),
 )
 

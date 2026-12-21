@@ -1,24 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="study_book_entry_title">Wrong-Question Book</string>
-    <string name="study_book_entry_subtitle">Local wrong questions · categories · mastery · due review · daily plan · mock practice</string>
+    <string name="study_book_entry_subtitle">Local wrong questions · categories · mastery · daily recommendations · mock practice</string>
     <string name="study_book_title">Wrong-Question Book</string>
     <string name="study_book_back">Back</string>
 
     <string name="study_book_privacy_title">Local-only study records</string>
-    <string name="study_book_privacy_body">Wrong questions, answers, sources, mastery and review records are stored only in the app-private directory on this device. Saving a question, reviewing it or opening this page sends nothing to any model or server. Only when you explicitly start a mock interview and request AI evaluation does the existing mock-interview flow send the selected questions and answers to your configured text model.</string>
+    <string name="study_book_privacy_body">Wrong questions, answers, sources, mastery and study records are stored only in the app-private directory on this device. Saving a question, changing mastery or opening this page sends nothing to any model or server. Only when you explicitly start a mock interview and request AI evaluation does the existing mock-interview flow send the selected questions and answers to your configured text model.</string>
 
     <string name="study_book_stats_title">Learning overview</string>
     <string name="study_book_stats_total">Total %1$d</string>
-    <string name="study_book_stats_due">Due %1$d</string>
+    <string name="study_book_stats_new">Not mastered %1$d</string>
+    <string name="study_book_stats_learning">Learning %1$d</string>
     <string name="study_book_stats_mastered">Mastered %1$d</string>
-    <string name="study_book_stats_reviewed_today">Reviewed today %1$d</string>
-    <string name="study_book_stats_reviews_total">Review records %1$d · reviewed questions %2$d</string>
 
     <string name="study_book_recommendations_title">Today\'s plan</string>
-    <string name="study_book_recommendations_subtitle">Picks due reviews first, then learning and new questions.</string>
+    <string name="study_book_recommendations_subtitle">Picks learning questions first, then new ones.</string>
     <string name="study_book_recommendations_empty">No wrong questions yet. Add one manually below or tap the favorite action on a question in Live, Mock Interview, Screenshot Q&amp;A or History; your daily plan will appear here.</string>
-    <string name="study_book_recommendation_reason_due">Due review</string>
     <string name="study_book_recommendation_reason_learning">Keep practicing</string>
     <string name="study_book_recommendation_reason_new">New question</string>
 
@@ -32,7 +30,6 @@
 
     <string name="study_book_filter_title">Filter by technical direction</string>
     <string name="study_book_filter_all">All</string>
-    <string name="study_book_filter_due">Due only</string>
     <string name="study_book_filter_mastery_all">All mastery</string>
     <string name="study_book_filter_mastery_new">Not mastered</string>
     <string name="study_book_filter_mastery_learning">Learning</string>
@@ -59,39 +56,19 @@
     <string name="study_book_mastery_learning">Learning</string>
     <string name="study_book_mastery_mastered">Mastered</string>
 
-    <string name="study_book_mastery_section_title">Mastery (manual mark)</string>
-    <string name="study_book_mastery_section_hint">Manual mark for filtering and stats only; it does not change the next review date or consecutive-correct count. Review ratings below update mastery automatically.</string>
-    <string name="study_book_review_section_title">Review rating (updates next review)</string>
-    <string name="study_book_review_section_hint">A rating updates the next review date, consecutive-correct count and mastery, and records one review. Use Correct latest rating to fix a mis-tap without adding another review.</string>
-    <string name="study_book_latest_review">Latest review: %1$s · %2$s</string>
-    <string name="study_book_latest_review_none">No review yet.</string>
-    <string name="study_book_action_correct_latest_review">Correct latest rating</string>
-    <string name="study_book_action_undo_latest_review">Undo latest review</string>
-    <string name="study_book_correction_title">Correct latest review</string>
-    <string name="study_book_correction_body">Pick the rating you meant. This replaces the latest review record for this question instead of adding a new one.</string>
-    <string name="study_book_correction_current">Current rating: %1$s</string>
-    <string name="study_book_correction_undo_hint">Or undo this review to restore the previous mastery, next review time and consecutive-correct count.</string>
+    <string name="study_book_mastery_section_title">Mastery</string>
+    <string name="study_book_mastery_section_hint">Choose Not mastered, Learning, or Mastered. You can switch freely at any time; it drives filtering, daily recommendations, and stats.</string>
     <string name="study_book_feedback_hidden">Updated: %2$s. %1$s is no longer shown by the current filter.</string>
     <string name="study_book_feedback_visible">Updated %1$s: %2$s.</string>
     <string name="study_book_feedback_action_mastery">mastery set to %1$s</string>
-    <string name="study_book_feedback_action_review">rated %1$s</string>
-    <string name="study_book_feedback_action_corrected">latest rating corrected to %1$s</string>
-    <string name="study_book_feedback_action_undone">latest review undone</string>
     <string name="study_book_action_show_question">Clear filters and show it</string>
 
-    <string name="study_book_review_again">Forgot</string>
-    <string name="study_book_review_hard">Hard</string>
-    <string name="study_book_review_good">Good</string>
-    <string name="study_book_review_easy">Easy</string>
-    <string name="study_book_next_review">Next review: %1$s</string>
-    <string name="study_book_next_review_due_now">Due now</string>
-    <string name="study_book_review_count">Reviewed %1$d time(s)</string>
     <string name="study_book_question_sources_title">Sources (%1$d)</string>
     <string name="study_book_question_no_answer">No answer saved yet.</string>
     <string name="study_book_action_change_category">Change direction</string>
     <string name="study_book_action_delete">Delete</string>
     <string name="study_book_delete_title">Delete this wrong question?</string>
-    <string name="study_book_delete_body">This removes the question and its local review records. It cannot be undone.</string>
+    <string name="study_book_delete_body">This removes the question and its local study records. It cannot be undone.</string>
 
     <string name="study_book_selection_title">Practice selected questions</string>
     <string name="study_book_selection_count">%1$d selected</string>
