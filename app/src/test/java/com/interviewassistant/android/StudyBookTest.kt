@@ -12,7 +12,9 @@ import org.junit.Test
 import java.io.File
 import java.io.IOException
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
+import java.util.TimeZone
 import java.util.UUID
 
 class StudyBookTest {
@@ -602,11 +604,12 @@ class StudyBookTest {
 
         var now = local(2026, 3, 8, 9, 0)
         var id = 0
+        var zoneReads = 0
         val controller = StudyBookController(
             repository = InMemoryStudyBookRepository(),
             clock = { now },
             idFactory = { "dst-${id++}" },
-            zone = zone,
+            zoneProvider = { zoneReads++; zone },
         )
         controller.addManual("Spring forward question one")
         controller.addManual("Spring forward question two")
@@ -618,6 +621,8 @@ class StudyBookTest {
         assertNotNull(controller.review("dst-1", StudyReviewRating.GOOD))
 
         val stats = controller.stats(local(2026, 3, 8, 23, 59))
+        // The injected zone is read once per stats() call.
+        assertEquals(1, zoneReads)
         assertEquals(2, stats.totalReviews)
         assertEquals(1, stats.reviewedToday)
         // Confirm the day is 23h and a fixed +24h bound would have wrongly included 00:30.
@@ -640,7 +645,7 @@ class StudyBookTest {
             repository = InMemoryStudyBookRepository(),
             clock = { now },
             idFactory = { "fall-${id++}" },
-            zone = zone,
+            zoneProvider = { zone },
         )
         controller.addManual("Fall back question one")
         controller.addManual("Fall back question two")
@@ -658,6 +663,54 @@ class StudyBookTest {
         val nextMidnight = local(2026, 11, 2, 0, 0)
         assertEquals(25L * 60 * 60 * 1000, nextMidnight - dayStart)
         assertTrue(local(2026, 11, 1, 23, 30) > dayStart + StudyBookPolicy.DAY_MS)
+    }
+
+    // STUDY-07 P2 regression: the production default path follows runtime system time-zone
+    // changes on the same controller instance (app-level lazy controller is not stuck on the
+    // zone captured at construction time).
+    @Test
+    fun study07_statsFollowRuntimeDefaultTimeZoneChangesOnSameController() {
+        val originalTimeZone = TimeZone.getDefault()
+        try {
+            val shanghai = ZoneId.of("Asia/Shanghai")
+            val losAngeles = ZoneId.of("America/Los_Angeles")
+            // 2026-06-15 18:30 UTC: Shanghai local date is 2026-06-16, Los Angeles is 2026-06-15.
+            val now = ZonedDateTime.of(2026, 6, 15, 18, 30, 0, 0, ZoneOffset.UTC).toInstant().toEpochMilli()
+            // L1 = 10:00 UTC belongs to Jun 15 in both zones.
+            // L2 = 17:00 UTC belongs to Jun 15 in Los Angeles and Jun 16 in Shanghai.
+            val l1 = ZonedDateTime.of(2026, 6, 15, 10, 0, 0, 0, ZoneOffset.UTC).toInstant().toEpochMilli()
+            val l2 = ZonedDateTime.of(2026, 6, 15, 17, 0, 0, 0, ZoneOffset.UTC).toInstant().toEpochMilli()
+
+            TimeZone.setDefault(TimeZone.getTimeZone(shanghai))
+            var clockNow = l1
+            var id = 0
+            // No injected zoneProvider: exercise the production default path.
+            val controller = StudyBookController(
+                repository = InMemoryStudyBookRepository(),
+                clock = { clockNow },
+                idFactory = { "tz-${id++}" },
+            )
+            controller.addManual("Runtime zone question one")
+            controller.addManual("Runtime zone question two")
+            clockNow = l1
+            assertNotNull(controller.review("tz-0", StudyReviewRating.GOOD))
+            clockNow = l2
+            assertNotNull(controller.review("tz-1", StudyReviewRating.GOOD))
+
+            // Shanghai "today" is 2026-06-16, which only contains L2.
+            assertEquals(1, controller.stats(now).reviewedToday)
+
+            // Change the device time zone while the same controller instance stays alive.
+            TimeZone.setDefault(TimeZone.getTimeZone(losAngeles))
+            // Los Angeles "today" is 2026-06-15, which contains both L1 and L2.
+            assertEquals(2, controller.stats(now).reviewedToday)
+
+            // Switch back to Shanghai: the same instance reflects it again.
+            TimeZone.setDefault(TimeZone.getTimeZone(shanghai))
+            assertEquals(1, controller.stats(now).reviewedToday)
+        } finally {
+            TimeZone.setDefault(originalTimeZone)
+        }
     }
 
     // STUDY-08: selected questions reuse the existing mock interview flow with validation and state passing.
