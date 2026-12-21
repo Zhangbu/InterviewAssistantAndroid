@@ -11,6 +11,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -18,6 +20,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.BufferedSource
 import okio.Source
 import okio.Timeout
 import okio.buffer
@@ -68,6 +71,21 @@ class LocalKnowledgeTest {
             calls.add(url)
             maxBytesRequests.add(maxBytes)
             return handler(url, maxBytes, accept)
+        }
+    }
+
+    private class FakeBytesHttpClient(
+        val bytesHandler: suspend (url: String, maxBytes: Int, accept: String?) -> KnowledgeHttpBytesResult,
+    ) : KnowledgeHttpClient {
+        val calls = ArrayList<String>()
+        val maxBytesRequests = ArrayList<Int>()
+        override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult =
+            KnowledgeHttpResult.Success(404, "")
+
+        override suspend fun getBytes(url: String, maxBytes: Int, accept: String?): KnowledgeHttpBytesResult {
+            calls.add(url)
+            maxBytesRequests.add(maxBytes)
+            return bytesHandler(url, maxBytes, accept)
         }
     }
 
@@ -331,9 +349,13 @@ class LocalKnowledgeTest {
         }
 
         fun write(relativePath: String, content: String) {
+            writeBytes(relativePath, content.toByteArray(Charsets.UTF_8))
+        }
+
+        fun writeBytes(relativePath: String, bytes: ByteArray) {
             val target = File(root, relativePath)
             target.parentFile?.mkdirs()
-            target.writeText(content, Charsets.UTF_8)
+            target.writeBytes(bytes)
         }
 
         fun commit(message: String): String {
@@ -369,65 +391,146 @@ class LocalKnowledgeTest {
         fun show(commit: String, path: String): ByteArray = git("show", "$commit:$path")
     }
 
-    private class RealGitKnowledgeHttp(private val repo: RealGitRepository) : KnowledgeHttpClient {
-        private val apiBase = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
-        private val rawBase = "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
+    private inner class RealGitKnowledgeHttp(private val repo: RealGitRepository) : KnowledgeHttpClient {
         val requests = ArrayList<String>()
-        var commitJsonTransform: ((JSONObject) -> Unit)? = null
-        var treeJsonTransform: ((JSONObject) -> Unit)? = null
-        val rawOverrides = HashMap<String, String>()
+        var infoRefsTransform: ((ByteArray) -> ByteArray)? = null
+        var archiveEntriesTransform: ((LinkedHashMap<String, ByteArray>) -> Unit)? = null
 
-        override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult {
+        override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult =
+            KnowledgeHttpResult.Success(404, "")
+
+        override suspend fun getBytes(url: String, maxBytes: Int, accept: String?): KnowledgeHttpBytesResult {
             requests.add(url)
-            return when {
-                url == "$apiBase/commits/main" -> {
-                    val sha = repo.head()
-                    KnowledgeHttpResult.Success(200, JSONObject().put("sha", sha).toString())
-                }
-                url.startsWith("$apiBase/commits/") -> {
-                    val sha = url.substringAfter("$apiBase/commits/")
-                    if (!Regex("[0-9a-f]{40}").matches(sha)) {
-                        return KnowledgeHttpResult.Success(404, "")
-                    }
-                    val treeSha = runCatching { repo.treeSha(sha) }.getOrNull()
-                        ?: return KnowledgeHttpResult.Success(404, "")
-                    val json = JSONObject()
-                        .put("sha", sha)
-                        .put("commit", JSONObject().put("tree", JSONObject().put("sha", treeSha)))
-                    commitJsonTransform?.invoke(json)
-                    KnowledgeHttpResult.Success(200, json.toString())
-                }
-                url.startsWith("$apiBase/git/trees/") -> {
-                    val requestedTree = url.substringAfter("$apiBase/git/trees/").substringBefore("?")
-                    val head = repo.head()
-                    if (requestedTree != repo.treeSha(head)) {
-                        return KnowledgeHttpResult.Success(404, "")
-                    }
-                    val json = JSONObject()
-                        .put("sha", requestedTree)
-                        .put("truncated", false)
-                        .put("tree", repo.treeEntries(head))
-                    treeJsonTransform?.invoke(json)
-                    KnowledgeHttpResult.Success(200, json.toString())
-                }
-                url.startsWith("$rawBase/") -> {
-                    val rest = url.substringAfter("$rawBase/")
-                    val slash = rest.indexOf('/')
-                    if (slash <= 0) return KnowledgeHttpResult.Success(404, "")
-                    val sha = rest.substring(0, slash)
-                    val path = URLDecoder.decode(rest.substring(slash + 1), "UTF-8")
-                    val bytes = rawOverrides[path]?.toByteArray(Charsets.UTF_8)
-                        ?: runCatching { repo.show(sha, path) }.getOrNull()
-                        ?: return KnowledgeHttpResult.Success(404, "")
-                    if (bytes.size > maxBytes) {
-                        KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE)
+            return when (url) {
+                RecommendedKnowledgeBank.INFO_REFS_URL -> {
+                    val advertisement = gitInfoRefsAdvertisement(repo.head())
+                    val body = infoRefsTransform?.invoke(advertisement) ?: advertisement
+                    if (body.size > maxBytes) {
+                        KnowledgeHttpBytesResult.Failure(KnowledgeImportFailure.TOO_LARGE)
                     } else {
-                        KnowledgeHttpResult.Success(200, String(bytes, Charsets.UTF_8))
+                        KnowledgeHttpBytesResult.Success(200, body)
                     }
                 }
-                else -> KnowledgeHttpResult.Success(404, "")
+                else -> {
+                    val prefix = "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/"
+                    if (!url.startsWith(prefix)) return KnowledgeHttpBytesResult.Success(404, ByteArray(0))
+                    val sha = url.removePrefix(prefix)
+                    if (!Regex("[0-9a-f]{40}").matches(sha)) {
+                        return KnowledgeHttpBytesResult.Success(404, ByteArray(0))
+                    }
+                    val tree = runCatching { repo.treeEntries(sha) }.getOrNull()
+                        ?: return KnowledgeHttpBytesResult.Success(404, ByteArray(0))
+                    val entries = LinkedHashMap<String, ByteArray>()
+                    for (index in 0 until tree.length()) {
+                        val entry = tree.getJSONObject(index)
+                        if (entry.getString("type") == "blob") {
+                            val path = entry.getString("path")
+                            entries[path] = repo.show(sha, path)
+                        }
+                    }
+                    archiveEntriesTransform?.invoke(entries)
+                    val root = "${RecommendedKnowledgeBank.REPOSITORY_NAME}-$sha"
+                    val archive = zipArchive(root, entries.map { (path, bytes) -> "$root/$path" to bytes })
+                    if (archive.size > maxBytes) {
+                        KnowledgeHttpBytesResult.Failure(KnowledgeImportFailure.TOO_LARGE)
+                    } else {
+                        KnowledgeHttpBytesResult.Success(200, archive)
+                    }
+                }
             }
         }
+    }
+
+    private fun pktLine(payload: String): ByteArray {
+        val data = payload.toByteArray(Charsets.US_ASCII)
+        val header = String.format(java.util.Locale.ROOT, "%04x", data.size + 4).toByteArray(Charsets.US_ASCII)
+        return header + data
+    }
+
+    private fun gitInfoRefsAdvertisement(
+        mainSha: String,
+        refs: List<Pair<String, String>> = listOf("refs/heads/main" to mainSha),
+    ): ByteArray {
+        val output = ByteArrayOutputStream()
+        output.write(pktLine("# service=git-upload-pack\n"))
+        output.write("0000".toByteArray(Charsets.US_ASCII))
+        if (refs.isNotEmpty()) {
+            val first = refs.first()
+            output.write(
+                pktLine(
+                    "${first.second} ${first.first}\u0000multi_ack thin-pack side-band-64k ofs-delta " +
+                        "symref=HEAD:refs/heads/main object-format=sha1 agent=git/fixture\n",
+                ),
+            )
+            for (ref in refs.drop(1)) {
+                output.write(pktLine("${ref.second} ${ref.first}\n"))
+            }
+        }
+        output.write("0000".toByteArray(Charsets.US_ASCII))
+        return output.toByteArray()
+    }
+
+    private fun zipArchive(
+        rootDir: String,
+        entries: List<Pair<String, ByteArray>>,
+        includeRootDirectory: Boolean = true,
+    ): ByteArray {
+        val output = ByteArrayOutputStream()
+        ZipOutputStream(output).use { zip ->
+            if (includeRootDirectory) {
+                zip.putNextEntry(ZipEntry("$rootDir/"))
+                zip.closeEntry()
+            }
+            for ((name, bytes) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+        }
+        return output.toByteArray()
+    }
+
+    private fun bankArchive(commitSha: String, files: Map<String, ByteArray>): ByteArray {
+        val root = "${RecommendedKnowledgeBank.REPOSITORY_NAME}-$commitSha"
+        return zipArchive(root, files.map { (path, bytes) -> "$root/$path" to bytes })
+    }
+
+    private fun bankArchiveHttp(
+        commitSha: String,
+        archive: ByteArray,
+        advertisement: ByteArray = gitInfoRefsAdvertisement(commitSha),
+    ): FakeBytesHttpClient = FakeBytesHttpClient { url, _, _ ->
+        when (url) {
+            RecommendedKnowledgeBank.INFO_REFS_URL ->
+                KnowledgeHttpBytesResult.Success(200, advertisement)
+            "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$commitSha" ->
+                KnowledgeHttpBytesResult.Success(200, archive)
+            else -> KnowledgeHttpBytesResult.Success(404, ByteArray(0))
+        }
+    }
+
+    private fun streamingResponseBody(bytes: ByteArray, mediaType: String): ResponseBody =
+        object : ResponseBody() {
+            override fun contentType() = mediaType.toMediaType()
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = Buffer().write(bytes)
+        }
+
+    private fun validBankFiles(
+        vararg extra: Pair<String, String>,
+    ): LinkedHashMap<String, ByteArray> {
+        val files = LinkedHashMap<String, ByteArray>()
+        files["LICENSE"] = remoteMitLicenseText().toByteArray(Charsets.UTF_8)
+        files["docs/data-format.md"] = remoteFormatDoc().toByteArray(Charsets.UTF_8)
+        files["data/redis-zh-cn.json"] =
+            questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库").toByteArray(Charsets.UTF_8)
+        files["data/java-zh-cn.json"] = questionBankJson(
+            bankId = "java-zh-cn",
+            title = "Java 面试题库",
+            question = "HashMap 如何扩容？",
+        ).toByteArray(Charsets.UTF_8)
+        for ((path, content) in extra) files[path] = content.toByteArray(Charsets.UTF_8)
+        return files
     }
 
     private fun remoteMitLicenseText(): String = """
@@ -3642,86 +3745,52 @@ class LocalKnowledgeTest {
     }
 
     // Bug regression: devices with a system HTTP proxy (for example Clash/VPN HTTP proxy) must
-    // still be able to check the built-in recommended bank, but only for the exact official HTTPS
-    // GitHub endpoints. Every other host, scheme, path, query or SOCKS proxy stays fail-closed.
+    // still be able to check the built-in recommended bank through the fixed read-only official
+    // HTTPS endpoints (Git smart HTTP info/refs + fixed-commit codeload ZIP), while every other
+    // host, scheme, path, query, userinfo or fragment is hard-rejected before any network activity.
     @Test
     fun p1_officialRecommendedBankAllowsSystemHttpProxyOnlyForFixedOfficialHttpsEndpoints() = runBlocking {
-        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 43269))
-        val selectedUris = Collections.synchronizedList(mutableListOf<String>())
-        val proxySelector = object : ProxySelector() {
-            override fun select(uri: URI?): List<Proxy> {
-                selectedUris.add(uri?.toString().orEmpty())
-                return listOf(proxy)
-            }
-
-            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
-        }
         val officialCommit = "a".repeat(40)
-        val officialTree = "b".repeat(40)
-        val apiBase = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
-        val rawBase = "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
-        val files = linkedMapOf(
-            "LICENSE" to remoteMitLicenseText(),
-            "docs/data-format.md" to remoteFormatDoc(),
-            "data/redis-zh-cn.json" to questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"),
-            "data/java-zh-cn.json" to questionBankJson(
-                bankId = "java-zh-cn",
-                title = "Java 面试题库",
-                question = "HashMap 如何扩容？",
-            ),
+        val files = validBankFiles(
+            "inbox/private-zh-cn.json" to questionBankJson(bankId = "private-zh-cn", title = "Inbox 题目"),
+            "README.md" to "# Ignored README\n",
+            "docs/example.json" to questionBankJson(bankId = "example-zh-cn", title = "格式示例"),
+            "data/example.json" to questionBankJson(bankId = "example", title = "格式示例"),
         )
-        val treeEntries = JSONArray()
-        files.forEach { (path, text) ->
-            val bytes = text.toByteArray(Charsets.UTF_8)
-            treeEntries.put(
-                JSONObject()
-                    .put("mode", "100644")
-                    .put("type", "blob")
-                    .put("sha", RecommendedKnowledgeSnapshotParser.gitBlobSha1Hex(bytes))
-                    .put("size", bytes.size.toLong())
-                    .put("path", path),
-            )
-        }
-        val commitJson = JSONObject()
-            .put("sha", officialCommit)
-            .put("commit", JSONObject().put("tree", JSONObject().put("sha", officialTree)))
-            .toString()
-        val treeJson = JSONObject()
-            .put("sha", officialTree)
-            .put("truncated", false)
-            .put("tree", treeEntries)
-            .toString()
+        val root = "${RecommendedKnowledgeBank.REPOSITORY_NAME}-$officialCommit"
+        val archive = zipArchive(root, files.map { (path, bytes) -> "$root/$path" to bytes })
+        val advertisement = gitInfoRefsAdvertisement(officialCommit)
         val requestedUrls = Collections.synchronizedList(mutableListOf<String>())
         val base = InterviewNetwork.client.newBuilder()
-            .proxySelector(proxySelector)
             .addInterceptor { chain ->
                 val url = chain.request().url.toString()
                 requestedUrls.add(url)
-                val body = when {
-                    url == "$apiBase/commits/main" -> JSONObject().put("sha", officialCommit).toString()
-                    url == "$apiBase/commits/$officialCommit" -> commitJson
-                    url == "$apiBase/git/trees/$officialTree?recursive=1" -> treeJson
-                    url.startsWith("$rawBase/$officialCommit/") -> {
-                        val path = URLDecoder.decode(
-                            url.substringAfter("$rawBase/$officialCommit/"),
-                            "UTF-8",
-                        )
-                        files[path] ?: error("unexpected raw fixture request: $url")
-                    }
-                    else -> error("unexpected proxied request: $url")
+                val isInfoRefs = url == RecommendedKnowledgeBank.INFO_REFS_URL
+                val body = when (url) {
+                    RecommendedKnowledgeBank.INFO_REFS_URL -> advertisement
+                    "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$officialCommit" -> archive
+                    else -> error("unexpected official request: $url")
                 }
                 Response.Builder()
                     .request(chain.request())
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
-                    .header("Content-Type", "application/json")
-                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .header(
+                        "Content-Type",
+                        if (isInfoRefs) "application/x-git-upload-pack-advertisement" else "application/zip",
+                    )
+                    .body(
+                        body.toResponseBody(
+                            (if (isInfoRefs) "application/x-git-upload-pack-advertisement" else "application/zip")
+                                .toMediaType(),
+                        ),
+                    )
                     .build()
             }
             .build()
-        val client = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base).build()
-        val http = OkHttpKnowledgeHttpClient(client)
+        val officialClient = OfficialRecommendedKnowledgeHttpClient.clientBuilder(base).build()
+        val http = OfficialRecommendedKnowledgeHttpClient(officialClient)
         val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
 
         assertEquals(officialCommit, fetcher.fetchLatestCommitSha())
@@ -3731,81 +3800,154 @@ class LocalKnowledgeTest {
         assertEquals(2, snapshot.documents.size)
         assertEquals(2, snapshot.questionCount)
         assertEquals(
+            listOf("data/java-zh-cn.json", "data/redis-zh-cn.json"),
+            snapshot.documents.map { it.sourcePath }.sorted(),
+        )
+        assertTrue(snapshot.documents.none { it.sourcePath.startsWith("inbox/") })
+        assertEquals(
             listOf(
-                "$apiBase/commits/main",
-                "$apiBase/commits/$officialCommit",
-                "$apiBase/git/trees/$officialTree?recursive=1",
-                "$rawBase/$officialCommit/LICENSE",
-                "$rawBase/$officialCommit/docs/data-format.md",
-                "$rawBase/$officialCommit/data/java-zh-cn.json",
-                "$rawBase/$officialCommit/data/redis-zh-cn.json",
+                RecommendedKnowledgeBank.INFO_REFS_URL,
+                "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$officialCommit",
             ),
             requestedUrls,
-        )
-        assertTrue(
-            selectedUris.any {
-                it == "$apiBase/commits/main"
-            },
         )
 
         // The exact official allowlist must not become a general proxy bypass.
         val refusedUrls = listOf(
-            "https://api.github.com/repos/other/repo/commits/main",
-            "http://api.github.com/repos/tokayye/interview-assistant-question-bank/commits/main",
-            "https://example.com/repos/tokayye/interview-assistant-question-bank/commits/main",
-            "$apiBase",
-            "$apiBase/issues",
-            "$apiBase/commits/main?x=1",
-            "$apiBase/git/trees/$officialTree?recursive=0",
-            "$rawBase/tokayye/other-repo/$officialCommit/LICENSE",
-            "$rawBase/$officialCommit/README.md",
-            "$rawBase/$officialCommit/data/example.json",
+            "https://github.com/other/repo.git/info/refs?service=git-upload-pack",
+            "http://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
+            "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-receive-pack",
+            "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack&x=1",
+            "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs",
+            "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/info/refs?service=git-upload-pack",
+            "https://www.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
+            "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+            "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/LICENSE",
+            "https://codeload.github.com/other/repo/zip/$officialCommit",
+            "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/${"A".repeat(40)}",
+            "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/${officialCommit.dropLast(1)}",
+            "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit?x=1",
+            "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit/extra",
+            "http://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit",
+            "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit#frag",
+            "https://user:pass@codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit",
+            "https://example.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit",
         )
         for (refusedUrl in refusedUrls) {
-            val result = http.get(refusedUrl, 1_000)
+            val bytesResult = http.getBytes(refusedUrl, 1_000)
             assertEquals(
-                "expected proxy refusal for $refusedUrl",
-                KnowledgeImportFailure.PROXY_UNVERIFIABLE,
-                (result as KnowledgeHttpResult.Failure).reason,
+                "expected binary hard rejection for $refusedUrl",
+                KnowledgeImportFailure.INVALID_INPUT,
+                (bytesResult as KnowledgeHttpBytesResult.Failure).reason,
+            )
+            val textResult = http.get(refusedUrl, 1_000)
+            assertEquals(
+                "expected text hard rejection for $refusedUrl",
+                KnowledgeImportFailure.INVALID_INPUT,
+                (textResult as KnowledgeHttpResult.Failure).reason,
             )
         }
-        assertEquals(7, requestedUrls.size)
+        assertEquals(2, requestedUrls.size)
+        assertTrue(
+            KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(RecommendedKnowledgeBank.INFO_REFS_URL.toHttpUrl()),
+        )
+        assertTrue(
+            KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(
+                "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$officialCommit".toHttpUrl(),
+            ),
+        )
+        assertFalse(
+            KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(
+                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main".toHttpUrl(),
+            ),
+        )
+        assertFalse(
+            KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(
+                "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/LICENSE"
+                    .toHttpUrl(),
+            ),
+        )
+    }
 
-        val socksRequests = AtomicInteger()
-        val socksSelector = object : ProxySelector() {
-            override fun select(uri: URI?): List<Proxy> =
-                listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 43269)))
-
-            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
-        }
-        val socksBase = InterviewNetwork.client.newBuilder()
-            .proxySelector(socksSelector)
+    @Test
+    fun p1_officialRecommendedBinaryFetchEnforcesSingleResponseByteCapAndDisablesRedirects() = runBlocking {
+        val officialCommit = "b".repeat(40)
+        val zipUrl = "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$officialCommit"
+        val requestedUrls = Collections.synchronizedList(mutableListOf<String>())
+        var mode = "declared"
+        val binaryPayload = byteArrayOf(0x00, 0x7f, 0x80.toByte(), 0xff.toByte())
+        val base = InterviewNetwork.client.newBuilder()
             .addInterceptor { chain ->
-                socksRequests.incrementAndGet()
-                Response.Builder()
-                    .request(chain.request())
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body("".toResponseBody("application/json".toMediaType()))
-                    .build()
+                requestedUrls.add(chain.request().url.toString())
+                val response = when (mode) {
+                    "declared" -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Length", "11")
+                        .body(streamingResponseBody(ByteArray(11), "application/zip"))
+                        .build()
+                    "stream" -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(streamingResponseBody(ByteArray(11), "application/zip"))
+                        .build()
+                    "redirect" -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://example.com/redirected")
+                        .body(ByteArray(0).toResponseBody("application/zip".toMediaType()))
+                        .build()
+                    else -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(streamingResponseBody(binaryPayload, "application/zip"))
+                        .build()
+                }
+                response
             }
             .build()
-        val socksClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(socksBase).build()
-        val socksResult = OkHttpKnowledgeHttpClient(socksClient).get("$apiBase/commits/main", 1_000)
-        assertEquals(
-            KnowledgeImportFailure.PROXY_UNVERIFIABLE,
-            (socksResult as KnowledgeHttpResult.Failure).reason,
+        val http = OfficialRecommendedKnowledgeHttpClient(
+            OfficialRecommendedKnowledgeHttpClient.clientBuilder(base).build(),
         )
-        assertEquals(0, socksRequests.get())
+
+        mode = "declared"
+        val declared = http.getBytes(zipUrl, 10)
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, (declared as KnowledgeHttpBytesResult.Failure).reason)
+        assertEquals(200, declared.httpStatus)
+
+        mode = "stream"
+        val streamed = http.getBytes(zipUrl, 10)
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, (streamed as KnowledgeHttpBytesResult.Failure).reason)
+        assertEquals(200, streamed.httpStatus)
+
+        mode = "redirect"
+        requestedUrls.clear()
+        val redirect = http.getBytes(zipUrl, 10) as KnowledgeHttpBytesResult.Success
+        assertEquals(302, redirect.statusCode)
+        assertEquals(0, redirect.bytes.size)
+        assertEquals(1, requestedUrls.size)
+
+        mode = "success"
+        requestedUrls.clear()
+        val success = http.getBytes(zipUrl, 10) as KnowledgeHttpBytesResult.Success
+        assertEquals(200, success.statusCode)
+        assertTrue(binaryPayload.contentEquals(success.bytes))
+        assertEquals(1, requestedUrls.size)
     }
 
     // Real OkHttp RouteSelector regression: OkHttp calls ProxySelector.select(Address.url.toUri()),
-    // which strips the path down to the root URI (https://api.github.com/). The generic importer's
-    // path-exact DirectOnlyKnowledgeProxySelector therefore always blocked the fixed official
-    // recommended-bank update even when the browser worked through the same system proxy. The
-    // dedicated official client must pass the real RouteSelector/proxy chain and hard-reject every
-    // non-official URL before any selector/DNS/socket activity.
+    // which strips the path down to the root URI (https://github.com/). The generic importer's
+    // path-exact DirectOnlyKnowledgeProxySelector therefore blocks the official info/refs endpoint
+    // on the real connection-selection chain, while the dedicated official client passes through
+    // the system proxy/DNS stack and hard-rejects every non-official URL before any network activity.
     @Test
     fun p1_officialRecommendedClientPassesRealRouteSelectorAndHardRejectsNonOfficialUrls() = runBlocking {
         val defaultClient = OfficialRecommendedKnowledgeHttpClient.defaultClient
@@ -3858,11 +4000,11 @@ class LocalKnowledgeTest {
             }
             val base = InterviewNetwork.client.newBuilder().proxySelector(selector).build()
             val officialCommit = "a".repeat(40)
-            val officialUrl = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main"
+            val officialUrl = RecommendedKnowledgeBank.INFO_REFS_URL
 
-            // Old generic client fails at the real RouteSelector because OkHttp passes only the
-            // root-path URI (no /repos/... path), proving the reported blocker and that the
-            // regression test exercises the actual connection-selection chain.
+            // Generic client fails at the real RouteSelector because OkHttp passes only the
+            // root-path URI (no official info/refs path), proving the regression test exercises the
+            // actual connection-selection chain and that the generic importer remains fail-closed.
             val genericClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base).build()
             val genericResult = OkHttpKnowledgeHttpClient(genericClient).get(officialUrl, 1_000)
             assertEquals(
@@ -3870,7 +4012,7 @@ class LocalKnowledgeTest {
                 (genericResult as KnowledgeHttpResult.Failure).reason,
             )
             assertEquals(0, proxyHits.get())
-            assertTrue(selectedUris.any { it == "https://api.github.com/" })
+            assertTrue(selectedUris.any { it == "https://github.com/" })
             assertTrue(selectedUris.any { it == officialUrl })
 
             // Dedicated official client uses the standard system proxy/DNS stack, so the same
@@ -3878,41 +4020,48 @@ class LocalKnowledgeTest {
             selectedUris.clear()
             val officialClient = OfficialRecommendedKnowledgeHttpClient.clientBuilder(base).build()
             val officialHttp = OfficialRecommendedKnowledgeHttpClient(officialClient)
-            val officialResult = officialHttp.get(officialUrl, 1_000)
-            assertTrue(officialResult is KnowledgeHttpResult.Failure)
+            val officialResult = officialHttp.getBytes(officialUrl, 1_000)
+            assertTrue(officialResult is KnowledgeHttpBytesResult.Failure)
             assertEquals(
                 KnowledgeImportFailure.NETWORK,
-                (officialResult as KnowledgeHttpResult.Failure).reason,
+                (officialResult as KnowledgeHttpBytesResult.Failure).reason,
             )
             assertTrue(proxyHits.get() >= 1)
             assertTrue(selectedUris.isNotEmpty())
-            assertTrue(selectedUris.all { it == "https://api.github.com/" })
-            assertTrue(connectLines.any { it.startsWith("CONNECT api.github.com:443 ") })
+            assertTrue(selectedUris.all { it == "https://github.com/" })
+            assertTrue(connectLines.any { it.startsWith("CONNECT github.com:443 ") })
 
             // Non-official and malformed targets are hard-rejected by the dedicated client before
             // any selector, DNS lookup or socket activity.
             val hitsBefore = proxyHits.get()
             val selectorCallsBefore = selectedUris.size
             val refusedUrls = listOf(
-                "https://api.github.com/",
-                "https://api.github.com/repos/other/repo/commits/main",
-                "http://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
-                "https://example.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
-                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}",
-                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main?x=1",
-                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/git/trees/$officialCommit?recursive=0",
+                "https://github.com/",
+                "https://github.com/other/repo.git/info/refs?service=git-upload-pack",
+                "http://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
+                "https://example.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
+                "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack&x=1",
+                "https://github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-receive-pack",
+                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
                 "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/README.md",
-                "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/data/example.json",
-                "https://user:pass@api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
-                "http://127.0.0.1/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+                "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/${"A".repeat(40)}",
+                "https://codeload.github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/zip/$officialCommit?x=1",
+                "https://user:pass@github.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
+                "http://127.0.0.1/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}.git/info/refs?service=git-upload-pack",
                 "not-a-url",
             )
             for (refusedUrl in refusedUrls) {
-                val result = officialHttp.get(refusedUrl, 1_000)
+                val bytesResult = officialHttp.getBytes(refusedUrl, 1_000)
                 assertEquals(
-                    "expected hard rejection for $refusedUrl",
+                    "expected binary hard rejection for $refusedUrl",
                     KnowledgeImportFailure.INVALID_INPUT,
-                    (result as KnowledgeHttpResult.Failure).reason,
+                    (bytesResult as KnowledgeHttpBytesResult.Failure).reason,
+                )
+                val textResult = officialHttp.get(refusedUrl, 1_000)
+                assertEquals(
+                    "expected text hard rejection for $refusedUrl",
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    (textResult as KnowledgeHttpResult.Failure).reason,
                 )
             }
             assertEquals(hitsBefore, proxyHits.get())
@@ -5875,6 +6024,10 @@ class LocalKnowledgeTest {
             repo.write("data/redis-zh-cn.json", questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"))
             repo.write("data/example.json", questionBankJson(bankId = "example", title = "格式示例"))
             repo.write("README.md", "# Real git fixture\n")
+            repo.write(
+                "inbox/private-zh-cn.json",
+                questionBankJson(bankId = "private-zh-cn", title = "Inbox 题目"),
+            )
             val commit1 = repo.commit("initial bank snapshot")
             val http = RealGitKnowledgeHttp(repo)
             val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
@@ -5900,6 +6053,7 @@ class LocalKnowledgeTest {
             val library1 = controller.state.value.libraries.first { it.id == RecommendedKnowledgeBank.LIBRARY_ID }
             assertEquals(2, library1.documents.size)
             assertFalse(library1.documents.any { it.sourcePath == "data/example.json" })
+            assertFalse(library1.documents.any { it.sourcePath.startsWith("inbox/") })
             val redis1 = library1.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
             assertEquals(seededRedis.id, redis1.id)
             assertEquals(commit1, redis1.metadata["commitSha"])
@@ -5917,13 +6071,12 @@ class LocalKnowledgeTest {
             assertTrue(redis1.chunks.any { it.attribution.contains("@${commit1.take(12)}") })
             assertEquals(commit1, controller.state.value.recommendedBankSnapshotCommit)
             assertEquals("git-${commit1.take(12)}", controller.state.value.recommendedBankSnapshotVersion)
-            val repoPrefix = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}"
-            assertTrue(http.requests.contains("$repoPrefix/commits/$commit1"))
-            assertTrue(http.requests.contains("$repoPrefix/git/trees/${repo.treeSha(commit1)}?recursive=1"))
+            assertTrue(http.requests.contains(RecommendedKnowledgeBank.INFO_REFS_URL))
+            assertTrue(http.requests.contains("${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$commit1"))
             assertTrue(
-                http.requests.contains(
-                    "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$commit1/LICENSE",
-                ),
+                http.requests.none {
+                    it.contains("api.github.com") || it.contains("raw.githubusercontent.com")
+                },
             )
             assertTrue(http.requests.none { it.contains("SOURCE.json") })
 
@@ -5961,8 +6114,8 @@ class LocalKnowledgeTest {
             assertEquals(commit2, controller.state.value.recommendedBankSnapshotCommit)
             val snapshotLibrariesAfterCommit2 = controller.state.value.libraries
 
-            // Third real commit with tampered raw bytes (same byte length) must fail blob hash
-            // verification and keep the previously committed snapshot untouched.
+            // Third real commit with tampered archive content must fail content validation and keep
+            // the previously committed snapshot untouched.
             repo.write(
                 "data/redis-zh-cn.json",
                 questionBankJson(
@@ -5972,17 +6125,18 @@ class LocalKnowledgeTest {
                 ),
             )
             val commit3 = repo.commit("third bank snapshot")
-            val original3 = String(repo.show(commit3, "data/redis-zh-cn.json"), Charsets.UTF_8)
-            http.rawOverrides["data/redis-zh-cn.json"] = original3.replace("redis-001", "redis-002")
+            http.archiveEntriesTransform = { entries ->
+                entries["data/redis-zh-cn.json"] = "{ not valid json".toByteArray(Charsets.UTF_8)
+            }
             val tampered = controller.refreshRecommendedBank()
             assertEquals(RecommendedBankUpdateStatus.FAILED, tampered.status)
-            assertTrue(controller.state.value.recommendedBankUpdateError.contains("blob 哈希校验失败"))
+            assertTrue(controller.state.value.recommendedBankUpdateError.contains("JSON 格式无效"))
             assertEquals(commit2, controller.state.value.recommendedBankSnapshotCommit)
             assertEquals(snapshotLibrariesAfterCommit2, controller.state.value.libraries)
 
-            // Fourth real commit with a non-MIT license passes tree/blob binding but fails the
+            // Fourth real commit with a non-MIT license passes archive extraction but fails the
             // content contract; the old snapshot is still preserved.
-            http.rawOverrides.clear()
+            http.archiveEntriesTransform = null
             repo.write("LICENSE", "All rights reserved. No permission is granted.\n")
             repo.commit("license changed")
             val licenseFailed = controller.refreshRecommendedBank()
@@ -5997,262 +6151,354 @@ class LocalKnowledgeTest {
     }
 
     @Test
-    fun bankDefaults_productionFetcherBindsCommitTreeBlobsAndRejectsTamperingAndInvalidContent() = runBlocking {
-        val repoDir = Files.createTempDirectory("recommended-git-contract-").toFile()
-        try {
-            val repo = RealGitRepository(repoDir)
-            repo.initRepo()
-            repo.write("LICENSE", remoteMitLicenseText())
-            repo.write("docs/data-format.md", remoteFormatDoc())
-            repo.write("data/redis-zh-cn.json", questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库"))
-            repo.write(
-                "data/java-zh-cn.json",
-                questionBankJson(bankId = "java-zh-cn", title = "Java 面试题库", question = "HashMap 如何扩容？"),
-            )
-            repo.write("README.md", "# Fixture\n")
-            repo.write("docs/example.json", questionBankJson(bankId = "example-zh-cn", title = "格式示例"))
-            repo.commit("contract baseline")
-            val head = repo.head()
-            val http = RealGitKnowledgeHttp(repo)
-            val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
+    fun bankDefaults_infoRefsPktLineParserAcceptsValidAndRejectsMalformedAdvertisements() = runBlocking {
+        val mainSha = "0123456789abcdef0123456789abcdef01234567"
+        val otherSha = "89abcdef0123456789abcdef0123456789abcdef"
+        val serviceHeader = pktLine("# service=git-upload-pack\n")
+        val serviceFlush = "0000".toByteArray(Charsets.US_ASCII)
+        val refLine = pktLine("$mainSha refs/heads/main\n")
+        val finalFlush = "0000".toByteArray(Charsets.US_ASCII)
+        val advertisement = gitInfoRefsAdvertisement(
+            mainSha,
+            listOf(
+                "refs/heads/main" to mainSha,
+                "refs/heads/weekly-2026-12-15" to otherSha,
+                "refs/pull/1/head" to otherSha,
+            ),
+        )
+        assertEquals(mainSha, GitInfoRefsParser.parseMainSha(advertisement))
 
-            val valid = fetcher.fetchSnapshot(head)
-            assertEquals(head, valid.commitSha)
-            assertEquals("git-${head.take(12)}", valid.snapshotVersion)
-            assertEquals(RecommendedKnowledgeBank.LICENSE_NAME, valid.licenseName)
-            assertEquals(2, valid.documents.size)
-            assertEquals(2, valid.questionCount)
-            assertTrue(valid.documents.none { it.sourcePath == "docs/example.json" })
-            val draft = valid.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
-            assertEquals("false", draft.metadata["bundled"])
-            assertEquals(head, draft.metadata["commitSha"])
-            assertEquals("data/redis-zh-cn.json", draft.metadata["path"])
-            assertEquals("MIT", draft.metadata["license"])
-            assertTrue(draft.sections.all { it.attribution.contains("@${head.take(12)}") })
-            assertTrue(http.requests.none { it.contains("SOURCE.json") })
-
-            // Commit -> tree binding failures.
-            http.commitJsonTransform = { it.put("sha", "0".repeat(40)) }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("提交 SHA"),
-            )
-            http.commitJsonTransform = {
-                it.put("commit", JSONObject().put("tree", JSONObject().put("sha", "not-a-sha")))
+        fun assertMalformed(label: String, body: ByteArray) {
+            try {
+                GitInfoRefsParser.parseMainSha(body)
+                fail("expected malformed info/refs rejection: $label")
+            } catch (_: IllegalArgumentException) {
+                // Expected.
             }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("文件树 SHA"),
-            )
-            http.commitJsonTransform = null
-            http.treeJsonTransform = { it.put("sha", "f".repeat(40)) }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("文件树 SHA"),
-            )
-            http.treeJsonTransform = { it.put("truncated", true) }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("文件树不完整"),
-            )
-            http.treeJsonTransform = null
-
-            // Tree entry path/type/mode/size/duplicate validation.
-            http.treeJsonTransform = { root ->
-                root.getJSONArray("tree").put(
-                    JSONObject()
-                        .put("mode", "100644")
-                        .put("type", "blob")
-                        .put("sha", "a".repeat(40))
-                        .put("size", 1)
-                        .put("path", "data/redis-zh-cn.json"),
-                )
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("重复路径"),
-            )
-            http.treeJsonTransform = { root ->
-                root.getJSONArray("tree").put(
-                    JSONObject()
-                        .put("mode", "100644")
-                        .put("type", "blob")
-                        .put("sha", "a".repeat(40))
-                        .put("size", 1)
-                        .put("path", "../evil.json"),
-                )
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("无效路径"),
-            )
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in tree.length() - 1 downTo 0) {
-                    if (tree.getJSONObject(index).getString("path") == "LICENSE") tree.remove(index)
-                }
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("缺少 LICENSE"),
-            )
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in tree.length() - 1 downTo 0) {
-                    if (tree.getJSONObject(index).getString("path") == "docs/data-format.md") tree.remove(index)
-                }
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("缺少 docs/data-format.md"),
-            )
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in 0 until tree.length()) {
-                    val entry = tree.getJSONObject(index)
-                    if (entry.getString("path") == "LICENSE") entry.put("mode", "100755")
-                }
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("类型或哈希无效"),
-            )
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in 0 until tree.length()) {
-                    val entry = tree.getJSONObject(index)
-                    if (entry.getString("path") == "data/redis-zh-cn.json") entry.put("type", "tree")
-                }
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("类型或哈希无效"),
-            )
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in 0 until tree.length()) {
-                    val entry = tree.getJSONObject(index)
-                    if (entry.getString("path") == "data/redis-zh-cn.json") {
-                        entry.put("size", entry.getLong("size") + 1)
-                    }
-                }
-            }
-            val sizeError = expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-            assertTrue(sizeError.message.orEmpty().contains("大小与文件树不一致"))
-            http.treeJsonTransform = { root ->
-                val tree = root.getJSONArray("tree")
-                for (index in 0 until tree.length()) {
-                    val entry = tree.getJSONObject(index)
-                    if (entry.getString("path") == "LICENSE") entry.put("size", 1_000_000L)
-                }
-            }
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("超过大小限制"),
-            )
-            http.treeJsonTransform = null
-
-            // Raw bytes must hash/size-match the declared tree blob.
-            http.rawOverrides["data/redis-zh-cn.json"] =
-                questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库").replace("redis-001", "redis-002")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("blob 哈希校验失败"),
-            )
-            http.rawOverrides["data/redis-zh-cn.json"] =
-                questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库") + " "
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(head) }
-                    .message.orEmpty().contains("大小与文件树不一致"),
-            )
-            http.rawOverrides.clear()
-
-            // File count and total byte limits remain enforced.
-            assertTrue(
-                expectKnowledgeImportFailure {
-                    GitHubRecommendedKnowledgeRemoteFetcher(http, maxFiles = 1).fetchSnapshot(head)
-                }.message.orEmpty().contains("文件数量无效"),
-            )
-            assertTrue(
-                expectKnowledgeImportFailure {
-                    GitHubRecommendedKnowledgeRemoteFetcher(http, maxTotalBytes = 100).fetchSnapshot(head)
-                }.message.orEmpty().contains("超过总大小限制"),
-            )
-
-            // Real git commits with valid blob hashes but contract-violating content are rejected.
-            repo.write("LICENSE", "All rights reserved.\n")
-            repo.commit("bad license")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("MIT 许可"),
-            )
-
-            repo.write("LICENSE", remoteMitLicenseText())
-            repo.write("docs/data-format.md", "# Data\n\nNo contract keywords here.\n")
-            repo.commit("bad format doc")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("数据格式文档无效"),
-            )
-
-            repo.write("docs/data-format.md", remoteFormatDoc())
-            fun bankWith(transform: (JSONObject) -> Unit): String =
-                JSONObject(questionBankJson(bankId = "redis-zh-cn", title = "Redis 面试题库")).apply(transform).toString()
-
-            repo.write("data/redis-zh-cn.json", bankWith { it.put("schemaVersion", 2) })
-            repo.commit("bad schema version")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("schemaVersion 无效"),
-            )
-
-            repo.write("data/redis-zh-cn.json", bankWith { it.put("bankId", "other-bank") })
-            repo.commit("bankId mismatch")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("bankId 不匹配"),
-            )
-
-            repo.write("data/redis-zh-cn.json", bankWith { it.put("version", 0) })
-            repo.commit("bad version")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("版本号无效"),
-            )
-
-            repo.write("data/redis-zh-cn.json", bankWith { it.put("language", "fr") })
-            repo.commit("bad language")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("语言无效"),
-            )
-
-            repo.write("data/redis-zh-cn.json", bankWith { it.put("questions", JSONArray()) })
-            repo.commit("empty questions")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("题量无效"),
-            )
-
-            repo.write(
-                "data/redis-zh-cn.json",
-                bankWith { it.put("questionCount", 2) },
-            )
-            repo.commit("declared question count mismatch")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("题量与声明不一致"),
-            )
-
-            repo.write("data/redis-zh-cn.json", "{ not valid json")
-            repo.commit("invalid json")
-            assertTrue(
-                expectKnowledgeImportFailure { fetcher.fetchSnapshot(repo.head()) }
-                    .message.orEmpty().contains("JSON 格式无效"),
-            )
-        } finally {
-            repoDir.deleteRecursively()
         }
+
+        assertMalformed("missing service header", serviceFlush + refLine + finalFlush)
+        assertMalformed(
+            "wrong service header",
+            pktLine("# service=git-receive-pack\n") + serviceFlush + refLine + finalFlush,
+        )
+        assertMalformed("missing service flush", serviceHeader + refLine + finalFlush)
+        assertMalformed("missing final flush", serviceHeader + serviceFlush + refLine)
+        assertMalformed("trailing flush after done", advertisement + finalFlush)
+        assertMalformed("truncated header", "00".toByteArray(Charsets.US_ASCII))
+        assertMalformed(
+            "uppercase length header",
+            advertisement.copyOf().also { it[3] = 'E'.code.toByte() },
+        )
+        assertMalformed(
+            "invalid length header",
+            "zzzz".toByteArray(Charsets.US_ASCII) + serviceHeader.drop(4) + serviceFlush + refLine + finalFlush,
+        )
+        assertMalformed(
+            "length below 4",
+            "0003".toByteArray(Charsets.US_ASCII) + serviceHeader.drop(4) + serviceFlush + refLine + finalFlush,
+        )
+        assertMalformed(
+            "unsupported control packet",
+            serviceHeader + serviceFlush + "0001".toByteArray(Charsets.US_ASCII),
+        )
+        assertMalformed(
+            "truncated payload",
+            serviceHeader + serviceFlush + refLine.dropLast(1).toByteArray() + finalFlush,
+        )
+        assertMalformed(
+            "missing refs/heads/main",
+            gitInfoRefsAdvertisement(mainSha, listOf("refs/heads/weekly-2026-12-15" to otherSha)),
+        )
+        assertMalformed(
+            "duplicate refs/heads/main",
+            gitInfoRefsAdvertisement(
+                mainSha,
+                listOf("refs/heads/main" to mainSha, "refs/heads/main" to mainSha),
+            ),
+        )
+        assertMalformed("uppercase main SHA", gitInfoRefsAdvertisement(mainSha.uppercase()))
+        assertMalformed(
+            "ref line without newline",
+            serviceHeader + serviceFlush + pktLine("$mainSha refs/heads/main") + finalFlush,
+        )
+
+        val malformedHttp = FakeBytesHttpClient { url, _, _ ->
+            when (url) {
+                RecommendedKnowledgeBank.INFO_REFS_URL ->
+                    KnowledgeHttpBytesResult.Success(
+                        200,
+                        advertisement.copyOf().also { it[3] = 'E'.code.toByte() },
+                    )
+                else -> KnowledgeHttpBytesResult.Success(404, ByteArray(0))
+            }
+        }
+        val error = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(malformedHttp).fetchLatestCommitSha()
+        }
+        assertEquals(KnowledgeImportFailure.INVALID_INPUT, error.reason)
+        assertEquals(listOf(RecommendedKnowledgeBank.INFO_REFS_URL), malformedHttp.calls)
+    }
+
+    @Test
+    fun bankDefaults_codeloadZipUpdateFlowExtractsOnlyFormalFilesAndIgnoresInbox() = runBlocking {
+        val commit = "c".repeat(40)
+        val files = validBankFiles(
+            "inbox/private-zh-cn.json" to questionBankJson(bankId = "private-zh-cn", title = "Inbox 题目"),
+            "inbox/broken.json" to "{ not json",
+            "inbox/nested/secret.json" to "not a question bank",
+            "README.md" to "# README\n",
+            "docs/example.json" to questionBankJson(bankId = "example-zh-cn", title = "格式示例"),
+            "data/example.json" to questionBankJson(bankId = "example", title = "格式示例"),
+            ".github/workflows/ci.yml" to "name: ci\n",
+        )
+        val archive = bankArchive(commit, files)
+        val http = bankArchiveHttp(commit, archive)
+        val fetcher = GitHubRecommendedKnowledgeRemoteFetcher(http)
+
+        assertEquals(commit, fetcher.fetchLatestCommitSha())
+        val snapshot = fetcher.fetchSnapshot(commit)
+        assertEquals(commit, snapshot.commitSha)
+        assertEquals("git-${commit.take(12)}", snapshot.snapshotVersion)
+        assertEquals(RecommendedKnowledgeBank.LICENSE_NAME, snapshot.licenseName)
+        assertEquals(2, snapshot.documents.size)
+        assertEquals(2, snapshot.questionCount)
+        assertEquals(
+            listOf("data/java-zh-cn.json", "data/redis-zh-cn.json"),
+            snapshot.documents.map { it.sourcePath },
+        )
+        assertTrue(
+            snapshot.documents.none {
+                it.sourcePath.startsWith("inbox/") || it.sourcePath.contains("example")
+            },
+        )
+        val draft = snapshot.documents.first { it.sourcePath == "data/redis-zh-cn.json" }
+        assertEquals("false", draft.metadata["bundled"])
+        assertEquals(commit, draft.metadata["commitSha"])
+        assertEquals("data/redis-zh-cn.json", draft.metadata["path"])
+        assertEquals("MIT", draft.metadata["license"])
+        assertEquals("main", draft.metadata["branch"])
+        assertEquals(RecommendedKnowledgeBank.REPOSITORY_FULL_NAME, draft.metadata["repo"])
+        assertEquals(RecommendedKnowledgeBank.REPOSITORY_ID, draft.metadata["recommendedRepositoryId"])
+        assertEquals("zh-CN", draft.metadata["language"])
+        assertEquals("question-bank-json", draft.metadata["format"])
+        assertTrue(draft.sourceUri.endsWith("/blob/$commit/data/redis-zh-cn.json"))
+        assertTrue(draft.sections.all { it.attribution.contains("@${commit.take(12)}") })
+        assertEquals(
+            listOf(
+                RecommendedKnowledgeBank.INFO_REFS_URL,
+                "${RecommendedKnowledgeBank.CODELOAD_ZIP_BASE_URL}/$commit",
+            ),
+            http.calls,
+        )
+        assertEquals(2, http.maxBytesRequests.size)
+        assertTrue(http.maxBytesRequests[0] > 0)
+        assertTrue(http.maxBytesRequests[1] > http.maxBytesRequests[0])
+    }
+
+    @Test
+    fun bankDefaults_codeloadZipRejectsZipSlipDuplicateAndUnsafePaths() = runBlocking {
+        val commit = "d".repeat(40)
+        val root = "${RecommendedKnowledgeBank.REPOSITORY_NAME}-$commit"
+        assertEquals("interview-assistant-question-bank-$commit", root)
+        val baseFiles = validBankFiles()
+        val baseEntries = baseFiles.map { (path, bytes) -> "$root/$path" to bytes }
+
+        suspend fun assertArchiveRejected(
+            entries: List<Pair<String, ByteArray>>,
+            expectedMessage: String,
+            label: String,
+        ) {
+            val archive = zipArchive(root, entries)
+            val http = bankArchiveHttp(commit, archive)
+            val error = expectKnowledgeImportFailure {
+                GitHubRecommendedKnowledgeRemoteFetcher(http).fetchSnapshot(commit)
+            }
+            assertEquals("$label reason", KnowledgeImportFailure.INVALID_INPUT, error.reason)
+            assertTrue("$label: ${error.message}", error.message.orEmpty().contains(expectedMessage))
+        }
+
+        val maliciousNames = listOf(
+            "../evil.txt",
+            "$root/../evil.txt",
+            "$root/data/../../evil.txt",
+            "/$root/LICENSE",
+            "$root\\data\\redis-zh-cn.json",
+            "C:/$root/LICENSE",
+            "$root/data/./redis-zh-cn.json",
+            "$root//data/redis-zh-cn.json",
+            "other-root/LICENSE",
+            "tokayye/$root/LICENSE",
+            "$root/data /redis-zh-cn.json",
+            "$root/data/redis-zh-cn.json\u0001",
+        )
+        for (maliciousName in maliciousNames) {
+            assertArchiveRejected(
+                baseEntries + (maliciousName to "evil".toByteArray()),
+                "无效路径",
+                "path $maliciousName",
+            )
+        }
+        assertArchiveRejected(
+            baseEntries + (root to "evil".toByteArray()),
+            "无效路径",
+            "root directory name as regular file",
+        )
+        // Directory entry root/data/ and file entry root/data normalize to the same path.
+        assertArchiveRejected(
+            baseEntries + listOf(
+                "$root/data/" to ByteArray(0),
+                "$root/data" to "evil".toByteArray(),
+            ),
+            "重复路径",
+            "duplicate directory/file path",
+        )
+
+        val validArchive = zipArchive(root, baseEntries)
+        val validSnapshot = GitHubRecommendedKnowledgeRemoteFetcher(bankArchiveHttp(commit, validArchive))
+            .fetchSnapshot(commit)
+        assertEquals(2, validSnapshot.documents.size)
+    }
+
+    @Test
+    fun bankDefaults_codeloadZipRequiresFormalFilesStrictUtf8AndContentContract() = runBlocking {
+        val commit = "e".repeat(40)
+        fun fetcherFor(files: Map<String, ByteArray>): GitHubRecommendedKnowledgeRemoteFetcher =
+            GitHubRecommendedKnowledgeRemoteFetcher(bankArchiveHttp(commit, bankArchive(commit, files)))
+
+        suspend fun assertRejected(files: Map<String, ByteArray>, expected: String) {
+            val error = expectKnowledgeImportFailure { fetcherFor(files).fetchSnapshot(commit) }
+            assertEquals(KnowledgeImportFailure.INVALID_INPUT, error.reason)
+            assertTrue("${error.message}", error.message.orEmpty().contains(expected))
+        }
+
+        val noLicense = validBankFiles().also { it.remove("LICENSE") }
+        assertRejected(noLicense, "缺少 MIT LICENSE")
+
+        val noFormatDoc = validBankFiles().also { it.remove("docs/data-format.md") }
+        assertRejected(noFormatDoc, "缺少 docs/data-format.md")
+
+        val noData = validBankFiles().also { files ->
+            files.keys.removeAll(files.keys.filter { it.startsWith("data/") }.toSet())
+        }
+        assertRejected(noData, "缺少 data/ 正式题目文件")
+
+        assertRejected(
+            validBankFiles().also {
+                it["LICENSE"] = byteArrayOf(0x4d, 0x49, 0x54, 0x20, 0xc3.toByte(), 0x28)
+            },
+            "不是有效 UTF-8",
+        )
+        assertRejected(
+            validBankFiles().also {
+                it["data/redis-zh-cn.json"] = byteArrayOf(0xff.toByte(), 0xfe.toByte())
+            },
+            "不是有效 UTF-8",
+        )
+        assertRejected(
+            validBankFiles().also { it["LICENSE"] = "All rights reserved.\n".toByteArray(Charsets.UTF_8) },
+            "MIT 许可文件不完整",
+        )
+        assertRejected(
+            validBankFiles().also {
+                it["docs/data-format.md"] = "# Data\n\nNo contract keywords here.\n".toByteArray(Charsets.UTF_8)
+            },
+            "数据格式文档无效",
+        )
+
+        fun withRedis(transform: (JSONObject) -> Unit): LinkedHashMap<String, ByteArray> =
+            validBankFiles().also { files ->
+                val json = JSONObject(String(files.getValue("data/redis-zh-cn.json"), Charsets.UTF_8))
+                transform(json)
+                files["data/redis-zh-cn.json"] = json.toString().toByteArray(Charsets.UTF_8)
+            }
+
+        assertRejected(withRedis { it.put("schemaVersion", 2) }, "schemaVersion 无效")
+        assertRejected(withRedis { it.put("bankId", "other-bank") }, "bankId 不匹配")
+        assertRejected(withRedis { it.put("version", 0) }, "版本号无效")
+        assertRejected(withRedis { it.put("language", "fr") }, "语言无效")
+        assertRejected(withRedis { it.put("questions", JSONArray()) }, "题量无效")
+        assertRejected(withRedis { it.put("questionCount", 2) }, "题量与声明不一致")
+        assertRejected(
+            validBankFiles().also {
+                it["data/redis-zh-cn.json"] = "{ not valid json".toByteArray(Charsets.UTF_8)
+            },
+            "JSON 格式无效",
+        )
+
+        val valid = fetcherFor(validBankFiles()).fetchSnapshot(commit)
+        assertEquals(2, valid.documents.size)
+    }
+
+    @Test
+    fun bankDefaults_codeloadZipEnforcesDecompressionAndFetchLimits() = runBlocking {
+        val commit = "f".repeat(40)
+        val perFileBomb = validBankFiles("inbox/bomb.bin" to "x".repeat(4097))
+        val perFileError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(
+                bankArchiveHttp(commit, bankArchive(commit, perFileBomb)),
+                maxFileBytes = 4096,
+            ).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, perFileError.reason)
+        assertTrue(perFileError.message.orEmpty().contains("单文件大小限制"))
+
+        val perFileControl = GitHubRecommendedKnowledgeRemoteFetcher(
+            bankArchiveHttp(commit, bankArchive(commit, validBankFiles())),
+            maxFileBytes = 4096,
+        ).fetchSnapshot(commit)
+        assertEquals(2, perFileControl.documents.size)
+
+        val files = validBankFiles()
+        val total = files.values.sumOf { it.size.toLong() }
+        val totalError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(
+                bankArchiveHttp(commit, bankArchive(commit, files)),
+                maxTotalBytes = (total - 1).toInt(),
+            ).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, totalError.reason)
+        assertTrue(totalError.message.orEmpty().contains("超过总大小限制"))
+
+        val entryError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(
+                bankArchiveHttp(commit, bankArchive(commit, files)),
+                maxArchiveEntries = 3,
+            ).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, entryError.reason)
+        assertTrue(entryError.message.orEmpty().contains("条目数量超过限制"))
+
+        val archive = bankArchive(commit, files)
+        val archiveError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(
+                bankArchiveHttp(commit, archive),
+                maxArchiveBytes = archive.size - 1,
+            ).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, archiveError.reason)
+        assertTrue(archiveError.message.orEmpty().contains("归档超过大小限制"))
+
+        val fileCountError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(
+                bankArchiveHttp(commit, archive),
+                maxFiles = 1,
+            ).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, fileCountError.reason)
+        assertTrue(fileCountError.message.orEmpty().contains("文件数量超出限制"))
+
+        val httpFailure = FakeBytesHttpClient { url, _, _ ->
+            when (url) {
+                RecommendedKnowledgeBank.INFO_REFS_URL ->
+                    KnowledgeHttpBytesResult.Success(200, gitInfoRefsAdvertisement(commit))
+                else -> KnowledgeHttpBytesResult.Failure(KnowledgeImportFailure.TOO_LARGE, 200)
+            }
+        }
+        val capError = expectKnowledgeImportFailure {
+            GitHubRecommendedKnowledgeRemoteFetcher(httpFailure).fetchSnapshot(commit)
+        }
+        assertEquals(KnowledgeImportFailure.TOO_LARGE, capError.reason)
     }
 
     @Test
