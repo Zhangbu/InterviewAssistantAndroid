@@ -5,8 +5,8 @@ appended recommended-bank / recommended-question UI refactor. It was rendered fr
 synthetic data before/alongside the Compose implementation and is **not** a real Compose or
 real-device screenshot; real-device visual verification is still pending.
 
-- `preview.html` — source for the nine-frame flow (six flashcard frames + three recommended-bank UI frames).
-- `preview.png` — rendered with headless Chrome from the local HTML file at 2500px wide.
+- `preview.html` — source for the nine-frame flow (six flashcard frames + three recommended-bank / recommended-question UI frames).
+- `preview.png` — rendered with headless Chrome from the local HTML file at 2500px wide (2500×2200).
 
 ## Synthetic data
 
@@ -32,11 +32,17 @@ preview. No user data, imported bank content, or credentials are included.
 7. Refactored built-in recommended-bank main card in the up-to-date state: bank name, MIT/source
    micro-badges, question/category stat capsules, last-check/update times, primary **Start flashcards**
    and secondary **Check for updates** actions, and tucked default-retrieval/source/re-import controls.
+   Under it, the Local Knowledge Base home keeps **Recommended for your Resume & JD** as a compact
+   entry card only: title, one-line stat capsule (matched categories · high-relevance questions),
+   and a primary **View recommended questions** button, with no category chips or question cards
+   rendered directly on the home page.
 8. Recommended-bank main card failure/loading state: clear loading indicator, understandable failure
    message and **Retry** entry, preserving the same card hierarchy and secondary controls.
-9. Recommended-question browsing area: profile stat capsules, category filter capsules, readable
-   question cards with category/score tags, concise title/preview text, matched-term capsules, and
-   expanded answer state.
+9. Dedicated full-screen **Recommended questions** page opened from the compact home entry card:
+   minimal top bar with back (plus system back returning to the knowledge home), profile summary and
+   stat capsule, single-row horizontally scrollable category filter capsules (`LazyRow`), and rounded
+   question cards with a title, 1–2 concise match tags, and a smoothly expandable/collapsible
+   reference answer (the expanded card is shown on the second item).
 
 ## Coverage and limitation
 
@@ -44,7 +50,9 @@ The preview covers the flashcard layout, left/right pager affordance, tap-to-rev
 three-level mastery dock order and colors, immediate badge/progress refresh, no-answer empty state,
 bilingual labels, narrow-screen layout, the Mock Interview direct entry, the refactored recommended-bank
 main card (badges, stat capsules, update times, primary/secondary actions, loading/latest/error+retry
-states), and the recommended-question card browser (filter capsules, concise previews, expandable
-answers). It is an HTML-rendered visual reference using synthetic data, not a real Compose or
-real-device screenshot; the Compose implementation follows the same Scheme B tokens, shared mastery
-colors, and 12sp typography floor. Real-device visual verification remains pending the acceptance flow.
+states), the compact recommended entry card on the Local Knowledge Base home, and the dedicated
+full-screen recommended questions page (minimal top bar/back, single-row horizontally scrollable
+category capsules, rounded cards with 1–2 concise match tags and expandable reference answers). It is
+an HTML-rendered visual reference using synthetic data, not a real Compose or real-device screenshot;
+the Compose implementation follows the same Scheme B tokens, shared mastery colors, and 12sp typography
+floor. Real-device visual verification remains pending the acceptance flow.

@@ -103,6 +103,10 @@
     <string name="local_kb_recommended_action_refreshing">Checking…</string>
     <string name="local_kb_recommend_title">Recommended for your Resume &amp; JD</string>
     <string name="local_kb_recommend_subtitle">Offline ranking across enabled question banks · no network needed</string>
+    <string name="local_kb_recommend_entry_summary" tools:ignore="PluralsCandidate">Matched %1$d categories · %2$d high-relevance questions</string>
+    <string name="local_kb_recommend_entry_action">View recommended questions</string>
+    <string name="local_kb_recommend_page_title">Recommended questions</string>
+    <string name="local_kb_recommend_back">Back</string>
     <string name="local_kb_recommend_empty_profile">Add a Resume or JD on the Prepare screen to get question recommendations matched to your background.</string>
     <string name="local_kb_recommend_no_match">No matching questions found in the enabled question banks.</string>
     <string name="local_kb_recommend_no_libraries">No enabled question bank with questions yet. Import or enable a question bank first.</string>
@@ -119,4 +123,5 @@
     <string name="local_kb_recommend_resume_badge">Resume: %1$s</string>
     <string name="local_kb_recommend_action_expand">View answer</string>
     <string name="local_kb_recommend_action_collapse">Hide answer</string>
+    <string name="local_kb_recommend_answer_label">Reference answer</string>
 </resources>

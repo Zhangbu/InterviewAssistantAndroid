@@ -10,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -3799,6 +3800,141 @@ class LocalKnowledgeTest {
         assertEquals(0, socksRequests.get())
     }
 
+    // Real OkHttp RouteSelector regression: OkHttp calls ProxySelector.select(Address.url.toUri()),
+    // which strips the path down to the root URI (https://api.github.com/). The generic importer's
+    // path-exact DirectOnlyKnowledgeProxySelector therefore always blocked the fixed official
+    // recommended-bank update even when the browser worked through the same system proxy. The
+    // dedicated official client must pass the real RouteSelector/proxy chain and hard-reject every
+    // non-official URL before any selector/DNS/socket activity.
+    @Test
+    fun p1_officialRecommendedClientPassesRealRouteSelectorAndHardRejectsNonOfficialUrls() = runBlocking {
+        val defaultClient = OfficialRecommendedKnowledgeHttpClient.defaultClient
+        assertNull(defaultClient.proxy)
+        assertFalse(defaultClient.proxySelector is DirectOnlyKnowledgeProxySelector)
+        assertTrue(defaultClient.proxySelector === InterviewNetwork.client.proxySelector)
+        assertTrue(defaultClient.dns === Dns.SYSTEM)
+        assertFalse(defaultClient.followRedirects)
+        assertFalse(defaultClient.followSslRedirects)
+        assertEquals(10_000, defaultClient.connectTimeoutMillis)
+        assertEquals(15_000, defaultClient.readTimeoutMillis)
+        assertEquals(20_000, defaultClient.callTimeoutMillis)
+
+        val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val proxyHits = AtomicInteger()
+        val connectLines = Collections.synchronizedList(mutableListOf<String>())
+        thread(isDaemon = true) {
+            try {
+                while (!proxyServer.isClosed) {
+                    val socket = proxyServer.accept()
+                    proxyHits.incrementAndGet()
+                    socket.use { client ->
+                        val reader = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                        connectLines.add(reader.readLine().orEmpty())
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        client.getOutputStream().write(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                        client.getOutputStream().flush()
+                    }
+                }
+            } catch (_: Exception) {
+                // Server closed during cleanup.
+            }
+        }
+        try {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyServer.localPort))
+            val selectedUris = Collections.synchronizedList(mutableListOf<String>())
+            val selector = object : ProxySelector() {
+                override fun select(uri: URI?): List<Proxy> {
+                    selectedUris.add(uri?.toString().orEmpty())
+                    return listOf(proxy)
+                }
+
+                override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+            }
+            val base = InterviewNetwork.client.newBuilder().proxySelector(selector).build()
+            val officialCommit = "a".repeat(40)
+            val officialUrl = "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main"
+
+            // Old generic client fails at the real RouteSelector because OkHttp passes only the
+            // root-path URI (no /repos/... path), proving the reported blocker and that the
+            // regression test exercises the actual connection-selection chain.
+            val genericClient = OkHttpKnowledgeHttpClient.publicOnlyClientBuilder(base).build()
+            val genericResult = OkHttpKnowledgeHttpClient(genericClient).get(officialUrl, 1_000)
+            assertEquals(
+                KnowledgeImportFailure.PROXY_UNVERIFIABLE,
+                (genericResult as KnowledgeHttpResult.Failure).reason,
+            )
+            assertEquals(0, proxyHits.get())
+            assertTrue(selectedUris.any { it == "https://api.github.com/" })
+            assertTrue(selectedUris.any { it == officialUrl })
+
+            // Dedicated official client uses the standard system proxy/DNS stack, so the same
+            // RouteSelector selection reaches the local loopback HTTP proxy (CONNECT tunnel).
+            selectedUris.clear()
+            val officialClient = OfficialRecommendedKnowledgeHttpClient.clientBuilder(base).build()
+            val officialHttp = OfficialRecommendedKnowledgeHttpClient(officialClient)
+            val officialResult = officialHttp.get(officialUrl, 1_000)
+            assertTrue(officialResult is KnowledgeHttpResult.Failure)
+            assertEquals(
+                KnowledgeImportFailure.NETWORK,
+                (officialResult as KnowledgeHttpResult.Failure).reason,
+            )
+            assertTrue(proxyHits.get() >= 1)
+            assertTrue(selectedUris.isNotEmpty())
+            assertTrue(selectedUris.all { it == "https://api.github.com/" })
+            assertTrue(connectLines.any { it.startsWith("CONNECT api.github.com:443 ") })
+
+            // Non-official and malformed targets are hard-rejected by the dedicated client before
+            // any selector, DNS lookup or socket activity.
+            val hitsBefore = proxyHits.get()
+            val selectorCallsBefore = selectedUris.size
+            val refusedUrls = listOf(
+                "https://api.github.com/",
+                "https://api.github.com/repos/other/repo/commits/main",
+                "http://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+                "https://example.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}",
+                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main?x=1",
+                "https://api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/git/trees/$officialCommit?recursive=0",
+                "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/README.md",
+                "https://raw.githubusercontent.com/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/$officialCommit/data/example.json",
+                "https://user:pass@api.github.com/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+                "http://127.0.0.1/repos/${RecommendedKnowledgeBank.REPOSITORY_FULL_NAME}/commits/main",
+                "not-a-url",
+            )
+            for (refusedUrl in refusedUrls) {
+                val result = officialHttp.get(refusedUrl, 1_000)
+                assertEquals(
+                    "expected hard rejection for $refusedUrl",
+                    KnowledgeImportFailure.INVALID_INPUT,
+                    (result as KnowledgeHttpResult.Failure).reason,
+                )
+            }
+            assertEquals(hitsBefore, proxyHits.get())
+            assertEquals(selectorCallsBefore, selectedUris.size)
+        } finally {
+            runCatching { proxyServer.close() }
+        }
+    }
+
+    @Test
+    fun p1_controllerWiresDedicatedOfficialClientSeparatelyFromFailClosedGenericImporter() {
+        val controllerFile = listOf(
+            File("src/main/java/com/interviewassistant/android/LocalKnowledgeController.kt"),
+            File("app/src/main/java/com/interviewassistant/android/LocalKnowledgeController.kt"),
+        ).firstOrNull { it.isFile } ?: error("LocalKnowledgeController.kt not found")
+        val source = controllerFile.readText()
+        assertTrue(source.contains("val http = OkHttpKnowledgeHttpClient()"))
+        assertTrue(source.contains("val officialRecommendedHttp = OfficialRecommendedKnowledgeHttpClient()"))
+        assertTrue(source.contains("remoteImporter = KnowledgeRemoteImporter(http)"))
+        assertTrue(source.contains("recommendedBankFetcher = GitHubRecommendedKnowledgeRemoteFetcher(officialRecommendedHttp)"))
+    }
+
     // P2 KB-01/13: a v1 file missing any mandatory collection (top-level libraries, library
     // documents, document chunks) must fail decoding into read-only recovery, never be treated as
     // empty data that overwrites the original file.
@@ -6597,12 +6733,44 @@ class LocalKnowledgeTest {
             "R.string.local_kb_recommend_chip_count",
             "R.string.local_kb_recommend_score_badge",
             "R.string.local_kb_recommend_questions_count",
-            "maxLines = if (expanded) Int.MAX_VALUE else 3",
+            "R.string.local_kb_recommend_entry_summary",
+            "R.string.local_kb_recommend_entry_action",
+            "R.string.local_kb_recommend_page_title",
+            "R.string.local_kb_recommend_back",
+            "R.string.local_kb_recommend_answer_label",
+            "RecommendedQuestionsScreen(",
+            "BackHandler(onBack = onBack)",
+            "LazyRow(",
+            "LazyColumn(",
+            "AnimatedVisibility(",
             "maxLines = if (expanded) Int.MAX_VALUE else 2",
             "role = Role.Button",
         ).forEach { marker ->
             assertTrue("LocalKnowledgeScreen.kt missing refactor marker: $marker", screenSource.contains(marker))
         }
+
+        // Local Knowledge home keeps only a compact summary entry card; the full category filter
+        // row and question list live on the dedicated full-screen overlay page.
+        val homeCardStart = screenSource.indexOf("private fun ResumeJdRecommendationCard(")
+        val pageStart = screenSource.indexOf("private fun RecommendedQuestionsScreen(")
+        assertTrue(homeCardStart >= 0 && pageStart > homeCardStart)
+        val homeCardSource = screenSource.substring(homeCardStart, pageStart)
+        assertTrue(homeCardSource.contains("SchemeBCard("))
+        assertTrue(homeCardSource.contains("RecommendedStatCapsule("))
+        assertTrue(homeCardSource.contains("SchemeBPrimaryButton("))
+        assertTrue(homeCardSource.contains("R.string.local_kb_recommend_entry_summary"))
+        assertTrue(homeCardSource.contains("R.string.local_kb_recommend_entry_action"))
+        assertFalse("home card must not render category chips", homeCardSource.contains("RecommendationChip("))
+        assertFalse("home card must not render question cards", homeCardSource.contains("RecommendedQuestionCard("))
+        assertFalse("home card must not use FlowRow", homeCardSource.contains("FlowRow("))
+        val pageEnd = screenSource.indexOf("private fun RecommendedEmptyState(")
+        assertTrue(pageEnd > pageStart)
+        val pageSource = screenSource.substring(pageStart, pageEnd)
+        assertTrue(pageSource.contains("SchemeBSubPageTopBar("))
+        assertTrue(pageSource.contains("BackHandler(onBack = onBack)"))
+        assertTrue(pageSource.contains("LazyRow("))
+        assertTrue(pageSource.contains("RecommendedQuestionCard("))
+        assertFalse("category filter must be a single-row LazyRow, not FlowRow", pageSource.contains("FlowRow("))
         val enFile = listOf(
             File("src/main/res/values/strings_local_knowledge.xml"),
             File("app/src/main/res/values/strings_local_knowledge.xml"),
@@ -6629,6 +6797,11 @@ class LocalKnowledgeTest {
             "local_kb_recommend_chip_count",
             "local_kb_recommend_questions_count",
             "local_kb_recommend_score_badge",
+            "local_kb_recommend_entry_summary",
+            "local_kb_recommend_entry_action",
+            "local_kb_recommend_page_title",
+            "local_kb_recommend_back",
+            "local_kb_recommend_answer_label",
         ).forEach { key ->
             assertTrue("English strings missing $key", enKeys.contains(key))
         }

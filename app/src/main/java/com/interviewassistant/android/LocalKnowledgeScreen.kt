@@ -5,12 +5,21 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.net.toUri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +29,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -49,8 +61,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -83,11 +97,21 @@ internal fun LocalKnowledgeScreen(
     val scope = rememberCoroutineScope()
     val state by controller.state.collectAsState()
     var showQuestionBankCards by rememberSaveable { mutableStateOf(false) }
+    var showRecommendedQuestions by rememberSaveable { mutableStateOf(false) }
     if (showQuestionBankCards && questionBankCardController != null) {
         QuestionBankCardScreen(
             libraries = state.libraries,
             controller = questionBankCardController,
             onBack = { showQuestionBankCards = false },
+        )
+        return
+    }
+    if (showRecommendedQuestions) {
+        RecommendedQuestionsScreen(
+            resumeText = resumeText,
+            jdText = jdText,
+            libraries = state.libraries,
+            onBack = { showRecommendedQuestions = false },
         )
         return
     }
@@ -336,6 +360,7 @@ internal fun LocalKnowledgeScreen(
                 resumeText = resumeText,
                 jdText = jdText,
                 libraries = state.libraries,
+                onOpen = { showRecommendedQuestions = true },
             )
 
             if (state.recommendedBankPromotionVisible) {
@@ -1175,38 +1200,27 @@ private fun RecommendedStatCapsule(text: String) {
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = palette.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ResumeJdRecommendationCard(
     resumeText: String,
     jdText: String,
     libraries: List<KnowledgeLibrary>,
+    onOpen: () -> Unit,
 ) {
     val palette = schemeBColors()
     val recommendation = remember(resumeText, jdText, libraries) {
         QuestionBankRecommender.recommend(resumeText, jdText, libraries)
     }
-    var selectedCategoryId by rememberSaveable { mutableStateOf("") }
-    var expandedQuestionId by rememberSaveable { mutableStateOf("") }
-    val activeCategory = recommendation.categories.firstOrNull { it.id == selectedCategoryId }
-    val activeCategoryId = activeCategory?.id.orEmpty()
-    val visibleQuestions = if (activeCategory == null) {
-        recommendation.questions
-    } else {
-        recommendation.questions.filter {
-            it.documentId == activeCategory.id && it.libraryId == activeCategory.libraryId
-        }
-    }
     val hasEnabledQuestionBank = libraries.any { it.enabled && it.chunkCount > 0 }
-
     SchemeBCard(
         title = stringResource(R.string.local_kb_recommend_title),
-        subtitle = stringResource(R.string.local_kb_recommend_subtitle),
     ) {
         when (recommendation.state) {
             QuestionBankRecommendationState.EMPTY_PROFILE -> {
@@ -1214,6 +1228,11 @@ private fun ResumeJdRecommendationCard(
                     text = stringResource(R.string.local_kb_recommend_empty_profile),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
+                )
+                SchemeBPrimaryButton(
+                    text = stringResource(R.string.local_kb_recommend_entry_action),
+                    onClick = onOpen,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
@@ -1229,227 +1248,358 @@ private fun ResumeJdRecommendationCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
+                SchemeBPrimaryButton(
+                    text = stringResource(R.string.local_kb_recommend_entry_action),
+                    onClick = onOpen,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             QuestionBankRecommendationState.OK -> {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                RecommendedStatCapsule(
+                    text = stringResource(
+                        R.string.local_kb_recommend_entry_summary,
+                        recommendation.categories.size,
+                        recommendation.questions.size,
+                    ),
+                )
+                SchemeBPrimaryButton(
+                    text = stringResource(R.string.local_kb_recommend_entry_action),
+                    onClick = onOpen,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+private fun RecommendedBankCategory.categoryKey(): String = "$libraryId|$id"
+
+private fun RecommendedBankQuestion.questionKey(): String = "$libraryId|$documentId|$id"
+
+@Composable
+private fun RecommendedQuestionsScreen(
+    resumeText: String,
+    jdText: String,
+    libraries: List<KnowledgeLibrary>,
+    onBack: () -> Unit,
+) {
+    val palette = schemeBColors()
+    val recommendation = remember(resumeText, jdText, libraries) {
+        QuestionBankRecommender.recommend(resumeText, jdText, libraries)
+    }
+    var selectedCategoryKey by rememberSaveable { mutableStateOf("") }
+    var expandedQuestionKey by rememberSaveable { mutableStateOf("") }
+    val activeCategory = recommendation.categories.firstOrNull {
+        it.categoryKey() == selectedCategoryKey
+    }
+    val visibleQuestions = if (activeCategory == null) {
+        recommendation.questions
+    } else {
+        recommendation.questions.filter {
+            it.documentId == activeCategory.id && it.libraryId == activeCategory.libraryId
+        }
+    }
+    val hasEnabledQuestionBank = libraries.any { it.enabled && it.chunkCount > 0 }
+    BackHandler(onBack = onBack)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bgCanvas)
+            .safeDrawingPadding()
+            .imePadding()
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SchemeBSubPageTopBar(
+            title = stringResource(R.string.local_kb_recommend_page_title),
+            backLabel = stringResource(R.string.local_kb_recommend_back),
+            onBack = onBack,
+        )
+        when (recommendation.state) {
+            QuestionBankRecommendationState.EMPTY_PROFILE -> RecommendedEmptyState(
+                text = stringResource(R.string.local_kb_recommend_empty_profile),
+            )
+
+            QuestionBankRecommendationState.NO_MATCH -> RecommendedEmptyState(
+                text = stringResource(
+                    if (hasEnabledQuestionBank) {
+                        R.string.local_kb_recommend_no_match
+                    } else {
+                        R.string.local_kb_recommend_no_libraries
+                    },
+                ),
+            )
+
+            QuestionBankRecommendationState.OK -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    RecommendedStatCapsule(
-                        text = stringResource(
-                            R.string.local_kb_recommend_profile_summary,
-                            recommendation.matchedJdTerms.size,
-                            recommendation.matchedResumeTerms.size,
-                        ),
-                    )
-                    RecommendedStatCapsule(
-                        text = stringResource(
-                            R.string.local_kb_recommend_questions_count,
-                            recommendation.questions.size,
-                        ),
-                    )
-                }
-                if (recommendation.categories.isNotEmpty()) {
-                    Text(
-                        text = stringResource(R.string.local_kb_recommend_categories_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.inkPrimary,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        RecommendationChip(
-                            label = stringResource(R.string.local_kb_recommend_all_categories),
-                            selected = activeCategory == null,
-                            onClick = { selectedCategoryId = "" },
-                        )
-                        recommendation.categories.forEach { category ->
-                            RecommendationChip(
-                                label = if (category.questionCount > 0) {
-                                    stringResource(
-                                        R.string.local_kb_recommend_chip_count,
-                                        category.title,
-                                        category.questionCount,
-                                    )
-                                } else {
-                                    category.title
-                                },
-                                selected = activeCategoryId == category.id,
-                                onClick = {
-                                    selectedCategoryId = if (activeCategoryId == category.id) "" else category.id
-                                },
+                    item(key = "recommendation-header") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            RecommendedStatCapsule(
+                                text = stringResource(
+                                    R.string.local_kb_recommend_entry_summary,
+                                    recommendation.categories.size,
+                                    recommendation.questions.size,
+                                ),
                             )
-                        }
-                    }
-                    activeCategory?.let { category ->
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.surfaceSubtle,
-                            border = BorderStroke(1.dp, palette.borderHairline),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            Text(
+                                text = stringResource(
+                                    R.string.local_kb_recommend_profile_summary,
+                                    recommendation.matchedJdTerms.size,
+                                    recommendation.matchedResumeTerms.size,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.inkMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (recommendation.categories.isNotEmpty()) {
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    contentPadding = PaddingValues(end = 8.dp),
+                                ) {
+                                    item(key = "category-all") {
+                                        RecommendationChip(
+                                            label = stringResource(R.string.local_kb_recommend_all_categories),
+                                            selected = activeCategory == null,
+                                            onClick = { selectedCategoryKey = "" },
+                                        )
+                                    }
+                                    items(
+                                        items = recommendation.categories,
+                                        key = { category -> category.categoryKey() },
+                                    ) { category ->
+                                        val categoryKey = category.categoryKey()
+                                        RecommendationChip(
+                                            label = if (category.questionCount > 0) {
+                                                stringResource(
+                                                    R.string.local_kb_recommend_chip_count,
+                                                    category.title,
+                                                    category.questionCount,
+                                                )
+                                            } else {
+                                                category.title
+                                            },
+                                            selected = selectedCategoryKey == categoryKey,
+                                            onClick = {
+                                                selectedCategoryKey = if (selectedCategoryKey == categoryKey) "" else categoryKey
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
+                                    text = stringResource(R.string.local_kb_recommend_questions_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.inkPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
                                     text = stringResource(
-                                        R.string.local_kb_recommend_category_meta,
-                                        category.questionCount,
-                                        String.format(Locale.US, "%.2f", category.score),
+                                        R.string.local_kb_recommend_questions_count,
+                                        visibleQuestions.size,
                                     ),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.inkMuted,
                                 )
-                                RecommendationTermBadges(
-                                    jdTerms = category.matchedJdTerms,
-                                    resumeTerms = category.matchedResumeTerms,
-                                )
                             }
                         }
                     }
+                    if (visibleQuestions.isEmpty()) {
+                        item(key = "recommendation-empty") {
+                            RecommendedEmptyState(
+                                text = stringResource(R.string.local_kb_recommend_no_match),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    } else {
+                        items(
+                            items = visibleQuestions,
+                            key = { question -> question.questionKey() },
+                        ) { question ->
+                            val questionKey = question.questionKey()
+                            RecommendedQuestionCard(
+                                question = question,
+                                expanded = expandedQuestionKey == questionKey,
+                                onToggle = {
+                                    expandedQuestionKey = if (expandedQuestionKey == questionKey) "" else questionKey
+                                },
+                            )
+                        }
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecommendedEmptyState(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = palette.surfaceCard,
+            border = BorderStroke(1.dp, palette.borderHairline),
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.inkSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RecommendedQuestionCard(
+    question: RecommendedBankQuestion,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val shape = RoundedCornerShape(20.dp)
+    val hasAnswer = question.content.isNotBlank()
+    val actionLabel = stringResource(
+        if (expanded) {
+            R.string.local_kb_recommend_action_collapse
+        } else {
+            R.string.local_kb_recommend_action_expand
+        },
+    )
+    val matchTag = when {
+        question.matchedJdTerms.isNotEmpty() -> stringResource(
+            R.string.local_kb_recommend_jd_badge,
+            question.matchedJdTerms.first(),
+        )
+        question.matchedResumeTerms.isNotEmpty() -> stringResource(
+            R.string.local_kb_recommend_resume_badge,
+            question.matchedResumeTerms.first(),
+        )
+        else -> stringResource(
+            R.string.local_kb_recommend_score_badge,
+            String.format(Locale.US, "%.2f", question.score),
+        )
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(
+                enabled = hasAnswer,
+                role = Role.Button,
+                onClickLabel = actionLabel,
+                onClick = onToggle,
+            ),
+        shape = shape,
+        color = palette.surfaceCard,
+        border = BorderStroke(
+            1.dp,
+            if (expanded) palette.accentIrisBorder else palette.borderHairline,
+        ),
+        shadowElevation = 2.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (question.categoryTitle.isNotBlank()) {
+                    RecommendationTagCapsule(
+                        text = question.categoryTitle,
+                        background = palette.accentIrisSoft,
+                        border = palette.accentIrisBorder,
+                        ink = palette.accentIris,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                RecommendationTagCapsule(
+                    text = matchTag,
+                    background = palette.surfaceSubtle,
+                    border = palette.borderHairline,
+                    ink = palette.inkSecondary,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            Text(
+                text = question.title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.inkPrimary,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            AnimatedVisibility(
+                visible = expanded && hasAnswer,
+                enter = expandVertically(tween(durationMillis = 220)) + fadeIn(tween(durationMillis = 180)),
+                exit = shrinkVertically(tween(durationMillis = 180)) + fadeOut(tween(durationMillis = 120)),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HorizontalDivider(color = palette.borderHairline)
+                    Text(
+                        text = stringResource(R.string.local_kb_recommend_answer_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentIris,
+                    )
+                    Text(
+                        text = question.content,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                        color = palette.inkPrimary,
+                    )
+                    if (question.attribution.isNotBlank()) {
+                        Text(
+                            text = question.attribution,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted,
+                        )
+                    }
+                }
+            }
+            if (hasAnswer) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.local_kb_recommend_questions_title),
-                        style = MaterialTheme.typography.titleSmall,
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = palette.inkPrimary,
-                        modifier = Modifier.weight(1f),
+                        color = palette.accentIris,
                     )
-                    Text(
-                        text = stringResource(
-                            R.string.local_kb_recommend_questions_count,
-                            visibleQuestions.size,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkMuted,
-                    )
-                }
-                if (visibleQuestions.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.local_kb_recommend_no_match),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkSecondary,
-                    )
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    visibleQuestions.forEach { question ->
-                        val expanded = expandedQuestionId == question.id
-                        val actionLabel = stringResource(
-                            if (expanded) {
-                                R.string.local_kb_recommend_action_collapse
-                            } else {
-                                R.string.local_kb_recommend_action_expand
-                            },
-                        )
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable(
-                                    role = Role.Button,
-                                    onClickLabel = actionLabel,
-                                ) {
-                                    expandedQuestionId = if (expanded) "" else question.id
-                                },
-                            shape = RoundedCornerShape(18.dp),
-                            color = palette.surfaceCard,
-                            border = BorderStroke(
-                                1.dp,
-                                if (expanded) palette.accentIrisBorder else palette.borderHairline,
-                            ),
-                            shadowElevation = 2.dp,
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    if (question.categoryTitle.isNotBlank()) {
-                                        RecommendationTagCapsule(
-                                            text = question.categoryTitle,
-                                            background = palette.accentIrisSoft,
-                                            border = palette.accentIrisBorder,
-                                            ink = palette.accentIris,
-                                        )
-                                    }
-                                    RecommendationTagCapsule(
-                                        text = stringResource(
-                                            R.string.local_kb_recommend_score_badge,
-                                            String.format(Locale.US, "%.2f", question.score),
-                                        ),
-                                        background = palette.surfaceSubtle,
-                                        border = palette.borderHairline,
-                                        ink = palette.inkMuted,
-                                    )
-                                }
-                                Text(
-                                    text = question.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.inkPrimary,
-                                    maxLines = if (expanded) Int.MAX_VALUE else 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (question.questionPreview.isNotBlank() &&
-                                    question.questionPreview != question.title
-                                ) {
-                                    Text(
-                                        text = question.questionPreview,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary,
-                                        maxLines = if (expanded) Int.MAX_VALUE else 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                RecommendationTermBadges(
-                                    jdTerms = question.matchedJdTerms,
-                                    resumeTerms = question.matchedResumeTerms,
-                                )
-                                if (expanded) {
-                                    HorizontalDivider(color = palette.borderHairline)
-                                    Text(
-                                        text = question.content,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkPrimary,
-                                    )
-                                    if (question.attribution.isNotBlank()) {
-                                        Text(
-                                            text = question.attribution,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.inkMuted,
-                                        )
-                                    }
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = actionLabel,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.accentIris,
-                                    )
-                                    if (expanded) {
-                                        SchemeBChevronDownIcon(tint = palette.accentIris, size = 16.dp)
-                                    } else {
-                                        SchemeBChevronRightIcon(tint = palette.accentIris, size = 16.dp)
-                                    }
-                                }
-                            }
-                        }
+                    if (expanded) {
+                        SchemeBChevronDownIcon(tint = palette.accentIris, size = 16.dp)
+                    } else {
+                        SchemeBChevronRightIcon(tint = palette.accentIris, size = 16.dp)
                     }
                 }
             }
@@ -1478,39 +1628,10 @@ private fun RecommendationChip(
             style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = if (selected) palette.accentIris else palette.inkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
         )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun RecommendationTermBadges(
-    jdTerms: List<String>,
-    resumeTerms: List<String>,
-) {
-    if (jdTerms.isEmpty() && resumeTerms.isEmpty()) return
-    val palette = schemeBColors()
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        jdTerms.forEach { term ->
-            RecommendationTagCapsule(
-                text = stringResource(R.string.local_kb_recommend_jd_badge, term),
-                background = palette.accentIrisSoft,
-                border = palette.accentIrisBorder,
-                ink = palette.accentIris,
-            )
-        }
-        resumeTerms.forEach { term ->
-            RecommendationTagCapsule(
-                text = stringResource(R.string.local_kb_recommend_resume_badge, term),
-                background = palette.surfaceTrack,
-                border = palette.borderHairline,
-                ink = palette.inkSecondary,
-            )
-        }
     }
 }
 
@@ -1520,8 +1641,10 @@ private fun RecommendationTagCapsule(
     background: androidx.compose.ui.graphics.Color,
     border: androidx.compose.ui.graphics.Color,
     ink: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
+        modifier = modifier,
         shape = RoundedCornerShape(999.dp),
         color = background,
         border = BorderStroke(1.dp, border),
@@ -1531,6 +1654,8 @@ private fun RecommendationTagCapsule(
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
             color = ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
         )
     }

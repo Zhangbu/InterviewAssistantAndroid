@@ -128,7 +128,8 @@
   .checkbox.checked { background: var(--iris); border-color: var(--iris); }
   .secondary-links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; font-weight: 700; color: var(--iris); }
   .chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
-  .chip { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); }
+  .chip-row.scroll { flex-wrap: nowrap; overflow: hidden; padding-right: 18px; }
+  .chip { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); white-space: nowrap; flex: none; }
   .chip.selected { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
   .q-card { background: var(--card); border: 1px solid var(--hairline); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 2px 8px rgba(44,38,30,.05); }
   .q-card.expanded { border-color: var(--irisBorder); }
@@ -142,7 +143,7 @@
 <body>
   <div class="sheet-head">
     <h1>题库卡片 · 闪卡体验预览 <span class="badge">合成数据 · Scheme B · HTML 预览（非真机截图）</span></h1>
-    <p>高保真设计预览（合成数据，仅用于对齐视觉与交互，不是真实 Compose 截图，仍待真机视觉核验）：上排为极简顶栏（返回、可切换题库标题、紧凑进度与 3dp 细进度条）→ 居中大圆角 24dp 闪卡 → 左右滑动切题（HorizontalPager，边界回弹）→ 点击卡片原地平滑显隐参考答案（展开态卡内垂直滚动）→ 底部拇指区三档掌握度 Dock（左：未掌握珊瑚红 / 中：学习中琥珀 / 右：已掌握翠绿，已选高亮填充、未选浅底描边，点击即时保存并刷新徽章与统计，卡片不消失）→ 错题本三档掌握度胶囊同步使用同一套配色与顺序。下排为 v0.0.14 追加重构：内置推荐题库主卡（MIT/来源微标、题目/分类统计胶囊、最后检查/更新时间、「开始闪卡刷题」+「检查更新」主操作、检查更新加载/已是最新/失败+重试状态、收口的默认检索/来源/重导次要操作）与推荐题目卡片浏览区（分类筛选胶囊、简洁题目标题/摘要预览、匹配词胶囊与展开答案）。</p>
+    <p>高保真设计预览（合成数据，仅用于对齐视觉与交互，不是真实 Compose 截图，仍待真机视觉核验）：上排为极简顶栏（返回、可切换题库标题、紧凑进度与 3dp 细进度条）→ 居中大圆角 24dp 闪卡 → 左右滑动切题（HorizontalPager，边界回弹）→ 点击卡片原地平滑显隐参考答案（展开态卡内垂直滚动）→ 底部拇指区三档掌握度 Dock（左：未掌握珊瑚红 / 中：学习中琥珀 / 右：已掌握翠绿，已选高亮填充、未选浅底描边，点击即时保存并刷新徽章与统计，卡片不消失）→ 错题本三档掌握度胶囊同步使用同一套配色与顺序。下排为 v0.0.14 追加重构：内置推荐题库主卡（MIT/来源微标、题目/分类统计胶囊、最后检查/更新时间、「开始闪卡刷题」+「检查更新」主操作、检查更新加载/已是最新/失败+重试状态、收口的默认检索/来源/重导次要操作）、本地知识库首页的紧凑推荐入口卡（仅标题、单行统计胶囊与「查看推荐题目」主按钮，不直接展示分类或题目列表），以及点击后进入的独立全屏「推荐题目」页（极简顶栏与返回、单行横向滚动分类胶囊 LazyRow、圆角题目卡片、1–2 个简洁匹配标签与平滑展开/收起参考答案）。</p>
   </div>
   <div class="frames">
     <!-- Frame 1: bank picker -->
@@ -409,7 +410,16 @@
             <div class="secondary-links"><span>查看仓库来源（MIT）</span><span>重新导入内置推荐题库</span></div>
           </div>
         </div>
-        <p class="foot-note">合成数据预览：主卡清晰呈现题库名、MIT/来源微标、统计胶囊与更新时间；主操作一目了然，次要操作收口在底部。</p>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">按简历与 JD 推荐</div>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">命中 3 个分类 · 20 道高相关题目</span>
+          </div>
+          <div class="btn primary">查看推荐题目</div>
+        </div>
+        <p class="foot-note">合成数据预览：首页推荐入口仅保留标题、单行统计胶囊与「查看推荐题目」主按钮；分类筛选与题目列表全部收进独立全屏页，不再撑满本地知识库首页。</p>
       </div>
     </div>
 
@@ -452,56 +462,47 @@
       </div>
     </div>
 
-    <!-- Frame 9: recommended questions browsing -->
+    <!-- Frame 9: dedicated full-screen recommended questions page -->
     <div class="frame-wrap">
-      <p class="frame-label">9 · 推荐题目浏览区 · 分类筛选胶囊 + 题目卡片</p>
+      <p class="frame-label">9 · 独立全屏「推荐题目」页 · 单行分类胶囊 + 圆角可展开题卡</p>
       <div class="phone">
         <div class="status"><span>9:41</span><span>5G 100%</span></div>
         <div class="topbar">
-          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
-          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg><span style="font-size:13px;font-weight:700;color:var(--iris);margin-left:4px;">返回</span></div>
+          <div class="top-main"><div class="title-row"><span class="title">推荐题目</span></div></div>
         </div>
-        <div class="card">
-          <div>
-            <h2>按简历与 JD 推荐</h2>
-            <p class="sub">离线匹配已启用的题库 · 无需联网</p>
-          </div>
-          <div class="stat-row">
-            <span class="stat-cap">命中 JD 关键词 4 个、简历关键词 2 个</span>
-            <span class="stat-cap">20 题</span>
-          </div>
-          <div class="section-label">匹配分类</div>
+        <div class="stat-row">
+          <span class="stat-cap">命中 3 个分类 · 20 道高相关题目</span>
+        </div>
+        <div class="time-meta">命中 JD 关键词 4 个、简历关键词 2 个</div>
+        <div class="chip-row scroll">
+          <span class="chip selected">全部</span>
+          <span class="chip">Java 核心与并发 · 12</span>
+          <span class="chip">MySQL · 8</span>
+          <span class="chip">Redis · 6</span>
+        </div>
+        <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;"><span>推荐题目</span><span class="time-meta">20 题</span></div>
+        <div class="q-card">
           <div class="chip-row">
-            <span class="chip selected">全部</span>
-            <span class="chip">Java 核心与并发 · 12</span>
-            <span class="chip">MySQL · 8</span>
-            <span class="chip">Redis · 6</span>
+            <span class="tag iris">Java 核心与并发</span>
+            <span class="tag">JD：ConcurrentHashMap</span>
           </div>
-          <div class="q-card">
-            <div class="chip-row">
-              <span class="tag iris">Java 核心与并发</span>
-              <span class="tag">匹配分 9.50</span>
-            </div>
-            <div class="q-title">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
-            <div class="q-preview">结合 Node 数组、CAS 与 synchronized 头节点说明 put 过程。</div>
-            <div class="chip-row">
-              <span class="tag iris">JD：ConcurrentHashMap</span>
-              <span class="tag">简历：Java</span>
-            </div>
-            <div class="q-action">查看答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
-          </div>
-          <div class="q-card expanded">
-            <div class="chip-row">
-              <span class="tag iris">MySQL</span>
-              <span class="tag">匹配分 8.20</span>
-            </div>
-            <div class="q-title">InnoDB 为什么使用 B+ 树作为索引结构？</div>
-            <div class="divider"></div>
-            <div class="q-preview" style="color:var(--ink);">B+ 树高度低、磁盘页利用率高，叶子节点双向链表便于范围扫描，且所有数据都在叶子节点，查询路径稳定。</div>
-            <div class="q-action">收起答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
-          </div>
+          <div class="q-title">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
+          <div class="q-action">查看答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
         </div>
-        <p class="foot-note">合成数据预览：分类筛选胶囊与题目卡片均保证充足触摸热区；长标题/摘要折叠显示省略号，展开后阅读完整答案，适配窄屏与中英双语。</p>
+        <div class="q-card expanded">
+          <div class="chip-row">
+            <span class="tag iris">MySQL</span>
+            <span class="tag">简历：MySQL</span>
+          </div>
+          <div class="q-title">InnoDB 为什么使用 B+ 树作为索引结构？</div>
+          <div class="divider"></div>
+          <div class="q-action" style="color:var(--iris);">参考答案</div>
+          <div class="q-preview" style="color:var(--ink);">B+ 树高度低、磁盘页利用率高，叶子节点双向链表便于范围扫描，且所有数据都在叶子节点，查询路径稳定。</div>
+          <div class="time-meta">来源：面试题库（内置推荐） · MySQL</div>
+          <div class="q-action">收起答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+        </div>
+        <p class="foot-note">合成数据预览：独立全屏页使用极简顶栏与系统返回/返回键回到知识库首页；分类筛选为单行横向滚动 LazyRow 胶囊，题目卡片只展示 1–2 个简洁匹配标签、标题与平滑展开/收起参考答案。</p>
       </div>
     </div>
   </div>

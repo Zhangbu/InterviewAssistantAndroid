@@ -9,9 +9,10 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * Fetches the latest fixed commit and its verified snapshot for the built-in recommended question
- * bank. All network access goes through the same public-only [KnowledgeHttpClient] used by the
- * regular importer (public DNS/IP allowlist, direct-only proxy policy with a fixed official-repo
- * HTTPS allowlist, bounded size/timeouts).
+ * bank. Production passes the dedicated [OfficialRecommendedKnowledgeHttpClient], which hard-gates
+ * every request URL to the exact fixed official HTTPS endpoints before any network activity and then
+ * uses the standard system network stack (system proxy/DNS, redirects disabled). The generic
+ * importer's public-only DNS/proxy client remains fail-closed and separate.
  */
 internal interface RecommendedKnowledgeRemoteFetcher {
     suspend fun fetchLatestCommitSha(): String
