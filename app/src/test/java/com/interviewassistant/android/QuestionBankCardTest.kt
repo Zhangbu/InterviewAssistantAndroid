@@ -607,8 +607,17 @@ class QuestionBankCardTest {
         listOf(
             "QuestionBankCardScreen",
             "QuestionBankCardEntryCard",
-            "question_bank_cards_show_answer",
-            "question_bank_cards_hide_answer",
+            "QuestionBankCardSession",
+            "HorizontalPager",
+            "rememberPagerState",
+            "AnimatedContent",
+            "snapshotFlow",
+            "animateScrollToPage",
+            "question_bank_cards_question_position",
+            "question_bank_cards_tap_to_reveal",
+            "question_bank_cards_tap_to_hide",
+            "question_bank_cards_swipe_hint",
+            "question_bank_cards_switch_bank",
             "question_bank_cards_answer_label",
             "question_bank_cards_no_answer",
             "question_bank_cards_mastery_new",
@@ -623,14 +632,25 @@ class QuestionBankCardTest {
             "safeDrawingPadding",
             "imePadding",
             "verticalScroll",
-            "SchemeBResponsiveTwoButtons",
-            "if (answerExpanded)",
-            "answerExpanded = !answerExpanded",
-            "answerExpanded = false",
             "FlowRow",
-            "Role.RadioButton",
+            "SchemeBMasteryPill",
+            "SchemeBMasteryOption",
+            "QuestionBankMasteryDock",
+            "selectableGroup",
+            "toggleAnswer",
+            "showQuestion",
+            "clearBank",
         ).forEach { marker ->
             assertTrue("QuestionBankCardScreen.kt missing $marker", screen.contains(marker))
+        }
+        // The bulky independent expand button and stacked explanation cards must stay removed.
+        listOf(
+            "question_bank_cards_show_answer",
+            "question_bank_cards_hide_answer",
+            "SchemeBResponsiveTwoButtons",
+            "answerExpanded",
+        ).forEach { removed ->
+            assertFalse("QuestionBankCardScreen.kt must not restore old layout marker $removed", screen.contains(removed))
         }
         listOf(
             "StudyBookController",
@@ -651,7 +671,8 @@ class QuestionBankCardTest {
         val models = source("QuestionBankCardModels.kt")
         val store = source("QuestionBankCardStore.kt")
         val controller = source("QuestionBankCardController.kt")
-        listOf(models, store, controller).forEach { text ->
+        val sessionSource = source("QuestionBankCardSession.kt")
+        listOf(models, store, controller, sessionSource).forEach { text ->
             listOf(
                 "StudyBookController",
                 "StudyBookStore",
@@ -668,6 +689,8 @@ class QuestionBankCardTest {
         assertTrue(controller.contains("question_bank_card_storage_corrupted"))
         assertTrue(models.contains("StudyMastery"))
         assertTrue(models.contains("question-bank-json"))
+        assertFalse("session helper must stay free of Android dependencies", sessionSource.contains("androidx."))
+        assertFalse("session helper must stay free of Android dependencies", sessionSource.contains("import android."))
 
         val localKnowledge = source("LocalKnowledgeScreen.kt")
         listOf(
@@ -700,8 +723,11 @@ class QuestionBankCardTest {
                     "question_bank_cards_picker_title",
                     "question_bank_cards_picker_empty_title",
                     "question_bank_cards_picker_privacy",
-                    "question_bank_cards_show_answer",
-                    "question_bank_cards_hide_answer",
+                    "question_bank_cards_question_position",
+                    "question_bank_cards_switch_bank",
+                    "question_bank_cards_tap_to_reveal",
+                    "question_bank_cards_tap_to_hide",
+                    "question_bank_cards_swipe_hint",
                     "question_bank_cards_no_answer",
                     "question_bank_cards_mastery_new",
                     "question_bank_cards_mastery_learning",
@@ -714,6 +740,7 @@ class QuestionBankCardTest {
                 ),
             ),
         )
+        assertTrue(enKeys.none { it == "question_bank_cards_show_answer" || it == "question_bank_cards_hide_answer" })
         assertTrue(
             enKeys.none { key ->
                 key.contains("rating") || key.contains("review") || key.contains("schedule") || key.contains("due")
@@ -731,6 +758,10 @@ class QuestionBankCardTest {
             "正式模拟面试记录",
             "错题本",
             "预览",
+            "左右滑动",
+            "点击卡片",
+            "三档掌握度",
+            "HTML 渲染",
         ).forEach { marker ->
             assertTrue("README.md missing $marker", zhReadme.contains(marker))
         }
@@ -743,6 +774,10 @@ class QuestionBankCardTest {
             "formal mock-interview history",
             "Wrong-Question Book",
             "preview",
+            "Swipe left or right",
+            "Tap the card",
+            "three mastery states",
+            "HTML-rendered",
         ).forEach { marker ->
             assertTrue("README.en.md missing $marker", enReadme.contains(marker))
         }
@@ -816,6 +851,196 @@ class QuestionBankCardTest {
             "session, drafts, and flow are preserved",
         ).forEach { marker ->
             assertTrue("README.en.md missing mock-interview entry marker: $marker", enReadme.contains(marker))
+        }
+    }
+
+    // QBC-06: flashcard interaction state: swiping to another question collapses the answer,
+    // tapping the card toggles the answer in place, blank answers never reveal, and switching
+    // banks resets the pager position and revealed state.
+    @Test
+    fun session_swipeCollapsesAnswerTapTogglesAndBlankAnswerStaysCollapsed() {
+        val initial = QuestionBankCardSession()
+        assertFalse(initial.isAnswerRevealed("q-1"))
+        assertEquals(initial, initial.toggleAnswer("q-1", hasAnswer = false))
+        assertEquals(initial, initial.toggleAnswer("", hasAnswer = true))
+
+        var session = initial.selectBank("lib-a:doc-a")
+        assertEquals("lib-a:doc-a", session.bankKey)
+        assertEquals(0, session.questionIndex)
+
+        session = session.toggleAnswer("q-1", hasAnswer = true)
+        assertTrue(session.isAnswerRevealed("q-1"))
+        // A repeated callback for the same page keeps the revealed answer.
+        assertEquals(session, session.showQuestion(0, 3))
+        // Tapping the same card again collapses the answer in place.
+        val collapsed = session.toggleAnswer("q-1", hasAnswer = true)
+        assertFalse(collapsed.isAnswerRevealed("q-1"))
+        session = collapsed.toggleAnswer("q-1", hasAnswer = true)
+
+        // Swiping to another question updates the page and collapses the answer by default.
+        session = session.showQuestion(1, 3)
+        assertEquals(1, session.questionIndex)
+        assertFalse(session.isAnswerRevealed("q-1"))
+        assertFalse(session.isAnswerRevealed("q-2"))
+
+        // Only the active question can be revealed; neighboring pages stay collapsed.
+        session = session.toggleAnswer("q-2", hasAnswer = true)
+        assertTrue(session.isAnswerRevealed("q-2"))
+        assertFalse(session.isAnswerRevealed("q-1"))
+
+        // Out-of-range pager callbacks clamp and still collapse the revealed answer.
+        session = session.showQuestion(9, 3)
+        assertEquals(2, session.questionIndex)
+        assertFalse(session.isAnswerRevealed("q-2"))
+        session = session.showQuestion(-4, 3)
+        assertEquals(0, session.questionIndex)
+        assertFalse(session.showQuestion(2, 3).isAnswerRevealed("q-2"))
+
+        // Switching banks resets position and revealed answer; clearing returns to the picker.
+        val switched = session.selectBank("lib-b:doc-b")
+        assertEquals("lib-b:doc-b", switched.bankKey)
+        assertEquals(0, switched.questionIndex)
+        assertEquals("", switched.revealedQuestionId)
+        assertEquals(QuestionBankCardSession(), switched.clearBank())
+        assertEquals(0, session.showQuestion(1, 0).questionIndex)
+        assertEquals("", session.showQuestion(1, 0).revealedQuestionId)
+    }
+
+    // QBC-07: bottom three-state mastery dock saves immediately, refreshes counts and card
+    // badge, keeps the current card in the deck, and restores after re-entry/navigation.
+    @Test
+    fun masteryDockSelectionSavesImmediatelyRefreshesCountsAndNeverRemovesTheCard() {
+        val repository = InMemoryQuestionBankCardRepository()
+        val controller = QuestionBankCardController(repository, clock = { 1_000L })
+        val bank = QuestionBankCard(
+            libraryId = "lib-a",
+            libraryName = "Lib A",
+            documentId = "doc-a",
+            title = "Bank A",
+            questions = listOf(
+                QuestionBankCardQuestion(id = "q-1", question = "Q1", answer = "A1"),
+                QuestionBankCardQuestion(id = "q-2", question = "Q2", answer = ""),
+                QuestionBankCardQuestion(id = "q-3", question = "Q3", answer = "A3"),
+            ),
+        )
+        // Dock order is left = Not mastered, center = Learning, right = Mastered.
+        assertEquals(
+            listOf(StudyMastery.NEW, StudyMastery.LEARNING, StudyMastery.MASTERED),
+            StudyMastery.entries,
+        )
+
+        var session = QuestionBankCardSession().selectBank("lib-a:doc-a")
+        var counts = controller.state.value.countsFor(bank)
+        assertEquals(3, counts.newCount)
+        assertEquals(0, counts.learningCount)
+        assertEquals(0, counts.masteredCount)
+
+        // Reveal q-1, then mark it Learning: the card stays on the same page and stays in the deck.
+        session = session.toggleAnswer("q-1", hasAnswer = true)
+        assertTrue(session.isAnswerRevealed("q-1"))
+        assertTrue(controller.setMastery("lib-a", "doc-a", "q-1", StudyMastery.LEARNING))
+        assertEquals(1, repository.saveCalls)
+        assertEquals(0, session.questionIndex)
+        assertEquals(3, bank.questions.size)
+        assertEquals(StudyMastery.LEARNING, controller.masteryOf("lib-a", "doc-a", "q-1"))
+        counts = controller.state.value.countsFor(bank)
+        assertEquals(2, counts.newCount)
+        assertEquals(1, counts.learningCount)
+        assertEquals(0, counts.masteredCount)
+
+        // Re-selecting the active state does not write again.
+        assertTrue(controller.setMastery("lib-a", "doc-a", "q-1", StudyMastery.LEARNING))
+        assertEquals(1, repository.saveCalls)
+
+        // Swipe to the blank-answer question: answer collapses, previous mastery persists.
+        session = session.showQuestion(1, bank.questions.size)
+        assertEquals(1, session.questionIndex)
+        assertFalse(session.isAnswerRevealed("q-1"))
+        assertEquals(StudyMastery.LEARNING, controller.masteryOf("lib-a", "doc-a", "q-1"))
+
+        // Blank answer cannot reveal, but mastery still saves and counts refresh immediately.
+        session = session.toggleAnswer("q-2", hasAnswer = bank.questions[1].answer.isNotBlank())
+        assertFalse(session.isAnswerRevealed("q-2"))
+        assertTrue(controller.setMastery("lib-a", "doc-a", "q-2", StudyMastery.MASTERED))
+        counts = controller.state.value.countsFor(bank)
+        assertEquals(1, counts.newCount)
+        assertEquals(1, counts.learningCount)
+        assertEquals(1, counts.masteredCount)
+
+        // Swipe to q-3 and switch Mastered -> Not mastered; all three states stay distinct.
+        session = session.showQuestion(2, bank.questions.size)
+        assertTrue(controller.setMastery("lib-a", "doc-a", "q-3", StudyMastery.MASTERED))
+        assertTrue(controller.setMastery("lib-a", "doc-a", "q-3", StudyMastery.NEW))
+        counts = controller.state.value.countsFor(bank)
+        assertEquals(1, counts.newCount)
+        assertEquals(1, counts.learningCount)
+        assertEquals(1, counts.masteredCount)
+        assertEquals(StudyMastery.NEW, controller.masteryOf("lib-a", "doc-a", "q-3"))
+
+        // Navigating back to the first card keeps its saved mastery and badge value.
+        session = session.showQuestion(0, bank.questions.size)
+        assertEquals(StudyMastery.LEARNING, controller.masteryOf("lib-a", "doc-a", "q-1"))
+        assertFalse(session.isAnswerRevealed("q-1"))
+
+        // A fresh controller restores all saved mastery after re-entry.
+        val reentered = QuestionBankCardController(repository, clock = { 2_000L })
+        val restored = reentered.state.value.countsFor(bank)
+        assertEquals(1, restored.newCount)
+        assertEquals(1, restored.learningCount)
+        assertEquals(1, restored.masteredCount)
+        assertEquals(StudyMastery.LEARNING, reentered.masteryOf("lib-a", "doc-a", "q-1"))
+        assertEquals(StudyMastery.MASTERED, reentered.masteryOf("lib-a", "doc-a", "q-2"))
+        assertEquals(StudyMastery.NEW, reentered.masteryOf("lib-a", "doc-a", "q-3"))
+    }
+
+    // QBC-08: flashcard badge/dock and Wrong-Question Book pills/selector/stats share the same
+    // coral-red / amber / emerald mastery visual language and left-to-right order.
+    @Test
+    fun masteryVisuals_areSharedByFlashcardsAndWrongQuestionBookInCoralAmberEmeraldOrder() {
+        val visuals = source("MasteryVisuals.kt")
+        listOf(
+            "MasteryVisualColors",
+            "masteryVisualColors",
+            "SchemeBMasteryIcon",
+            "SchemeBMasteryPill",
+            "SchemeBMasteryOption",
+            "StudyMastery.NEW",
+            "StudyMastery.LEARNING",
+            "StudyMastery.MASTERED",
+            "0xFFC94452",
+            "0xFFB45309",
+            "0xFF1F7A55",
+            "Role.RadioButton",
+        ).forEach { marker ->
+            assertTrue("MasteryVisuals.kt missing $marker", visuals.contains(marker))
+        }
+
+        val screen = source("QuestionBankCardScreen.kt")
+        listOf(
+            "StudyMastery.entries.forEach",
+            "QuestionBankMasteryDock",
+            "SchemeBMasteryPill(",
+            "SchemeBMasteryOption(",
+        ).forEach { marker ->
+            assertTrue("QuestionBankCardScreen.kt missing $marker", screen.contains(marker))
+        }
+
+        val study = source("StudyBookScreen.kt")
+        listOf(
+            "SchemeBMasteryPill(",
+            "SchemeBMasteryOption(",
+            "StudyMastery.entries.forEach",
+            "selectableGroup()",
+        ).forEach { marker ->
+            assertTrue("StudyBookScreen.kt missing shared mastery marker $marker", study.contains(marker))
+        }
+        // The Wrong-Question Book no longer hardcodes the old neutral/warning/success tones.
+        listOf(
+            "StudyMastery.NEW -> SchemeBStatusTone.MUTED_DASHED",
+            "StudyMastery.LEARNING -> SchemeBStatusTone.WARNING",
+            "StudyMastery.MASTERED -> SchemeBStatusTone.SUCCESS",
+        ).forEach { removed ->
+            assertFalse("StudyBookScreen.kt must use shared mastery colors instead of $removed", study.contains(removed))
         }
     }
 }

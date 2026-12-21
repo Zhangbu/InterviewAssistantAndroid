@@ -21,7 +21,7 @@
     <string name="mock_interview_rag_preparing">Preparing the question bank. Only role and technical job description keywords are sent; this can take up to 2 minutes.</string>
     <string name="mock_interview_rag_prepared">Question bank is ready. This session will reuse the matched result when generating.</string>
     <string name="mock_interview_rag_cancelled">Question bank preparation cancelled. You can retry later.</string>
-    <string name="mock_interview_question_bank_cards_hint">Practice entry: browse local question banks one question at a time. Mastery is stored separately on this device and never changes this session’s questions, answers, or formal mock-interview history.</string>
+    <string name="mock_interview_question_bank_cards_hint">Practice entry: browse local question banks as flashcards — swipe left or right to switch questions, tap the card to reveal or hide the answer, and use the bottom dock for three-level mastery. Mastery is stored separately on this device and never changes this session’s questions, answers, or formal mock-interview history.</string>
     <!-- Header & navigation -->
     <string name="mock_interview_title">Mock Interview</string>
     <string name="mock_interview_subtitle">Structured practice with upfront questions and detailed review.</string>

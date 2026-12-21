@@ -3,16 +3,27 @@
 package com.interviewassistant.android
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,13 +32,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,21 +49,47 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.Locale
+import kotlinx.coroutines.launch
+
+private val QuestionBankCardSessionSaver: Saver<QuestionBankCardSession, Any> =
+    listSaver<QuestionBankCardSession, Any>(
+        save = { session ->
+            listOf(session.bankKey, session.questionIndex, session.revealedQuestionId)
+        },
+        restore = { values ->
+            QuestionBankCardSession(
+                bankKey = values[0] as String,
+                questionIndex = values[1] as Int,
+                revealedQuestionId = values[2] as String,
+            )
+        },
+    )
 
 @Composable
 internal fun QuestionBankCardEntryCard(
@@ -101,15 +141,13 @@ internal fun QuestionBankCardScreen(
     val palette = schemeBColors()
     val state by controller.state.collectAsState()
     val banks = remember(libraries) { QuestionBankCardParser.collectBanks(libraries) }
-    var selectedBankKey by rememberSaveable { mutableStateOf("") }
-    var questionIndex by rememberSaveable { mutableIntStateOf(0) }
-    var answerExpanded by rememberSaveable { mutableStateOf(false) }
-    val activeBank = banks.firstOrNull { it.key == selectedBankKey }
+    var session by rememberSaveable(stateSaver = QuestionBankCardSessionSaver) {
+        mutableStateOf(QuestionBankCardSession())
+    }
+    val activeBank = banks.firstOrNull { it.key == session.bankKey }
     val goBack: () -> Unit = {
         if (activeBank != null) {
-            selectedBankKey = ""
-            questionIndex = 0
-            answerExpanded = false
+            session = session.clearBank()
         } else {
             onBack()
         }
@@ -119,129 +157,640 @@ internal fun QuestionBankCardScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .background(palette.bgCanvas)
             .safeDrawingPadding()
-            .imePadding()
+            .imePadding(),
+    ) {
+        if (activeBank == null) {
+            QuestionBankPicker(
+                banks = banks,
+                state = state,
+                onBack = onBack,
+                onSelectBank = { bank -> session = session.selectBank(bank.key) },
+                onResetStorage = { controller.resetStorage() },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        } else if (activeBank.questions.isEmpty()) {
+            QuestionBankEmptyBank(
+                title = activeBank.title,
+                backLabel = stringResource(R.string.question_bank_cards_back_to_banks),
+                onBack = goBack,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        } else {
+            key(activeBank.key) {
+                QuestionBankFlashcardDeck(
+                    bank = activeBank,
+                    state = state,
+                    session = session,
+                    onSessionChange = { updated -> session = updated },
+                    onBack = goBack,
+                    onSwitchBank = { session = session.clearBank() },
+                    onSelectMastery = { questionId, mastery ->
+                        controller.setMastery(
+                            activeBank.libraryId,
+                            activeBank.documentId,
+                            questionId,
+                            mastery,
+                        )
+                    },
+                    onResetStorage = { controller.resetStorage() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuestionBankPicker(
+    banks: List<QuestionBankCard>,
+    state: QuestionBankCardUiState,
+    onBack: () -> Unit,
+    onSelectBank: (QuestionBankCard) -> Unit,
+    onResetStorage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        SchemeBSubPageTopBar(
-            title = activeBank?.title ?: stringResource(R.string.question_bank_cards_title),
-            backLabel = if (activeBank != null) {
-                stringResource(R.string.question_bank_cards_back_to_banks)
-            } else {
-                stringResource(R.string.question_bank_cards_back)
-            },
-            onBack = goBack,
+        QuestionBankTopBar(
+            title = stringResource(R.string.question_bank_cards_picker_title),
+            backLabel = stringResource(R.string.question_bank_cards_back),
+            onBack = onBack,
         )
-
-        if (activeBank == null) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (banks.isEmpty()) {
-                    SchemeBCard(title = stringResource(R.string.question_bank_cards_picker_empty_title)) {
-                        Text(
-                            text = stringResource(R.string.question_bank_cards_picker_empty_body),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.inkSecondary,
-                        )
-                    }
-                } else {
-                    SchemeBCard(
-                        title = stringResource(R.string.question_bank_cards_picker_title),
-                        subtitle = stringResource(R.string.question_bank_cards_picker_subtitle),
-                    ) {
-                        banks.forEach { bank ->
-                            val counts = state.countsFor(bank)
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        selectedBankKey = bank.key
-                                        questionIndex = 0
-                                        answerExpanded = false
-                                    },
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.surfaceSubtle,
-                                border = BorderStroke(1.dp, palette.borderHairline),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 64.dp)
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Text(
-                                            text = bank.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = palette.inkPrimary,
-                                        )
-                                        Text(
-                                            text = stringResource(
-                                                R.string.question_bank_cards_bank_meta,
-                                                bank.libraryName.ifBlank { bank.title },
-                                                bank.questions.size,
-                                                counts.masteredCount,
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.inkMuted,
-                                        )
-                                    }
-                                    SchemeBChevronRightIcon(tint = palette.inkMuted, size = 18.dp)
-                                }
-                            }
-                        }
-                    }
-                }
-                QuestionBankPrivacyNote(stringResource(R.string.question_bank_cards_picker_privacy))
-                if (state.storageCorrupted) {
-                    QuestionBankStorageCorruptedNotice(onReset = { controller.resetStorage() })
-                }
-                Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = stringResource(R.string.question_bank_cards_picker_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.inkSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        if (banks.isEmpty()) {
+            SchemeBCard(title = stringResource(R.string.question_bank_cards_picker_empty_title)) {
+                Text(
+                    text = stringResource(R.string.question_bank_cards_picker_empty_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkSecondary,
+                )
             }
-            return@Column
+        } else {
+            banks.forEach { bank ->
+                QuestionBankPickerRow(
+                    bank = bank,
+                    counts = state.countsFor(bank),
+                    onClick = { onSelectBank(bank) },
+                )
+            }
         }
+        QuestionBankPrivacyNote(stringResource(R.string.question_bank_cards_picker_privacy))
+        Text(
+            text = stringResource(R.string.question_bank_cards_practice_note),
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.inkMuted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        if (state.storageCorrupted) {
+            QuestionBankStorageCorruptedNotice(onReset = onResetStorage)
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+    }
+}
 
-        val questionCount = activeBank.questions.size
-        if (questionCount == 0) {
+@Composable
+private fun QuestionBankPickerRow(
+    bank: QuestionBankCard,
+    counts: QuestionBankCardMasteryCounts,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val shape = RoundedCornerShape(20.dp)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick),
+        shape = shape,
+        color = palette.surfaceCard,
+        border = BorderStroke(1.dp, palette.borderHairline),
+        shadowElevation = 3.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 72.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = bank.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.inkPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.question_bank_cards_bank_meta,
+                        bank.libraryName.ifBlank { bank.title },
+                        bank.questions.size,
+                        counts.masteredCount,
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            SchemeBChevronRightIcon(tint = palette.accentIris, size = 18.dp)
+        }
+    }
+}
+
+@Composable
+private fun QuestionBankTopBar(
+    title: String,
+    backLabel: String,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    onTitleClick: (() -> Unit)? = null,
+    titleClickLabel: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val palette = schemeBColors()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClick = onBack)
+                .semantics { contentDescription = backLabel },
+            contentAlignment = Alignment.Center,
+        ) {
+            SchemeBChevronLeftIcon(tint = palette.accentIris, size = 22.dp)
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = if (onTitleClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = titleClickLabel,
+                            onClick = onTitleClick,
+                        )
+                } else {
+                    Modifier
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.inkPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (onTitleClick != null) {
+                    SchemeBChevronDownIcon(tint = palette.inkMuted, size = 16.dp)
+                }
+            }
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (trailing != null) {
+            Spacer(modifier = Modifier.width(4.dp))
+            trailing()
+        }
+    }
+}
+
+@Composable
+private fun QuestionBankEmptyBank(
+    title: String,
+    backLabel: String,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        QuestionBankTopBar(title = title, backLabel = backLabel, onBack = onBack)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(vertical = 12.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = palette.surfaceCard,
+            border = BorderStroke(1.dp, palette.borderHairline),
+            shadowElevation = 6.dp,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.question_bank_cards_empty_questions),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.inkSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuestionBankFlashcardDeck(
+    bank: QuestionBankCard,
+    state: QuestionBankCardUiState,
+    session: QuestionBankCardSession,
+    onSessionChange: (QuestionBankCardSession) -> Unit,
+    onBack: () -> Unit,
+    onSwitchBank: () -> Unit,
+    onSelectMastery: (String, StudyMastery) -> Unit,
+    onResetStorage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val questionCount = bank.questions.size
+    val safeIndex = session.questionIndex.coerceIn(0, questionCount - 1)
+    val pagerState = rememberPagerState(initialPage = safeIndex, pageCount = { questionCount })
+    val scope = rememberCoroutineScope()
+    val currentSession by rememberUpdatedState(session)
+    val currentOnSessionChange by rememberUpdatedState(onSessionChange)
+
+    LaunchedEffect(pagerState, questionCount) {
+        snapshotFlow { pagerState.currentPage }.collect { page ->
+            val updated = currentSession.showQuestion(page, questionCount)
+            if (updated != currentSession) {
+                currentOnSessionChange(updated)
+            }
+        }
+    }
+
+    val counts = state.countsFor(bank)
+    val currentQuestion = bank.questions[safeIndex]
+    val currentMastery = state.masteryOf(bank.libraryId, bank.documentId, currentQuestion.id)
+    val progress by animateFloatAsState(
+        targetValue = (safeIndex + 1f) / questionCount.toFloat(),
+        animationSpec = tween(durationMillis = 220),
+        label = "questionBankCardProgress",
+    )
+    val masterySummary = stringResource(
+        R.string.question_bank_cards_progress_summary,
+        counts.masteredCount,
+        counts.learningCount,
+    )
+
+    Column(modifier = modifier.padding(horizontal = 16.dp)) {
+        QuestionBankTopBar(
+            title = bank.title,
+            backLabel = stringResource(R.string.question_bank_cards_back_to_banks),
+            onBack = onBack,
+            subtitle = masterySummary,
+            onTitleClick = onSwitchBank,
+            titleClickLabel = stringResource(R.string.question_bank_cards_switch_bank),
+            trailing = {
+                Text(
+                    text = stringResource(
+                        R.string.question_bank_cards_question_position,
+                        safeIndex + 1,
+                        questionCount,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.inkPrimary,
+                )
+            },
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(palette.surfaceTrack),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(palette.accentIris),
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            pageSpacing = 12.dp,
+            beyondViewportPageCount = 1,
+        ) { page ->
+            val question = bank.questions[page]
+            val mastery = state.masteryOf(bank.libraryId, bank.documentId, question.id)
+            val revealed = session.isAnswerRevealed(question.id)
+            val hasAnswer = question.answer.isNotBlank()
+            val answerScrollState = rememberScrollState()
+            LaunchedEffect(revealed) {
+                if (revealed) answerScrollState.scrollTo(0)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                QuestionBankFlashcard(
+                    question = question,
+                    mastery = mastery,
+                    revealed = revealed,
+                    hasAnswer = hasAnswer,
+                    answerScrollState = answerScrollState,
+                    onToggleAnswer = {
+                        onSessionChange(session.toggleAnswer(question.id, hasAnswer))
+                    },
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .fillMaxHeight(),
+                )
+            }
+        }
+        PagerAssistRow(
+            canGoPrevious = safeIndex > 0,
+            canGoNext = safeIndex < questionCount - 1,
+            onPrevious = {
+                scope.launch {
+                    if (pagerState.currentPage > 0) {
+                        pagerState.animateScrollToPage(pagerState.currentPage - 1)
+                    }
+                }
+            },
+            onNext = {
+                scope.launch {
+                    if (pagerState.currentPage < questionCount - 1) {
+                        pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                    }
+                }
+            },
+        )
+        if (state.storageCorrupted) {
+            QuestionBankStorageCorruptedNotice(onReset = onResetStorage)
+            Spacer(modifier = Modifier.height(8.dp))
+        } else {
+            state.lastError?.takeIf(String::isNotBlank)?.let { error ->
+                Text(
+                    text = stringResource(R.string.question_bank_cards_error, error),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.semanticDangerInk,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                )
+            }
+        }
+        QuestionBankMasteryDock(
+            selected = currentMastery,
+            enabled = !state.storageCorrupted,
+            onSelect = { selected -> onSelectMastery(currentQuestion.id, selected) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+        )
+    }
+}
+
+@Composable
+private fun QuestionBankFlashcard(
+    question: QuestionBankCardQuestion,
+    mastery: StudyMastery,
+    revealed: Boolean,
+    hasAnswer: Boolean,
+    answerScrollState: ScrollState,
+    onToggleAnswer: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val shape = RoundedCornerShape(24.dp)
+    val revealHint = stringResource(R.string.question_bank_cards_tap_to_reveal)
+    val hideHint = stringResource(R.string.question_bank_cards_tap_to_hide)
+    val answerLabel = stringResource(R.string.question_bank_cards_answer_label)
+    val noAnswerLabel = stringResource(R.string.question_bank_cards_no_answer)
+    val rawDifficulty = question.difficulty.trim()
+    val difficulty = if (rawDifficulty.isNotBlank()) {
+        questionBankDifficultyLabel(rawDifficulty)
+    } else {
+        null
+    }
+    val badges = buildList {
+        if (difficulty != null) add(difficulty)
+        question.tags.take(2).forEach { tag ->
+            val clean = tag.trim()
+            if (clean.isNotBlank()) add(clean.take(24))
+        }
+    }
+    val cardModifier = modifier
+        .clip(shape)
+        .then(
+            if (hasAnswer) {
+                Modifier.clickable(
+                    onClickLabel = if (revealed) hideHint else revealHint,
+                    role = Role.Button,
+                    onClick = onToggleAnswer,
+                )
+            } else {
+                Modifier
+            },
+        )
+    Surface(
+        modifier = cardModifier,
+        shape = shape,
+        color = palette.surfaceCard,
+        border = BorderStroke(1.dp, palette.borderHairline),
+        shadowElevation = 12.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 22.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                badges.forEach { badge ->
+                    SchemeBStatusPill(label = badge, tone = SchemeBStatusTone.MUTED_DASHED)
+                }
+                SchemeBMasteryPill(
+                    mastery = mastery,
+                    label = questionBankMasteryLabel(mastery),
+                )
+            }
+            AnimatedContent(
+                targetState = revealed && hasAnswer,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                SchemeBCard {
-                    Text(
-                        text = stringResource(R.string.question_bank_cards_empty_questions),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.inkSecondary,
+                    .fillMaxWidth(),
+                transitionSpec = {
+                    val enter = fadeIn(tween(durationMillis = 220)) +
+                        slideInVertically(tween(durationMillis = 260)) { height ->
+                            if (targetState) height / 12 else -height / 12
+                        }
+                    val exit = fadeOut(tween(durationMillis = 140)) +
+                        slideOutVertically(tween(durationMillis = 180)) { height ->
+                            if (targetState) -height / 14 else height / 14
+                        }
+                    enter togetherWith exit
+                },
+                label = "questionBankCardAnswer",
+            ) { expanded ->
+                if (expanded) {
+                    ExpandedFlashcardBody(
+                        question = question,
+                        answerLabel = answerLabel,
+                        hideHint = hideHint,
+                        scrollState = answerScrollState,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    CollapsedFlashcardBody(
+                        question = question,
+                        hasAnswer = hasAnswer,
+                        revealHint = revealHint,
+                        noAnswerLabel = noAnswerLabel,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
-            return@Column
         }
+    }
+}
 
-        val safeIndex = questionIndex.coerceIn(0, questionCount - 1)
-        val question = activeBank.questions[safeIndex]
-        val counts = state.countsFor(activeBank)
-        val mastery = state.masteryOf(activeBank.libraryId, activeBank.documentId, question.id)
-        val scrollState = rememberScrollState()
-        LaunchedEffect(activeBank.key, safeIndex) {
-            scrollState.scrollTo(0)
+@Composable
+private fun CollapsedFlashcardBody(
+    question: QuestionBankCardQuestion,
+    hasAnswer: Boolean,
+    revealHint: String,
+    noAnswerLabel: String,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val questionScrollState = rememberScrollState()
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            val viewportHeight = maxHeight
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(questionScrollState),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = viewportHeight)
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = question.question,
+                        style = questionBankQuestionStyle(question.question),
+                        color = palette.inkPrimary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { heading() },
+                    )
+                }
+            }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (hasAnswer) {
+                Text(
+                    text = revealHint,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.inkMuted,
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                SchemeBChevronDownIcon(tint = palette.inkMuted, size = 14.dp)
+            } else {
+                Text(
+                    text = noAnswerLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.inkMuted,
+                )
+            }
+        }
+    }
+}
 
+@Composable
+private fun ExpandedFlashcardBody(
+    question: QuestionBankCardQuestion,
+    answerLabel: String,
+    hideHint: String,
+    scrollState: ScrollState,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -249,201 +798,145 @@ internal fun QuestionBankCardScreen(
                 .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SchemeBCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(
-                            R.string.question_bank_cards_question_position,
-                            safeIndex + 1,
-                            questionCount,
-                        ),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.inkPrimary,
-                    )
-                    Text(
-                        text = stringResource(
-                            R.string.question_bank_cards_progress_summary,
-                            counts.masteredCount,
-                            counts.learningCount,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkSecondary,
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { (safeIndex + 1).toFloat() / questionCount.toFloat() },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = palette.accentIris,
-                    trackColor = palette.surfaceTrack,
-                )
-            }
-
-            SchemeBCard {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    SchemeBStatusPill(
-                        label = stringResource(R.string.question_bank_cards_question_number_pill, safeIndex + 1),
-                        tone = SchemeBStatusTone.IRIS,
-                    )
-                    if (question.difficulty.isNotBlank()) {
-                        SchemeBStatusPill(
-                            label = questionBankDifficultyLabel(question.difficulty),
-                            tone = SchemeBStatusTone.MUTED_DASHED,
-                        )
-                    }
-                    question.tags.take(2).forEach { tag ->
-                        SchemeBStatusPill(
-                            label = tag.take(24),
-                            tone = SchemeBStatusTone.MUTED_DASHED,
-                        )
-                    }
-                }
-                Text(
-                    text = question.question,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.inkPrimary,
-                    modifier = Modifier.semantics { heading() },
-                )
-
-                val answer = question.answer.trim()
-                if (answer.isNotBlank()) {
-                    SchemeBSecondaryButton(
-                        text = stringResource(
-                            if (answerExpanded) {
-                                R.string.question_bank_cards_hide_answer
-                            } else {
-                                R.string.question_bank_cards_show_answer
-                            },
-                        ),
-                        onClick = { answerExpanded = !answerExpanded },
-                        irisTint = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (answerExpanded) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = palette.surfaceSubtle,
-                            border = BorderStroke(1.dp, palette.borderHairline),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.question_bank_cards_answer_label),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.accentIris,
-                                )
-                                Text(
-                                    text = answer,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.inkPrimary,
-                                )
-                                if (question.attribution.isNotBlank()) {
-                                    Text(
-                                        text = question.attribution,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.inkMuted,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.surfaceSubtle,
-                        border = BorderStroke(1.dp, palette.borderHairline),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.question_bank_cards_no_answer),
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.inkMuted,
-                        )
-                    }
-                }
-
-                HorizontalDivider(color = palette.borderHairline)
-                Text(
-                    text = stringResource(R.string.question_bank_cards_mastery_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.inkPrimary,
-                )
-                QuestionBankMasterySelector(
-                    selected = mastery,
-                    enabled = !state.storageCorrupted,
-                    onSelect = { selected ->
-                        controller.setMastery(
-                            activeBank.libraryId,
-                            activeBank.documentId,
-                            question.id,
-                            selected,
-                        )
-                    },
-                )
-                if (state.storageCorrupted) {
-                    QuestionBankStorageCorruptedNotice(onReset = { controller.resetStorage() })
-                } else {
-                    state.lastError?.takeIf(String::isNotBlank)?.let { error ->
-                        Text(
-                            text = stringResource(R.string.question_bank_cards_error, error),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.semanticDangerInk,
-                        )
-                    }
-                }
-            }
-
             Text(
-                text = stringResource(R.string.question_bank_cards_practice_note),
-                style = MaterialTheme.typography.bodySmall,
+                text = question.question,
+                style = MaterialTheme.typography.titleLarge.copy(lineHeight = 27.sp),
+                color = palette.inkPrimary,
+                modifier = Modifier.semantics { heading() },
+            )
+            HorizontalDivider(color = palette.borderHairline)
+            Text(
+                text = answerLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.accentIris,
+            )
+            Text(
+                text = question.answer.trim(),
+                style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 25.sp),
+                color = palette.inkPrimary,
+            )
+            if (question.attribution.isNotBlank()) {
+                Text(
+                    text = question.attribution,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.inkMuted,
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = hideHint,
+                style = MaterialTheme.typography.labelMedium,
                 color = palette.inkMuted,
             )
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            SchemeBChevronDownIcon(tint = palette.inkMuted, size = 14.dp, expanded = true)
         }
+    }
+}
 
-        SchemeBResponsiveTwoButtons(
-            modifier = Modifier.padding(bottom = 12.dp),
-            first = { buttonModifier ->
-                SchemeBSecondaryButton(
-                    text = stringResource(R.string.question_bank_cards_previous),
-                    enabled = safeIndex > 0,
-                    modifier = buttonModifier,
-                    onClick = {
-                        if (safeIndex > 0) {
-                            questionIndex = safeIndex - 1
-                            answerExpanded = false
-                        }
-                    },
-                )
-            },
-            second = { buttonModifier ->
-                SchemeBPrimaryButton(
-                    text = stringResource(R.string.question_bank_cards_next),
-                    enabled = safeIndex < questionCount - 1,
-                    modifier = buttonModifier,
-                    onClick = {
-                        if (safeIndex < questionCount - 1) {
-                            questionIndex = safeIndex + 1
-                            answerExpanded = false
-                        }
-                    },
-                )
-            },
+@Composable
+private fun PagerAssistRow(
+    canGoPrevious: Boolean,
+    canGoNext: Boolean,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        PagerAssistButton(
+            description = stringResource(R.string.question_bank_cards_previous),
+            enabled = canGoPrevious,
+            onClick = onPrevious,
+            icon = { tint -> SchemeBChevronLeftIcon(tint = tint, size = 20.dp) },
         )
+        Text(
+            text = stringResource(R.string.question_bank_cards_swipe_hint),
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.inkMuted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 6.dp),
+        )
+        PagerAssistButton(
+            description = stringResource(R.string.question_bank_cards_next),
+            enabled = canGoNext,
+            onClick = onNext,
+            icon = { tint -> SchemeBChevronRightIcon(tint = tint, size = 20.dp) },
+        )
+    }
+}
+
+@Composable
+private fun PagerAssistButton(
+    description: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    icon: @Composable (Color) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    val tint = if (enabled) palette.inkSecondary else palette.inkMuted.copy(alpha = 0.35f)
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        icon(tint)
+    }
+}
+
+@Composable
+private fun QuestionBankMasteryDock(
+    selected: StudyMastery,
+    enabled: Boolean,
+    onSelect: (StudyMastery) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = schemeBColors()
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = palette.surfaceCard,
+        border = BorderStroke(1.dp, palette.borderHairline),
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp)
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StudyMastery.entries.forEach { mastery ->
+                SchemeBMasteryOption(
+                    mastery = mastery,
+                    label = questionBankMasteryLabel(mastery),
+                    selected = mastery == selected,
+                    enabled = enabled,
+                    onClick = { onSelect(mastery) },
+                    dense = false,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 
@@ -455,9 +948,9 @@ private fun QuestionBankStorageCorruptedNotice(
     val palette = schemeBColors()
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = palette.surfaceSubtle,
-        border = BorderStroke(1.dp, palette.semanticDangerInk),
+        shape = RoundedCornerShape(16.dp),
+        color = palette.semanticDangerBg,
+        border = BorderStroke(1.dp, palette.semanticDangerBorder),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -482,7 +975,7 @@ private fun QuestionBankPrivacyNote(text: String, modifier: Modifier = Modifier)
     val palette = schemeBColors()
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = palette.accentIrisSoft,
         border = BorderStroke(1.dp, palette.accentIrisBorder),
     ) {
@@ -496,65 +989,13 @@ private fun QuestionBankPrivacyNote(text: String, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun QuestionBankMasterySelector(
-    selected: StudyMastery,
-    enabled: Boolean,
-    onSelect: (StudyMastery) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = schemeBColors()
-    FlowRow(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        StudyMastery.entries.forEach { mastery ->
-            val isSelected = mastery == selected
-            val background = if (isSelected) palette.accentIrisSoftAlt else palette.surfaceSubtle
-            val foreground = when {
-                !enabled -> palette.inkMuted
-                isSelected -> palette.accentIris
-                else -> palette.inkSecondary
-            }
-            val border = if (isSelected) palette.accentIris else palette.borderHairline
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .selectable(
-                        selected = isSelected,
-                        enabled = enabled,
-                        role = Role.RadioButton,
-                        onClick = { onSelect(mastery) },
-                    ),
-                shape = RoundedCornerShape(12.dp),
-                color = background,
-                border = BorderStroke(1.dp, border),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (isSelected) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(foreground),
-                        )
-                    }
-                    Text(
-                        text = questionBankMasteryLabel(mastery),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = foreground,
-                    )
-                }
-            }
-        }
-    }
+private fun questionBankQuestionStyle(question: String): TextStyle {
+    val longQuestion = question.length > 90
+    return MaterialTheme.typography.headlineMedium.copy(
+        fontSize = if (longQuestion) 19.sp else 22.sp,
+        lineHeight = if (longQuestion) 28.sp else 32.sp,
+        letterSpacing = (-0.2).sp,
+    )
 }
 
 @Composable

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -301,17 +302,17 @@ internal fun StudyBookScreen(
                     label = stringResource(R.string.study_book_stats_total, stats.total),
                     tone = SchemeBStatusTone.IRIS,
                 )
-                SchemeBStatusPill(
+                SchemeBMasteryPill(
+                    mastery = StudyMastery.NEW,
                     label = stringResource(R.string.study_book_stats_new, stats.newCount),
-                    tone = SchemeBStatusTone.MUTED_DASHED,
                 )
-                SchemeBStatusPill(
+                SchemeBMasteryPill(
+                    mastery = StudyMastery.LEARNING,
                     label = stringResource(R.string.study_book_stats_learning, stats.learningCount),
-                    tone = SchemeBStatusTone.WARNING,
                 )
-                SchemeBStatusPill(
+                SchemeBMasteryPill(
+                    mastery = StudyMastery.MASTERED,
                     label = stringResource(R.string.study_book_stats_mastered, stats.masteredCount),
-                    tone = SchemeBStatusTone.SUCCESS,
                 )
             }
         }
@@ -624,13 +625,9 @@ internal fun StudyBookScreen(
                                 label = studyCategoryLabel(question.category),
                                 tone = SchemeBStatusTone.IRIS,
                             )
-                            SchemeBStatusPill(
+                            SchemeBMasteryPill(
+                                mastery = question.mastery,
                                 label = studyMasteryLabel(question.mastery),
-                                tone = when (question.mastery) {
-                                    StudyMastery.MASTERED -> SchemeBStatusTone.SUCCESS
-                                    StudyMastery.LEARNING -> SchemeBStatusTone.WARNING
-                                    StudyMastery.NEW -> SchemeBStatusTone.MUTED_DASHED
-                                },
                             )
                         }
                     }
@@ -678,13 +675,19 @@ internal fun StudyBookScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary,
                 )
-                FlowRow(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     StudyMastery.entries.forEach { mastery ->
-                        FilterChip(
+                        SchemeBMasteryOption(
+                            mastery = mastery,
+                            label = studyMasteryLabel(mastery),
                             selected = question.mastery == mastery,
+                            enabled = true,
+                            dense = true,
                             onClick = {
                                 if (controller.setMastery(question.id, mastery)) {
                                     lastActionQuestionId = question.id
@@ -694,7 +697,7 @@ internal fun StudyBookScreen(
                                     failedActionQuestionId = question.id
                                 }
                             },
-                            label = { Text(studyMasteryLabel(mastery)) },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
