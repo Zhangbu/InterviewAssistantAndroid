@@ -28,7 +28,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -82,9 +86,18 @@ internal fun ScreenshotQaScreen(
     onCopyCode: (String) -> Unit,
     onOpenProviderSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    studyBookController: StudyBookController? = null,
 ) {
     val palette = schemeBColors()
     BackHandler(enabled = true, onBack = onBack)
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    var imagesExpanded by rememberSaveable { mutableStateOf(false) }
+    var modeExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = privacyExpanded || imagesExpanded || modeExpanded) {
+        privacyExpanded = false
+        imagesExpanded = false
+        modeExpanded = false
+    }
 
     Column(
         modifier = modifier
@@ -101,7 +114,12 @@ internal fun ScreenshotQaScreen(
             onBack = onBack,
         )
 
-        SchemeBCard(title = stringResource(R.string.screenshot_qa_privacy_title)) {
+        SchemeBCollapsibleCard(
+            title = stringResource(R.string.screenshot_qa_privacy_title),
+            subtitle = stringResource(R.string.screenshot_qa_privacy_summary),
+            expanded = privacyExpanded,
+            onToggle = { privacyExpanded = !privacyExpanded },
+        ) {
             Text(
                 text = stringResource(R.string.screenshot_qa_privacy_body),
                 style = MaterialTheme.typography.bodySmall,
@@ -149,13 +167,15 @@ internal fun ScreenshotQaScreen(
             }
         }
 
-        SchemeBCard(
+        SchemeBCollapsibleCard(
             title = stringResource(R.string.screenshot_qa_images_title),
             subtitle = stringResource(
                 R.string.screenshot_qa_images_subtitle,
                 state.images.size,
                 SCREENSHOT_QA_MAX_IMAGES,
             ),
+            expanded = imagesExpanded,
+            onToggle = { imagesExpanded = !imagesExpanded },
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -239,9 +259,14 @@ internal fun ScreenshotQaScreen(
             }
         }
 
-        SchemeBCard(
+        SchemeBCollapsibleCard(
             title = stringResource(R.string.screenshot_qa_mode_title),
-            subtitle = stringResource(R.string.screenshot_qa_mode_subtitle),
+            subtitle = stringResource(
+                if (state.mode == ScreenshotQaMode.LOCAL_OCR) R.string.screenshot_qa_mode_local
+                else R.string.screenshot_qa_mode_vision,
+            ) + " · " + screenshotQaFocusLabel(state.focus),
+            expanded = modeExpanded,
+            onToggle = { modeExpanded = !modeExpanded },
         ) {
             SchemeBSegmentedControl(
                 options = listOf(
@@ -450,6 +475,18 @@ internal fun ScreenshotQaScreen(
                     text = state.answer,
                     onCopyCode = onCopyCode,
                 )
+                studyBookController?.let { controller ->
+                    StudyFavoriteButton(
+                        controller = controller,
+                        question = state.ocrText,
+                        answer = state.answer,
+                        sourceType = StudySourceType.SCREENSHOT_QA,
+                        sourceId = state.images.joinToString(",") { it.id }.ifBlank {
+                            StudyBookPolicy.questionFingerprint(state.ocrText)
+                        },
+                        sourceTitle = stringResource(R.string.study_book_source_screenshot_title),
+                    )
+                }
             }
         }
 

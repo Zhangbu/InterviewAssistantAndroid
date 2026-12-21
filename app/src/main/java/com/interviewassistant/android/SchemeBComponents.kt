@@ -48,9 +48,12 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,6 +139,85 @@ internal fun SchemeBCard(
                 )
             }
             content()
+        }
+    }
+}
+
+/**
+ * Scheme B collapsible grouped card: compact summary header with a chevron toggle; content is
+ * only composed while expanded so long lists and secondary forms stay out of the default view.
+ */
+@Composable
+internal fun SchemeBCollapsibleCard(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String = "",
+    trailing: (@Composable () -> Unit)? = null,
+    containerColor: Color = schemeBColors().surfaceCard,
+    borderColor: Color = schemeBColors().borderHairline,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = schemeBColors()
+    val stateLabel = stringResource(
+        if (expanded) R.string.ui_section_state_expanded else R.string.ui_section_state_collapsed,
+    )
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button, onClick = onToggle)
+                    .semantics { stateDescription = stateLabel }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    if (title.isNotBlank()) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.inkPrimary,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                    }
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                    }
+                }
+                if (trailing != null) {
+                    trailing()
+                }
+                SchemeBChevronDownIcon(
+                    tint = palette.inkMuted,
+                    size = 20.dp,
+                    expanded = expanded,
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(color = palette.borderHairline)
+                content()
+            }
         }
     }
 }

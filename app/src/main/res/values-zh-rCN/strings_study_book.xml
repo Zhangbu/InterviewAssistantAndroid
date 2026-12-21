@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="study_book_entry_title">错题本</string>
+    <string name="study_book_entry_subtitle">本机错题 · 技术方向分类 · 掌握度 · 每日推荐 · 模拟面试练习</string>
+    <string name="study_book_title">错题本</string>
+    <string name="study_book_back">返回</string>
+
+    <string name="study_book_privacy_title">本机学习记录</string>
+    <string name="study_book_privacy_collapsed_hint">仅保存在本机应用私有目录；只有发起 AI 评估的模拟面试时才发送所选题目。</string>
+    <string name="study_book_privacy_body">错题、答案、来源、掌握度与学习记录仅保存在本机应用私有目录，不会上传。收藏、调整掌握度或打开本页都不会调用任何模型或服务器。只有你明确使用错题本发起模拟面试并请求 AI 评估时，现有模拟面试流程才会把所选题目和作答发送给你配置的文字模型。</string>
+
+    <string name="study_book_stats_title">学习概览</string>
+    <string name="study_book_stats_total">共 %1$d 题</string>
+    <string name="study_book_stats_new">未掌握 %1$d</string>
+    <string name="study_book_stats_learning">学习中 %1$d</string>
+    <string name="study_book_stats_mastered">已掌握 %1$d</string>
+
+    <string name="study_book_recommendations_title">每日推荐</string>
+    <string name="study_book_recommendations_subtitle">优先推荐学习中的错题，其次是新错题。</string>
+    <string name="study_book_recommendations_empty">还没有错题。可在下方手动添加，或在实时面试、模拟面试、截图问答、历史回顾的题目界面点击收藏；每日推荐会显示在这里。</string>
+    <string name="study_book_recommendation_reason_learning">继续巩固</string>
+    <string name="study_book_recommendation_reason_new">新错题</string>
+
+    <string name="study_book_manual_title">手动添加错题</string>
+    <string name="study_book_manual_collapsed_hint">填写题目与可选参考答案</string>
+    <string name="study_book_manual_question_label">题目</string>
+    <string name="study_book_manual_answer_label">参考答案或备注（可选）</string>
+    <string name="study_book_manual_question_placeholder">例如：Redis 持久化原理是什么？</string>
+    <string name="study_book_manual_answer_placeholder">关键点、正确答案或错因</string>
+    <string name="study_book_manual_add_action">添加到错题本</string>
+    <string name="study_book_manual_empty_error">请先填写题目。</string>
+
+    <string name="study_book_filter_title">按技术方向筛选</string>
+    <string name="study_book_filter_summary">方向：%1$s · 掌握度：%2$s</string>
+    <string name="study_book_filter_all">全部</string>
+    <string name="study_book_filter_mastery_all">全部掌握度</string>
+    <string name="study_book_filter_mastery_new">未掌握</string>
+    <string name="study_book_filter_mastery_learning">学习中</string>
+    <string name="study_book_filter_mastery_mastered">已掌握</string>
+    <string name="study_book_filter_empty">当前筛选条件下没有错题。</string>
+
+    <string name="study_book_category_java">Java / Spring</string>
+    <string name="study_book_category_kotlin">Kotlin</string>
+    <string name="study_book_category_android">Android</string>
+    <string name="study_book_category_jvm">JVM / GC</string>
+    <string name="study_book_category_concurrency">并发编程</string>
+    <string name="study_book_category_redis">Redis / 缓存</string>
+    <string name="study_book_category_database">数据库 / SQL</string>
+    <string name="study_book_category_network">计算机网络</string>
+    <string name="study_book_category_distributed">分布式系统</string>
+    <string name="study_book_category_system_design">系统设计</string>
+    <string name="study_book_category_algorithm">算法</string>
+    <string name="study_book_category_frontend">前端</string>
+    <string name="study_book_category_devops">DevOps / 运维</string>
+    <string name="study_book_category_project">项目 / 行为面试</string>
+    <string name="study_book_category_other">其他</string>
+
+    <string name="study_book_mastery_new">未掌握</string>
+    <string name="study_book_mastery_learning">学习中</string>
+    <string name="study_book_mastery_mastered">已掌握</string>
+
+    <string name="study_book_mastery_section_title">掌握度</string>
+    <string name="study_book_mastery_section_hint">直接选择未掌握、学习中或已掌握，可随时反复切换；用于筛选、每日推荐与统计。</string>
+    <string name="study_book_feedback_hidden">已更新：%2$s。该题因当前筛选已不在列表中（%1$s）。</string>
+    <string name="study_book_feedback_visible">已更新「%1$s」：%2$s。</string>
+    <string name="study_book_feedback_action_mastery">掌握度设为%1$s</string>
+    <string name="study_book_action_show_question">清除筛选并查看该题</string>
+
+    <string name="study_book_question_sources_title">来源（%1$d）</string>
+    <string name="study_book_question_no_answer">暂未保存答案。</string>
+    <string name="study_book_question_expand_action">答案与掌握度</string>
+    <string name="study_book_question_collapse_action">收起答案与掌握度</string>
+    <string name="study_book_action_change_category">调整方向</string>
+    <string name="study_book_action_delete">删除</string>
+    <string name="study_book_delete_title">删除这道错题？</string>
+    <string name="study_book_delete_body">将删除这道题及其本机学习记录，且无法恢复。</string>
+
+    <string name="study_book_selection_title">用所选错题练习</string>
+    <string name="study_book_selection_count">已选 %1$d 题</string>
+    <string name="study_book_selection_start_mock">用所选错题开始模拟面试</string>
+    <string name="study_book_selection_empty_error">请先至少选择一道错题。</string>
+    <string name="study_book_selection_no_match_error">所选错题已不存在，请重新选择。</string>
+    <string name="study_book_selection_started">已用 %1$d 道错题开始模拟面试。</string>
+    <string name="study_book_selection_hint">所选题目复用现有模拟面试练习流程与状态传递；只有你明确请求 AI 评估时才会发送内容。</string>
+
+    <string name="study_book_favorite_add">收藏到错题本</string>
+    <string name="study_book_favorite_added">已收藏到错题本。</string>
+    <string name="study_book_favorite_already">已在错题本中。</string>
+    <string name="study_book_favorite_merged">检测到语义近似重复，已合并到已有错题并保留本次来源。</string>
+    <string name="study_book_favorite_failed">保存失败：%1$s</string>
+    <string name="study_book_favorite_unavailable">错题本暂不可用。</string>
+    <string name="study_book_error_prefix">错题本错误：%1$s</string>
+    <string name="study_book_empty_title">还没有错题</string>
+    <string name="study_book_empty_body">可在现有面试或问答界面收藏题目，或在下方手动添加。</string>
+    <string name="study_book_storage_corrupted">本机错题本文件无法读取。原有数据未被覆盖；请恢复数据或重置错题本存储后再添加新题。</string>
+    <string name="study_book_action_reset_storage">重置本机错题本存储</string>
+
+    <string name="study_book_source_live_title">实时面试</string>
+    <string name="study_book_source_mock_title">模拟面试</string>
+    <string name="study_book_source_screenshot_title">截图问答</string>
+    <string name="study_book_source_history_title">历史回顾</string>
+    <string name="study_book_source_manual_title">手动添加</string>
+</resources>

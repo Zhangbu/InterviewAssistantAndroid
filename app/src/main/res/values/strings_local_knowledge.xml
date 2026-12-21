@@ -6,6 +6,12 @@
     <string name="local_kb_live_sources_title">Local knowledge sources</string>
     <string name="local_kb_page_title">Local Knowledge Base</string>
     <string name="local_kb_local_only_banner">Local import and retrieval run on-device; documents are never uploaded silently, and only enabled libraries selected for this session are searched. When local material is cited for an answer, the matched snippets, source names/paths and URLs are sent as reference to the currently selected text model service. No OCR is used.</string>
+    <string name="local_kb_local_only_banner_title">On-device storage &amp; retrieval scope</string>
+    <string name="local_kb_library_expand_action">Documents &amp; management</string>
+    <string name="local_kb_library_collapse_action">Hide documents &amp; management</string>
+    <string name="local_kb_import_collapsed_hint">Local file · GitHub repository · Web page</string>
+    <string name="local_kb_search_collapsed_hint">Query enabled libraries selected for this session</string>
+    <string name="local_kb_remote_sync_collapsed_hint">Pull exported remote content on demand</string>
     <string name="local_kb_importing">Importing…</string>
     <string name="local_kb_libraries_title">Knowledge libraries</string>
     <string name="local_kb_libraries_summary" tools:ignore="PluralsCandidate">%1$d libraries · %2$d documents · %3$d chunks</string>
@@ -77,6 +83,16 @@
     <string name="local_kb_dialog_delete_library_title">Delete library “%1$s”?</string>
     <string name="local_kb_dialog_delete_library_body">Its documents and chunks will be removed and no longer retrieved.</string>
     <string name="local_kb_recommended_title">Built-in recommended question bank</string>
+    <string name="local_kb_recommended_license_badge">MIT</string>
+    <string name="local_kb_recommended_source_badge">GitHub source</string>
+    <string name="local_kb_recommended_stat_questions" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="local_kb_recommended_stat_categories" tools:ignore="PluralsCandidate">%1$d categories</string>
+    <string name="local_kb_recommended_last_checked">Last checked: %1$s</string>
+    <string name="local_kb_recommended_never_checked">Not checked yet</string>
+    <string name="local_kb_recommended_status_latest">Already up to date</string>
+    <string name="local_kb_recommended_status_updated" tools:ignore="PluralsCandidate">Updated · %1$d new · %2$d revised</string>
+    <string name="local_kb_recommended_action_retry">Retry</string>
+    <string name="local_kb_recommended_action_start_flashcards">Start flashcards</string>
     <string name="local_kb_recommended_subtitle">Bundled snapshot · no paste or network needed</string>
     <string name="local_kb_recommended_description">Open-source question bank: %1$s (MIT License). Only formal data files are bundled. Deleting it will not restore it automatically; you can re-import it manually here.</string>
     <string name="local_kb_recommended_meta">Source commit: %1$s · License: MIT · Built-in snapshot</string>
@@ -93,6 +109,10 @@
     <string name="local_kb_recommended_action_refreshing">Checking…</string>
     <string name="local_kb_recommend_title">Recommended for your Resume &amp; JD</string>
     <string name="local_kb_recommend_subtitle">Offline ranking across enabled question banks · no network needed</string>
+    <string name="local_kb_recommend_entry_summary" tools:ignore="PluralsCandidate">Matched %1$d categories · %2$d high-relevance questions</string>
+    <string name="local_kb_recommend_entry_action">View recommended questions</string>
+    <string name="local_kb_recommend_page_title">Recommended questions</string>
+    <string name="local_kb_recommend_back">Back</string>
     <string name="local_kb_recommend_empty_profile">Add a Resume or JD on the Prepare screen to get question recommendations matched to your background.</string>
     <string name="local_kb_recommend_no_match">No matching questions found in the enabled question banks.</string>
     <string name="local_kb_recommend_no_libraries">No enabled question bank with questions yet. Import or enable a question bank first.</string>
@@ -100,10 +120,14 @@
     <string name="local_kb_recommend_categories_title">Matched categories</string>
     <string name="local_kb_recommend_questions_title">Recommended questions</string>
     <string name="local_kb_recommend_all_categories">All</string>
+    <string name="local_kb_recommend_chip_count">%1$s · %2$d</string>
+    <string name="local_kb_recommend_questions_count" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="local_kb_recommend_score_badge">Match %1$s</string>
     <string name="local_kb_recommend_category_meta" tools:ignore="PluralsCandidate">%1$d questions · score %2$s</string>
     <string name="local_kb_recommend_question_meta">%1$s · score %2$s</string>
     <string name="local_kb_recommend_jd_badge">JD: %1$s</string>
     <string name="local_kb_recommend_resume_badge">Resume: %1$s</string>
     <string name="local_kb_recommend_action_expand">View answer</string>
     <string name="local_kb_recommend_action_collapse">Hide answer</string>
+    <string name="local_kb_recommend_answer_label">Reference answer</string>
 </resources>

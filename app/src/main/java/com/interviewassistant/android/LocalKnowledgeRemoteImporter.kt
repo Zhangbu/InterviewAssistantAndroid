@@ -44,8 +44,38 @@ internal sealed interface KnowledgeHttpResult {
     ) : KnowledgeHttpResult
 }
 
+internal sealed interface KnowledgeHttpBytesResult {
+    data class Success(
+        val statusCode: Int,
+        val bytes: ByteArray,
+        val contentType: String = "",
+        val location: String = "",
+    ) : KnowledgeHttpBytesResult
+
+    data class Failure(
+        val reason: KnowledgeImportFailure,
+        val httpStatus: Int? = null,
+    ) : KnowledgeHttpBytesResult
+}
+
 internal interface KnowledgeHttpClient {
     suspend fun get(url: String, maxBytes: Int, accept: String? = null): KnowledgeHttpResult
+
+    /**
+     * Fetches a bounded binary response body. Clients that support binary downloads (notably
+     * [OfficialRecommendedKnowledgeHttpClient]) override this to stream raw bytes without any
+     * UTF-8 decoding. The default keeps lightweight text-only test doubles source-compatible.
+     */
+    suspend fun getBytes(url: String, maxBytes: Int, accept: String? = null): KnowledgeHttpBytesResult =
+        when (val result = get(url, maxBytes, accept)) {
+            is KnowledgeHttpResult.Failure -> KnowledgeHttpBytesResult.Failure(result.reason, result.httpStatus)
+            is KnowledgeHttpResult.Success -> KnowledgeHttpBytesResult.Success(
+                statusCode = result.statusCode,
+                bytes = if (result.statusCode in 200..299) result.body.toByteArray(Charsets.UTF_8) else ByteArray(0),
+                contentType = result.contentType,
+                location = result.location,
+            )
+        }
 }
 
 internal class PublicOnlyKnowledgeDns(
@@ -230,8 +260,13 @@ internal class KnowledgeProxyBlockedException(message: String) : InterruptedIOEx
 
 /**
  * Wraps the ambient/system proxy policy without overriding it. Direct selections remain direct;
- * any configured proxy (or an empty/undecidable selection) fails closed before connecting, because
- * a proxy resolves and reaches the target itself and the client cannot verify its actual IP is public.
+ * any configured proxy fails closed before connecting because a proxy resolves and reaches the
+ * target itself and the client cannot verify its actual IP is public. The single exception is the
+ * fixed official recommended question-bank repository over HTTPS (see
+ * [KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl]): its host and repository path are
+ * compile-time constants, TLS still authenticates the official host, and no user-controlled host
+ * or non-official repository path can reach the proxy. Generic imports and redirect hops remain
+ * fail-closed.
  */
 internal class DirectOnlyKnowledgeProxySelector(
     private val delegate: ProxySelector,
@@ -245,10 +280,18 @@ internal class DirectOnlyKnowledgeProxySelector(
         } catch (_: Exception) {
             throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
         }
-        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+        if (selected.isNullOrEmpty()) {
             throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
         }
-        return listOf(Proxy.NO_PROXY)
+        if (selected.all { it.type() == Proxy.Type.DIRECT }) {
+            return listOf(Proxy.NO_PROXY)
+        }
+        val officialRecommendedHttps = uri.toHttpUrlOrNull()
+            ?.let(KnowledgeProxyPolicy::isOfficialRecommendedUpdateUrl) == true
+        if (officialRecommendedHttps && selected.all { it.type() == Proxy.Type.HTTP }) {
+            return selected
+        }
+        throw KnowledgeProxyBlockedException(PROXY_UNVERIFIABLE_MESSAGE)
     }
 
     override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
@@ -261,6 +304,34 @@ internal class DirectOnlyKnowledgeProxySelector(
 }
 
 internal object KnowledgeProxyPolicy {
+    private val officialCommitPattern = Regex("[0-9a-f]{40}")
+
+    /**
+     * Fixed compile-time allowlist for the built-in recommended question bank. Only the exact
+     * HTTPS endpoints used by [GitHubRecommendedKnowledgeRemoteFetcher] (the official smart Git
+     * HTTP `info/refs` advertisement for `main` and the fixed-commit `codeload` ZIP archive) may
+     * use the ambient system HTTP proxy. No user-controlled host, repository path or query can
+     * reach the proxy, and TLS certificate validation still authenticates the official GitHub
+     * hostname.
+     */
+    fun isOfficialRecommendedUpdateUrl(url: HttpUrl): Boolean {
+        if (url.scheme != "https" || url.port != 443) return false
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null) return false
+        val repo = RecommendedKnowledgeBank.REPOSITORY_FULL_NAME
+        return when (url.host) {
+            "github.com" ->
+                url.encodedPath == "/$repo.git/info/refs" &&
+                    url.encodedQuery == "service=git-upload-pack"
+            "codeload.github.com" -> {
+                val prefix = "/$repo/zip/"
+                url.encodedQuery == null &&
+                    url.encodedPath.startsWith(prefix) &&
+                    officialCommitPattern.matches(url.encodedPath.removePrefix(prefix))
+            }
+            else -> false
+        }
+    }
+
     /** Returns an explicit refusal reason when the ambient proxy route cannot be verified. */
     fun blockMessage(client: OkHttpClient, url: HttpUrl): String? {
         val explicitProxy = client.proxy
@@ -279,10 +350,16 @@ internal object KnowledgeProxyPolicy {
         } catch (_: Exception) {
             return PROXY_UNVERIFIABLE_MESSAGE
         }
-        if (selected.isNullOrEmpty() || selected.any { it.type() != Proxy.Type.DIRECT }) {
+        if (selected.isNullOrEmpty()) {
             return PROXY_UNVERIFIABLE_MESSAGE
         }
-        return null
+        if (selected.all { it.type() == Proxy.Type.DIRECT }) {
+            return null
+        }
+        if (isOfficialRecommendedUpdateUrl(url) && selected.all { it.type() == Proxy.Type.HTTP }) {
+            return null
+        }
+        return PROXY_UNVERIFIABLE_MESSAGE
     }
 
     private fun Throwable?.isKnowledgeProxyBlocked(): Boolean {
@@ -309,82 +386,7 @@ internal class OkHttpKnowledgeHttpClient(
         if (KnowledgeProxyPolicy.blockMessage(client, request.url) != null) {
             return KnowledgeHttpResult.Failure(KnowledgeImportFailure.PROXY_UNVERIFIABLE)
         }
-        return suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (!continuation.isActive) return
-                    val reason = when {
-                        KnowledgeProxyPolicy.isProxyBlocked(e) -> KnowledgeImportFailure.PROXY_UNVERIFIABLE
-                        e is SocketTimeoutException ||
-                            (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true) ->
-                            KnowledgeImportFailure.TIMEOUT
-                        else -> KnowledgeImportFailure.NETWORK
-                    }
-                    continuation.resume(KnowledgeHttpResult.Failure(reason))
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        if (!continuation.isActive) return
-                        val contentType = res.header("Content-Type").orEmpty()
-                        val status = res.code
-                        if (status !in 200..299) {
-                            continuation.resume(
-                                KnowledgeHttpResult.Success(
-                                    statusCode = status,
-                                    body = "",
-                                    contentType = contentType,
-                                    location = res.header("Location").orEmpty(),
-                                ),
-                            )
-                            return
-                        }
-                        val declaredLength = res.header("Content-Length")?.toLongOrNull()
-                        if (declaredLength != null && declaredLength > maxBytes) {
-                            continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
-                            return
-                        }
-                        try {
-                            val body = res.body
-                            if (body == null) {
-                                continuation.resume(KnowledgeHttpResult.Success(status, "", contentType))
-                                return
-                            }
-                            val output = ByteArrayOutputStream()
-                            val buffer = ByteArray(8_192)
-                            val input = body.byteStream()
-                            while (true) {
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                if (output.size() + count > maxBytes) {
-                                    call.cancel()
-                                    if (continuation.isActive) {
-                                        continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
-                                    }
-                                    return
-                                }
-                                output.write(buffer, 0, count)
-                            }
-                            val text = output.toByteArray().toString(Charsets.UTF_8)
-                            if (continuation.isActive) {
-                                continuation.resume(KnowledgeHttpResult.Success(status, text, contentType))
-                            }
-                        } catch (error: IOException) {
-                            if (!continuation.isActive) return
-                            val reason = if (error is SocketTimeoutException) KnowledgeImportFailure.TIMEOUT
-                            else KnowledgeImportFailure.NETWORK
-                            continuation.resume(KnowledgeHttpResult.Failure(reason, status))
-                        } catch (error: Exception) {
-                            if (continuation.isActive) {
-                                continuation.resume(KnowledgeHttpResult.Failure(KnowledgeImportFailure.NETWORK, status))
-                            }
-                        }
-                    }
-                }
-            })
-        }
+        return executeKnowledgeGet(client, request, maxBytes)
     }
 
     companion object {
@@ -392,8 +394,8 @@ internal class OkHttpKnowledgeHttpClient(
             base: OkHttpClient = InterviewNetwork.client,
         ): OkHttpClient.Builder = base.newBuilder()
             // Respect the ambient/system proxy policy instead of overriding it with Proxy.NO_PROXY.
-            // When a proxy is configured we cannot verify the proxy's actual target address, so the
-            // wrapped selector fails closed before opening any connection (and preflight reports it).
+            // Generic targets fail closed when a proxy is configured; only the fixed official
+            // recommended-bank HTTPS endpoints are allowed through the system HTTP proxy.
             .proxySelector(DirectOnlyKnowledgeProxySelector(base.proxySelector))
             // Redirects are resolved explicitly so every hop is validated as a public URL and
             // re-checks the ambient proxy policy.
@@ -424,6 +426,204 @@ internal class OkHttpKnowledgeHttpClient(
             return builder.get().build()
         }
     }
+}
+
+/**
+ * Dedicated HTTP client for the built-in official recommended question bank only.
+ *
+ * OkHttp's real [okhttp3.RouteSelector] calls `ProxySelector.select(Address.url.toUri())`, which
+ * contains only the root path (for example `https://github.com/`), so the generic importer's
+ * path-exact [DirectOnlyKnowledgeProxySelector] and [PublicOnlyKnowledgeDns] cannot be used for the
+ * fixed official repository. This client hard-validates the full [Request.url] against the
+ * compile-time exact official endpoint allowlist before any network activity (any non-official
+ * target returns [KnowledgeImportFailure.INVALID_INPUT] with zero selector/DNS/socket activity),
+ * and then uses the standard system network stack from [InterviewNetwork.client] (system default
+ * [ProxySelector] and system default [Dns], compatible with HTTP proxies, SOCKS, Clash TUN/Fake-IP
+ * and direct connections). Redirects remain disabled, and timeouts/byte limits/archive validation
+ * are preserved by [GitHubRecommendedKnowledgeRemoteFetcher]. [getBytes] streams raw binary
+ * responses (the codeload ZIP archive) without any text decoding.
+ */
+internal class OfficialRecommendedKnowledgeHttpClient(
+    private val client: OkHttpClient = defaultClient,
+) : KnowledgeHttpClient {
+    override suspend fun get(url: String, maxBytes: Int, accept: String?): KnowledgeHttpResult {
+        val request = buildRequest(url, accept)
+            ?: return KnowledgeHttpResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        // Hard gate before any selector, DNS lookup or socket activity: only exact official
+        // recommended-bank endpoints may pass through this dedicated client.
+        if (!KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(request.url)) {
+            return KnowledgeHttpResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        }
+        return executeKnowledgeGet(client, request, maxBytes)
+    }
+
+    override suspend fun getBytes(url: String, maxBytes: Int, accept: String?): KnowledgeHttpBytesResult {
+        val request = buildRequest(url, accept)
+            ?: return KnowledgeHttpBytesResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        // Same hard gate as get(): reject non-official targets before any network activity.
+        if (!KnowledgeProxyPolicy.isOfficialRecommendedUpdateUrl(request.url)) {
+            return KnowledgeHttpBytesResult.Failure(KnowledgeImportFailure.INVALID_INPUT)
+        }
+        return executeKnowledgeGetBytes(client, request, maxBytes)
+    }
+
+    companion object {
+        internal fun clientBuilder(
+            base: OkHttpClient = InterviewNetwork.client,
+        ): OkHttpClient.Builder = base.newBuilder()
+            // Keep the standard system ProxySelector and system Dns from InterviewNetwork.client.
+            // Do NOT install DirectOnlyKnowledgeProxySelector or PublicOnlyKnowledgeDns here.
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+
+        internal val defaultClient: OkHttpClient = clientBuilder().build()
+
+        internal fun buildRequest(url: String, accept: String? = null): Request? {
+            val parsed = url.toHttpUrlOrNull() ?: return null
+            if (parsed.scheme != "https" ||
+                parsed.username.isNotEmpty() ||
+                parsed.password.isNotEmpty()
+            ) {
+                return null
+            }
+            val builder = Request.Builder()
+                .url(parsed)
+                .header("User-Agent", "InterviewAssistantAndroid-LocalKnowledge")
+            if (!accept.isNullOrBlank()) builder.header("Accept", accept)
+            // Public sources only: never attach Authorization, cookies or user credentials.
+            return builder.get().build()
+        }
+    }
+}
+
+private sealed interface RawKnowledgeHttpResult {
+    data class Success(
+        val statusCode: Int,
+        val bytes: ByteArray,
+        val contentType: String,
+        val location: String,
+    ) : RawKnowledgeHttpResult
+
+    data class Failure(
+        val reason: KnowledgeImportFailure,
+        val httpStatus: Int? = null,
+    ) : RawKnowledgeHttpResult
+}
+
+private suspend fun executeKnowledgeRequest(
+    client: OkHttpClient,
+    request: Request,
+    maxBytes: Int,
+): RawKnowledgeHttpResult = suspendCancellableCoroutine { continuation ->
+    val call = client.newCall(request)
+    continuation.invokeOnCancellation { call.cancel() }
+    call.enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (!continuation.isActive) return
+            val reason = when {
+                KnowledgeProxyPolicy.isProxyBlocked(e) -> KnowledgeImportFailure.PROXY_UNVERIFIABLE
+                e is SocketTimeoutException ||
+                    (e is InterruptedIOException && e.message?.contains("timeout", ignoreCase = true) == true) ->
+                    KnowledgeImportFailure.TIMEOUT
+                else -> KnowledgeImportFailure.NETWORK
+            }
+            continuation.resume(RawKnowledgeHttpResult.Failure(reason))
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+                if (!continuation.isActive) return
+                val contentType = res.header("Content-Type").orEmpty()
+                val status = res.code
+                val location = res.header("Location").orEmpty()
+                if (status !in 200..299) {
+                    continuation.resume(
+                        RawKnowledgeHttpResult.Success(
+                            statusCode = status,
+                            bytes = ByteArray(0),
+                            contentType = contentType,
+                            location = location,
+                        ),
+                    )
+                    return
+                }
+                val declaredLength = res.header("Content-Length")?.toLongOrNull()
+                if (declaredLength != null && declaredLength > maxBytes) {
+                    continuation.resume(RawKnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
+                    return
+                }
+                try {
+                    val body = res.body
+                    if (body == null) {
+                        continuation.resume(
+                            RawKnowledgeHttpResult.Success(status, ByteArray(0), contentType, location),
+                        )
+                        return
+                    }
+                    val output = ByteArrayOutputStream()
+                    val buffer = ByteArray(8_192)
+                    val input = body.byteStream()
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (output.size() + count > maxBytes) {
+                            call.cancel()
+                            if (continuation.isActive) {
+                                continuation.resume(RawKnowledgeHttpResult.Failure(KnowledgeImportFailure.TOO_LARGE, status))
+                            }
+                            return
+                        }
+                        output.write(buffer, 0, count)
+                    }
+                    if (continuation.isActive) {
+                        continuation.resume(
+                            RawKnowledgeHttpResult.Success(status, output.toByteArray(), contentType, location),
+                        )
+                    }
+                } catch (error: IOException) {
+                    if (!continuation.isActive) return
+                    val reason = if (error is SocketTimeoutException) KnowledgeImportFailure.TIMEOUT
+                    else KnowledgeImportFailure.NETWORK
+                    continuation.resume(RawKnowledgeHttpResult.Failure(reason, status))
+                } catch (error: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resume(RawKnowledgeHttpResult.Failure(KnowledgeImportFailure.NETWORK, status))
+                    }
+                }
+            }
+        }
+    })
+}
+
+private suspend fun executeKnowledgeGet(
+    client: OkHttpClient,
+    request: Request,
+    maxBytes: Int,
+): KnowledgeHttpResult = when (val raw = executeKnowledgeRequest(client, request, maxBytes)) {
+    is RawKnowledgeHttpResult.Failure -> KnowledgeHttpResult.Failure(raw.reason, raw.httpStatus)
+    is RawKnowledgeHttpResult.Success -> KnowledgeHttpResult.Success(
+        statusCode = raw.statusCode,
+        body = if (raw.statusCode in 200..299) raw.bytes.toString(Charsets.UTF_8) else "",
+        contentType = raw.contentType,
+        location = raw.location,
+    )
+}
+
+private suspend fun executeKnowledgeGetBytes(
+    client: OkHttpClient,
+    request: Request,
+    maxBytes: Int,
+): KnowledgeHttpBytesResult = when (val raw = executeKnowledgeRequest(client, request, maxBytes)) {
+    is RawKnowledgeHttpResult.Failure -> KnowledgeHttpBytesResult.Failure(raw.reason, raw.httpStatus)
+    is RawKnowledgeHttpResult.Success -> KnowledgeHttpBytesResult.Success(
+        statusCode = raw.statusCode,
+        bytes = if (raw.statusCode in 200..299) raw.bytes else ByteArray(0),
+        contentType = raw.contentType,
+        location = raw.location,
+    )
 }
 
 internal data class GitHubRepoRef(

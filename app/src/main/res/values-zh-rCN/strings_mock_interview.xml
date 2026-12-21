@@ -21,6 +21,7 @@
     <string name="mock_interview_rag_preparing">正在准备题库；本次只发送岗位与 JD 技术关键词，最长等待 2 分钟。</string>
     <string name="mock_interview_rag_prepared">题库已准备就绪；出题时会复用本场命中结果。</string>
     <string name="mock_interview_rag_cancelled">题库准备已取消；可以稍后重试。</string>
+    <string name="mock_interview_question_bank_cards_hint">练习入口：使用本地知识库中的题库闪卡式刷题，左右滑动切题、点击卡片显隐答案、底部三档掌握度；掌握度单独保存在本机，不会改动本场题目、回答或正式模拟面试记录。</string>
     <!-- 顶部与导航 -->
     <string name="mock_interview_title">模拟面试</string>
     <string name="mock_interview_subtitle">先出题、逐题作答，结束后生成总评与逐题复盘。</string>
@@ -63,6 +64,7 @@
 
     <string name="mock_interview_setup_materials_section">面试资料与岗位描述</string>
     <string name="mock_interview_setup_materials_subtitle">可选择已有简历与项目资料，或粘贴岗位 JD；原资料不会被改动。</string>
+    <string name="mock_interview_setup_materials_collapsed_hint">简历、项目与 JD（可选）</string>
     <string name="mock_interview_label_resume_picker">简历</string>
     <string name="mock_interview_option_no_resume">暂不选用</string>
     <string name="mock_interview_action_import_resume">导入简历</string>
@@ -202,6 +204,7 @@
     <!-- 面试官角色 / 难度 / 压力模式 / 语音设置 -->
     <string name="mock_interview_setup_style_section">面试官与难度</string>
     <string name="mock_interview_setup_style_subtitle">选择面试官视角、题目难度、压力模式和朗读方式。</string>
+    <string name="mock_interview_setup_style_collapsed_hint">面试官、难度、压力与语音</string>
     <string name="mock_interview_label_interviewer_role">面试官角色</string>
     <string name="mock_interview_role_technical">技术面试官</string>
     <string name="mock_interview_role_hr">HR 面试官</string>
@@ -244,6 +247,7 @@
     <string name="mock_interview_source_knowledge">本地知识库</string>
     <string name="mock_interview_source_question_bank">题库参考</string>
     <string name="mock_interview_source_follow_up">动态追问</string>
+    <string name="mock_interview_source_study_book">错题本</string>
 
     <!-- 多维评分 / 表达反馈 / 弱项训练 -->
     <string name="mock_interview_report_dimensions_title">多维评分</string>

@@ -76,6 +76,14 @@ internal fun SchemeBMaterialsSubPage(
     var previewProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var showProjectSummary by rememberSaveable { mutableStateOf(false) }
     var removeProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    var resumeExpanded by rememberSaveable { mutableStateOf(false) }
+    var jdExpanded by rememberSaveable { mutableStateOf(false) }
+    var projectsExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = resumeExpanded || jdExpanded || projectsExpanded) {
+        resumeExpanded = false
+        jdExpanded = false
+        projectsExpanded = false
+    }
 
     projects.documents.firstOrNull { it.id == previewProjectId }?.let { document ->
         AlertDialog(
@@ -172,9 +180,23 @@ internal fun SchemeBMaterialsSubPage(
                 )
             }
 
-            // Resume card
-            SchemeBCard(
+            // Resume card (compact summary by default; expand to manage or import)
+            val selectedResume = session.resumes.firstOrNull { it.id == session.selectedResumeId }
+                ?: session.resumes.firstOrNull()
+            val resumeSubtitle = if (selectedResume == null) {
+                stringResource(R.string.ui_b_materials_resume_empty_summary)
+            } else {
+                stringResource(
+                    R.string.ui_b_materials_resume_summary,
+                    selectedResume.name,
+                    session.resumes.size,
+                )
+            }
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.ui_b_materials_resume_card_title),
+                subtitle = resumeSubtitle,
+                expanded = resumeExpanded,
+                onToggle = { resumeExpanded = !resumeExpanded },
                 trailing = {
                     Text(
                         text = stringResource(R.string.ui_b_materials_resume_formats_badge),
@@ -307,9 +329,17 @@ internal fun SchemeBMaterialsSubPage(
                 )
             }
 
-            // JD & OCR card
-            SchemeBCard(
+            // JD & OCR card (compact summary by default; expand to edit or recognize screenshots)
+            val jdSubtitle = if (session.jd.isBlank()) {
+                stringResource(R.string.ui_b_materials_jd_summary_empty)
+            } else {
+                stringResource(R.string.ui_b_materials_jd_summary_filled, session.jd.length)
+            }
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.ui_b_materials_jd_card_title),
+                subtitle = jdSubtitle,
+                expanded = jdExpanded,
+                onToggle = { jdExpanded = !jdExpanded },
                 trailing = {
                     SchemeBStatusPill(
                         label = stringResource(R.string.ui_b_materials_jd_offline_badge),
@@ -339,9 +369,11 @@ internal fun SchemeBMaterialsSubPage(
             }
 
             // Project library card
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.ui_b_materials_projects_count_title, projects.documents.size),
                 subtitle = stringResource(R.string.ui_b_materials_projects_local_hint),
+                expanded = projectsExpanded,
+                onToggle = { projectsExpanded = !projectsExpanded },
             ) {
                 if (projects.notice.isNotBlank()) {
                     Text(
@@ -467,6 +499,20 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
     var diagActionError by remember { mutableStateOf("") }
     var playingSegment by remember { mutableStateOf<String?>(null) }
     var localPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var permissionsExpanded by rememberSaveable { mutableStateOf(false) }
+    var adbExpanded by rememberSaveable { mutableStateOf(false) }
+    var modelExpanded by rememberSaveable { mutableStateOf(false) }
+    var mediaExpanded by rememberSaveable { mutableStateOf(false) }
+    var diagRecExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(
+        enabled = permissionsExpanded || adbExpanded || modelExpanded || mediaExpanded || diagRecExpanded,
+    ) {
+        permissionsExpanded = false
+        adbExpanded = false
+        modelExpanded = false
+        mediaExpanded = false
+        diagRecExpanded = false
+    }
     // Shared recorder busy/finalizing state survives page recreation, and continued polling refreshes
     // export readiness after a service-initiated asynchronous stop finishes flushing to disk.
     LaunchedEffect(diagnostics) {
@@ -594,7 +640,17 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // 1. System permissions (runtime single-state per permission)
-            SchemeBCard(title = stringResource(R.string.ui_b_diag_permissions_title)) {
+            val grantedPermissionCount = listOf(hasMic, hasNotif, hasOverlay).count { it }
+            SchemeBCollapsibleCard(
+                title = stringResource(R.string.ui_b_diag_permissions_title),
+                subtitle = stringResource(
+                    R.string.ui_b_diag_permissions_summary,
+                    grantedPermissionCount,
+                    3,
+                ),
+                expanded = permissionsExpanded,
+                onToggle = { permissionsExpanded = !permissionsExpanded },
+            ) {
                 PermissionRow(
                     title = stringResource(R.string.ui_b_perm_mic_title),
                     granted = hasMic,
@@ -623,9 +679,15 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             }
 
             // 2. Wireless ADB / Shizuku meeting capture & recovery
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.ui_b_diag_adb_title),
-                subtitle = if (phoneSource == "BRIDGE") runtimeMessage(shizukuStatus()) else "",
+                subtitle = if (phoneSource == "BRIDGE") {
+                    runtimeMessage(shizukuStatus())
+                } else {
+                    stringResource(R.string.backend_embedded_adb)
+                },
+                expanded = adbExpanded,
+                onToggle = { adbExpanded = !adbExpanded },
             ) {
                 SchemeBSegmentedControl(
                     options = listOf(
@@ -697,9 +759,11 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             }
 
             // 3. Offline ASR Model (SenseVoiceSmall)
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.ui_b_diag_model_title),
                 subtitle = stringResource(R.string.ui_b_diag_model_subtitle),
+                expanded = modelExpanded,
+                onToggle = { modelExpanded = !modelExpanded },
             ) {
                 OfflineModelControls(
                     store = modelStore,
@@ -710,9 +774,11 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             }
 
             // 4. Standard Media Audio Capture fallback
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.section_media_capture_title),
                 subtitle = stringResource(R.string.section_media_capture_subtitle),
+                expanded = mediaExpanded,
+                onToggle = { mediaExpanded = !mediaExpanded },
             ) {
                 Text(
                     text = runtimeMessage(capture.message),
@@ -747,9 +813,15 @@ internal fun SchemeBCaptureDiagnosticsSubPage(
             }
 
             // LIVE-11: explicit, local-only spoken diagnostics (default off, bounded, export/delete/playback)
-            SchemeBCard(
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.diag_rec_title),
-                subtitle = if (diagSnapshot.recording) stringResource(R.string.diag_rec_active) else "",
+                subtitle = if (diagSnapshot.recording) {
+                    stringResource(R.string.diag_rec_active)
+                } else {
+                    stringResource(R.string.diag_rec_collapsed_hint)
+                },
+                expanded = diagRecExpanded,
+                onToggle = { diagRecExpanded = !diagRecExpanded },
             ) {
                 Text(
                     text = stringResource(R.string.diag_rec_privacy),

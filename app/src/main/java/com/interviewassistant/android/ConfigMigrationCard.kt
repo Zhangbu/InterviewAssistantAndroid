@@ -1,5 +1,6 @@
 package com.interviewassistant.android
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -23,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +72,8 @@ internal fun ConfigMigrationCard(
     var busy by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = expanded) { expanded = false }
 
     fun errorMessage(failure: Throwable): String = context.getString(configMigrationErrorResource(failure))
 
@@ -183,9 +187,11 @@ internal fun ConfigMigrationCard(
         importLauncher.launch(arrayOf("*/*"))
     }
 
-    SchemeBCard(
+    SchemeBCollapsibleCard(
         title = stringResource(R.string.config_migration_title),
-        subtitle = stringResource(R.string.config_migration_subtitle),
+        subtitle = stringResource(R.string.config_migration_collapsed_hint),
+        expanded = expanded,
+        onToggle = { expanded = !expanded },
     ) {
         Text(
             text = stringResource(R.string.config_migration_scope_note),

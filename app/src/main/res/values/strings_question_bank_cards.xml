@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="question_bank_cards_entry_title">Question-bank cards</string>
+    <string name="question_bank_cards_entry_stat_banks" tools:ignore="PluralsCandidate">%1$d banks</string>
+    <string name="question_bank_cards_entry_stat_questions" tools:ignore="PluralsCandidate">%1$d questions</string>
+    <string name="question_bank_cards_entry_stat_mastered" tools:ignore="PluralsCandidate">%1$d mastered</string>
+    <string name="question_bank_cards_entry_subtitle">Pick a bank and study one flashcard at a time: swipe left or right to switch questions, tap the card to reveal the reference answer, and mark three-level mastery from the bottom dock.</string>
+    <string name="question_bank_cards_entry_summary" tools:ignore="PluralsCandidate">%1$d banks · %2$d questions · %3$d mastered</string>
+    <string name="question_bank_cards_entry_empty">No question banks to browse yet. Import a JSON question bank in Local Knowledge Base first.</string>
+    <string name="question_bank_cards_entry_action">Open question-bank cards</string>
+
+    <string name="question_bank_cards_title">Question-bank cards</string>
+    <string name="question_bank_cards_back">Back</string>
+    <string name="question_bank_cards_back_to_banks">Question banks</string>
+    <string name="question_bank_cards_picker_title">Choose a question bank</string>
+    <string name="question_bank_cards_picker_subtitle">Pick a bank to start swiping through flashcards. Tap a card to reveal its reference answer.</string>
+    <string name="question_bank_cards_picker_empty_title">No question banks yet</string>
+    <string name="question_bank_cards_picker_empty_body">Import a JSON question bank in Local Knowledge Base first, then come back to browse it here.</string>
+    <string name="question_bank_cards_picker_privacy">Mastery is stored only on this device. It is never written into formal mock-interview history or auto-added to the Wrong-Question Book, and each question bank keeps its own mastery.</string>
+    <string name="question_bank_cards_bank_meta" tools:ignore="PluralsCandidate">%1$s · %2$d questions · %3$d mastered</string>
+
+    <string name="question_bank_cards_question_position">%1$d / %2$d</string>
+    <string name="question_bank_cards_progress_summary">Mastered %1$d · Learning %2$d</string>
+    <string name="question_bank_cards_switch_bank">Switch question bank</string>
+    <string name="question_bank_cards_difficulty_easy">Easy</string>
+    <string name="question_bank_cards_difficulty_medium">Medium</string>
+    <string name="question_bank_cards_difficulty_hard">Hard</string>
+    <string name="question_bank_cards_tap_to_reveal">Tap card to reveal reference answer</string>
+    <string name="question_bank_cards_tap_to_hide">Tap card to hide answer</string>
+    <string name="question_bank_cards_answer_label">Reference answer</string>
+    <string name="question_bank_cards_no_answer">No reference answer</string>
+    <string name="question_bank_cards_mastery_new">Not mastered</string>
+    <string name="question_bank_cards_mastery_learning">Learning</string>
+    <string name="question_bank_cards_mastery_mastered">Mastered</string>
+    <string name="question_bank_cards_previous">Previous question</string>
+    <string name="question_bank_cards_next">Next question</string>
+    <string name="question_bank_cards_swipe_hint">Swipe left or right to switch questions</string>
+    <string name="question_bank_cards_practice_note">Self-study only: no rating or scheduling, and no impact on formal mock interviews.</string>
+    <string name="question_bank_cards_error">Question-bank card error: %1$s</string>
+    <string name="question_bank_cards_storage_corrupted">The local question-bank card mastery file is unreadable. Existing data was left untouched and saving is paused.</string>
+    <string name="question_bank_cards_action_reset_storage">Reset local card mastery storage</string>
+    <string name="question_bank_cards_empty_questions">This question bank has no questions.</string>
+</resources>

@@ -66,6 +66,8 @@ internal fun HistoryTabContent(
     var kindFilterKey by rememberSaveable { mutableStateOf("all") }
     var editingActiveMeta by rememberSaveable { mutableStateOf(false) }
     var activeMetaDialogError by rememberSaveable { mutableStateOf<String?>(null) }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = searchExpanded) { searchExpanded = false }
 
     val kindFilter = when (kindFilterKey) {
         "live" -> InterviewSessionKind.LIVE
@@ -259,7 +261,16 @@ internal fun HistoryTabContent(
         }
 
         // Full-Text Search & Filter Card (HIS-07)
-        SchemeBCard {
+        SchemeBCollapsibleCard(
+            title = stringResource(R.string.history_search_section_title),
+            subtitle = if (query.isNotBlank()) {
+                stringResource(R.string.history_search_count, matches.size)
+            } else {
+                stringResource(R.string.history_search_section_summary)
+            },
+            expanded = searchExpanded,
+            onToggle = { searchExpanded = !searchExpanded },
+        ) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -482,6 +493,7 @@ internal fun HistorySessionDetailScreen(
     onExportSession: (InterviewHistorySession, HistoryExportFormat) -> Unit,
     onOpenPrivacySettings: () -> Unit,
     onBack: () -> Unit,
+    studyBookController: StudyBookController? = null,
 ) {
     BackHandler(onBack = onBack)
     val palette = schemeBColors()
@@ -715,6 +727,7 @@ internal fun HistorySessionDetailScreen(
                     currentIndex = safeIndex,
                     onSelectIndex = { currentQuestionIndex = it },
                     onEditCandidateAnswer = { turnId -> editingTurnId = turnId },
+                    studyBookController = studyBookController,
                 )
                 "review" -> WholeSessionReviewSection(
                     session = session,
@@ -748,6 +761,7 @@ private fun QuestionByQuestionSection(
     currentIndex: Int,
     onSelectIndex: (Int) -> Unit,
     onEditCandidateAnswer: (String) -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val palette = schemeBColors()
     if (session.turns.isEmpty()) {
@@ -964,6 +978,17 @@ private fun QuestionByQuestionSection(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+        }
+
+        studyBookController?.let { controller ->
+            StudyFavoriteButton(
+                controller = controller,
+                question = turn.question,
+                answer = turn.aiSuggestedAnswer.ifBlank { turn.candidateActualAnswer },
+                sourceType = StudySourceType.HISTORY,
+                sourceId = "${session.id}:${turn.id}",
+                sourceTitle = stringResource(R.string.study_book_source_history_title),
+            )
         }
 
         // 3. Per-question AI review feedback (if generated)
@@ -1278,6 +1303,14 @@ internal fun HistorySettingsScreen(
     val state by historyController.state.collectAsState()
     var showExportPrivacyConfirm by rememberSaveable { mutableStateOf(false) }
     var retentionNotice by rememberSaveable { mutableStateOf("") }
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    var retentionExpanded by rememberSaveable { mutableStateOf(false) }
+    var backupExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = privacyExpanded || retentionExpanded || backupExpanded) {
+        privacyExpanded = false
+        retentionExpanded = false
+        backupExpanded = false
+    }
 
     if (showExportPrivacyConfirm) {
         AlertDialog(
@@ -1433,7 +1466,19 @@ internal fun HistorySettingsScreen(
             }
 
             // Recording & Transcript Timeline Authorization (HIS-03 & HIS-10)
-            SchemeBCard {
+            val privacyStatusSummary = stringResource(
+                if (state.recordingEnabled) R.string.history_status_recording_on
+                else R.string.history_status_recording_off,
+            ) + " · " + stringResource(
+                if (state.transcriptTimelineAuthorized) R.string.history_status_timeline_on
+                else R.string.history_status_timeline_off,
+            )
+            SchemeBCollapsibleCard(
+                title = stringResource(R.string.history_settings_privacy_section_title),
+                subtitle = privacyStatusSummary,
+                expanded = privacyExpanded,
+                onToggle = { privacyExpanded = !privacyExpanded },
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1497,10 +1542,25 @@ internal fun HistorySettingsScreen(
             val purgedMsgTemplate = stringResource(R.string.history_retention_purged_notice, 0)
             val updatedMsg = stringResource(R.string.history_retention_updated_notice)
             var retentionNoticeIsError by rememberSaveable { mutableStateOf(false) }
-            SchemeBCard(
+            val currentRetentionLabel = stringResource(
+                when (state.retentionPolicy) {
+                    HistoryRetentionPolicy.DAYS_7 -> R.string.history_retention_7d
+                    HistoryRetentionPolicy.DAYS_30 -> R.string.history_retention_30d
+                    HistoryRetentionPolicy.DAYS_90 -> R.string.history_retention_90d
+                    HistoryRetentionPolicy.FOREVER -> R.string.history_retention_forever
+                },
+            )
+            SchemeBCollapsibleCard(
                 title = stringResource(R.string.history_settings_retention_title),
-                subtitle = stringResource(R.string.history_settings_retention_desc),
+                subtitle = stringResource(R.string.history_retention_current, currentRetentionLabel),
+                expanded = retentionExpanded,
+                onToggle = { retentionExpanded = !retentionExpanded },
             ) {
+                Text(
+                    text = stringResource(R.string.history_settings_retention_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
                 SchemeBSegmentedControl(
                     options = listOf(
                         HistoryRetentionPolicy.DAYS_7.wireValue to stringResource(R.string.history_retention_7d),
@@ -1535,7 +1595,12 @@ internal fun HistorySettingsScreen(
             }
 
             // Cross-device Backup & Restore (HIS-09)
-            SchemeBCard(title = stringResource(R.string.history_backup_card_title)) {
+            SchemeBCollapsibleCard(
+                title = stringResource(R.string.history_backup_card_title),
+                subtitle = stringResource(R.string.history_backup_collapsed_hint),
+                expanded = backupExpanded,
+                onToggle = { backupExpanded = !backupExpanded },
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),

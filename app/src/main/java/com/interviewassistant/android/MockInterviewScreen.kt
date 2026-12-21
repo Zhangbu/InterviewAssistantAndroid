@@ -1,10 +1,13 @@
 package com.interviewassistant.android
 
 import android.text.format.DateUtils
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,10 +94,19 @@ internal fun MockInterviewScreen(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
     modifier: Modifier = Modifier,
+    studyBookController: StudyBookController? = null,
+    localKnowledgeController: LocalKnowledgeController? = null,
+    questionBankCardController: QuestionBankCardController? = null,
 ) {
     val focusManager = LocalFocusManager.current
     var showEvaluateDialog by rememberSaveable { mutableStateOf(false) }
     var deleteSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showQuestionBankCards by rememberSaveable { mutableStateOf(false) }
+    val knowledgeLibraries = if (localKnowledgeController != null) {
+        localKnowledgeController.state.collectAsState().value.libraries
+    } else {
+        emptyList()
+    }
 
     val willEvaluate = state.canEvaluate
     if (showEvaluateDialog && state.stage == MockInterviewUiStage.ANSWERING && state.canFinishSession) {
@@ -192,11 +205,12 @@ internal fun MockInterviewScreen(
         )
     }
 
-    Surface(
-        modifier = modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
-    ) {
-        Column(
+    Box(modifier = modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
@@ -287,6 +301,9 @@ internal fun MockInterviewScreen(
                                 }
                                 onAction(action)
                             },
+                            questionBankLibraries = knowledgeLibraries,
+                            questionBankCardController = questionBankCardController,
+                            onOpenQuestionBankCards = { showQuestionBankCards = true },
                         )
 
                         MockInterviewUiStage.GENERATING -> MockInterviewProgressContent(
@@ -310,6 +327,7 @@ internal fun MockInterviewScreen(
                                 focusManager.clearFocus()
                                 showEvaluateDialog = true
                             },
+                            studyBookController = studyBookController,
                         )
 
                         MockInterviewUiStage.EVALUATING -> MockInterviewProgressContent(
@@ -327,6 +345,7 @@ internal fun MockInterviewScreen(
                         MockInterviewUiStage.REPORT -> MockInterviewReportContent(
                             state = state,
                             onAction = onAction,
+                            studyBookController = studyBookController,
                         )
                     }
                 }
@@ -334,6 +353,25 @@ internal fun MockInterviewScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
+    if (showQuestionBankCards && questionBankCardController != null) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            QuestionBankCardScreen(
+                libraries = knowledgeLibraries,
+                controller = questionBankCardController,
+                onBack = { showQuestionBankCards = false },
+            )
+        }
+    }
     }
 }
 
@@ -574,9 +612,18 @@ private fun MockInterviewNoticeBanner(
 private fun MockInterviewSetupContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
+    questionBankLibraries: List<KnowledgeLibrary> = emptyList(),
+    questionBankCardController: QuestionBankCardController? = null,
+    onOpenQuestionBankCards: () -> Unit = {},
 ) {
     val settings = state.settings
     val editable = !state.isSubmitting
+    var materialsExpanded by rememberSaveable { mutableStateOf(false) }
+    var styleExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = materialsExpanded || styleExpanded) {
+        materialsExpanded = false
+        styleExpanded = false
+    }
 
     MockSectionCard(
         title = stringResource(R.string.mock_interview_setup_role_section),
@@ -639,10 +686,17 @@ private fun MockInterviewSetupContent(
         }
     }
 
-    MockSectionCard(
+    MockCollapsibleSectionCard(
         title = stringResource(R.string.mock_interview_setup_materials_section),
-        subtitle = stringResource(R.string.mock_interview_setup_materials_subtitle),
+        subtitle = stringResource(R.string.mock_interview_setup_materials_collapsed_hint),
+        expanded = materialsExpanded,
+        onToggle = { materialsExpanded = !materialsExpanded },
     ) {
+        Text(
+            text = stringResource(R.string.mock_interview_setup_materials_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(
             text = stringResource(R.string.mock_interview_label_resume_picker),
             style = MaterialTheme.typography.labelLarge,
@@ -747,10 +801,17 @@ private fun MockInterviewSetupContent(
         }
     }
 
-    MockSectionCard(
+    MockCollapsibleSectionCard(
         title = stringResource(R.string.mock_interview_setup_style_section),
-        subtitle = stringResource(R.string.mock_interview_setup_style_subtitle),
+        subtitle = stringResource(R.string.mock_interview_setup_style_collapsed_hint),
+        expanded = styleExpanded,
+        onToggle = { styleExpanded = !styleExpanded },
     ) {
+        Text(
+            text = stringResource(R.string.mock_interview_setup_style_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = stringResource(R.string.mock_interview_label_interviewer_role),
@@ -925,6 +986,20 @@ private fun MockInterviewSetupContent(
         Text(stringResource(R.string.mock_interview_rag_prepare_hint),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
+        questionBankCardController?.let { cardController ->
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            Text(
+                text = stringResource(R.string.mock_interview_question_bank_cards_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            QuestionBankCardEntryCard(
+                libraries = questionBankLibraries,
+                controller = cardController,
+                onOpen = onOpenQuestionBankCards,
+            )
+        }
+
         if (!settings.hasAnyMaterialOrRole) {
             Text(
                 text = stringResource(R.string.mock_interview_generate_blocker_material),
@@ -999,6 +1074,7 @@ private fun MockInterviewAnsweringContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
     onRequestEvaluateConfirmation: () -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val focusManager = LocalFocusManager.current
     val question = state.currentQuestion
@@ -1097,6 +1173,16 @@ private fun MockInterviewAnsweringContent(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
             )
+            studyBookController?.let { controller ->
+                StudyFavoriteButton(
+                    controller = controller,
+                    question = question.text,
+                    answer = draft,
+                    sourceType = StudySourceType.MOCK,
+                    sourceId = "${state.sessionId.orEmpty()}:${question.id}",
+                    sourceTitle = stringResource(R.string.study_book_source_mock_title),
+                )
+            }
 
             when {
                 state.isSpeaking -> Text(
@@ -1715,6 +1801,7 @@ private fun VoiceDictationPanel(
 private fun MockInterviewReportContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val report = state.report
     if (report == null || !report.isValidated) {
@@ -1742,6 +1829,14 @@ private fun MockInterviewReportContent(
 
     val palette = mockSemanticColors()
     val scoreTone = scoreColors(report.overallScore, palette)
+    var dimensionsExpanded by rememberSaveable { mutableStateOf(false) }
+    var weaknessesExpanded by rememberSaveable { mutableStateOf(false) }
+    var strengthsExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = dimensionsExpanded || weaknessesExpanded || strengthsExpanded) {
+        dimensionsExpanded = false
+        weaknessesExpanded = false
+        strengthsExpanded = false
+    }
 
     // Overall score & summary card
     Card(
@@ -1827,9 +1922,11 @@ private fun MockInterviewReportContent(
     }
 
     report.dimensions?.let { dimensions ->
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_dimensions_title),
             subtitle = "",
+            expanded = dimensionsExpanded,
+            onToggle = { dimensionsExpanded = !dimensionsExpanded },
         ) {
             DimensionScoreRow(stringResource(R.string.mock_interview_dimension_technical), dimensions.technical)
             DimensionScoreRow(stringResource(R.string.mock_interview_dimension_logic), dimensions.logic)
@@ -1839,9 +1936,11 @@ private fun MockInterviewReportContent(
     }
 
     if (report.weaknesses.isNotEmpty()) {
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_weaknesses_title),
             subtitle = "",
+            expanded = weaknessesExpanded,
+            onToggle = { weaknessesExpanded = !weaknessesExpanded },
         ) {
             report.weaknesses.forEach { weakness ->
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1872,9 +1971,11 @@ private fun MockInterviewReportContent(
 
     // Strengths & Improvements card
     if (report.strengths.isNotEmpty() || report.improvements.isNotEmpty()) {
-        MockSectionCard(
+        MockCollapsibleSectionCard(
             title = stringResource(R.string.mock_interview_report_strengths_title),
             subtitle = "",
+            expanded = strengthsExpanded,
+            onToggle = { strengthsExpanded = !strengthsExpanded },
         ) {
             report.strengths.forEach { item ->
                 BulletRow(text = item, dotColor = palette.successAccent)
@@ -1906,7 +2007,7 @@ private fun MockInterviewReportContent(
     state.questions.forEachIndexed { index, question ->
         val itemReport = report.answerFor(question.id)
         val userAnswer = state.answerDrafts[question.id].orEmpty()
-        var expanded by rememberSaveable(question.id) { mutableStateOf(index == 0) }
+        var expanded by rememberSaveable(question.id) { mutableStateOf(false) }
         val itemScoreTone = itemReport?.let { scoreColors(it.score, palette) }
 
         Card(
@@ -1956,6 +2057,16 @@ private fun MockInterviewReportContent(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
+                studyBookController?.let { controller ->
+                    StudyFavoriteButton(
+                        controller = controller,
+                        question = question.text,
+                        answer = itemReport?.suggestedAnswer?.takeIf(String::isNotBlank) ?: userAnswer,
+                        sourceType = StudySourceType.MOCK,
+                        sourceId = "${state.sessionId.orEmpty()}:${question.id}",
+                        sourceTitle = stringResource(R.string.study_book_source_mock_title),
+                    )
+                }
 
                 TextButton(
                     onClick = { expanded = !expanded },
@@ -2440,6 +2551,24 @@ private fun MockSectionCard(
 }
 
 @Composable
+private fun MockCollapsibleSectionCard(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    SchemeBCollapsibleCard(
+        title = title,
+        subtitle = subtitle,
+        expanded = expanded,
+        onToggle = onToggle,
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun MockSegmentedControl(
     options: List<Pair<String, String>>,
     selected: String,
@@ -2531,6 +2660,7 @@ private fun questionSourceLabel(source: String): String = when (source) {
     MOCK_INTERVIEW_SOURCE_KNOWLEDGE -> stringResource(R.string.mock_interview_source_knowledge)
     MOCK_INTERVIEW_SOURCE_QUESTION_BANK -> stringResource(R.string.mock_interview_source_question_bank)
     MOCK_INTERVIEW_SOURCE_FOLLOW_UP -> stringResource(R.string.mock_interview_source_follow_up)
+    MOCK_INTERVIEW_SOURCE_STUDY_BOOK -> stringResource(R.string.mock_interview_source_study_book)
     else -> stringResource(R.string.mock_interview_source_ai)
 }
 

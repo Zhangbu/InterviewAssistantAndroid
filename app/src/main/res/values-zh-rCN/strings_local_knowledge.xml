@@ -6,6 +6,12 @@
     <string name="local_kb_live_sources_title">本地知识库来源</string>
     <string name="local_kb_page_title">本地知识库</string>
     <string name="local_kb_local_only_banner">本地导入与检索均在设备端完成，不会静默上传文档；仅本场选中的启用知识库参与检索。引用本地资料回答时，命中的片段正文、来源名称/路径与 URL 会作为参考发送给您当前选择的文本模型服务；不调用 OCR。</string>
+    <string name="local_kb_local_only_banner_title">本机存储与检索范围</string>
+    <string name="local_kb_library_expand_action">文档与管理</string>
+    <string name="local_kb_library_collapse_action">收起文档与管理</string>
+    <string name="local_kb_import_collapsed_hint">本地文件 · GitHub 仓库 · 网页正文</string>
+    <string name="local_kb_search_collapsed_hint">检索本场选中的已启用知识库</string>
+    <string name="local_kb_remote_sync_collapsed_hint">按需拉取远程导出的正文</string>
     <string name="local_kb_importing">正在导入…</string>
     <string name="local_kb_libraries_title">知识库列表</string>
     <string name="local_kb_libraries_summary">%1$d 个库 · %2$d 份文档 · %3$d 个片段</string>
@@ -77,6 +83,16 @@
     <string name="local_kb_dialog_delete_library_title">删除知识库“%1$s”？</string>
     <string name="local_kb_dialog_delete_library_body">其中的文档和片段会一并删除，后续检索不再召回。</string>
     <string name="local_kb_recommended_title">内置推荐题库</string>
+    <string name="local_kb_recommended_license_badge">MIT</string>
+    <string name="local_kb_recommended_source_badge">GitHub 来源</string>
+    <string name="local_kb_recommended_stat_questions">%1$d 题</string>
+    <string name="local_kb_recommended_stat_categories">%1$d 个分类</string>
+    <string name="local_kb_recommended_last_checked">最后检查：%1$s</string>
+    <string name="local_kb_recommended_never_checked">尚未检查更新</string>
+    <string name="local_kb_recommended_status_latest">已是最新版本</string>
+    <string name="local_kb_recommended_status_updated">已更新 · 新增 %1$d 题 · 更新 %2$d 题</string>
+    <string name="local_kb_recommended_action_retry">重试</string>
+    <string name="local_kb_recommended_action_start_flashcards">开始闪卡刷题</string>
     <string name="local_kb_recommended_subtitle">随包内置快照 · 无需粘贴或联网</string>
     <string name="local_kb_recommended_description">开源面试题库：%1$s（MIT 许可）。仅内置正式 data 题目文件；删除后不会自动恢复，可在此手动重新导入。</string>
     <string name="local_kb_recommended_meta">来源提交：%1$s · 许可：MIT · 内置快照</string>
@@ -93,6 +109,10 @@
     <string name="local_kb_recommended_action_refreshing">正在检查…</string>
     <string name="local_kb_recommend_title">按简历与 JD 推荐</string>
     <string name="local_kb_recommend_subtitle">离线匹配已启用的题库 · 无需联网</string>
+    <string name="local_kb_recommend_entry_summary">命中 %1$d 个分类 · %2$d 道高相关题目</string>
+    <string name="local_kb_recommend_entry_action">查看推荐题目</string>
+    <string name="local_kb_recommend_page_title">推荐题目</string>
+    <string name="local_kb_recommend_back">返回</string>
     <string name="local_kb_recommend_empty_profile">请先在「准备」页填写简历或 JD，即可按您的背景推荐题目。</string>
     <string name="local_kb_recommend_no_match">已启用的题库中没有匹配的题目。</string>
     <string name="local_kb_recommend_no_libraries">暂无可用的已启用题库，请先导入或启用题库。</string>
@@ -100,10 +120,14 @@
     <string name="local_kb_recommend_categories_title">匹配分类</string>
     <string name="local_kb_recommend_questions_title">推荐题目</string>
     <string name="local_kb_recommend_all_categories">全部</string>
+    <string name="local_kb_recommend_chip_count">%1$s · %2$d</string>
+    <string name="local_kb_recommend_questions_count">%1$d 题</string>
+    <string name="local_kb_recommend_score_badge">匹配分 %1$s</string>
     <string name="local_kb_recommend_category_meta">%1$d 题 · 匹配分 %2$s</string>
     <string name="local_kb_recommend_question_meta">%1$s · 匹配分 %2$s</string>
     <string name="local_kb_recommend_jd_badge">JD：%1$s</string>
     <string name="local_kb_recommend_resume_badge">简历：%1$s</string>
     <string name="local_kb_recommend_action_expand">查看答案</string>
     <string name="local_kb_recommend_action_collapse">收起答案</string>
+    <string name="local_kb_recommend_answer_label">参考答案</string>
 </resources>

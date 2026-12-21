@@ -2168,13 +2168,14 @@ internal class LocalKnowledgeController(
 
         fun create(context: Context): LocalKnowledgeController {
             val http = OkHttpKnowledgeHttpClient()
+            val officialRecommendedHttp = OfficialRecommendedKnowledgeHttpClient()
             return LocalKnowledgeController(
                 storage = JsonKnowledgeStorage(File(defaultStorageDirectory(context), "knowledge.json")),
                 remoteImporter = KnowledgeRemoteImporter(http),
                 pdfExtractor = AndroidKnowledgePdfExtractor(context),
                 semanticEncoder = HashedKnowledgeSemanticEncoder(),
                 recommendedBankProvider = AssetRecommendedKnowledgeSeedProvider.fromContext(context),
-                recommendedBankFetcher = GitHubRecommendedKnowledgeRemoteFetcher(http),
+                recommendedBankFetcher = GitHubRecommendedKnowledgeRemoteFetcher(officialRecommendedHttp),
             )
         }
 

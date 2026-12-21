@@ -1,0 +1,112 @@
+package com.interviewassistant.android
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Owns the local study book and commits every mutation only after the repository save succeeds.
+ * A corrupted store or failed save never replaces the previous in-memory or on-disk data.
+ */
+internal class StudyBookController(
+    private val repository: StudyBookRepository,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val idFactory: () -> String = ::newStudyQuestionId,
+) {
+    private val mutable = MutableStateFlow(StudyBookUiState())
+    val state = mutable.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    fun refresh() {
+        when (val result = runCatching { repository.load() }.getOrElse {
+            StudyBookLoadResult.Corrupted(it.message ?: "load failed")
+        }) {
+            is StudyBookLoadResult.Loaded -> mutable.value = result.snapshot.toUiState()
+            is StudyBookLoadResult.Corrupted -> mutable.value = StudyBookUiState(
+                lastError = "study_book_load_failed: ${result.reason}",
+                storageCorrupted = true,
+            )
+        }
+    }
+
+    fun addQuestion(request: StudyFavoriteRequest): StudyAddOutcome {
+        val snapshot = state.value.toSnapshot()
+        val (next, outcome) = StudyBookPolicy.addQuestion(snapshot, request, clock(), idFactory)
+        if (outcome is StudyAddOutcome.Rejected) {
+            setError("study_book_add_rejected: ${outcome.reason}")
+            return outcome
+        }
+        if (outcome is StudyAddOutcome.AlreadyExists) {
+            // Idempotent repeat: report success without rewriting the stored snapshot.
+            return outcome
+        }
+        if (!commit(next)) {
+            return StudyAddOutcome.Rejected("storage_failed")
+        }
+        return outcome
+    }
+
+    fun addManual(question: String, answer: String = "", category: StudyCategory? = null): StudyAddOutcome =
+        addQuestion(
+            StudyFavoriteRequest(
+                question = question,
+                answer = answer,
+                sourceType = StudySourceType.MANUAL,
+                sourceId = "",
+                sourceTitle = "manual",
+                categoryHint = category,
+            ),
+        )
+
+    fun updateCategory(questionId: String, category: StudyCategory): Boolean {
+        val next = StudyBookPolicy.updateCategory(state.value.toSnapshot(), questionId, category, clock())
+        return commit(next)
+    }
+
+    fun setMastery(questionId: String, mastery: StudyMastery): Boolean {
+        val next = StudyBookPolicy.setMastery(state.value.toSnapshot(), questionId, mastery, clock())
+        return commit(next)
+    }
+
+    fun deleteQuestion(questionId: String): Boolean {
+        val next = StudyBookPolicy.deleteQuestion(state.value.toSnapshot(), questionId)
+        return commit(next)
+    }
+
+    fun resetStorage() {
+        runCatching { repository.resetStorage() }
+        mutable.value = StudyBookUiState()
+    }
+
+    fun containsSource(type: StudySourceType, sourceId: String): Boolean {
+        val key = StudyBookPolicy.sourceKey(type, sourceId)
+        return state.value.questions.any { question ->
+            question.sources.any { StudyBookPolicy.sourceKey(it.type, it.sourceId) == key }
+        }
+    }
+
+    fun recommendations(limit: Int = 5): List<StudyRecommendation> =
+        StudyBookPolicy.dailyRecommendations(state.value.toSnapshot(), limit)
+
+    fun stats(): StudyStats = StudyBookPolicy.stats(state.value.toSnapshot())
+
+    private fun commit(next: StudyBookSnapshot): Boolean {
+        if (state.value.storageCorrupted) {
+            setError("study_book_storage_corrupted")
+            return false
+        }
+        val saved = runCatching { repository.save(next) }
+        if (saved.isFailure) {
+            setError("study_book_save_failed: ${saved.exceptionOrNull()?.message ?: "I/O error"}")
+            return false
+        }
+        mutable.value = next.toUiState()
+        return true
+    }
+
+    private fun setError(message: String) {
+        mutable.value = mutable.value.copy(lastError = message)
+    }
+}

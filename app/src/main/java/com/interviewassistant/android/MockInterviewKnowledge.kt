@@ -94,5 +94,6 @@ internal fun mockInterviewQuestionSourceLabel(source: String): String = when (so
     MOCK_INTERVIEW_SOURCE_KNOWLEDGE -> "本地知识库"
     MOCK_INTERVIEW_SOURCE_QUESTION_BANK -> "题库参考"
     MOCK_INTERVIEW_SOURCE_FOLLOW_UP -> "动态追问"
+    MOCK_INTERVIEW_SOURCE_STUDY_BOOK -> "错题本"
     else -> "AI 出题"
 }

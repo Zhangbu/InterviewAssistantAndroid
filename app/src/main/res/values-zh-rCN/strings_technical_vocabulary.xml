@@ -6,6 +6,8 @@
     <!-- 顶部与概览 -->
     <string name="tech_vocab_page_title">技术词库</string>
     <string name="tech_vocab_back">返回</string>
+    <string name="tech_vocab_more_tools_title">更多工具</string>
+    <string name="tech_vocab_more_tools_hint">导入、导出、校准与匹配测试</string>
     <string name="tech_vocab_subtitle">内置标准技术词、本地自定义词与人工确认别名；始终保留原始转写文本。</string>
     <string name="tech_vocab_local_notice">仅用于本地识别后保守纠错与词条管理，非 SenseVoice 模型热词注入，不调用大模型、不上传资料。</string>
     <string name="tech_vocab_stats_builtin">内置启用：%1$d</string>
@@ -64,6 +66,7 @@
     <!-- 本场资料待确认候选 -->
     <string name="tech_vocab_pending_title">本场资料候选词（确认后才生效）</string>
     <string name="tech_vocab_pending_subtitle">仅基于传入的简历、JD 或项目文本在本机提取，默认不自动启用，也不自动学习原始误识别。</string>
+    <string name="tech_vocab_pending_summary">%1$d 个候选词 · 点击展开确认</string>
     <string name="tech_vocab_extract_dialog_title">从本场资料本地提词</string>
     <string name="tech_vocab_extract_dialog_hint">仅在设备本地提取技术候选词，资料不会上传或写入日志；提取结果默认处于待确认状态。</string>
     <string name="tech_vocab_extract_input_label">本场资料文本（可粘贴预览）</string>
@@ -109,6 +112,7 @@
 
     <!-- 来源范围说明 -->
     <string name="tech_vocab_provenance_title">内置词库来源范围与边界说明</string>
+    <string name="tech_vocab_provenance_collapsed_hint">内置来源与本地边界说明</string>
 
     <!-- ASR-01/02/03 原始转写查看与上下文纠错提示 -->
     <string name="asr_view_raw_transcript">已上下文纠错 · 查看原始转写</string>

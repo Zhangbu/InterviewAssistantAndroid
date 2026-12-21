@@ -119,9 +119,13 @@ internal class AppUpdateViewModel(private val app: Application) : AndroidViewMod
                 val visible = offer?.takeIf { manual || it.release.id.toString() !in skipped }
                 mutable.value = current.copy(offer = visible, error = "", notice = when {
                     result.usedStableFallback && manual && visible == null ->
-                        "GitHub API 已限流，官方最新稳定版未发现高于当前版本的可更新版本"
+                        "GitHub API 已限流或拒绝访问，官方最新稳定版未发现高于当前版本的可更新版本"
                     result.usedStableFallback && visible != null ->
-                        "GitHub API 已限流，已改用官方最新稳定版通道检查"
+                        "GitHub API 已限流或拒绝访问，已改用官方最新稳定版通道检查"
+                    result.usedAllChannelsFallback && manual && visible == null ->
+                        "GitHub API 已限流或拒绝访问，官方发布通道未发现高于当前版本的可更新版本"
+                    result.usedAllChannelsFallback && visible != null ->
+                        "GitHub API 已限流或拒绝访问，已改用官方发布通道检查"
                     !manual -> current.notice
                     visible == null -> "当前渠道未发现可供检查的新版本"
                     else -> ""

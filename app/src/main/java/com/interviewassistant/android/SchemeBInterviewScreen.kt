@@ -119,6 +119,7 @@ internal fun InterviewScreen(
     openMockInterview: () -> Unit = {},
     openScreenshotQa: () -> Unit = {},
     openJobAnalysis: () -> Unit = {},
+    openStudyBook: () -> Unit = {},
     openProviderSettingsRequest: Boolean = false,
     clearProviderSettingsRequest: () -> Unit = {},
     modelStore: OfflineAsrModelStore,
@@ -132,6 +133,8 @@ internal fun InterviewScreen(
     vocabularyController: TechnicalVocabularyController? = null,
     localKnowledgeController: LocalKnowledgeController? = null,
     historyController: InterviewHistoryController? = null,
+    studyBookController: StudyBookController? = null,
+    questionBankCardController: QuestionBankCardController? = null,
     pendingRestorePreview: HistoryBackupPreview? = null,
     historyBackupFeedback: String? = null,
     historyRestoreInProgress: Boolean = false,
@@ -314,6 +317,7 @@ internal fun InterviewScreen(
             onExportSession = onExportHistorySession,
             onOpenPrivacySettings = { showHistorySettings = true },
             onBack = { selectedHistorySessionId = null },
+            studyBookController = studyBookController,
         )
         return
     }
@@ -402,6 +406,7 @@ internal fun InterviewScreen(
                         remoteBaseUrl = session.remoteQuestionBaseUrl,
                         resumeText = session.resume,
                         jdText = session.jd,
+                        questionBankCardController = questionBankCardController,
                     )
                     return
                 }
@@ -749,6 +754,54 @@ internal fun InterviewScreen(
                         }
                     }
 
+                    // Wrong-Question Book Entry Card
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = openStudyBook),
+                        shape = RoundedCornerShape(18.dp),
+                        color = palette.surfaceCard,
+                        border = BorderStroke(1.dp, palette.borderHairline),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 68.dp)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.accentIrisSoft,
+                                border = BorderStroke(1.dp, palette.accentIrisBorder),
+                                modifier = Modifier.size(42.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    SchemeBPracticeIcon(tint = palette.accentIris, size = 20.dp)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.study_book_entry_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.inkPrimary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.study_book_entry_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.inkSecondary,
+                                )
+                            }
+                            SchemeBChevronRightIcon(tint = palette.accentIris, size = 20.dp)
+                        }
+                    }
+
                     // Converged 4 Secondary Navigation Entries
                     val selectedResumeName = session.resumes.firstOrNull { it.id == session.selectedResumeId }?.name
                     val materialsSubtitle = if (selectedResumeName != null) {
@@ -866,6 +919,7 @@ internal fun InterviewScreen(
                     toggleOverlay = toggleOverlay,
                     showOverlay = showOverlay,
                     onStoppedToHome = { page = "home" },
+                    studyBookController = studyBookController,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -934,6 +988,7 @@ internal fun SchemeBLiveTabContent(
     toggleOverlay: () -> Unit,
     showOverlay: () -> Unit,
     onStoppedToHome: () -> Unit = {},
+    studyBookController: StudyBookController? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = schemeBColors()
@@ -1195,6 +1250,15 @@ internal fun SchemeBLiveTabContent(
                                 ?: stringResource(R.string.placeholder_waiting_question)
                         }
                     }
+                    val liveFavoriteQuestion = if (session.showingOfflinePreview) {
+                        ""
+                    } else {
+                        cleanActiveQuestion.ifBlank {
+                            interview.correctedFinalized(transcript).lastOrNull()
+                                ?: transcript.finalized.lastOrNull()
+                                ?: ""
+                        }
+                    }
                     Text(
                         text = stringResource(R.string.label_current_question_prefix, displayedQuestion),
                         style = MaterialTheme.typography.titleMedium,
@@ -1448,6 +1512,19 @@ internal fun SchemeBLiveTabContent(
                             onClick = interview::toggleFullAnswer,
                             modifier = Modifier.fillMaxWidth(),
                             irisTint = !showingFullAnswer,
+                        )
+                    }
+
+                    if (liveFavoriteQuestion.isNotBlank()) {
+                        StudyFavoriteButton(
+                            controller = studyBookController,
+                            question = liveFavoriteQuestion,
+                            answer = session.answer.ifBlank { session.answerShort },
+                            sourceType = StudySourceType.LIVE,
+                            sourceId = session.activeQuestionId?.let { id ->
+                                "live-$id-r${session.activeQuestionRevision}"
+                            } ?: "live-${StudyBookPolicy.questionFingerprint(liveFavoriteQuestion)}",
+                            sourceTitle = stringResource(R.string.study_book_source_live_title),
                         )
                     }
 

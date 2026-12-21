@@ -2,6 +2,7 @@ package com.interviewassistant.android
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -19,6 +20,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -33,6 +37,17 @@ internal fun VoiceprintSettingsCard(
     val palette = schemeBColors()
     val context = LocalContext.current
     val state by controller.state.collectAsState()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = expanded) { expanded = false }
+    val statusLabel = when {
+        state.pendingDelete || state.clearFailed -> stringResource(R.string.voiceprint_status_pending_delete)
+        state.enrolled -> stringResource(R.string.voiceprint_status_enrolled, state.enrolledVoicedMillis / 1000f)
+        state.awaitingRestartConfirmation -> stringResource(
+            R.string.voiceprint_status_awaiting_confirmation,
+            state.storedProfileVoicedMillis / 1000f,
+        )
+        else -> stringResource(R.string.voiceprint_status_not_enrolled)
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -48,9 +63,11 @@ internal fun VoiceprintSettingsCard(
         }
     }
 
-    SchemeBCard(
+    SchemeBCollapsibleCard(
         title = stringResource(R.string.voiceprint_card_title),
-        subtitle = stringResource(R.string.voiceprint_card_subtitle),
+        subtitle = statusLabel,
+        expanded = expanded,
+        onToggle = { expanded = !expanded },
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -63,28 +80,6 @@ internal fun VoiceprintSettingsCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.accentIris,
                 modifier = Modifier.padding(10.dp),
-            )
-        }
-
-        when {
-            state.pendingDelete || state.clearFailed -> SchemeBStatusPill(
-                label = stringResource(R.string.voiceprint_status_pending_delete),
-                tone = SchemeBStatusTone.DANGER,
-            )
-            state.enrolled -> SchemeBStatusPill(
-                label = stringResource(R.string.voiceprint_status_enrolled, state.enrolledVoicedMillis / 1000f),
-                tone = SchemeBStatusTone.SUCCESS,
-            )
-            state.awaitingRestartConfirmation -> SchemeBStatusPill(
-                label = stringResource(
-                    R.string.voiceprint_status_awaiting_confirmation,
-                    state.storedProfileVoicedMillis / 1000f,
-                ),
-                tone = SchemeBStatusTone.WARNING,
-            )
-            else -> SchemeBStatusPill(
-                label = stringResource(R.string.voiceprint_status_not_enrolled),
-                tone = SchemeBStatusTone.MUTED_DASHED,
             )
         }
 

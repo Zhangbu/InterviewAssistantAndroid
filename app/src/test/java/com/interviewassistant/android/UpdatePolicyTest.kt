@@ -274,49 +274,69 @@ class UpdatePolicyTest {
         var clock = 1_700_000_000_000L
         val store = MemoryCooldownStore()
         var apiCalls = 0
-        val client = githubWith(now = { clock }, cooldowns = store) { request ->
-            if (request.url.host == "api.github.com") {
+        val server = FallbackServer(
+            now = { clock },
+            cooldowns = store,
+            apiResponse = { request ->
                 apiCalls++
                 if (apiCalls == 1) response(request, 429, "", "Retry-After" to "120")
                 else response(request, 200, "[]")
-            } else error("Unexpected request ${request.url}")
-        }
-        val first = assertThrows(UpdateFailure::class.java) { client.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, first.kind)
-        assertEquals(clock + 120_000, first.retryAt)
+            },
+        )
+        val first = server.client.checkDetailed(server.installed, true, UpdateRequest())
+        assertEquals(40L, first.offer!!.versionCode)
+        assertTrue(first.usedAllChannelsFallback)
         assertEquals(clock + 120_000, store.apiRetryAt())
         assertEquals(0L, store.assetRetryAt())
         assertEquals(1, apiCalls)
         clock += 30_000
-        val blocked = assertThrows(UpdateFailure::class.java) { client.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, blocked.kind)
+        val second = server.client.checkDetailed(server.installed, true, UpdateRequest())
+        assertEquals(40L, second.offer!!.versionCode)
+        assertTrue(second.usedAllChannelsFallback)
         assertEquals(1, apiCalls)
         clock += 91_000
-        assertNull(client.checkDetailed(installed, true, UpdateRequest()).offer)
+        assertNull(server.client.checkDetailed(server.installed, true, UpdateRequest()).offer)
         assertEquals(2, apiCalls)
     }
 
     @Test fun api403RateLimitHeadersAndPlain403AreDistinguished() {
         val clock = 1_700_000_000_000L
-        val store = MemoryCooldownStore()
         val resetSeconds = clock / 1000 + 180
-        val limited = githubWith(now = { clock }, cooldowns = store) { request ->
-            response(request, 403, "", "X-RateLimit-Remaining" to "0", "X-RateLimit-Reset" to resetSeconds.toString())
-        }
-        val failure = assertThrows(UpdateFailure::class.java) { limited.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, failure.kind)
-        assertEquals(resetSeconds * 1000, failure.retryAt)
+        val store = MemoryCooldownStore()
+        val limitedServer = FallbackServer(
+            now = { clock }, cooldowns = store,
+            apiResponse = { request ->
+                response(request, 403, "", "X-RateLimit-Remaining" to "0", "X-RateLimit-Reset" to resetSeconds.toString())
+            },
+        )
+        val limited = limitedServer.client.checkDetailed(limitedServer.installed, false, UpdateRequest())
+        assertEquals(40L, limited.offer!!.versionCode)
+        assertTrue(limited.usedStableFallback)
         assertEquals(resetSeconds * 1000, store.apiRetryAt())
         assertEquals(0L, store.assetRetryAt())
+        assertEquals(1, limitedServer.apiCalls)
+
         var plainCalls = 0
-        val plain = github { request ->
+        val plainServer = FallbackServer(
+            now = { clock }, cooldowns = MemoryCooldownStore(),
+            apiResponse = { request ->
+                plainCalls++
+                response(request, 403, "Forbidden")
+            },
+        )
+        val fallback = plainServer.client.checkDetailed(plainServer.installed, false, UpdateRequest())
+        assertEquals(40L, fallback.offer!!.versionCode)
+        assertTrue(fallback.usedStableFallback)
+        assertEquals(1, plainCalls)
+        plainCalls = 0
+        val plainFailure = github { request ->
             plainCalls++
             response(request, 403, "Forbidden")
         }
-        val forbidden = assertThrows(UpdateFailure::class.java) { plain.checkDetailed(installed, false, UpdateRequest()) }
+        val forbidden = assertThrows(UpdateFailure::class.java) { plainFailure.checkDetailed(installed, true, UpdateRequest()) }
         assertEquals(UpdateFailureKind.FORBIDDEN, forbidden.kind)
         assertEquals(403, forbidden.status)
-        assertEquals(1, plainCalls)
+        assertEquals(2, plainCalls)
     }
 
     @Test fun attachmentRateLimitAndPlain403AreClassifiedSeparately() {
@@ -380,34 +400,82 @@ class UpdatePolicyTest {
         assertEquals(0L, store3.apiRetryAt())
     }
 
-    @Test fun prereleaseRateLimitDoesNotFallBackToStableLatest() {
-        val visited = mutableListOf<String>()
-        val client = github { request ->
-            visited += request.url.toString()
-            response(request, 429, "", "Retry-After" to "45")
-        }
-        val failure = assertThrows(UpdateFailure::class.java) { client.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, failure.kind)
-        assertTrue(failure.message!!.contains("预发布"))
-        assertEquals(1, visited.size)
-        assertTrue(visited.single().startsWith("https://api.github.com/"))
+    @Test fun prereleaseRateLimitUsesOfficialAtomChannelAndSelectsNewestPrerelease() {
+        val version = "0.0.13-beta.1"
+        val betaInfo = makeBuildInfo(version, 41, sha256("synthetic standard APK".toByteArray()), prerelease = true)
+        val server = FallbackServer(
+            version = version,
+            code = 41,
+            buildInfoText = betaInfo,
+            latestTag = "v0.0.12",
+            atomText = makeAtom(
+                AtomFixture("v$version", title = "Release $version", notesHtml = "<p>Beta &amp; fixes</p>"),
+                AtomFixture("v0.0.12"),
+            ),
+        )
+        val result = server.client.checkDetailed(server.installed, true, UpdateRequest())
+        assertTrue(result.usedAllChannelsFallback)
+        assertFalse(result.usedStableFallback)
+        val offer = result.offer!!
+        assertEquals(41L, offer.versionCode)
+        assertEquals("v$version", offer.release.tag)
+        assertTrue(offer.release.prerelease)
+        assertEquals("Release $version", offer.release.title)
+        assertEquals("2026-12-20T12:00:00Z", offer.release.publishedAt)
+        assertEquals("Beta & fixes", offer.release.notes)
+        assertEquals(listOf(server.standardName, server.offlineName), offer.packages.map { it.name })
+        assertEquals(listOf(sha256(server.standardBytes), sha256(server.offlineBytes!!)), offer.packages.map { it.sha256 })
+        assertEquals(1, server.apiCalls)
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases/latest") })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases.atom") })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases/download/v$version/SHA256SUMS.txt") })
+        assertTrue(server.requests.none { it.url.encodedPath.contains("v0.0.12/build-info.txt") })
+    }
+
+    @Test fun prereleaseFallbackCanSelectStableLatestAndStableFallbackIgnoresPrereleaseEntries() {
+        val beta = "0.0.13-beta.1"
+        val stableServer = FallbackServer(
+            latestTag = "v0.0.12",
+            atomText = makeAtom(AtomFixture("v$beta"), AtomFixture("v0.0.12")),
+        )
+        val stable = stableServer.client.checkDetailed(stableServer.installed, false, UpdateRequest())
+        assertTrue(stable.usedStableFallback)
+        assertFalse(stable.usedAllChannelsFallback)
+        assertEquals("v0.0.12", stable.offer!!.release.tag)
+        assertFalse(stable.offer!!.release.prerelease)
+        assertTrue(stableServer.requests.none { it.url.encodedPath.contains(beta) })
+
+        val allServer = FallbackServer(atomText = makeAtom(AtomFixture("v0.0.12")))
+        val all = allServer.client.checkDetailed(allServer.installed, true, UpdateRequest())
+        assertTrue(all.usedAllChannelsFallback)
+        assertFalse(all.usedStableFallback)
+        assertEquals("v0.0.12", all.offer!!.release.tag)
+        assertFalse(all.offer!!.release.prerelease)
     }
 
     @Test fun stableApiRateLimitUsesVerifiedOfficialLatestReleaseFallback() {
         val server = FallbackServer()
         val result = server.client.checkDetailed(server.installed, false, UpdateRequest())
         assertTrue(result.usedStableFallback)
+        assertFalse(result.usedAllChannelsFallback)
         val offer = result.offer!!
         assertEquals(40L, offer.versionCode)
         assertEquals("v0.0.12", offer.release.tag)
         assertEquals(UpdatePolicy.FALLBACK_RELEASE_ID_BASE + 40, offer.release.id)
         assertFalse(offer.release.prerelease)
+        assertEquals("v0.0.12", offer.release.title)
+        assertEquals("2026-12-20T12:00:00Z", offer.release.publishedAt)
+        assertEquals("Plain update notes", offer.release.notes)
         assertEquals(listOf(server.standardName, server.offlineName), offer.packages.map { it.name })
         assertEquals(listOf(server.standardBytes.size.toLong(), server.offlineBytes!!.size.toLong()), offer.packages.map { it.bytes })
         assertEquals(listOf(sha256(server.standardBytes), sha256(server.offlineBytes)), offer.packages.map { it.sha256 })
         assertTrue(offer.packages.all { it.url.toString().startsWith("https://github.com/${UpdatePolicy.REPOSITORY}/releases/download/v0.0.12/") })
         assertEquals(1, server.apiCalls)
         assertTrue(server.requests.none { it.header("Authorization") != null })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases/latest") })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases.atom") })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases/download/v0.0.12/build-info.txt") })
+        assertTrue(server.requests.any { it.url.encodedPath.endsWith("/releases/download/v0.0.12/SHA256SUMS.txt") })
         val temporary = kotlin.io.path.createTempFile().toFile()
         try {
             server.client.download(offer.packages[0], temporary, UpdateRequest()) {}
@@ -417,6 +485,36 @@ class UpdatePolicyTest {
             }
         } finally {
             temporary.delete()
+        }
+    }
+
+    @Test fun api403And429FallBackToOfficialAtomAndVerifySha256Sums() {
+        val apiResponses: List<Pair<String, (Request) -> Response>> = listOf(
+            "429" to { request -> response(request, 429, "", "Retry-After" to "120") },
+            "403" to { request -> response(request, 403, "Forbidden") },
+        )
+        apiResponses.forEach { (label, apiResponse) ->
+            val server = FallbackServer(
+                apiResponse = apiResponse,
+                atomText = makeAtom(AtomFixture("v0.0.12", title = "Release 0.0.12", notesHtml = "<p>Fixes &amp; <strong>improvements</strong></p>")),
+            )
+            val result = server.client.checkDetailed(server.installed, false, UpdateRequest())
+            assertTrue(label, result.usedStableFallback)
+            val offer = result.offer!!
+            assertEquals(label, 40L, offer.versionCode)
+            assertEquals(label, "Release 0.0.12", offer.release.title)
+            assertEquals(label, "Fixes & improvements", offer.release.notes)
+            assertEquals(label, listOf(sha256(server.standardBytes), sha256(server.offlineBytes!!)), offer.packages.map { it.sha256 })
+            val temporary = kotlin.io.path.createTempFile().toFile()
+            try {
+                server.client.download(offer.packages[0], temporary, UpdateRequest()) {}
+                assertEquals(label, server.standardBytes.toList(), temporary.readBytes().toList())
+                assertThrows(label, IllegalStateException::class.java) {
+                    server.client.download(offer.packages[0].copy(sha256 = "f".repeat(64)), temporary, UpdateRequest()) {}
+                }
+            } finally {
+                temporary.delete()
+            }
         }
     }
 
@@ -466,15 +564,27 @@ class UpdatePolicyTest {
         assertEquals(UpdateFailureKind.FALLBACK_INVALID, missingFailure.kind)
 
         val untrustedServer = FallbackServer(override = { request ->
-            if (request.url.encodedPath.endsWith("/releases/latest/download/build-info.txt")) {
-                response(request, 302, "", "Location" to "https://evil.example/build-info.txt")
+            if (request.url.encodedPath.endsWith("/releases/latest")) {
+                response(request, 302, "", "Location" to "https://evil.example/${UpdatePolicy.REPOSITORY}/releases/tag/v$version")
             } else null
         })
         val untrustedFailure = assertThrows(UpdateFailure::class.java) {
             untrustedServer.client.checkDetailed(untrustedServer.installed, false, UpdateRequest())
         }
         assertTrue(untrustedFailure.message!!.contains("不受信任"))
+        assertTrue(untrustedServer.requests.none { it.url.encodedPath.endsWith("/releases.atom") })
         assertTrue(untrustedServer.requests.none { it.url.host == "release-assets.githubusercontent.com" })
+
+        val untrustedAssetServer = FallbackServer(override = { request ->
+            if (request.url.encodedPath.endsWith("/releases/download/v$version/build-info.txt")) {
+                response(request, 302, "", "Location" to "https://evil.example/build-info.txt")
+            } else null
+        })
+        val untrustedAssetFailure = assertThrows(UpdateFailure::class.java) {
+            untrustedAssetServer.client.checkDetailed(untrustedAssetServer.installed, false, UpdateRequest())
+        }
+        assertTrue(untrustedAssetFailure.message!!.contains("不受信任"))
+        assertTrue(untrustedAssetServer.requests.none { it.url.host == "release-assets.githubusercontent.com" })
 
         val badSizeServer = FallbackServer(override = { request ->
             if (request.method == "HEAD" && request.url.host == "release-assets.githubusercontent.com") {
@@ -500,6 +610,7 @@ class UpdatePolicyTest {
         val betaVersion = "0.0.13-beta.1"
         val betaInfo = makeBuildInfo(betaVersion, 41, "b".repeat(64), prerelease = true)
         val betaApk = "InterviewAssistantAndroid-$betaVersion.apk"
+        val betaSums = makeSums(betaVersion, "b".repeat(64), null)
         val betaRelease = releaseWithId(202, betaVersion, prerelease = true, assets = listOf(
             asset(betaVersion, betaApk, 400, "b".repeat(64)),
             asset(betaVersion, "build-info.txt", betaInfo.length, sha256(betaInfo.toByteArray())),
@@ -511,6 +622,7 @@ class UpdatePolicyTest {
         var failApi = false
         val client = githubWith(now = { clock }) { request ->
             visited += request.url.toString()
+            val path = request.url.encodedPath
             when {
                 request.url.host == "api.github.com" -> {
                     if (failApi) response(request, 429, "", "Retry-After" to "60")
@@ -522,8 +634,16 @@ class UpdatePolicyTest {
                         response(request, 200, listJson)
                     }
                 }
-                request.url.encodedPath.endsWith("v$version/build-info.txt") -> response(request, 200, stableInfo)
-                request.url.encodedPath.endsWith("v$betaVersion/build-info.txt") -> response(request, 200, betaInfo)
+                path.endsWith("/releases/latest") ->
+                    response(request, 302, "", "Location" to "https://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/v$version")
+                path.endsWith("/releases.atom") ->
+                    response(request, 200, makeAtom(AtomFixture("v$betaVersion"), AtomFixture("v$version")))
+                path.endsWith("v$version/build-info.txt") -> response(request, 200, stableInfo)
+                path.endsWith("v$betaVersion/build-info.txt") -> response(request, 200, betaInfo)
+                path.endsWith("v$betaVersion/SHA256SUMS.txt") -> response(request, 200, betaSums)
+                path.endsWith("v$betaVersion/$betaApk") && request.method == "HEAD" ->
+                    Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                        .header("Content-Length", "400").body(ByteArray(0).toResponseBody()).build()
                 else -> error("Unexpected request ${request.url}")
             }
         }
@@ -538,8 +658,10 @@ class UpdatePolicyTest {
         assertEquals(2, visited.count { it.startsWith("https://api.github.com/") })
 
         failApi = true
-        val betaFailure = assertThrows(UpdateFailure::class.java) { client.checkDetailed(candidate, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, betaFailure.kind)
+        val betaFallback = client.checkDetailed(candidate, true, UpdateRequest())
+        assertTrue(betaFallback.usedAllChannelsFallback)
+        assertEquals(41L, betaFallback.offer!!.versionCode)
+        assertEquals(betaVersion, betaFallback.offer!!.release.version)
         assertEquals(3, visited.count { it.startsWith("https://api.github.com/") })
         val stableAgain = client.checkDetailed(candidate, false, UpdateRequest())
         assertEquals(40L, stableAgain.offer!!.versionCode)
@@ -731,15 +853,107 @@ class UpdatePolicyTest {
             response(request, 429, "", "Retry-After" to "90")
         }
         assertThrows(UpdateFailure::class.java) { limited.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(1, calls)
+        assertEquals(2, calls)
+        assertEquals(clock + 90_000, store.apiRetryAt())
+        assertEquals(clock + 90_000, store.assetRetryAt())
         val next = githubWith(now = { clock + 10_000 }, cooldowns = store) { request ->
             calls++
             response(request, 200, "[]")
         }
         val failure = assertThrows(UpdateFailure::class.java) { next.checkDetailed(installed, true, UpdateRequest()) }
-        assertEquals(UpdateFailureKind.API_RATE_LIMIT, failure.kind)
+        assertTrue(failure.message!!.contains("限流"))
         assertEquals(clock + 90_000, failure.retryAt)
-        assertEquals(1, calls)
+        assertEquals(2, calls)
+    }
+
+    @Test fun latestRedirectAndAtomParsingAreStrictlyOfficial() {
+        val source = UpdatePolicy.latestReleaseUrl()
+        val target = UpdatePolicy.releaseTagUrl("v0.0.12")
+        assertEquals("v0.0.12", UpdatePolicy.latestReleaseTag(source, target))
+        assertNull(UpdatePolicy.latestReleaseTag(source, "https://evil.example/${UpdatePolicy.REPOSITORY}/releases/tag/v0.0.12".toHttpUrl()))
+        assertNull(UpdatePolicy.latestReleaseTag(source, "https://github.com/other/repo/releases/tag/v0.0.12".toHttpUrl()))
+        assertNull(UpdatePolicy.latestReleaseTag(source, "https://github.com/${UpdatePolicy.REPOSITORY}/releases/download/v0.0.12/build-info.txt".toHttpUrl()))
+        assertNull(UpdatePolicy.latestReleaseTag(source, "http://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/v0.0.12".toHttpUrl()))
+        assertNull(UpdatePolicy.latestReleaseTag(source, "https://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/v0.0.12?x=1".toHttpUrl()))
+        assertNull(UpdatePolicy.latestReleaseTag("https://evil.example/${UpdatePolicy.REPOSITORY}/releases/latest".toHttpUrl(), target))
+        assertNull(UpdatePolicy.officialReleaseTag(UpdatePolicy.releaseTagUrl("not-a-version")))
+        assertEquals(false, UpdatePolicy.isPrereleaseTag("v0.0.12"))
+        assertEquals(true, UpdatePolicy.isPrereleaseTag("v0.0.13-beta.1"))
+        assertNull(UpdatePolicy.isPrereleaseTag("v0.0"))
+
+        val xml = makeAtom(AtomFixture(
+            "v0.0.12", title = "Custom title", published = "2026-12-20T12:00:00Z",
+            notesHtml = "<p>Hello &amp; <strong>world</strong></p><p>Line &#x4E2D;</p>",
+        ))
+        val parsed = UpdatePolicy.releasesAtom(xml)!!.single()
+        assertEquals("v0.0.12", parsed.tag)
+        assertEquals("Custom title", parsed.title)
+        assertEquals("2026-12-20T12:00:00Z", parsed.publishedAt)
+        assertTrue(parsed.notes.contains("Hello & world"))
+        assertTrue(parsed.notes.contains("Line 中"))
+        assertFalse(parsed.notes.contains("<"))
+
+        val xxe = "<?xml version=\"1.0\"?><!DOCTYPE feed [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>" +
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><title>&xxe;</title></entry></feed>"
+        assertNull(UpdatePolicy.releasesAtom(xxe))
+        assertNull(UpdatePolicy.releasesAtom("<!ENTITY xxe SYSTEM \"file:///etc/passwd\">"))
+        assertNull(UpdatePolicy.releasesAtom("<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry>"))
+        assertNull(UpdatePolicy.releasesAtom("<notfeed xmlns=\"http://www.w3.org/2005/Atom\"/>"))
+        assertNull(UpdatePolicy.releasesAtom(xml.replace("http://www.w3.org/2005/Atom", "http://example.com/atom")))
+        assertNull(UpdatePolicy.releasesAtom(makeAtom(AtomFixture(
+            "v0.0.12", link = "https://evil.example/${UpdatePolicy.REPOSITORY}/releases/tag/v0.0.12",
+        ))))
+        assertNull(UpdatePolicy.releasesAtom(xml.replace(
+            "</entry>",
+            "<link rel=\"alternate\" type=\"text/html\" href=\"https://evil.example/x\"/></entry>",
+        )))
+        assertNull(UpdatePolicy.releasesAtom(xml.replace(
+            "<published>2026-12-20T12:00:00Z</published>", "<published>not-a-date</published>",
+        )))
+        assertNull(UpdatePolicy.releasesAtom(makeAtom(AtomFixture("v0.0.12"), AtomFixture("v0.0.12"))))
+        assertNull(UpdatePolicy.releasesAtom(xml.replace(
+            "<content type=\"html\">", "<content type=\"html\" src=\"https://evil.example/x\">",
+        )))
+    }
+
+    @Test fun officialFallbackRejectsMaliciousAtomNon302LatestAndMissingEntries() {
+        val malicious = FallbackServer(
+            atomText = "<!DOCTYPE feed [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>" +
+                "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>bad</title></feed>",
+        )
+        val maliciousFailure = assertThrows(UpdateFailure::class.java) {
+            malicious.client.checkDetailed(malicious.installed, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.FALLBACK_INVALID, maliciousFailure.kind)
+        assertTrue(malicious.requests.none { it.url.encodedPath.endsWith("build-info.txt") })
+
+        val non302 = FallbackServer(override = { request ->
+            if (request.url.encodedPath.endsWith("/releases/latest")) response(request, 200, "") else null
+        })
+        val non302Failure = assertThrows(UpdateFailure::class.java) {
+            non302.client.checkDetailed(non302.installed, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.FALLBACK_INVALID, non302Failure.kind)
+        assertTrue(non302.requests.none { it.url.encodedPath.endsWith("/releases.atom") })
+
+        val missingEntry = FallbackServer(
+            latestTag = "v0.0.12", atomText = makeAtom(AtomFixture("v0.0.11")),
+        )
+        val missingFailure = assertThrows(UpdateFailure::class.java) {
+            missingEntry.client.checkDetailed(missingEntry.installed, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.FALLBACK_INVALID, missingFailure.kind)
+        assertTrue(missingEntry.requests.none { it.url.encodedPath.endsWith("build-info.txt") })
+
+        val prereleaseLatest = FallbackServer(
+            latestTag = "v0.0.13-beta.1",
+            atomText = makeAtom(AtomFixture("v0.0.13-beta.1"), AtomFixture("v0.0.12")),
+        )
+        val prereleaseFailure = assertThrows(UpdateFailure::class.java) {
+            prereleaseLatest.client.checkDetailed(prereleaseLatest.installed, false, UpdateRequest())
+        }
+        assertEquals(UpdateFailureKind.FALLBACK_INVALID, prereleaseFailure.kind)
+        assertTrue(prereleaseLatest.requests.none { it.url.encodedPath.endsWith("/releases.atom") })
     }
 
     @Test fun parsesStableBuildInfoAndRestrictsRedirects() {
@@ -875,10 +1089,14 @@ class UpdatePolicyTest {
         val offlineBytes: ByteArray? = "synthetic offline APK".toByteArray(),
         val buildInfoText: String = makeBuildInfo(version, code, sha256(standardBytes)),
         val sumsText: String = makeSums(version, sha256(standardBytes), offlineBytes?.let { sha256(it) }),
+        val latestTag: String? = "v$version",
+        val atomText: String = makeAtom(AtomFixture("v$version")),
         val apiResponse: (Request) -> Response = { request ->
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(429).message("Fixture")
                 .header("Retry-After", "120").body("".toResponseBody()).build()
         },
+        val now: () -> Long = System::currentTimeMillis,
+        val cooldowns: UpdateCooldownStore? = null,
         val override: (Request) -> Response? = { null },
     ) {
         val standardName = "InterviewAssistantAndroid-$version.apk"
@@ -886,10 +1104,10 @@ class UpdatePolicyTest {
         val visited = mutableListOf<String>()
         val requests = mutableListOf<Request>()
         var apiCalls = 0
-        val client = github { request ->
+        val client = githubWith(now = now, cooldowns = cooldowns) { request ->
             requests += request
             visited += "${request.method} ${request.url}"
-            override(request)?.let { return@github it }
+            override(request)?.let { return@githubWith it }
             when {
                 request.url.host == "api.github.com" -> {
                     apiCalls++
@@ -898,8 +1116,10 @@ class UpdatePolicyTest {
                 request.url.host == "github.com" -> {
                     val path = request.url.encodedPath
                     when {
-                        path.endsWith("/releases/latest/download/build-info.txt") ->
-                            response(request, 302, "", "Location" to "https://github.com/${UpdatePolicy.REPOSITORY}/releases/download/v$version/build-info.txt")
+                        path == "/${UpdatePolicy.REPOSITORY}/releases/latest" -> latestTag?.let { tag ->
+                            response(request, 302, "", "Location" to "https://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/$tag")
+                        } ?: response(request, 404, "")
+                        path == "/${UpdatePolicy.REPOSITORY}/releases.atom" -> response(request, 200, atomText)
                         path.endsWith("/releases/download/v$version/build-info.txt") ->
                             response(request, 302, "", "Location" to assetUrl("build-info.txt"))
                         path.endsWith("/releases/download/v$version/SHA256SUMS.txt") ->
@@ -938,6 +1158,36 @@ class UpdatePolicyTest {
             .protocol(Protocol.HTTP_1_1).code(200).message("Fixture").body(bytes.toResponseBody()).build()
     }
 }
+
+private data class AtomFixture(
+    val tag: String,
+    val title: String = tag,
+    val published: String = "2026-12-20T12:00:00Z",
+    val notesHtml: String = "<p>Plain update notes</p>",
+    val link: String = "https://github.com/${UpdatePolicy.REPOSITORY}/releases/tag/$tag",
+)
+
+private fun makeAtom(vararg entries: AtomFixture): String = buildString {
+    append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    append("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n")
+    append("<title>Release notes from InterviewAssistantAndroid</title>\n")
+    entries.forEach { entry ->
+        append("<entry>\n")
+        append("<id>tag:github.com,2008:Repository/1483237835/${escapeXml(entry.tag)}</id>\n")
+        append("<updated>${escapeXml(entry.published)}</updated>\n")
+        append("<link rel=\"alternate\" type=\"text/html\" href=\"${escapeXml(entry.link)}\"/>\n")
+        append("<title>${escapeXml(entry.title)}</title>\n")
+        append("<published>${escapeXml(entry.published)}</published>\n")
+        append("<content type=\"html\">${escapeXml(entry.notesHtml)}</content>\n")
+        append("</entry>\n")
+    }
+    append("</feed>\n")
+}
+
+private fun escapeXml(value: String): String = value
+    .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    .replace("\"", "&quot;").replace("'", "&apos;")
+
 
 private fun makeBuildInfo(
     version: String, code: Long, apkSha: String, prerelease: Boolean = false, repository: String = UpdatePolicy.REPOSITORY,

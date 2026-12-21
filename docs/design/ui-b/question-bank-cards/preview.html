@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Question Bank Cards — Flashcard Flow Preview (Synthetic Data)</title>
+<style>
+  :root {
+    --bg: #F6F4EF; --card: #FFFEFC; --subtle: #FAF8F4; --track: #EAE6DD;
+    --hairline: #E3DED4; --cta: #22232A; --onCta: #FFFEFC;
+    --iris: #625492; --irisSoft: #F5F2FA; --irisSoftAlt: #EFEBF7; --irisBorder: #D7CEE8;
+    --ink: #1C1D22; --ink2: #52505A; --muted: #716E78;
+    --new-strong: #C94452; --new-soft: #FDF2F3; --new-border: #EDBCC2; --new-ink: #9B2733;
+    --learning-strong: #B45309; --learning-soft: #FFF4E3; --learning-border: #F0CE9B; --learning-ink: #82450B;
+    --mastered-strong: #1F7A55; --mastered-soft: #E9F6EF; --mastered-border: #A9D9C2; --mastered-ink: #1B5E43;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px; background: #ECE8E0; color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Segoe UI", sans-serif;
+  }
+  .sheet-head { max-width: 2500px; margin: 0 auto 20px; }
+  .sheet-head h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
+  .sheet-head p { margin: 0; font-size: 13px; color: var(--ink2); line-height: 1.55; max-width: 1400px; }
+  .badge { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: var(--irisSoft); color: var(--iris); font-size: 11px; font-weight: 700; border: 1px solid var(--irisBorder); vertical-align: middle; }
+  .frames { display: flex; flex-wrap: nowrap; gap: 16px; max-width: 2500px; margin: 0 auto; align-items: flex-start; }
+  .frame-wrap { width: 390px; flex: none; }
+  .frame-wrap.narrow { width: 320px; }
+  .frame-label { margin: 0 0 8px; font-size: 12px; font-weight: 700; color: var(--ink2); letter-spacing: .02em; }
+  .phone {
+    width: 390px; min-height: 844px; background: var(--bg); border-radius: 28px; padding: 14px 16px 18px;
+    box-shadow: 0 10px 30px rgba(44,38,30,.12); border: 1px solid #DDD7CC; display: flex; flex-direction: column; gap: 10px;
+  }
+  .frame-wrap.narrow .phone { width: 320px; min-height: 780px; padding: 12px 12px 16px; }
+  .status { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; padding: 2px 4px 0; }
+  .topbar { display: flex; align-items: center; gap: 2px; min-height: 48px; padding-top: 2px; }
+  .back-btn { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; color: var(--iris); flex: none; }
+  .top-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .title-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .title-row .title { font-size: 16px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title-row .chev { color: var(--muted); flex: none; display: flex; }
+  .subtitle { font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .position { font-size: 14px; font-weight: 700; color: var(--ink); flex: none; padding-left: 6px; }
+  .thin-bar { height: 3px; border-radius: 999px; background: var(--track); overflow: hidden; flex: none; }
+  .thin-bar > i { display: block; height: 100%; border-radius: 999px; background: var(--iris); }
+  .flashcard {
+    flex: 1; min-height: 440px; background: var(--card); border: 1px solid var(--hairline); border-radius: 24px;
+    padding: 20px 22px 18px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 12px 28px rgba(44,38,30,.10), 0 2px 6px rgba(44,38,30,.05);
+  }
+  .frame-wrap.narrow .flashcard { padding: 18px 18px 16px; min-height: 420px; }
+  .q-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 5px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid var(--hairline); background: var(--subtle); color: var(--ink2); }
+  .mastery { display: inline-flex; align-items: center; gap: 4px; padding: 5px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid; }
+  .mastery.new { background: var(--new-soft); border-color: var(--new-border); color: var(--new-ink); }
+  .mastery.learning { background: var(--learning-soft); border-color: var(--learning-border); color: var(--learning-ink); }
+  .mastery.mastered { background: var(--mastered-soft); border-color: var(--mastered-border); color: var(--mastered-ink); }
+  .mastery svg { width: 12px; height: 12px; }
+  .card-center { flex: 1; display: flex; align-items: center; justify-content: center; padding: 8px 2px; }
+  .question { font-size: 22px; line-height: 1.48; font-weight: 700; letter-spacing: -.2px; text-align: center; }
+  .question.long { font-size: 19px; line-height: 1.48; }
+  .question.left { font-size: 18px; line-height: 1.42; text-align: left; align-self: flex-start; }
+  .expanded-scroll { flex: 1; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+  .divider { height: 1px; background: var(--hairline); }
+  .answer-label { font-size: 12px; font-weight: 700; color: var(--iris); letter-spacing: .01em; }
+  .answer-text { font-size: 14px; line-height: 1.75; color: var(--ink); }
+  .hint { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted); flex: none; }
+  .hint svg { width: 14px; height: 14px; }
+  .pager-assist { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 2px; flex: none; }
+  .pager-btn { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; color: var(--ink2); }
+  .pager-btn.disabled { color: rgba(113,110,120,.35); }
+  .pager-hint { flex: 1; text-align: center; font-size: 12px; font-weight: 600; color: var(--muted); padding: 0 6px; }
+  .dock {
+    background: var(--card); border: 1px solid var(--hairline); border-radius: 24px; padding: 8px;
+    display: flex; gap: 8px; flex: none; box-shadow: 0 8px 20px rgba(44,38,30,.08);
+  }
+  .dock-btn {
+    flex: 1; min-height: 66px; border-radius: 18px; border: 1px solid; padding: 8px 4px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    font-size: 12px; font-weight: 700; line-height: 1.25; text-align: center;
+  }
+  .dock-btn svg { width: 18px; height: 18px; flex: none; }
+  .dock-btn.new { background: var(--new-soft); border-color: var(--new-border); color: var(--new-ink); }
+  .dock-btn.new.selected { background: var(--new-strong); border-color: var(--new-strong); color: #fff; }
+  .dock-btn.learning { background: var(--learning-soft); border-color: var(--learning-border); color: var(--learning-ink); }
+  .dock-btn.learning.selected { background: var(--learning-strong); border-color: var(--learning-strong); color: #fff; }
+  .dock-btn.mastered { background: var(--mastered-soft); border-color: var(--mastered-border); color: var(--mastered-ink); }
+  .dock-btn.mastered.selected { background: var(--mastered-strong); border-color: var(--mastered-strong); color: #fff; }
+  .card { background: var(--card); border: 1px solid var(--hairline); border-radius: 18px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .card h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .card .sub { margin: 0; font-size: 12px; color: var(--ink2); line-height: 1.5; }
+  .picker-sub { margin: 0 4px; font-size: 12px; color: var(--ink2); line-height: 1.5; }
+  .bank-row {
+    background: var(--card); border: 1px solid var(--hairline); border-radius: 20px; padding: 14px 16px;
+    display: flex; align-items: center; gap: 12px; box-shadow: 0 3px 10px rgba(44,38,30,.05); min-height: 72px;
+  }
+  .bank-row .main { flex: 1; min-width: 0; }
+  .bank-row .name { font-size: 16px; font-weight: 700; }
+  .bank-row .meta { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  .chev-right { color: var(--iris); display: flex; flex: none; }
+  .banner { background: var(--irisSoft); border: 1px solid var(--irisBorder); border-radius: 14px; padding: 10px 12px; color: var(--iris); font-size: 12px; line-height: 1.5; }
+  .foot-note { margin: 0 4px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .btn { min-height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; padding: 10px 14px; }
+  .btn.secondary { background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); }
+  .btn.primary { background: var(--cta); color: var(--onCta); min-height: 52px; border-radius: 14px; }
+  .section-label { font-size: 13px; font-weight: 700; color: var(--ink); }
+  .section-hint { font-size: 12px; color: var(--ink2); line-height: 1.5; }
+  .spacer { flex: 1; }
+  .frames + .frames { margin-top: 26px; }
+  .rec-head { display: flex; align-items: center; gap: 8px; }
+  .rec-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; }
+  .mit-pill { padding: 5px 10px; border-radius: 999px; background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); font-size: 12px; font-weight: 700; flex: none; }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .stat-cap { padding: 6px 10px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); }
+  .stat-cap.source { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .time-meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .actions { display: flex; gap: 8px; }
+  .actions .btn { flex: 1; }
+  .btn.iris { background: var(--irisSoft); border: 1px solid var(--irisBorder); color: var(--iris); }
+  .btn.disabled { opacity: .55; }
+  .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid; }
+  .status-pill.ok { background: var(--mastered-soft); border-color: var(--mastered-border); color: var(--mastered-ink); }
+  .status-pill.loading { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .error-box { background: var(--new-soft); border: 1px solid var(--new-border); border-radius: 14px; padding: 10px 12px; color: var(--new-ink); font-size: 12px; line-height: 1.5; }
+  .error-box .retry { margin-top: 6px; font-weight: 700; color: var(--new-ink); }
+  .rec-secondary { border-top: 1px solid var(--hairline); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .rec-secondary .row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink2); }
+  .checkbox { width: 18px; height: 18px; border-radius: 5px; border: 1.5px solid var(--muted); background: var(--card); flex: none; }
+  .checkbox.checked { background: var(--iris); border-color: var(--iris); }
+  .secondary-links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; font-weight: 700; color: var(--iris); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip-row.scroll { flex-wrap: nowrap; overflow: hidden; padding-right: 18px; }
+  .chip { min-height: 44px; display: inline-flex; align-items: center; padding: 0 14px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--hairline); font-size: 12px; font-weight: 700; color: var(--ink2); white-space: nowrap; flex: none; }
+  .chip.selected { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+  .q-card { background: var(--card); border: 1px solid var(--hairline); border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 2px 8px rgba(44,38,30,.05); }
+  .q-card.expanded { border-color: var(--irisBorder); }
+  .q-title { font-size: 14px; font-weight: 700; line-height: 1.45; }
+  .q-preview { font-size: 12px; line-height: 1.55; color: var(--ink2); }
+  .q-action { font-size: 12px; font-weight: 700; color: var(--iris); display: flex; align-items: center; gap: 4px; }
+  .tag { display: inline-flex; align-items: center; padding: 5px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--hairline); background: var(--subtle); color: var(--ink2); }
+  .tag.iris { background: var(--irisSoft); border-color: var(--irisBorder); color: var(--iris); }
+</style>
+</head>
+<body>
+  <div class="sheet-head">
+    <h1>题库卡片 · 闪卡体验预览 <span class="badge">合成数据 · Scheme B · HTML 预览（非真机截图）</span></h1>
+    <p>高保真设计预览（合成数据，仅用于对齐视觉与交互，不是真实 Compose 截图，仍待真机视觉核验）：上排为极简顶栏（返回、可切换题库标题、紧凑进度与 3dp 细进度条）→ 居中大圆角 24dp 闪卡 → 左右滑动切题（HorizontalPager，边界回弹）→ 点击卡片原地平滑显隐参考答案（展开态卡内垂直滚动）→ 底部拇指区三档掌握度 Dock（左：未掌握珊瑚红 / 中：学习中琥珀 / 右：已掌握翠绿，已选高亮填充、未选浅底描边，点击即时保存并刷新徽章与统计，卡片不消失）→ 错题本三档掌握度胶囊同步使用同一套配色与顺序。下排为 v0.0.14 追加重构：内置推荐题库主卡（MIT/来源微标、题目/分类统计胶囊、最后检查/更新时间、「开始闪卡刷题」+「检查更新」主操作、检查更新加载/已是最新/失败+重试状态、收口的默认检索/来源/重导次要操作）、本地知识库首页的紧凑推荐入口卡（仅标题、单行统计胶囊与「查看推荐题目」主按钮，不直接展示分类或题目列表），以及点击后进入的独立全屏「推荐题目」页（极简顶栏与返回、单行横向滚动分类胶囊 LazyRow、圆角题目卡片、1–2 个简洁匹配标签与平滑展开/收起参考答案）。v0.0.14 的 UI 收敛改造（知识库库列表/文档管理/导入检索同步、错题本筛选与题目答案、历史搜索与设置、模拟面试设置/报告/逐题解析、材料/诊断/模型配置/截图问答/技术词汇的次要卡片均默认折叠为摘要头并支持展开与返回键逐级收起）已在 Compose 中实现，但本 HTML 文件未重新渲染新增折叠态画面，仅作为闪卡与推荐题目框架的合成视觉参考，不是真实 Compose 截图。</p>
+  </div>
+  <div class="frames">
+    <!-- Frame 1: bank picker -->
+    <div class="frame-wrap">
+      <p class="frame-label">1 · 选择题库（本地知识库 / 模拟面试双入口共用）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">选择题库</span></div></div>
+        </div>
+        <p class="picker-sub">选择题库开始闪卡刷题：左右滑动切换题目，点击卡片查看参考答案。</p>
+        <div class="bank-row">
+          <div class="main">
+            <div class="name">Java 核心与并发</div>
+            <div class="meta">面试题库（内置推荐） · 49 题 · 已掌握 12</div>
+          </div>
+          <div class="chev-right"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="bank-row">
+          <div class="main">
+            <div class="name">并发编程</div>
+            <div class="meta">面试题库（内置推荐） · 49 题 · 已掌握 3</div>
+          </div>
+          <div class="chev-right"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="bank-row">
+          <div class="main">
+            <div class="name">计算机网络</div>
+            <div class="meta">面试题库（内置推荐） · 26 题 · 已掌握 0</div>
+          </div>
+          <div class="chev-right"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="bank-row">
+          <div class="main">
+            <div class="name">Android 自建题库</div>
+            <div class="meta">我的知识库 · 18 题 · 已掌握 0</div>
+          </div>
+          <div class="chev-right"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="banner">掌握度仅保存在本机，不写入正式模拟面试记录，也不会自动加入错题本。</div>
+        <p class="foot-note">仅用于自主练习：不评分、不调度，不影响正式模拟面试。</p>
+      </div>
+    </div>
+
+    <!-- Frame 2: flashcard collapsed -->
+    <div class="frame-wrap">
+      <p class="frame-label">2 · 闪卡默认态：题干居中 + 点击卡片查看答案提示</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main">
+            <div class="title-row"><span class="title">Java 核心与并发</span><span class="chev"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span></div>
+            <div class="subtitle">已掌握 12 · 学习中 5</div>
+          </div>
+          <div class="position">1 / 49</div>
+        </div>
+        <div class="thin-bar"><i style="width:2%"></i></div>
+        <div class="flashcard">
+          <div class="q-meta">
+            <span class="pill">中等</span>
+            <span class="pill">hashmap</span>
+            <span class="pill">collections</span>
+            <span class="mastery new"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>未掌握</span>
+          </div>
+          <div class="card-center">
+            <div class="question">HashMap 的底层结构和扩容机制是什么？</div>
+          </div>
+          <div class="hint">点击卡片查看参考答案 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+        </div>
+        <div class="pager-assist">
+          <div class="pager-btn disabled"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="pager-hint">左右滑动切换题目</div>
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="dock">
+          <div class="dock-btn new selected"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>未掌握</div>
+          <div class="dock-btn learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>学习中</div>
+          <div class="dock-btn mastered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>已掌握</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Frame 3: expanded answer + learning selected -->
+    <div class="frame-wrap">
+      <p class="frame-label">3 · 点击卡片展开答案（卡内滚动）+ 学习中高亮 + 统计即时刷新</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main">
+            <div class="title-row"><span class="title">Java 核心与并发</span><span class="chev"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span></div>
+            <div class="subtitle">已掌握 12 · 学习中 6</div>
+          </div>
+          <div class="position">2 / 49</div>
+        </div>
+        <div class="thin-bar"><i style="width:4%"></i></div>
+        <div class="flashcard">
+          <div class="q-meta">
+            <span class="pill">困难</span>
+            <span class="pill">concurrency</span>
+            <span class="mastery learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>学习中</span>
+          </div>
+          <div class="expanded-scroll">
+            <div class="question left">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
+            <div class="divider"></div>
+            <div class="answer-label">参考答案</div>
+            <div class="answer-text">Java 8 取消了分段锁，改为 CAS + synchronized 锁定桶的头节点；读操作大多无锁，扩容时通过 ForwardingNode 协助迁移，从而降低锁竞争。长答案在卡片内部垂直滚动，不会与 HorizontalPager 的左右滑动手势冲突。</div>
+          </div>
+          <div class="hint">点击卡片收起答案 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></div>
+        </div>
+        <div class="pager-assist">
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="pager-hint">左右滑动切换题目</div>
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="dock">
+          <div class="dock-btn new"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>未掌握</div>
+          <div class="dock-btn learning selected"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>学习中</div>
+          <div class="dock-btn mastered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>已掌握</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Frame 4: no answer -->
+    <div class="frame-wrap">
+      <p class="frame-label">4 · 无参考答案空态：简洁提示，不显示无效点击提示</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main">
+            <div class="title-row"><span class="title">计算机网络</span><span class="chev"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span></div>
+            <div class="subtitle">已掌握 0 · 学习中 1</div>
+          </div>
+          <div class="position">3 / 26</div>
+        </div>
+        <div class="thin-bar"><i style="width:12%"></i></div>
+        <div class="flashcard">
+          <div class="q-meta">
+            <span class="pill">中等</span>
+            <span class="mastery learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>学习中</span>
+          </div>
+          <div class="card-center">
+            <div class="question">TCP 三次握手为什么需要第三次？</div>
+          </div>
+          <div class="hint">暂无参考答案</div>
+        </div>
+        <div class="pager-assist">
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="pager-hint">左右滑动切换题目</div>
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="dock">
+          <div class="dock-btn new"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>未掌握</div>
+          <div class="dock-btn learning selected"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>学习中</div>
+          <div class="dock-btn mastered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>已掌握</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Frame 5: narrow + long English -->
+    <div class="frame-wrap narrow">
+      <p class="frame-label">5 · 窄屏 320dp / 英文 / 长题目</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main">
+            <div class="title-row"><span class="title">Concurrency</span><span class="chev"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></span></div>
+            <div class="subtitle">Mastered 12 · Learning 6</div>
+          </div>
+          <div class="position">12 / 49</div>
+        </div>
+        <div class="thin-bar"><i style="width:24%"></i></div>
+        <div class="flashcard">
+          <div class="q-meta">
+            <span class="pill">Hard</span>
+            <span class="pill">concurrency</span>
+            <span class="mastery learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>Learning</span>
+          </div>
+          <div class="card-center">
+            <div class="question long">How does ConcurrentHashMap in Java 8 reduce lock granularity while keeping iteration weakly consistent during concurrent resizing?</div>
+          </div>
+          <div class="hint">Tap card to reveal reference answer <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+        </div>
+        <div class="pager-assist">
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="pager-hint">Swipe left or right</div>
+          <div class="pager-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="dock">
+          <div class="dock-btn new"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>Not mastered</div>
+          <div class="dock-btn learning selected"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none"/></svg>Learning</div>
+          <div class="dock-btn mastered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>Mastered</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Frame 6: Mock Interview setup direct entry -->
+    <div class="frame-wrap">
+      <p class="frame-label">6 · 模拟面试准备页 · 题库区域直达入口（返回保留原流程）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">模拟面试</span></div></div>
+        </div>
+        <div class="card" style="gap:8px; padding:12px 14px;">
+          <div class="q-meta"><span class="pill" style="background:var(--irisSoft);border-color:var(--irisBorder);color:var(--iris);">练习</span><span class="pill">历史 2</span></div>
+        </div>
+        <div class="card">
+          <div class="section-label">在线出题与本地语音说明</div>
+          <div class="btn secondary">准备/重试题库</div>
+          <div class="section-hint">可选操作。仅发送岗位和 JD 中筛出的技术关键词。首次检索可能需要较长时间，最多等待 2 分钟；直接出题最多等待 2 秒。</div>
+          <div class="divider"></div>
+          <div class="section-hint">练习入口：使用本地知识库中的题库闪卡式刷题，左右滑动切题、点击卡片显隐答案、底部三档掌握度；掌握度单独保存在本机，不会改动本场题目、回答或正式模拟面试记录。</div>
+          <div class="card" style="background:var(--subtle); border-radius:14px; padding:12px; gap:10px;">
+            <div>
+              <h2>题库卡片</h2>
+              <p class="sub">选择题库，像闪卡一样逐题刷题：左右滑动切题，点击卡片显隐参考答案，底部单手选择三档掌握度并保存在本机。</p>
+            </div>
+            <div class="section-hint">21 个题库 · 544 道题 · 已掌握 12</div>
+            <div class="btn secondary">进入题库卡片</div>
+          </div>
+          <div class="btn primary">生成 10 道题</div>
+        </div>
+        <p class="foot-note">从本页直达同一题库卡片页面；返回后回到原模拟面试页面，本场设置、题目、回答草稿与会话状态保持不变。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Second row: recommended-bank card and recommended-question browsing refactor (synthetic) -->
+  <div class="frames">
+    <!-- Frame 7: recommended bank main card, up-to-date state -->
+    <div class="frame-wrap">
+      <p class="frame-label">7 · 本地知识库 · 推荐题库主卡（已是最新态）</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+        </div>
+        <div class="banner">本地导入与检索在设备端完成；仅本场选中的启用知识库参与检索。</div>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">面试题库（内置推荐）</div>
+            <span class="mit-pill">MIT</span>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">544 题</span>
+            <span class="stat-cap">21 个分类</span>
+            <span class="stat-cap source">GitHub 来源</span>
+          </div>
+          <div class="time-meta">最后成功更新：2026-12-21 18:05<br>最后检查：2026-12-21 18:05</div>
+          <span class="status-pill ok"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>已是最新版本</span>
+          <div class="actions">
+            <div class="btn primary">开始闪卡刷题</div>
+            <div class="btn iris">检查更新</div>
+          </div>
+          <div class="rec-secondary">
+            <div class="row"><span class="checkbox"></span>设为每场默认检索</div>
+            <div class="secondary-links"><span>查看仓库来源（MIT）</span><span>重新导入内置推荐题库</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">按简历与 JD 推荐</div>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">命中 3 个分类 · 20 道高相关题目</span>
+          </div>
+          <div class="btn primary">查看推荐题目</div>
+        </div>
+        <p class="foot-note">合成数据预览：首页推荐入口仅保留标题、单行统计胶囊与「查看推荐题目」主按钮；分类筛选与题目列表全部收进独立全屏页，不再撑满本地知识库首页。</p>
+      </div>
+    </div>
+
+    <!-- Frame 8: recommended bank update error + retry -->
+    <div class="frame-wrap">
+      <p class="frame-label">8 · 推荐题库主卡 · 检查更新失败态与重试入口</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="top-main"><div class="title-row"><span class="title">本地知识库</span></div></div>
+        </div>
+        <div class="banner">本地导入与检索在设备端完成；仅本场选中的启用知识库参与检索。</div>
+        <div class="card">
+          <div class="rec-head">
+            <div class="rec-title">面试题库（内置推荐）</div>
+            <span class="mit-pill">MIT</span>
+          </div>
+          <div class="stat-row">
+            <span class="stat-cap">544 题</span>
+            <span class="stat-cap">21 个分类</span>
+            <span class="stat-cap source">GitHub 来源</span>
+          </div>
+          <div class="time-meta">最后成功更新：2026-12-16 09:20<br>最后检查：2026-12-21 18:05</div>
+          <div class="error-box">
+            最近更新失败：网络不可用或请求超时，请检查网络后重试。
+            <div class="retry">重试</div>
+          </div>
+          <div class="actions">
+            <div class="btn primary">开始闪卡刷题</div>
+            <div class="btn iris disabled">正在检查…</div>
+          </div>
+          <span class="status-pill loading"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 4a8 8 0 1 1-6.9 4"/></svg>正在检查推荐题库更新…</span>
+          <div class="rec-secondary">
+            <div class="row"><span class="checkbox checked"></span>设为每场默认检索</div>
+            <div class="secondary-links"><span>查看仓库来源（MIT）</span><span>重新导入内置推荐题库</span></div>
+          </div>
+        </div>
+        <p class="foot-note">合成数据预览：加载态（按钮与状态行）与可理解的错误提示 + 「重试」入口；更新成功时显示「已是最新版本」或「已更新 · 新增 X 题 · 更新 Y 题」。</p>
+      </div>
+    </div>
+
+    <!-- Frame 9: dedicated full-screen recommended questions page -->
+    <div class="frame-wrap">
+      <p class="frame-label">9 · 独立全屏「推荐题目」页 · 单行分类胶囊 + 圆角可展开题卡</p>
+      <div class="phone">
+        <div class="status"><span>9:41</span><span>5G 100%</span></div>
+        <div class="topbar">
+          <div class="back-btn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg><span style="font-size:13px;font-weight:700;color:var(--iris);margin-left:4px;">返回</span></div>
+          <div class="top-main"><div class="title-row"><span class="title">推荐题目</span></div></div>
+        </div>
+        <div class="stat-row">
+          <span class="stat-cap">命中 3 个分类 · 20 道高相关题目</span>
+        </div>
+        <div class="time-meta">命中 JD 关键词 4 个、简历关键词 2 个</div>
+        <div class="chip-row scroll">
+          <span class="chip selected">全部</span>
+          <span class="chip">Java 核心与并发 · 12</span>
+          <span class="chip">MySQL · 8</span>
+          <span class="chip">Redis · 6</span>
+        </div>
+        <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;"><span>推荐题目</span><span class="time-meta">20 题</span></div>
+        <div class="q-card">
+          <div class="chip-row">
+            <span class="tag iris">Java 核心与并发</span>
+            <span class="tag">JD：ConcurrentHashMap</span>
+          </div>
+          <div class="q-title">ConcurrentHashMap 在 Java 8 中如何降低锁粒度？</div>
+          <div class="q-action">查看答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></div>
+        </div>
+        <div class="q-card expanded">
+          <div class="chip-row">
+            <span class="tag iris">MySQL</span>
+            <span class="tag">简历：MySQL</span>
+          </div>
+          <div class="q-title">InnoDB 为什么使用 B+ 树作为索引结构？</div>
+          <div class="divider"></div>
+          <div class="q-action" style="color:var(--iris);">参考答案</div>
+          <div class="q-preview" style="color:var(--ink);">B+ 树高度低、磁盘页利用率高，叶子节点双向链表便于范围扫描，且所有数据都在叶子节点，查询路径稳定。</div>
+          <div class="time-meta">来源：面试题库（内置推荐） · MySQL</div>
+          <div class="q-action">收起答案<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></div>
+        </div>
+        <p class="foot-note">合成数据预览：独立全屏页使用极简顶栏与系统返回/返回键回到知识库首页；分类筛选为单行横向滚动 LazyRow 胶囊，题目卡片只展示 1–2 个简洁匹配标签、标题与平滑展开/收起参考答案。</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
