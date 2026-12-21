@@ -747,4 +747,75 @@ class QuestionBankCardTest {
             assertTrue("README.en.md missing $marker", enReadme.contains(marker))
         }
     }
+
+    // AI-122: Mock Interview exposes a direct entry to the shared card page/controller and
+    // returns to the original screen without touching mock-interview flow or session state.
+    @Test
+    fun mockInterviewEntry_reusesSharedCardScreenAndPreservesOriginalFlow() {
+        val mock = source("MockInterviewScreen.kt")
+        listOf(
+            "localKnowledgeController: LocalKnowledgeController? = null",
+            "questionBankCardController: QuestionBankCardController? = null",
+            "showQuestionBankCards",
+            "QuestionBankCardEntryCard(",
+            "QuestionBankCardScreen(",
+            "libraries = knowledgeLibraries",
+            "controller = questionBankCardController",
+            "onBack = { showQuestionBankCards = false }",
+            "mock_interview_question_bank_cards_hint",
+            "mock_interview_rag_prepare",
+            "mock_interview_rag_prepare_hint",
+            "MockInterviewAction.PrepareQuestionBank",
+            "MockInterviewAction.RequestGenerateQuestions",
+            "MockInterviewAction.NavigateBack",
+            "MockInterviewAction.StartNewSession",
+        ).forEach { marker ->
+            assertTrue("MockInterviewScreen.kt missing $marker", mock.contains(marker))
+        }
+        assertFalse("MockInterviewScreen.kt must not declare a duplicate card screen", mock.contains("fun QuestionBankCardScreen"))
+        assertFalse("MockInterviewScreen.kt must not write card mastery storage", mock.contains("QuestionBankCardStore"))
+
+        val main = source("MainActivity.kt")
+        assertTrue(
+            "MainActivity must pass the shared card controller to both entry hosts",
+            main.split("questionBankCardController = (application as InterviewApplication).questionBankCardController").size - 1 >= 2,
+        )
+        assertTrue(
+            "MainActivity must pass local knowledge libraries to both entry hosts",
+            main.split("localKnowledgeController = (application as InterviewApplication).localKnowledgeController").size - 1 >= 2,
+        )
+
+        val localKnowledge = source("LocalKnowledgeScreen.kt")
+        listOf(
+            "QuestionBankCardEntryCard",
+            "QuestionBankCardScreen",
+            "showQuestionBankCards",
+        ).forEach { marker ->
+            assertTrue("LocalKnowledgeScreen.kt must keep the existing card entry: $marker", localKnowledge.contains(marker))
+        }
+        val screen = source("QuestionBankCardScreen.kt")
+        assertFalse("QuestionBankCardScreen.kt must stay reusable and not depend on MockInterview", screen.contains("MockInterview"))
+
+        val enMockKeys = stringKeys("values/strings_mock_interview.xml")
+        val zhMockKeys = stringKeys("values-zh-rCN/strings_mock_interview.xml")
+        assertEquals(enMockKeys, zhMockKeys)
+        assertTrue(enMockKeys.contains("mock_interview_question_bank_cards_hint"))
+
+        val zhReadme = readme("README.md")
+        val enReadme = readme("README.en.md")
+        listOf(
+            "模拟面试」准备页的题库区域",
+            "返回时回到原模拟面试页面",
+            "本场设置、题目、回答草稿与会话状态保持不变",
+        ).forEach { marker ->
+            assertTrue("README.md missing mock-interview entry marker: $marker", zhReadme.contains(marker))
+        }
+        listOf(
+            "Mock Interview** setup page",
+            "returns to the original mock-interview screen",
+            "session, drafts, and flow are preserved",
+        ).forEach { marker ->
+            assertTrue("README.en.md missing mock-interview entry marker: $marker", enReadme.contains(marker))
+        }
+    }
 }

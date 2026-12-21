@@ -4,7 +4,9 @@ import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,10 +94,18 @@ internal fun MockInterviewScreen(
     onAction: (MockInterviewAction) -> Unit,
     modifier: Modifier = Modifier,
     studyBookController: StudyBookController? = null,
+    localKnowledgeController: LocalKnowledgeController? = null,
+    questionBankCardController: QuestionBankCardController? = null,
 ) {
     val focusManager = LocalFocusManager.current
     var showEvaluateDialog by rememberSaveable { mutableStateOf(false) }
     var deleteSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showQuestionBankCards by rememberSaveable { mutableStateOf(false) }
+    val knowledgeLibraries = if (localKnowledgeController != null) {
+        localKnowledgeController.state.collectAsState().value.libraries
+    } else {
+        emptyList()
+    }
 
     val willEvaluate = state.canEvaluate
     if (showEvaluateDialog && state.stage == MockInterviewUiStage.ANSWERING && state.canFinishSession) {
@@ -193,11 +204,12 @@ internal fun MockInterviewScreen(
         )
     }
 
-    Surface(
-        modifier = modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
-    ) {
-        Column(
+    Box(modifier = modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
@@ -288,6 +300,9 @@ internal fun MockInterviewScreen(
                                 }
                                 onAction(action)
                             },
+                            questionBankLibraries = knowledgeLibraries,
+                            questionBankCardController = questionBankCardController,
+                            onOpenQuestionBankCards = { showQuestionBankCards = true },
                         )
 
                         MockInterviewUiStage.GENERATING -> MockInterviewProgressContent(
@@ -337,6 +352,25 @@ internal fun MockInterviewScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
+    if (showQuestionBankCards && questionBankCardController != null) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            QuestionBankCardScreen(
+                libraries = knowledgeLibraries,
+                controller = questionBankCardController,
+                onBack = { showQuestionBankCards = false },
+            )
+        }
+    }
     }
 }
 
@@ -577,6 +611,9 @@ private fun MockInterviewNoticeBanner(
 private fun MockInterviewSetupContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
+    questionBankLibraries: List<KnowledgeLibrary> = emptyList(),
+    questionBankCardController: QuestionBankCardController? = null,
+    onOpenQuestionBankCards: () -> Unit = {},
 ) {
     val settings = state.settings
     val editable = !state.isSubmitting
@@ -927,6 +964,20 @@ private fun MockInterviewSetupContent(
         )
         Text(stringResource(R.string.mock_interview_rag_prepare_hint),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+        questionBankCardController?.let { cardController ->
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            Text(
+                text = stringResource(R.string.mock_interview_question_bank_cards_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            QuestionBankCardEntryCard(
+                libraries = questionBankLibraries,
+                controller = cardController,
+                onOpen = onOpenQuestionBankCards,
+            )
+        }
 
         if (!settings.hasAnyMaterialOrRole) {
             Text(

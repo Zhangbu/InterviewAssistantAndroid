@@ -697,7 +697,9 @@ class MainActivity : ComponentActivity() {
                                  }
                                  else -> mockInterview.dispatch(action, interview)
                              }
-                         }, studyBookController = (application as InterviewApplication).studyBookController)
+                         }, studyBookController = (application as InterviewApplication).studyBookController,
+                             localKnowledgeController = (application as InterviewApplication).localKnowledgeController,
+                             questionBankCardController = (application as InterviewApplication).questionBankCardController)
                      } else if (showStudyBook) {
                         StudyBookScreen(
                             controller = (application as InterviewApplication).studyBookController,
