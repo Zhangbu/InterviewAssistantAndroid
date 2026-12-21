@@ -46,6 +46,11 @@ class InterviewApplication : Application(), ViewModelStoreOwner {
     internal val localKnowledgeController by lazy {
         LocalKnowledgeController.create(this)
     }
+
+    /** AI-97..104: local-only wrong-question book; data never leaves the app-private directory. */
+    internal val studyBookController by lazy {
+        StudyBookController(StudyBookStore(this))
+    }
 }
 
 internal val Context.interviewSession: InterviewViewModel

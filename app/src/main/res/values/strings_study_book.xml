@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="study_book_entry_title">Wrong-Question Book</string>
+    <string name="study_book_entry_subtitle">Local wrong questions · categories · mastery · due review · daily plan · mock practice</string>
+    <string name="study_book_title">Wrong-Question Book</string>
+    <string name="study_book_back">Back</string>
+
+    <string name="study_book_privacy_title">Local-only study records</string>
+    <string name="study_book_privacy_body">Wrong questions, answers, sources, mastery and review records are stored only in the app-private directory on this device. Saving a question, reviewing it or opening this page sends nothing to any model or server. Only when you explicitly start a mock interview and request AI evaluation does the existing mock-interview flow send the selected questions and answers to your configured text model.</string>
+
+    <string name="study_book_stats_title">Learning overview</string>
+    <string name="study_book_stats_total">Total %1$d</string>
+    <string name="study_book_stats_due">Due %1$d</string>
+    <string name="study_book_stats_mastered">Mastered %1$d</string>
+    <string name="study_book_stats_reviewed_today">Reviewed today %1$d</string>
+    <string name="study_book_stats_reviews_total">Review records %1$d · reviewed questions %2$d</string>
+
+    <string name="study_book_recommendations_title">Today\'s plan</string>
+    <string name="study_book_recommendations_subtitle">Picks due reviews first, then learning and new questions.</string>
+    <string name="study_book_recommendations_empty">No wrong questions yet. Add one manually below or tap the favorite action on a question in Live, Mock Interview, Screenshot Q&amp;A or History; your daily plan will appear here.</string>
+    <string name="study_book_recommendation_reason_due">Due review</string>
+    <string name="study_book_recommendation_reason_learning">Keep practicing</string>
+    <string name="study_book_recommendation_reason_new">New question</string>
+
+    <string name="study_book_manual_title">Add a wrong question manually</string>
+    <string name="study_book_manual_question_label">Question</string>
+    <string name="study_book_manual_answer_label">Reference answer or note (optional)</string>
+    <string name="study_book_manual_question_placeholder">e.g. How does Redis persistence work?</string>
+    <string name="study_book_manual_answer_placeholder">Key points, correct answer or why you got it wrong</string>
+    <string name="study_book_manual_add_action">Add to wrong-question book</string>
+    <string name="study_book_manual_empty_error">Enter a question first.</string>
+
+    <string name="study_book_filter_title">Filter by technical direction</string>
+    <string name="study_book_filter_all">All</string>
+    <string name="study_book_filter_due">Due only</string>
+    <string name="study_book_filter_mastery_all">All mastery</string>
+    <string name="study_book_filter_mastery_new">Not mastered</string>
+    <string name="study_book_filter_mastery_learning">Learning</string>
+    <string name="study_book_filter_mastery_mastered">Mastered</string>
+    <string name="study_book_filter_empty">No questions match this filter.</string>
+
+    <string name="study_book_category_java">Java / Spring</string>
+    <string name="study_book_category_kotlin">Kotlin</string>
+    <string name="study_book_category_android">Android</string>
+    <string name="study_book_category_jvm">JVM / GC</string>
+    <string name="study_book_category_concurrency">Concurrency</string>
+    <string name="study_book_category_redis">Redis / Cache</string>
+    <string name="study_book_category_database">Database / SQL</string>
+    <string name="study_book_category_network">Network</string>
+    <string name="study_book_category_distributed">Distributed systems</string>
+    <string name="study_book_category_system_design">System design</string>
+    <string name="study_book_category_algorithm">Algorithms</string>
+    <string name="study_book_category_frontend">Frontend</string>
+    <string name="study_book_category_devops">DevOps</string>
+    <string name="study_book_category_project">Projects / Behavioral</string>
+    <string name="study_book_category_other">Other</string>
+
+    <string name="study_book_mastery_new">Not mastered</string>
+    <string name="study_book_mastery_learning">Learning</string>
+    <string name="study_book_mastery_mastered">Mastered</string>
+
+    <string name="study_book_review_again">Forgot</string>
+    <string name="study_book_review_hard">Hard</string>
+    <string name="study_book_review_good">Good</string>
+    <string name="study_book_review_easy">Easy</string>
+    <string name="study_book_next_review">Next review: %1$s</string>
+    <string name="study_book_next_review_due_now">Due now</string>
+    <string name="study_book_review_count">Reviewed %1$d time(s)</string>
+    <string name="study_book_question_sources_title">Sources (%1$d)</string>
+    <string name="study_book_question_no_answer">No answer saved yet.</string>
+    <string name="study_book_action_change_category">Change direction</string>
+    <string name="study_book_action_delete">Delete</string>
+    <string name="study_book_delete_title">Delete this wrong question?</string>
+    <string name="study_book_delete_body">This removes the question and its local review records. It cannot be undone.</string>
+
+    <string name="study_book_selection_title">Practice selected questions</string>
+    <string name="study_book_selection_count">%1$d selected</string>
+    <string name="study_book_selection_start_mock">Start mock interview with selected questions</string>
+    <string name="study_book_selection_empty_error">Select at least one wrong question first.</string>
+    <string name="study_book_selection_no_match_error">The selected questions are no longer available. Select them again.</string>
+    <string name="study_book_selection_started">Started a mock interview with %1$d wrong question(s).</string>
+    <string name="study_book_selection_hint">Selected questions reuse the existing mock-interview practice flow and state passing. Nothing is sent until you explicitly request AI evaluation.</string>
+
+    <string name="study_book_favorite_add">Add to wrong-question book</string>
+    <string name="study_book_favorite_added">Added to the wrong-question book.</string>
+    <string name="study_book_favorite_already">Already in the wrong-question book.</string>
+    <string name="study_book_favorite_merged">Near-duplicate found; merged into the existing question and kept this source.</string>
+    <string name="study_book_favorite_failed">Could not save: %1$s</string>
+    <string name="study_book_favorite_unavailable">Wrong-question book is unavailable.</string>
+    <string name="study_book_error_prefix">Study book error: %1$s</string>
+    <string name="study_book_empty_title">No wrong questions yet</string>
+    <string name="study_book_empty_body">Favorite a question from an existing interview or Q&amp;A screen, or add one manually above.</string>
+    <string name="study_book_storage_corrupted">The local study-book file is unreadable. Existing data was left untouched; restore or reset storage before adding new questions.</string>
+    <string name="study_book_action_reset_storage">Reset local study-book storage</string>
+
+    <string name="study_book_source_live_title">Live interview</string>
+    <string name="study_book_source_mock_title">Mock interview</string>
+    <string name="study_book_source_screenshot_title">Screenshot Q&amp;A</string>
+    <string name="study_book_source_history_title">Interview history</string>
+    <string name="study_book_source_manual_title">Manual entry</string>
+</resources>

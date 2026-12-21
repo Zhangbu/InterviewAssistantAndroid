@@ -90,6 +90,7 @@ internal fun MockInterviewScreen(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
     modifier: Modifier = Modifier,
+    studyBookController: StudyBookController? = null,
 ) {
     val focusManager = LocalFocusManager.current
     var showEvaluateDialog by rememberSaveable { mutableStateOf(false) }
@@ -310,6 +311,7 @@ internal fun MockInterviewScreen(
                                 focusManager.clearFocus()
                                 showEvaluateDialog = true
                             },
+                            studyBookController = studyBookController,
                         )
 
                         MockInterviewUiStage.EVALUATING -> MockInterviewProgressContent(
@@ -327,6 +329,7 @@ internal fun MockInterviewScreen(
                         MockInterviewUiStage.REPORT -> MockInterviewReportContent(
                             state = state,
                             onAction = onAction,
+                            studyBookController = studyBookController,
                         )
                     }
                 }
@@ -999,6 +1002,7 @@ private fun MockInterviewAnsweringContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
     onRequestEvaluateConfirmation: () -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val focusManager = LocalFocusManager.current
     val question = state.currentQuestion
@@ -1097,6 +1101,16 @@ private fun MockInterviewAnsweringContent(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
             )
+            studyBookController?.let { controller ->
+                StudyFavoriteButton(
+                    controller = controller,
+                    question = question.text,
+                    answer = draft,
+                    sourceType = StudySourceType.MOCK,
+                    sourceId = "${state.sessionId.orEmpty()}:${question.id}",
+                    sourceTitle = stringResource(R.string.study_book_source_mock_title),
+                )
+            }
 
             when {
                 state.isSpeaking -> Text(
@@ -1715,6 +1729,7 @@ private fun VoiceDictationPanel(
 private fun MockInterviewReportContent(
     state: MockInterviewUiState,
     onAction: (MockInterviewAction) -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val report = state.report
     if (report == null || !report.isValidated) {
@@ -1956,6 +1971,16 @@ private fun MockInterviewReportContent(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
+                studyBookController?.let { controller ->
+                    StudyFavoriteButton(
+                        controller = controller,
+                        question = question.text,
+                        answer = itemReport?.suggestedAnswer?.takeIf(String::isNotBlank) ?: userAnswer,
+                        sourceType = StudySourceType.MOCK,
+                        sourceId = "${state.sessionId.orEmpty()}:${question.id}",
+                        sourceTitle = stringResource(R.string.study_book_source_mock_title),
+                    )
+                }
 
                 TextButton(
                     onClick = { expanded = !expanded },
@@ -2531,6 +2556,7 @@ private fun questionSourceLabel(source: String): String = when (source) {
     MOCK_INTERVIEW_SOURCE_KNOWLEDGE -> stringResource(R.string.mock_interview_source_knowledge)
     MOCK_INTERVIEW_SOURCE_QUESTION_BANK -> stringResource(R.string.mock_interview_source_question_bank)
     MOCK_INTERVIEW_SOURCE_FOLLOW_UP -> stringResource(R.string.mock_interview_source_follow_up)
+    MOCK_INTERVIEW_SOURCE_STUDY_BOOK -> stringResource(R.string.mock_interview_source_study_book)
     else -> stringResource(R.string.mock_interview_source_ai)
 }
 

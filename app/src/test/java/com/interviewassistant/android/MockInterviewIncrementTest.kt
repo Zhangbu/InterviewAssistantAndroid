@@ -456,9 +456,10 @@ class MockInterviewIncrementTest {
 
         assertEquals("已采用本地知识库参考（2 条来源）。", MockInterviewLocalKnowledge("ctx", sources).notice())
         assertEquals("", MockInterviewLocalKnowledge().notice())
-        assertEquals(7, MOCK_INTERVIEW_SOURCES.size)
+        assertEquals(8, MOCK_INTERVIEW_SOURCES.size)
         assertEquals("动态追问", mockInterviewQuestionSourceLabel(MOCK_INTERVIEW_SOURCE_FOLLOW_UP))
         assertEquals("题库参考", mockInterviewQuestionSourceLabel(MOCK_INTERVIEW_SOURCE_QUESTION_BANK))
+        assertEquals("错题本", mockInterviewQuestionSourceLabel(MOCK_INTERVIEW_SOURCE_STUDY_BOOK))
     }
 
     @Test

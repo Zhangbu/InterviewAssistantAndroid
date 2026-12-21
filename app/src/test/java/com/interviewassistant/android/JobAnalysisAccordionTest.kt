@@ -190,8 +190,8 @@ class JobAnalysisAccordionTest {
         }
         val gradle = listOf(File("build.gradle.kts"), File("app/build.gradle.kts"))
             .firstOrNull { it.isFile }?.readText() ?: error("build.gradle.kts not found")
-        assertTrue(gradle.contains("versionCode = 41"))
-        assertTrue(gradle.contains("versionName = \"0.0.13\""))
+        assertTrue(gradle.contains("versionCode = 42"))
+        assertTrue(gradle.contains("versionName = \"0.0.14\""))
     }
 
     private fun source(path: String): String = listOf(

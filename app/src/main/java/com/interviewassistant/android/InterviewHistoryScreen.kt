@@ -482,6 +482,7 @@ internal fun HistorySessionDetailScreen(
     onExportSession: (InterviewHistorySession, HistoryExportFormat) -> Unit,
     onOpenPrivacySettings: () -> Unit,
     onBack: () -> Unit,
+    studyBookController: StudyBookController? = null,
 ) {
     BackHandler(onBack = onBack)
     val palette = schemeBColors()
@@ -715,6 +716,7 @@ internal fun HistorySessionDetailScreen(
                     currentIndex = safeIndex,
                     onSelectIndex = { currentQuestionIndex = it },
                     onEditCandidateAnswer = { turnId -> editingTurnId = turnId },
+                    studyBookController = studyBookController,
                 )
                 "review" -> WholeSessionReviewSection(
                     session = session,
@@ -748,6 +750,7 @@ private fun QuestionByQuestionSection(
     currentIndex: Int,
     onSelectIndex: (Int) -> Unit,
     onEditCandidateAnswer: (String) -> Unit,
+    studyBookController: StudyBookController?,
 ) {
     val palette = schemeBColors()
     if (session.turns.isEmpty()) {
@@ -964,6 +967,17 @@ private fun QuestionByQuestionSection(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+        }
+
+        studyBookController?.let { controller ->
+            StudyFavoriteButton(
+                controller = controller,
+                question = turn.question,
+                answer = turn.aiSuggestedAnswer.ifBlank { turn.candidateActualAnswer },
+                sourceType = StudySourceType.HISTORY,
+                sourceId = "${session.id}:${turn.id}",
+                sourceTitle = stringResource(R.string.study_book_source_history_title),
+            )
         }
 
         // 3. Per-question AI review feedback (if generated)

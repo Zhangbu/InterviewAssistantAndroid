@@ -82,6 +82,7 @@ internal fun ScreenshotQaScreen(
     onCopyCode: (String) -> Unit,
     onOpenProviderSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    studyBookController: StudyBookController? = null,
 ) {
     val palette = schemeBColors()
     BackHandler(enabled = true, onBack = onBack)
@@ -450,6 +451,18 @@ internal fun ScreenshotQaScreen(
                     text = state.answer,
                     onCopyCode = onCopyCode,
                 )
+                studyBookController?.let { controller ->
+                    StudyFavoriteButton(
+                        controller = controller,
+                        question = state.ocrText,
+                        answer = state.answer,
+                        sourceType = StudySourceType.SCREENSHOT_QA,
+                        sourceId = state.images.joinToString(",") { it.id }.ifBlank {
+                            StudyBookPolicy.questionFingerprint(state.ocrText)
+                        },
+                        sourceTitle = stringResource(R.string.study_book_source_screenshot_title),
+                    )
+                }
             }
         }
 

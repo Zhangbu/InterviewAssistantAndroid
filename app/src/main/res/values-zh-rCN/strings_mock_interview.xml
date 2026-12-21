@@ -244,6 +244,7 @@
     <string name="mock_interview_source_knowledge">本地知识库</string>
     <string name="mock_interview_source_question_bank">题库参考</string>
     <string name="mock_interview_source_follow_up">动态追问</string>
+    <string name="mock_interview_source_study_book">错题本</string>
 
     <!-- 多维评分 / 表达反馈 / 弱项训练 -->
     <string name="mock_interview_report_dimensions_title">多维评分</string>

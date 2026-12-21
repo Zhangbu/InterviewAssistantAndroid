@@ -244,6 +244,7 @@
     <string name="mock_interview_source_knowledge">Local knowledge</string>
     <string name="mock_interview_source_question_bank">Question bank</string>
     <string name="mock_interview_source_follow_up">Follow-up</string>
+    <string name="mock_interview_source_study_book">Wrong-question book</string>
 
     <!-- Multi-dimensional scoring / expression feedback / weakness training -->
     <string name="mock_interview_report_dimensions_title">Dimension scores</string>

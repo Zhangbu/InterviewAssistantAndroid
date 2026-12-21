@@ -395,6 +395,52 @@ internal class MockInterviewViewModel(
         generate(interview)
     }
 
+    /**
+     * STUDY-08: reuse the existing mock-interview practice flow with questions selected from the
+     * wrong-question book. Empty or stale selections are rejected before any session is replaced.
+     */
+    fun startFromStudyQuestions(questions: List<StudyQuestion>): StudyMockStartOutcome {
+        val requestedIds = questions.map { it.id }
+        if (requestedIds.isEmpty()) return StudyMockStartOutcome.EmptySelection
+        val selected = StudyBookPolicy.selectForMockInterview(questions, requestedIds)
+        if (selected.isEmpty()) return StudyMockStartOutcome.NoMatchingQuestions
+        cancelRequest()
+        stopSpeakingInternal()
+        stopRecordingInternal(autoAdvance = false)
+        cleanupVoiceArtifacts()
+        followUpCancelled()
+        voicePhase = MockInterviewVoicePhase.IDLE
+        val mapped = selected.mapIndexed { index, item ->
+            val category = when (item.category) {
+                StudyCategory.PROJECT -> "behavioral"
+                StudyCategory.OTHER -> "general"
+                else -> "technical"
+            }
+            val id = "sb_${index + 1}_${StudyBookPolicy.questionFingerprint(item.question).take(12)}"
+            MockInterviewQuestion(
+                id = id,
+                text = item.question,
+                category = category,
+                source = MOCK_INTERVIEW_SOURCE_STUDY_BOOK,
+            )
+        }
+        session = MockInterviewSession(
+            settings = session.settings,
+            stage = MockInterviewStage.ANSWERING,
+            questions = mapped,
+        )
+        pendingSaveRetryToken = null
+        pendingSaveRequiresToken = false
+        save()
+        publish(
+            tab = MockInterviewTab.PRACTICE,
+            questionIndex = 0,
+            recording = MockInterviewRecordingState(),
+            notice = null,
+        )
+        return StudyMockStartOutcome.Started(mapped.size)
+    }
+
     private fun followUpCancelled() {
         followUpRequests.cancelAll()
     }

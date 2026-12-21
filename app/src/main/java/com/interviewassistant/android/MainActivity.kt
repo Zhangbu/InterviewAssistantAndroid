@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
     private var showMockInterview by mutableStateOf(false)
     private var showScreenshotQa by mutableStateOf(false)
     private var showJobAnalysis by mutableStateOf(false)
+    private var showStudyBook by mutableStateOf(false)
     private var openMockProviderSettings by mutableStateOf(false)
     private var settingsRevision by mutableStateOf(0)
     private var localModeRevision by mutableStateOf(0)
@@ -491,6 +492,7 @@ class MainActivity : ComponentActivity() {
         showMockInterview = savedInstanceState?.getBoolean("show_mock_interview") ?: false
         showScreenshotQa = savedInstanceState?.getBoolean("show_screenshot_qa") ?: false
         showJobAnalysis = savedInstanceState?.getBoolean("show_job_analysis") ?: false
+        showStudyBook = savedInstanceState?.getBoolean("show_study_book") ?: false
         pendingMockJdBaseline = savedInstanceState?.getString("pending_mock_jd_baseline")
         pendingExportSessionId = savedInstanceState?.getString("pending_export_session_id")
         pendingExportFormat = savedInstanceState?.getString("pending_export_format")
@@ -601,6 +603,7 @@ class MainActivity : ComponentActivity() {
                                 showScreenshotQa = false
                                 openMockProviderSettings = true
                             },
+                            studyBookController = (application as InterviewApplication).studyBookController,
                         )
                     } else if (showJobAnalysis) {
                         JobAnalysisScreen(
@@ -694,7 +697,31 @@ class MainActivity : ComponentActivity() {
                                  }
                                  else -> mockInterview.dispatch(action, interview)
                              }
-                         })
+                         }, studyBookController = (application as InterviewApplication).studyBookController)
+                     } else if (showStudyBook) {
+                        StudyBookScreen(
+                            controller = (application as InterviewApplication).studyBookController,
+                            onBack = { showStudyBook = false },
+                            onStartMockInterview = { selectedIds ->
+                                val studyBookController = (application as InterviewApplication).studyBookController
+                                val selected = StudyBookPolicy.selectForMockInterview(
+                                    studyBookController.state.value.questions,
+                                    selectedIds,
+                                )
+                                when {
+                                    selectedIds.isEmpty() -> StudyMockStartOutcome.EmptySelection
+                                    selected.isEmpty() -> StudyMockStartOutcome.NoMatchingQuestions
+                                    else -> {
+                                        val outcome = mockInterview.startFromStudyQuestions(selected)
+                                        if (outcome is StudyMockStartOutcome.Started) {
+                                            showStudyBook = false
+                                            showMockInterview = true
+                                        }
+                                        outcome
+                                    }
+                                }
+                            },
+                        )
                      } else InterviewScreen(
                         session, capture, transcript, interview,
                         projects = projectState,
@@ -779,6 +806,8 @@ class MainActivity : ComponentActivity() {
                          openMockInterview = { showMockInterview = true },
                          openScreenshotQa = { showScreenshotQa = true },
                          openJobAnalysis = { showJobAnalysis = true },
+                         openStudyBook = { showStudyBook = true },
+                         studyBookController = (application as InterviewApplication).studyBookController,
                          openProviderSettingsRequest = openMockProviderSettings,
                          clearProviderSettingsRequest = { openMockProviderSettings = false },
                          modelStore = modelStore,
@@ -869,6 +898,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("show_mock_interview", showMockInterview)
         outState.putBoolean("show_screenshot_qa", showScreenshotQa)
         outState.putBoolean("show_job_analysis", showJobAnalysis)
+        outState.putBoolean("show_study_book", showStudyBook)
         outState.putString("pending_mock_jd_baseline", pendingMockJdBaseline)
         outState.putString("pending_export_session_id", pendingExportSessionId)
         outState.putString("pending_export_format", pendingExportFormat.name)
