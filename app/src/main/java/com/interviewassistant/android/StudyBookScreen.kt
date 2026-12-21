@@ -106,6 +106,30 @@ private fun studyRecommendationReasonLabel(reason: StudyRecommendationReason): S
     },
 )
 
+private sealed interface StudyLastAction {
+    data class MasterySet(val mastery: StudyMastery) : StudyLastAction
+    data class Rated(val rating: StudyReviewRating) : StudyLastAction
+    data class Corrected(val rating: StudyReviewRating) : StudyLastAction
+    data object Undone : StudyLastAction
+}
+
+@Composable
+private fun studyLastActionText(action: StudyLastAction): String = when (action) {
+    is StudyLastAction.MasterySet -> stringResource(
+        R.string.study_book_feedback_action_mastery,
+        studyMasteryLabel(action.mastery),
+    )
+    is StudyLastAction.Rated -> stringResource(
+        R.string.study_book_feedback_action_review,
+        studyRatingLabel(action.rating),
+    )
+    is StudyLastAction.Corrected -> stringResource(
+        R.string.study_book_feedback_action_corrected,
+        studyRatingLabel(action.rating),
+    )
+    StudyLastAction.Undone -> stringResource(R.string.study_book_feedback_action_undone)
+}
+
 @Composable
 private fun studyAddOutcomeText(outcome: StudyAddOutcome): String = when (outcome) {
     is StudyAddOutcome.Added -> stringResource(R.string.study_book_favorite_added)
@@ -188,6 +212,11 @@ internal fun StudyBookScreen(
     var manualEmptyError by remember { mutableStateOf(false) }
     var selectionMessage by remember { mutableStateOf<String?>(null) }
     var pendingDeleteId by remember { mutableStateOf<String?>(null) }
+    var lastActionQuestionId by remember { mutableStateOf<String?>(null) }
+    var lastAction by remember { mutableStateOf<StudyLastAction?>(null) }
+    var failedActionQuestionId by remember { mutableStateOf<String?>(null) }
+    var correctingQuestionId by remember { mutableStateOf<String?>(null) }
+    var correctionError by remember { mutableStateOf<String?>(null) }
 
     val now = System.currentTimeMillis()
     val existingIds = remember(state.questions) { state.questions.map { it.id }.toSet() }
@@ -199,6 +228,11 @@ internal fun StudyBookScreen(
         dueOnly = dueOnly,
         now = now,
     )
+    val lastActionQuestion = lastActionQuestionId?.let { id ->
+        state.questions.firstOrNull { it.id == id }
+    }
+    val lastActionHidden = lastActionQuestion != null &&
+        filtered.none { it.id == lastActionQuestion.id }
     val stats = remember(state.questions, state.reviewLogs, now) { controller.stats(now) }
     val recommendations = remember(state.questions, state.reviewLogs, now) {
         controller.recommendations(now, limit = 3)
@@ -230,6 +264,109 @@ internal fun StudyBookScreen(
                 }
             },
         )
+    }
+
+    correctingQuestionId?.let { questionId ->
+        val target = state.questions.firstOrNull { it.id == questionId }
+        val latest = state.reviewLogs.lastOrNull { it.questionId == questionId }
+        if (target != null && latest != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    correctingQuestionId = null
+                    correctionError = null
+                },
+                title = { Text(stringResource(R.string.study_book_correction_title)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = target.question,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.inkPrimary,
+                        )
+                        Text(
+                            text = stringResource(R.string.study_book_correction_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.study_book_correction_current,
+                                studyRatingLabel(latest.rating),
+                            ),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.inkPrimary,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StudyReviewRating.entries.forEach { rating ->
+                                SchemeBSecondaryButton(
+                                    text = studyRatingLabel(rating),
+                                    onClick = {
+                                        val updated = controller.correctLatestReview(questionId, rating)
+                                        if (updated != null) {
+                                            lastActionQuestionId = questionId
+                                            lastAction = StudyLastAction.Corrected(rating)
+                                            failedActionQuestionId = null
+                                            correctionError = null
+                                            correctingQuestionId = null
+                                        } else {
+                                            correctionError = controller.state.value.lastError
+                                                ?: "study_book_save_failed"
+                                        }
+                                    },
+                                    irisTint = rating == latest.rating,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = palette.borderHairline)
+                        Text(
+                            text = stringResource(R.string.study_book_correction_undo_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary,
+                        )
+                        TextButton(
+                            onClick = {
+                                val updated = controller.undoLatestReview(questionId)
+                                if (updated != null) {
+                                    lastActionQuestionId = questionId
+                                    lastAction = StudyLastAction.Undone
+                                    failedActionQuestionId = null
+                                    correctionError = null
+                                    correctingQuestionId = null
+                                } else {
+                                    correctionError = controller.state.value.lastError
+                                        ?: "study_book_save_failed"
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(stringResource(R.string.study_book_action_undo_latest_review))
+                        }
+                        correctionError?.let { error ->
+                            Text(
+                                text = stringResource(R.string.study_book_error_prefix, error),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.semanticDangerInk,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            correctingQuestionId = null
+                            correctionError = null
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                },
+            )
+        }
     }
 
     Column(
@@ -525,6 +662,78 @@ internal fun StudyBookScreen(
             }
         }
 
+        lastActionQuestion?.let { question ->
+            val actionText = lastAction?.let { studyLastActionText(it) }
+            if (lastActionHidden) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.semanticWarningBg,
+                    border = BorderStroke(1.dp, palette.semanticWarningBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.study_book_feedback_hidden,
+                                question.question,
+                                actionText.orEmpty(),
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.semanticWarning,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    selectedCategoryWire = null
+                                    masteryFilter = "all"
+                                    dueOnly = false
+                                    selectionMessage = null
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.study_book_action_show_question))
+                            }
+                            if (state.reviewLogs.any { it.questionId == question.id }) {
+                                TextButton(
+                                    onClick = {
+                                        correctionError = null
+                                        correctingQuestionId = question.id
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(stringResource(R.string.study_book_action_correct_latest_review))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (actionText != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.surfaceSubtle,
+                    border = BorderStroke(1.dp, palette.borderHairline),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.study_book_feedback_visible,
+                            question.question,
+                            actionText,
+                        ),
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                    )
+                }
+            }
+        }
+
         if (state.questions.isEmpty()) {
             SchemeBCard(title = stringResource(R.string.study_book_empty_title)) {
                 Text(
@@ -635,6 +844,18 @@ internal fun StudyBookScreen(
                     color = if (dueNow) palette.semanticWarning else palette.inkSecondary,
                 )
 
+                val latestReview = state.reviewLogs.lastOrNull { it.questionId == question.id }
+                Text(
+                    text = stringResource(R.string.study_book_mastery_section_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.study_book_mastery_section_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -642,12 +863,44 @@ internal fun StudyBookScreen(
                     StudyMastery.entries.forEach { mastery ->
                         FilterChip(
                             selected = question.mastery == mastery,
-                            onClick = { controller.setMastery(question.id, mastery) },
+                            onClick = {
+                                if (controller.setMastery(question.id, mastery)) {
+                                    lastActionQuestionId = question.id
+                                    lastAction = StudyLastAction.MasterySet(mastery)
+                                    failedActionQuestionId = null
+                                } else {
+                                    failedActionQuestionId = question.id
+                                }
+                            },
                             label = { Text(studyMasteryLabel(mastery)) },
                         )
                     }
                 }
 
+                Text(
+                    text = stringResource(R.string.study_book_review_section_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.inkPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.study_book_review_section_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
+                Text(
+                    text = if (latestReview == null) {
+                        stringResource(R.string.study_book_latest_review_none)
+                    } else {
+                        stringResource(
+                            R.string.study_book_latest_review,
+                            studyRatingLabel(latestReview.rating),
+                            InterviewHistoryExporter.formatTimestamp(latestReview.reviewedAt, "MM-dd HH:mm"),
+                        )
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.inkSecondary,
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -655,10 +908,40 @@ internal fun StudyBookScreen(
                     StudyReviewRating.entries.forEach { rating ->
                         SchemeBSecondaryButton(
                             text = studyRatingLabel(rating),
-                            onClick = { controller.review(question.id, rating) },
+                            onClick = {
+                                val reviewed = controller.review(question.id, rating)
+                                if (reviewed != null) {
+                                    lastActionQuestionId = question.id
+                                    lastAction = StudyLastAction.Rated(rating)
+                                    failedActionQuestionId = null
+                                } else {
+                                    failedActionQuestionId = question.id
+                                }
+                            },
                             irisTint = rating == StudyReviewRating.GOOD,
                         )
                     }
+                }
+                if (latestReview != null) {
+                    TextButton(
+                        onClick = {
+                            correctionError = null
+                            correctingQuestionId = question.id
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.study_book_action_correct_latest_review),
+                            color = palette.accentIris,
+                        )
+                    }
+                }
+                if (failedActionQuestionId == question.id && !state.lastError.isNullOrBlank()) {
+                    Text(
+                        text = stringResource(R.string.study_book_error_prefix, state.lastError.orEmpty()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.semanticDangerInk,
+                    )
                 }
 
                 HorizontalDivider(color = palette.borderHairline)

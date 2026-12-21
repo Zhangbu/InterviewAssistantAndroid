@@ -79,6 +79,24 @@ internal class StudyBookController(
         return if (commit(next)) updated else null
     }
 
+    fun correctLatestReview(questionId: String, rating: StudyReviewRating): StudyQuestion? {
+        val snapshot = state.value.toSnapshot()
+        val (next, updated) = StudyBookPolicy.correctLatestReview(snapshot, questionId, rating, clock())
+        if (updated == null) return null
+        // Selecting the already-recorded rating is a no-op: do not rewrite storage or append a log.
+        if (next == snapshot) return updated
+        return if (commit(next)) updated else null
+    }
+
+    fun undoLatestReview(questionId: String): StudyQuestion? {
+        val (next, updated) = StudyBookPolicy.undoLatestReview(state.value.toSnapshot(), questionId, clock())
+        if (updated == null) return null
+        return if (commit(next)) updated else null
+    }
+
+    fun latestReview(questionId: String): StudyReviewLog? =
+        state.value.reviewLogs.lastOrNull { it.questionId == questionId }
+
     fun deleteQuestion(questionId: String): Boolean {
         val next = StudyBookPolicy.deleteQuestion(state.value.toSnapshot(), questionId)
         return commit(next)

@@ -59,6 +59,26 @@
     <string name="study_book_mastery_learning">Learning</string>
     <string name="study_book_mastery_mastered">Mastered</string>
 
+    <string name="study_book_mastery_section_title">Mastery (manual mark)</string>
+    <string name="study_book_mastery_section_hint">Manual mark for filtering and stats only; it does not change the next review date or consecutive-correct count. Review ratings below update mastery automatically.</string>
+    <string name="study_book_review_section_title">Review rating (updates next review)</string>
+    <string name="study_book_review_section_hint">A rating updates the next review date, consecutive-correct count and mastery, and records one review. Use Correct latest rating to fix a mis-tap without adding another review.</string>
+    <string name="study_book_latest_review">Latest review: %1$s · %2$s</string>
+    <string name="study_book_latest_review_none">No review yet.</string>
+    <string name="study_book_action_correct_latest_review">Correct latest rating</string>
+    <string name="study_book_action_undo_latest_review">Undo latest review</string>
+    <string name="study_book_correction_title">Correct latest review</string>
+    <string name="study_book_correction_body">Pick the rating you meant. This replaces the latest review record for this question instead of adding a new one.</string>
+    <string name="study_book_correction_current">Current rating: %1$s</string>
+    <string name="study_book_correction_undo_hint">Or undo this review to restore the previous mastery, next review time and consecutive-correct count.</string>
+    <string name="study_book_feedback_hidden">Updated: %2$s. %1$s is no longer shown by the current filter.</string>
+    <string name="study_book_feedback_visible">Updated %1$s: %2$s.</string>
+    <string name="study_book_feedback_action_mastery">mastery set to %1$s</string>
+    <string name="study_book_feedback_action_review">rated %1$s</string>
+    <string name="study_book_feedback_action_corrected">latest rating corrected to %1$s</string>
+    <string name="study_book_feedback_action_undone">latest review undone</string>
+    <string name="study_book_action_show_question">Clear filters and show it</string>
+
     <string name="study_book_review_again">Forgot</string>
     <string name="study_book_review_hard">Hard</string>
     <string name="study_book_review_good">Good</string>

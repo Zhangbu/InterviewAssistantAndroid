@@ -94,6 +94,12 @@ internal data class StudyReviewLog(
     val nextReviewAt: Long,
     val masteryBefore: StudyMastery,
     val masteryAfter: StudyMastery,
+    // Optional snapshot of the question state before this review so the latest review can be
+    // corrected or undone exactly. Legacy logs omit these fields and use a deterministic fallback.
+    val consecutiveGoodBefore: Int? = null,
+    val nextReviewAtBefore: Long? = null,
+    val lastReviewedAtBefore: Long? = null,
+    val reviewCountBefore: Int? = null,
 )
 
 internal data class StudyBookSnapshot(

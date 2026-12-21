@@ -373,13 +373,16 @@ class StudyBookTest {
             assertEquals(1, restarted.state.value.reviewLogs.size)
             assertEquals(StudyReviewRating.GOOD, restarted.state.value.reviewLogs.single().rating)
 
-            // Manual mastery override also persists.
+            // Manual mastery override persists without rewriting the review schedule or streak.
             now = 6_000L
             assertTrue(restarted.setMastery("q-1", StudyMastery.MASTERED))
             val restartedAgain = StudyBookController(store, clock = { now })
             val mastered = restartedAgain.state.value.questions.single()
             assertEquals(StudyMastery.MASTERED, mastered.mastery)
-            assertEquals(now + 3L * day, mastered.nextReviewAt)
+            assertEquals(5_000L + day, mastered.nextReviewAt)
+            assertEquals(5_000L, mastered.lastReviewedAt)
+            assertEquals(1, mastered.reviewCount)
+            assertEquals(1, mastered.consecutiveGood)
         } finally {
             directory.deleteRecursively()
         }
@@ -515,6 +518,369 @@ class StudyBookTest {
         assertEquals(StudyMastery.LEARNING, controller.state.value.reviewLogs.last().masteryBefore)
         assertEquals(StudyMastery.MASTERED, controller.state.value.reviewLogs.last().masteryAfter)
         assertNull(controller.review("missing", StudyReviewRating.GOOD))
+    }
+
+    // STUDY-04/STUDY-06 rework regression: manual mastery and review rating are independent,
+    // selecting Good can leave a mastery/due filter, and the question remains recoverable.
+    @Test
+    fun study04_study06_manualMasteryAndReviewRatingStayIndependentAfterGood() {
+        val repo = InMemoryStudyBookRepository()
+        var now = 1_000_000L
+        var id = 0
+        val controller = StudyBookController(repo, clock = { now }, idFactory = { "q-${++id}" })
+        assertTrue(controller.addManual("Redis 持久化原理", "RDB 快照和 AOF 日志") is StudyAddOutcome.Added)
+        val initial = controller.state.value.questions.single()
+        assertEquals(StudyMastery.NEW, initial.mastery)
+        assertEquals(now, initial.nextReviewAt)
+        assertFalse(StudyBookPolicy.isDue(initial, now))
+        assertEquals(listOf("q-1"), StudyBookPolicy.filterQuestions(
+            controller.state.value.questions,
+            mastery = StudyMastery.NEW,
+        ).map { it.id })
+
+        val reviewTime = now + 1_000L
+        now = reviewTime
+        val reviewed = controller.review("q-1", StudyReviewRating.GOOD)!!
+        assertEquals(StudyMastery.LEARNING, reviewed.mastery)
+        assertEquals(reviewTime + day, reviewed.nextReviewAt)
+        assertEquals(1, reviewed.consecutiveGood)
+        assertEquals(1, reviewed.reviewCount)
+        assertEquals(reviewTime, reviewed.lastReviewedAt)
+        assertEquals(StudyReviewRating.GOOD, controller.latestReview("q-1")?.rating)
+        // Reproduction of the device report: under the "Not mastered" filter, Good removes the
+        // card from the list because the rating now owns mastery and the schedule.
+        assertTrue(
+            StudyBookPolicy.filterQuestions(
+                controller.state.value.questions,
+                mastery = StudyMastery.NEW,
+            ).isEmpty(),
+        )
+        assertEquals(
+            listOf("q-1"),
+            StudyBookPolicy.filterQuestions(
+                controller.state.value.questions,
+                mastery = StudyMastery.LEARNING,
+            ).map { it.id },
+        )
+
+        // The question can still be re-entered and its mastery changed after Good, without
+        // rewriting the next review time or resetting the consecutive-correct streak.
+        val masteryTime = reviewTime + 500L
+        now = masteryTime
+        assertTrue(controller.setMastery("q-1", StudyMastery.NEW))
+        val markedNew = controller.state.value.questions.single()
+        assertEquals(StudyMastery.NEW, markedNew.mastery)
+        assertEquals(reviewTime + day, markedNew.nextReviewAt)
+        assertEquals(reviewTime, markedNew.lastReviewedAt)
+        assertEquals(1, markedNew.reviewCount)
+        assertEquals(1, markedNew.consecutiveGood)
+        assertEquals(
+            listOf("q-1"),
+            StudyBookPolicy.filterQuestions(
+                controller.state.value.questions,
+                mastery = StudyMastery.NEW,
+            ).map { it.id },
+        )
+        val statsAfterManualMark = controller.stats(masteryTime)
+        assertEquals(1, statsAfterManualMark.total)
+        assertEquals(1, statsAfterManualMark.newCount)
+        assertEquals(0, statsAfterManualMark.learningCount)
+        assertEquals(1, statsAfterManualMark.totalReviews)
+        assertEquals(1, statsAfterManualMark.reviewedQuestionCount)
+        assertEquals(0, statsAfterManualMark.dueCount)
+        assertFalse(StudyBookPolicy.isDue(markedNew, masteryTime))
+
+        // Manual mastery also never changes the schedule when marking Mastered.
+        now = masteryTime + 100L
+        assertTrue(controller.setMastery("q-1", StudyMastery.MASTERED))
+        val markedMastered = controller.state.value.questions.single()
+        assertEquals(StudyMastery.MASTERED, markedMastered.mastery)
+        assertEquals(reviewTime + day, markedMastered.nextReviewAt)
+        assertEquals(1, markedMastered.consecutiveGood)
+        assertEquals(1, controller.stats(now).masteredCount)
+
+        // An unreviewed question manually marked Mastered is not treated as due.
+        assertTrue(controller.addManual("Kafka 消息顺序", "同一分区内有序") is StudyAddOutcome.Added)
+        val unreviewed = controller.state.value.questions.first { it.id == "q-2" }
+        assertEquals(now, unreviewed.nextReviewAt)
+        assertTrue(controller.setMastery("q-2", StudyMastery.MASTERED))
+        val unreviewedMastered = controller.state.value.questions.first { it.id == "q-2" }
+        assertEquals(StudyMastery.MASTERED, unreviewedMastered.mastery)
+        assertEquals(now, unreviewedMastered.nextReviewAt)
+        assertEquals(0, unreviewedMastered.reviewCount)
+        assertFalse(StudyBookPolicy.isDue(unreviewedMastered, now))
+    }
+
+    // STUDY-06 rework regression: correcting the latest rating replaces its log in place and
+    // recomputes next review, streak, mastery and stats without appending or inflating records.
+    @Test
+    fun study06_correctLatestRatingReplacesLogWithoutInflatingStats() {
+        val repo = InMemoryStudyBookRepository()
+        val base = 1_000_000L
+        val t1 = base
+        val t2 = base + day
+        var now = t1
+        val controller = StudyBookController(repo, clock = { now }, idFactory = { "q-1" })
+        assertTrue(controller.addManual("Explain Android Binder IPC") is StudyAddOutcome.Added)
+        assertNotNull(controller.review("q-1", StudyReviewRating.GOOD))
+        now = t2
+        val secondGood = controller.review("q-1", StudyReviewRating.GOOD)!!
+        assertEquals(StudyMastery.LEARNING, secondGood.mastery)
+        assertEquals(t2 + 2L * day, secondGood.nextReviewAt)
+        assertEquals(2, secondGood.consecutiveGood)
+        assertEquals(2, secondGood.reviewCount)
+        assertEquals(2, controller.state.value.reviewLogs.size)
+        val latestLogId = controller.state.value.reviewLogs.last().id
+
+        // Choosing the same rating is a no-op and does not save or append anything.
+        val savesBeforeNoop = repo.saveCalls
+        now = t2 + 500L
+        assertNotNull(controller.correctLatestReview("q-1", StudyReviewRating.GOOD))
+        assertEquals(savesBeforeNoop, repo.saveCalls)
+        assertEquals(2, controller.state.value.reviewLogs.size)
+
+        fun assertNoInflation() {
+            val snapshot = controller.state.value.toSnapshot()
+            assertEquals(2, snapshot.reviewLogs.size)
+            assertEquals(2, snapshot.questions.single().reviewCount)
+            val stats = StudyBookPolicy.stats(
+                snapshot = snapshot,
+                now = t2 + 10L,
+                dayStart = t1 - 1_000L,
+                dayEnd = t2 + day,
+            )
+            assertEquals(2, stats.totalReviews)
+            assertEquals(2, stats.reviewedToday)
+            assertEquals(1, stats.reviewedQuestionCount)
+        }
+
+        // Correct GOOD -> AGAIN: retry in about 10 minutes, streak resets, log count stays 2.
+        now = t2 + 1_000L
+        val correctedAgain = controller.correctLatestReview("q-1", StudyReviewRating.AGAIN)!!
+        assertEquals(StudyMastery.LEARNING, correctedAgain.mastery)
+        assertEquals(t2 + StudyBookPolicy.AGAIN_INTERVAL_MS, correctedAgain.nextReviewAt)
+        assertEquals(0, correctedAgain.consecutiveGood)
+        assertEquals(t2, correctedAgain.lastReviewedAt)
+        assertEquals(2, correctedAgain.reviewCount)
+        assertEquals(2, controller.state.value.reviewLogs.size)
+        val againLog = controller.state.value.reviewLogs.last()
+        assertEquals(latestLogId, againLog.id)
+        assertEquals(StudyReviewRating.AGAIN, againLog.rating)
+        assertEquals(t2, againLog.reviewedAt)
+        assertEquals(t2 + StudyBookPolicy.AGAIN_INTERVAL_MS, againLog.nextReviewAt)
+        assertEquals(StudyMastery.LEARNING, againLog.masteryBefore)
+        assertEquals(StudyMastery.LEARNING, againLog.masteryAfter)
+        assertNoInflation()
+        assertFalse(StudyBookPolicy.isDue(correctedAgain, t2 + StudyBookPolicy.AGAIN_INTERVAL_MS - 1L))
+        assertTrue(StudyBookPolicy.isDue(correctedAgain, t2 + StudyBookPolicy.AGAIN_INTERVAL_MS))
+
+        // Correct AGAIN -> EASY: interval is computed from the pre-second-review interval (1 day).
+        now = t2 + 2_000L
+        val correctedEasy = controller.correctLatestReview("q-1", StudyReviewRating.EASY)!!
+        assertEquals(StudyMastery.MASTERED, correctedEasy.mastery)
+        assertEquals(t2 + 4L * day, correctedEasy.nextReviewAt)
+        assertEquals(2, correctedEasy.consecutiveGood)
+        assertEquals(2, correctedEasy.reviewCount)
+        assertEquals(StudyReviewRating.EASY, controller.state.value.reviewLogs.last().rating)
+        assertEquals(StudyMastery.MASTERED, controller.state.value.reviewLogs.last().masteryAfter)
+        assertNoInflation()
+        val easyStats = controller.stats(t2 + 2_000L)
+        assertEquals(1, easyStats.masteredCount)
+
+        // Correct EASY -> HARD: at least one day, 1.2 days here, streak resets.
+        now = t2 + 3_000L
+        val correctedHard = controller.correctLatestReview("q-1", StudyReviewRating.HARD)!!
+        assertEquals(StudyMastery.LEARNING, correctedHard.mastery)
+        assertEquals(t2 + day + day / 5L, correctedHard.nextReviewAt)
+        assertEquals(0, correctedHard.consecutiveGood)
+        assertEquals(2, correctedHard.reviewCount)
+        assertEquals(StudyReviewRating.HARD, controller.state.value.reviewLogs.last().rating)
+        assertNoInflation()
+        assertEquals(0, controller.stats(t2 + 3_000L).masteredCount)
+
+        // Correct back to GOOD: matches the original second-Good schedule/streak state exactly.
+        now = t2 + 4_000L
+        val correctedGood = controller.correctLatestReview("q-1", StudyReviewRating.GOOD)!!
+        assertEquals(secondGood.mastery, correctedGood.mastery)
+        assertEquals(secondGood.nextReviewAt, correctedGood.nextReviewAt)
+        assertEquals(secondGood.lastReviewedAt, correctedGood.lastReviewedAt)
+        assertEquals(secondGood.consecutiveGood, correctedGood.consecutiveGood)
+        assertEquals(secondGood.reviewCount, correctedGood.reviewCount)
+        assertEquals(latestLogId, controller.state.value.reviewLogs.last().id)
+        assertNoInflation()
+
+        assertNull(controller.correctLatestReview("missing", StudyReviewRating.AGAIN))
+        assertNull(controller.undoLatestReview("missing"))
+    }
+
+    // STUDY-06 rework regression: correction and undo persist across restarts; legacy logs
+    // without the new optional pre-review snapshot fields remain readable and editable.
+    @Test
+    fun study06_correctionAndUndoPersistAcrossRestartAndLegacyLogsStayCompatible() {
+        val directory = File(System.getProperty("java.io.tmpdir"), "study-book-correction-${UUID.randomUUID()}")
+        try {
+            val store = StudyBookStore(directory)
+            val base = 1_000_000L
+            val t1 = base
+            val t2 = base + day
+            var now = t1
+            val controller = StudyBookController(store, clock = { now }, idFactory = { "q-1" })
+            assertTrue(controller.addManual("Explain Android Binder IPC") is StudyAddOutcome.Added)
+            assertNotNull(controller.review("q-1", StudyReviewRating.GOOD))
+            now = t2
+            assertNotNull(controller.review("q-1", StudyReviewRating.GOOD))
+            now = t2 + 100L
+            val corrected = controller.correctLatestReview("q-1", StudyReviewRating.EASY)!!
+            assertEquals(StudyMastery.MASTERED, corrected.mastery)
+            assertEquals(t2 + 4L * day, corrected.nextReviewAt)
+
+            // Restart after correction: corrected schedule, streak and log survive.
+            val restarted = StudyBookController(store, clock = { t2 + 200L })
+            val restored = restarted.state.value.questions.single()
+            assertEquals(StudyMastery.MASTERED, restored.mastery)
+            assertEquals(t2 + 4L * day, restored.nextReviewAt)
+            assertEquals(t2, restored.lastReviewedAt)
+            assertEquals(2, restored.reviewCount)
+            assertEquals(2, restored.consecutiveGood)
+            assertEquals(2, restarted.state.value.reviewLogs.size)
+            assertEquals(StudyReviewRating.EASY, restarted.latestReview("q-1")?.rating)
+            assertEquals(2, restarted.stats(t2 + 200L).totalReviews)
+            assertEquals(1, restarted.stats(t2 + 200L).masteredCount)
+
+            // Undo persists too: restores the state before the second review and removes its log.
+            now = t2 + 300L
+            assertNotNull(restarted.undoLatestReview("q-1"))
+            val restartedAgain = StudyBookController(store, clock = { t2 + 400L })
+            val undone = restartedAgain.state.value.questions.single()
+            assertEquals(StudyMastery.LEARNING, undone.mastery)
+            assertEquals(t2, undone.nextReviewAt)
+            assertEquals(t1, undone.lastReviewedAt)
+            assertEquals(1, undone.reviewCount)
+            assertEquals(1, undone.consecutiveGood)
+            assertEquals(1, restartedAgain.state.value.reviewLogs.size)
+            assertEquals(StudyReviewRating.GOOD, restartedAgain.latestReview("q-1")?.rating)
+            assertEquals(1, restartedAgain.stats(t2 + 400L).totalReviews)
+            assertEquals(1, restartedAgain.stats(t2 + 400L).reviewedQuestionCount)
+            assertEquals(0, restartedAgain.stats(t2 + 400L).masteredCount)
+
+            // Legacy schemaVersion 1 JSON without the new optional log snapshot fields.
+            val legacyJson = """
+                {
+                  "schemaVersion": 1,
+                  "questions": [
+                    {
+                      "id": "legacy-1",
+                      "question": "Legacy Redis question",
+                      "answer": "RDB",
+                      "category": "redis",
+                      "categoryManual": false,
+                      "mastery": "learning",
+                      "sources": [],
+                      "createdAt": 1000,
+                      "updatedAt": 2000,
+                      "lastReviewedAt": 2000,
+                      "nextReviewAt": 86402000,
+                      "reviewCount": 1,
+                      "consecutiveGood": 1
+                    }
+                  ],
+                  "reviewLogs": [
+                    {
+                      "id": "legacy-log-1",
+                      "questionId": "legacy-1",
+                      "reviewedAt": 2000,
+                      "rating": "good",
+                      "nextReviewAt": 86402000,
+                      "masteryBefore": "new",
+                      "masteryAfter": "learning"
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val decoded = StudyBookCodec.decode(legacyJson) as StudyBookLoadResult.Loaded
+            val legacyLog = decoded.snapshot.reviewLogs.single()
+            assertNull(legacyLog.consecutiveGoodBefore)
+            assertNull(legacyLog.nextReviewAtBefore)
+            assertNull(legacyLog.lastReviewedAtBefore)
+            assertNull(legacyLog.reviewCountBefore)
+            val legacyRepo = InMemoryStudyBookRepository(decoded.snapshot)
+            var legacyNow = 3_000L
+            val legacyController = StudyBookController(legacyRepo, clock = { legacyNow }, idFactory = { "new-id" })
+            assertEquals(StudyReviewRating.GOOD, legacyController.latestReview("legacy-1")?.rating)
+            legacyNow = 3_100L
+            val correctedLegacy = legacyController.correctLatestReview("legacy-1", StudyReviewRating.AGAIN)!!
+            assertEquals(StudyMastery.LEARNING, correctedLegacy.mastery)
+            assertEquals(2_000L + StudyBookPolicy.AGAIN_INTERVAL_MS, correctedLegacy.nextReviewAt)
+            assertEquals(0, correctedLegacy.consecutiveGood)
+            assertEquals(1, correctedLegacy.reviewCount)
+            assertEquals(1, legacyController.state.value.reviewLogs.size)
+            assertEquals(StudyReviewRating.AGAIN, legacyController.state.value.reviewLogs.single().rating)
+            assertEquals(1, legacyController.stats(legacyNow).totalReviews)
+            assertEquals(1, legacyController.stats(legacyNow).reviewedQuestionCount)
+
+            legacyNow = 3_200L
+            val undoneLegacy = legacyController.undoLatestReview("legacy-1")!!
+            assertEquals(StudyMastery.NEW, undoneLegacy.mastery)
+            assertEquals(1_000L, undoneLegacy.nextReviewAt)
+            assertNull(undoneLegacy.lastReviewedAt)
+            assertEquals(0, undoneLegacy.reviewCount)
+            assertEquals(0, undoneLegacy.consecutiveGood)
+            assertTrue(legacyController.state.value.reviewLogs.isEmpty())
+            assertEquals(0, legacyController.stats(legacyNow).totalReviews)
+            assertEquals(0, legacyController.stats(legacyNow).reviewedQuestionCount)
+            assertEquals(0, legacyController.stats(legacyNow).dueCount)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    // STUDY-06 rework regression: failed saves never partially apply corrections/undo and leave
+    // a visible error in controller state; a later successful save clears the error.
+    @Test
+    fun study06_correctionAndUndoRespectStorageFailureFeedback() {
+        val repo = InMemoryStudyBookRepository()
+        val base = 1_000_000L
+        var now = base
+        val controller = StudyBookController(repo, clock = { now }, idFactory = { "q-1" })
+        assertTrue(controller.addManual("Explain Android Binder IPC") is StudyAddOutcome.Added)
+        assertNotNull(controller.review("q-1", StudyReviewRating.GOOD))
+        val before = controller.state.value.toSnapshot()
+        val savesBefore = repo.saveCalls
+
+        repo.failSave = true
+        now = base + 1_000L
+        assertNull(controller.correctLatestReview("q-1", StudyReviewRating.AGAIN))
+        assertEquals(before, controller.state.value.toSnapshot())
+        assertEquals(before, repo.snapshot)
+        assertTrue(controller.state.value.lastError.orEmpty().startsWith("study_book_save_failed"))
+        assertNull(controller.undoLatestReview("q-1"))
+        assertEquals(before, controller.state.value.toSnapshot())
+        assertEquals(before, repo.snapshot)
+        assertTrue(controller.state.value.lastError.orEmpty().startsWith("study_book_save_failed"))
+        assertTrue(repo.saveCalls > savesBefore)
+
+        repo.failSave = false
+        val corrected = controller.correctLatestReview("q-1", StudyReviewRating.EASY)!!
+        assertEquals(StudyMastery.MASTERED, corrected.mastery)
+        assertNull(controller.state.value.lastError)
+        assertEquals(1, controller.state.value.reviewLogs.size)
+        assertEquals(StudyReviewRating.EASY, controller.latestReview("q-1")?.rating)
+        assertEquals(controller.state.value.toSnapshot(), repo.snapshot)
+
+        repo.failSave = true
+        val afterCorrect = controller.state.value.toSnapshot()
+        assertNull(controller.undoLatestReview("q-1"))
+        assertEquals(afterCorrect, controller.state.value.toSnapshot())
+        assertEquals(afterCorrect, repo.snapshot)
+        assertTrue(controller.state.value.lastError.orEmpty().startsWith("study_book_save_failed"))
+
+        val corruptedRepo = InMemoryStudyBookRepository()
+        corruptedRepo.failLoad = true
+        val corrupted = StudyBookController(corruptedRepo, clock = { now }, idFactory = { "q-2" })
+        assertNull(corrupted.correctLatestReview("q-1", StudyReviewRating.GOOD))
+        assertNull(corrupted.undoLatestReview("q-1"))
+        assertEquals(0, corruptedRepo.saveCalls)
+        assertTrue(corrupted.state.value.storageCorrupted)
     }
 
     // STUDY-07: statistics stay consistent with actual learning records.
@@ -970,11 +1336,26 @@ class StudyBookTest {
         val snapshot = StudyBookSnapshot(
             questions = listOf(question),
             reviewLogs = listOf(
-                StudyReviewLog("r1", "q1", 30L, StudyReviewRating.HARD, 40L, StudyMastery.NEW, StudyMastery.LEARNING),
+                StudyReviewLog(
+                    id = "r1",
+                    questionId = "q1",
+                    reviewedAt = 30L,
+                    rating = StudyReviewRating.HARD,
+                    nextReviewAt = 40L,
+                    masteryBefore = StudyMastery.NEW,
+                    masteryAfter = StudyMastery.LEARNING,
+                    consecutiveGoodBefore = 0,
+                    nextReviewAtBefore = 10L,
+                    lastReviewedAtBefore = null,
+                    reviewCountBefore = 1,
+                ),
             ),
         )
         val encoded = StudyBookCodec.encode(snapshot)
         assertTrue(encoded.contains("\"schemaVersion\":1"))
+        assertTrue(encoded.contains("\"consecutiveGoodBefore\":0"))
+        assertTrue(encoded.contains("\"nextReviewAtBefore\":10"))
+        assertTrue(encoded.contains("\"reviewCountBefore\":1"))
         assertEquals(snapshot, (StudyBookCodec.decode(encoded) as StudyBookLoadResult.Loaded).snapshot)
         assertTrue(StudyBookCodec.decode("[]") is StudyBookLoadResult.Corrupted)
         assertTrue(StudyBookCodec.decode("{}") is StudyBookLoadResult.Corrupted)
@@ -1000,6 +1381,16 @@ class StudyBookTest {
                     "study_book_favorite_merged",
                     "study_book_filter_title",
                     "study_book_mastery_new",
+                    "study_book_mastery_section_title",
+                    "study_book_mastery_section_hint",
+                    "study_book_review_section_title",
+                    "study_book_review_section_hint",
+                    "study_book_latest_review",
+                    "study_book_action_correct_latest_review",
+                    "study_book_action_undo_latest_review",
+                    "study_book_correction_title",
+                    "study_book_feedback_hidden",
+                    "study_book_action_show_question",
                     "study_book_review_good",
                     "study_book_selection_empty_error",
                     "study_book_selection_start_mock",
@@ -1036,10 +1427,10 @@ class StudyBookTest {
 
         val zhReadme = readme("README.md")
         val enReadme = readme("README.en.md")
-        listOf("错题本", "v0.0.14", "STUDY-01", "AI-97", "本机", "模拟面试", "截图问答", "历史", "隐私", "限制").forEach { marker ->
+        listOf("错题本", "v0.0.14", "STUDY-01", "AI-97", "本机", "模拟面试", "截图问答", "历史", "隐私", "限制", "更正最近评分", "撤销最近复习", "清除筛选").forEach { marker ->
             assertTrue("README.md missing $marker", zhReadme.contains(marker))
         }
-        listOf("Wrong-Question Book", "v0.0.14", "STUDY-01", "AI-97", "local", "mock interview", "Screenshot Q&A", "History", "Privacy", "Limitations").forEach { marker ->
+        listOf("Wrong-Question Book", "v0.0.14", "STUDY-01", "AI-97", "local", "mock interview", "Screenshot Q&A", "History", "Privacy", "Limitations", "Correct latest rating", "Undo latest review", "Clear filters").forEach { marker ->
             assertTrue("README.en.md missing $marker", enReadme.contains(marker))
         }
         val gradle = listOf(File("build.gradle.kts"), File("app/build.gradle.kts"))

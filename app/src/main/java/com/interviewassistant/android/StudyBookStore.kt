@@ -158,6 +158,12 @@ internal object StudyBookCodec {
         .put("nextReviewAt", log.nextReviewAt)
         .put("masteryBefore", log.masteryBefore.wire)
         .put("masteryAfter", log.masteryAfter.wire)
+        .apply {
+            log.consecutiveGoodBefore?.let { put("consecutiveGoodBefore", it) }
+            log.nextReviewAtBefore?.let { put("nextReviewAtBefore", it) }
+            log.lastReviewedAtBefore?.let { put("lastReviewedAtBefore", it) }
+            log.reviewCountBefore?.let { put("reviewCountBefore", it) }
+        }
 
     private fun decodeQuestion(item: JSONObject): StudyQuestion {
         val id = item.getString("id").trim()
@@ -206,5 +212,15 @@ internal object StudyBookCodec {
         nextReviewAt = item.optLong("nextReviewAt", 0L),
         masteryBefore = StudyMastery.fromWire(item.optString("masteryBefore")),
         masteryAfter = StudyMastery.fromWire(item.optString("masteryAfter")),
+        consecutiveGoodBefore = item.optNullableInt("consecutiveGoodBefore")?.coerceAtLeast(0),
+        nextReviewAtBefore = item.optNullableLong("nextReviewAtBefore"),
+        lastReviewedAtBefore = item.optNullableLong("lastReviewedAtBefore"),
+        reviewCountBefore = item.optNullableInt("reviewCountBefore")?.coerceAtLeast(0),
     )
+
+    private fun JSONObject.optNullableInt(key: String): Int? =
+        if (!has(key) || isNull(key)) null else optInt(key, 0)
+
+    private fun JSONObject.optNullableLong(key: String): Long? =
+        if (!has(key) || isNull(key)) null else optLong(key, 0L)
 }

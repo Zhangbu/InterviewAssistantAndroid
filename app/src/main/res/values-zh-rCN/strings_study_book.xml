@@ -59,6 +59,26 @@
     <string name="study_book_mastery_learning">学习中</string>
     <string name="study_book_mastery_mastered">已掌握</string>
 
+    <string name="study_book_mastery_section_title">掌握度（手动标记）</string>
+    <string name="study_book_mastery_section_hint">手动标记仅用于筛选与统计，不改变下次复习时间或连续正确次数；下方复习评分会自动更新掌握度。</string>
+    <string name="study_book_review_section_title">复习评分（更新下次复习）</string>
+    <string name="study_book_review_section_hint">选择评分会更新下次复习时间、连续正确次数与掌握度，并记录一次复习；误选请使用「更正最近评分」修改，不会追加记录或虚增统计。</string>
+    <string name="study_book_latest_review">最近评分：%1$s · %2$s</string>
+    <string name="study_book_latest_review_none">尚未复习。</string>
+    <string name="study_book_action_correct_latest_review">更正最近评分</string>
+    <string name="study_book_action_undo_latest_review">撤销最近复习</string>
+    <string name="study_book_correction_title">更正最近评分</string>
+    <string name="study_book_correction_body">请选择原本想选的评分。此操作会替换这道题最近一条复习记录，不会新增复习次数或虚增统计。</string>
+    <string name="study_book_correction_current">当前评分：%1$s</string>
+    <string name="study_book_correction_undo_hint">也可以撤销本次复习，恢复到复习前的掌握度、下次复习时间与连续正确次数。</string>
+    <string name="study_book_feedback_hidden">已更新：%2$s。该题因当前筛选已不在列表中（%1$s）。</string>
+    <string name="study_book_feedback_visible">已更新「%1$s」：%2$s。</string>
+    <string name="study_book_feedback_action_mastery">掌握度设为%1$s</string>
+    <string name="study_book_feedback_action_review">评分：%1$s</string>
+    <string name="study_book_feedback_action_corrected">最近评分更正为%1$s</string>
+    <string name="study_book_feedback_action_undone">已撤销最近复习</string>
+    <string name="study_book_action_show_question">清除筛选并查看该题</string>
+
     <string name="study_book_review_again">忘记了</string>
     <string name="study_book_review_hard">困难</string>
     <string name="study_book_review_good">记得</string>
