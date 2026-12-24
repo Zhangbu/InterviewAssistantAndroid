@@ -67,6 +67,12 @@ internal interface MockInterviewPcmCapture {
 }
 
 private class AudioRecordPcmCapture(private val record: AudioRecord) : MockInterviewPcmCapture {
+    private val sessionId: Int = record.audioSessionId
+
+    init {
+        AppAudioSessionRegistry.register(sessionId)
+    }
+
     override fun start() {
         record.startRecording()
         check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "无法开始麦克风录音" }
@@ -81,6 +87,7 @@ private class AudioRecordPcmCapture(private val record: AudioRecord) : MockInter
 
     override fun release() {
         runCatching { record.release() }
+        AppAudioSessionRegistry.unregister(sessionId)
     }
 }
 

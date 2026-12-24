@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaRecorder
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -292,6 +293,185 @@ class LocalMicTriggerChannelTest {
         assertFalse(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.VOICE_RECOGNITION, own, own))
         // Unknown own session (0) must not accidentally exclude a real other capture.
         assertTrue(LocalMicTriggerChannel.isOtherAppMicrophoneRecording(MediaRecorder.AudioSource.MIC, 0, 0))
+    }
+
+    @Test
+    fun silencedClientAndOwnAppSessionsAreIgnoredAsConflicts() {
+        try {
+            AppAudioSessionRegistry.clearForTest()
+            // Silenced background assistants are not actually capturing the microphone.
+            assertFalse(
+                LocalMicTriggerChannel.isOtherAppMicrophoneRecording(
+                    source = MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    recordingSessionId = 501,
+                    ownAudioSessionId = 0,
+                    isClientSilenced = true,
+                ),
+            )
+            assertEquals(
+                MicConflictKind.NONE,
+                LocalMicTriggerChannel.classifyMicrophoneConflict(
+                    recordings = listOf(
+                        ActiveRecordingSnapshot(MediaRecorder.AudioSource.VOICE_RECOGNITION, 501, isClientSilenced = true),
+                    ),
+                    ownAudioSessionId = 0,
+                    audioMode = AudioManager.MODE_NORMAL,
+                ).kind,
+            )
+
+            // In-app transient captures registered by this process must not self-conflict.
+            AppAudioSessionRegistry.register(0)
+            AppAudioSessionRegistry.register(-1)
+            AppAudioSessionRegistry.register(777)
+            AppAudioSessionRegistry.register(888)
+            assertEquals(setOf(777, 888), AppAudioSessionRegistry.snapshot())
+            val recordings = listOf(
+                ActiveRecordingSnapshot(MediaRecorder.AudioSource.MIC, 777, isClientSilenced = false),
+                ActiveRecordingSnapshot(MediaRecorder.AudioSource.VOICE_RECOGNITION, 888, isClientSilenced = false),
+            )
+            assertFalse(
+                LocalMicTriggerChannel.isOtherAppMicrophoneRecording(
+                    source = MediaRecorder.AudioSource.MIC,
+                    recordingSessionId = 777,
+                    ownAudioSessionId = 0,
+                    ownAppSessionIds = AppAudioSessionRegistry.snapshot(),
+                ),
+            )
+            assertEquals(
+                MicConflictKind.NONE,
+                LocalMicTriggerChannel.classifyMicrophoneConflict(
+                    recordings = recordings,
+                    ownAudioSessionId = 0,
+                    audioMode = AudioManager.MODE_NORMAL,
+                    ownAppSessionIds = AppAudioSessionRegistry.snapshot(),
+                ).kind,
+            )
+
+            AppAudioSessionRegistry.unregister(777)
+            assertEquals(setOf(888), AppAudioSessionRegistry.snapshot())
+            // Once released, another active mic capture is again attributed as a conflict.
+            val other = LocalMicTriggerChannel.classifyMicrophoneConflict(
+                recordings = listOf(ActiveRecordingSnapshot(MediaRecorder.AudioSource.MIC, 777, false)),
+                ownAudioSessionId = 0,
+                audioMode = AudioManager.MODE_NORMAL,
+                ownAppSessionIds = AppAudioSessionRegistry.snapshot(),
+            )
+            assertEquals(MicConflictKind.OTHER_ACTIVE_MIC, other.kind)
+        } finally {
+            AppAudioSessionRegistry.clearForTest()
+        }
+    }
+
+    @Test
+    fun communicationMeetingAndOtherActiveMicAreClassifiedWithContentFreeTags() {
+        val commBySource = LocalMicTriggerChannel.classifyMicrophoneConflict(
+            recordings = listOf(
+                ActiveRecordingSnapshot(MediaRecorder.AudioSource.MIC, 10, false),
+                ActiveRecordingSnapshot(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 11, false),
+            ),
+            ownAudioSessionId = 0,
+            audioMode = AudioManager.MODE_NORMAL,
+        )
+        assertEquals(MicConflictKind.COMMUNICATION_MEETING, commBySource.kind)
+        assertEquals(MediaRecorder.AudioSource.VOICE_COMMUNICATION, commBySource.audioSource)
+        assertEquals(11, commBySource.audioSessionId)
+        assertEquals(
+            "conflict_comm_src${MediaRecorder.AudioSource.VOICE_COMMUNICATION}_mode${AudioManager.MODE_NORMAL}",
+            commBySource.diagnosticTag(),
+        )
+
+        val commByMode = LocalMicTriggerChannel.classifyMicrophoneConflict(
+            recordings = listOf(ActiveRecordingSnapshot(MediaRecorder.AudioSource.MIC, 12, false)),
+            ownAudioSessionId = 0,
+            audioMode = AudioManager.MODE_IN_COMMUNICATION,
+        )
+        assertEquals(MicConflictKind.COMMUNICATION_MEETING, commByMode.kind)
+        assertEquals(
+            "conflict_comm_src${MediaRecorder.AudioSource.MIC}_mode${AudioManager.MODE_IN_COMMUNICATION}",
+            commByMode.diagnosticTag(),
+        )
+
+        val otherMic = LocalMicTriggerChannel.classifyMicrophoneConflict(
+            recordings = listOf(ActiveRecordingSnapshot(MediaRecorder.AudioSource.VOICE_RECOGNITION, 13, false)),
+            ownAudioSessionId = 0,
+            audioMode = AudioManager.MODE_NORMAL,
+        )
+        assertEquals(MicConflictKind.OTHER_ACTIVE_MIC, otherMic.kind)
+        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, otherMic.audioSource)
+        assertEquals(
+            "conflict_mic_src${MediaRecorder.AudioSource.VOICE_RECOGNITION}_mode${AudioManager.MODE_NORMAL}",
+            otherMic.diagnosticTag(),
+        )
+        assertEquals("", MicConflictSnapshot().diagnosticTag())
+    }
+
+    @Test
+    fun communicationMeetingYieldsSafelyBeforeStartAndMidSession() {
+        val statuses = Collections.synchronizedList(mutableListOf<String>())
+        val conflictSnapshot = MicConflictSnapshot(
+            kind = MicConflictKind.COMMUNICATION_MEETING,
+            audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            audioSessionId = 21,
+            audioMode = AudioManager.MODE_IN_COMMUNICATION,
+        )
+        val channel = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(IdleCapture()) },
+            conflictDetector = { conflictSnapshot },
+            onStatus = { statuses += it },
+            onUtterance = {},
+        )
+        assertFalse(channel.start())
+        assertTrue(
+            "expected safe-yield communication status, got $statuses",
+            statuses.lastOrNull().orEmpty().contains("通话或会议") &&
+                statuses.lastOrNull().orEmpty().contains("自动避让"),
+        )
+
+        val midStatuses = Collections.synchronizedList(mutableListOf<String>())
+        val active = AtomicBoolean(false)
+        val exitLatch = CountDownLatch(1)
+        val capture = ControlledRouteCapture(
+            routes = List(1000) { LocalMicInputRoute.BUILTIN },
+            readWaitMs = 20L,
+        )
+        val live = LocalMicTriggerChannel(
+            openDecoder = { FakeDecoder() },
+            openCapture = { LocalMicCaptureResult.Ready(capture) },
+            conflictDetector = { _ -> if (active.get()) conflictSnapshot else MicConflictSnapshot() },
+            onStatus = { midStatuses += it },
+            onUtterance = {},
+            onExited = { exitLatch.countDown() },
+        )
+        try {
+            assertTrue(live.start())
+            assertTrue("capture reader should be active", capture.firstRead.await(2, TimeUnit.SECONDS))
+            active.set(true)
+            assertTrue("communication conflict must stop the channel", exitLatch.await(2, TimeUnit.SECONDS))
+            assertTrue(live.awaitExitedForTest(2_000))
+            assertTrue(
+                "expected mid-session safe-yield status, got $midStatuses",
+                midStatuses.any {
+                    it.contains("检测到通话或会议正在使用麦克风") &&
+                        it.contains("已停止本地麦克风并降级为立即回答按钮")
+                },
+            )
+        } finally {
+            runCatching { live.stop(notify = false) }
+            live.awaitExitedForTest(2_000)
+        }
+    }
+
+    @Test
+    fun communicationYieldStatusesClassifyAsConflict() {
+        assertEquals(
+            "conflict",
+            localMicStatusClass("当前正在通话或会议中，为避免影响对方听见你的声音，本地麦克风触发已自动避让，请使用立即回答按钮"),
+        )
+        assertEquals(
+            "conflict",
+            localMicStatusClass("检测到通话或会议正在使用麦克风，为避免影响对方听见你的声音，已停止本地麦克风并降级为立即回答按钮"),
+        )
     }
 
     @Test

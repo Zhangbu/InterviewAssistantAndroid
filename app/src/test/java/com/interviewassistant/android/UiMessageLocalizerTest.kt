@@ -59,6 +59,10 @@ class UiMessageLocalizerTest {
             "麦克风已静音，已停止本地麦克风并降级为立即回答按钮" to R.string.runtime_local_mic_muted_stopped,
             "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮" to
                 R.string.runtime_local_mic_conflict_stopped,
+            "当前正在通话或会议中，为避免影响对方听见你的声音，本地麦克风触发已自动避让，请使用立即回答按钮" to
+                R.string.runtime_local_mic_conflict_comm,
+            "检测到通话或会议正在使用麦克风，为避免影响对方听见你的声音，已停止本地麦克风并降级为立即回答按钮" to
+                R.string.runtime_local_mic_conflict_comm_stopped,
         )
         cases.forEach { (message, expectedResource) ->
             UiMessageLocalizer.render(message) { resource, _ ->

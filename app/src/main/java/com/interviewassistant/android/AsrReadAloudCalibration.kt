@@ -930,12 +930,15 @@ internal class AsrCalibrationController(
                             recorder.release()
                             "Unable to initialize AudioRecord"
                         }
+                        val recorderSessionId = recorder.audioSessionId
+                        AppAudioSessionRegistry.register(recorderSessionId)
                         val handle = object : CalibrationAudioHandle {
                             override fun stop() {
                                 runCatching { recorder.stop() }
                             }
                             override fun release() {
                                 runCatching { recorder.release() }
+                                AppAudioSessionRegistry.unregister(recorderSessionId)
                             }
                         }
                         if (!session.tryAttach(handle)) {

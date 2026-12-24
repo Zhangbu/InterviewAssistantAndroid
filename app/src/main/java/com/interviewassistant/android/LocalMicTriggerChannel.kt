@@ -45,6 +45,58 @@ internal fun localMicInputRouteForType(type: Int?): LocalMicInputRoute = when (t
     else -> LocalMicInputRoute.OTHER
 }
 
+/**
+ * Tracks AudioRecord session ids opened by this app so transient in-app capture (local mic trigger,
+ * calibration, mock interview, voiceprint enrollment) is never mistaken for another app occupying
+ * the microphone. Thread-safe and ignores invalid/non-positive session ids.
+ */
+internal object AppAudioSessionRegistry {
+    private val sessions = mutableSetOf<Int>()
+    private val lock = Any()
+
+    fun register(sessionId: Int) {
+        if (sessionId <= 0) return
+        synchronized(lock) { sessions += sessionId }
+    }
+
+    fun unregister(sessionId: Int) {
+        if (sessionId <= 0) return
+        synchronized(lock) { sessions -= sessionId }
+    }
+
+    fun snapshot(): Set<Int> = synchronized(lock) { sessions.toSet() }
+
+    fun clearForTest() = synchronized(lock) { sessions.clear() }
+}
+
+/** Content-free classification of why local microphone capture must yield to another capture. */
+internal enum class MicConflictKind {
+    NONE,
+    COMMUNICATION_MEETING,
+    OTHER_ACTIVE_MIC,
+}
+
+/** Content-free conflict attribution: never contains package names, status text, or audio data. */
+internal data class MicConflictSnapshot(
+    val kind: MicConflictKind = MicConflictKind.NONE,
+    val audioSource: Int = -1,
+    val audioSessionId: Int = 0,
+    val audioMode: Int = AudioManager.MODE_NORMAL,
+) {
+    fun diagnosticTag(): String = when (kind) {
+        MicConflictKind.NONE -> ""
+        MicConflictKind.COMMUNICATION_MEETING -> "conflict_comm_src${audioSource}_mode${audioMode}"
+        MicConflictKind.OTHER_ACTIVE_MIC -> "conflict_mic_src${audioSource}_mode${audioMode}"
+    }
+}
+
+/** Tiny JVM-testable projection of AudioRecordingConfiguration for conflict classification. */
+internal data class ActiveRecordingSnapshot(
+    val source: Int,
+    val sessionId: Int,
+    val isClientSilenced: Boolean,
+)
+
 internal object LocalMicTriggerPolicy {
     fun evaluate(
         mode: SpokenTriggerMode,
@@ -127,10 +179,20 @@ internal class LocalMicTriggerChannel(
     private val permissionGranted: () -> Boolean = { true },
     private val meetingMicrophoneInUse: (Int) -> Boolean = { false },
     private val microphoneMuted: () -> Boolean = { false },
+    private val conflictDetector: ((Int) -> MicConflictSnapshot)? = null,
     private val onStatus: (String) -> Unit,
     private val onUtterance: (String) -> Unit,
     private val onExited: () -> Unit = {},
 ) {
+    private fun detectConflict(ownAudioSessionId: Int): MicConflictSnapshot {
+        conflictDetector?.let { return it(ownAudioSessionId) }
+        // Backward-compatible fallback for injected meetingMicrophoneInUse lambdas/tests.
+        return if (meetingMicrophoneInUse(ownAudioSessionId)) {
+            MicConflictSnapshot(MicConflictKind.OTHER_ACTIVE_MIC)
+        } else {
+            MicConflictSnapshot()
+        }
+    }
     private enum class State { IDLE, RUNNING, STOPPING }
 
     private val lock = java.lang.Object()
@@ -162,10 +224,14 @@ internal class LocalMicTriggerChannel(
                 onStatus("上一次本地麦克风触发正在安全退出，请稍后重试；仍可使用立即回答按钮")
                 return false
             }
+            val conflict = detectConflict(0)
             val failure = when {
                 openDecoder == null -> "本地麦克风触发不可用：未安装本地离线模型，请使用立即回答按钮"
                 !permissionGranted() -> "未授予麦克风权限，已使用立即回答按钮"
-                meetingMicrophoneInUse(0) -> "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
+                conflict.kind == MicConflictKind.COMMUNICATION_MEETING ->
+                    "当前正在通话或会议中，为避免影响对方听见你的声音，本地麦克风触发已自动避让，请使用立即回答按钮"
+                conflict.kind != MicConflictKind.NONE ->
+                    "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
                 microphoneMuted() -> "麦克风已静音，已降级为立即回答按钮"
                 else -> null
             }
@@ -256,10 +322,15 @@ internal class LocalMicTriggerChannel(
             }
             var establishedRoute: LocalMicInputRoute? = null
             while (isActive(generation)) {
-                if (meetingMicrophoneInUse(input.audioSessionId)) {
+                val conflict = detectConflict(input.audioSessionId)
+                if (conflict.kind != MicConflictKind.NONE) {
                     requestStopInternal(
                         generation = generation,
-                        status = "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮",
+                        status = if (conflict.kind == MicConflictKind.COMMUNICATION_MEETING) {
+                            "检测到通话或会议正在使用麦克风，为避免影响对方听见你的声音，已停止本地麦克风并降级为立即回答按钮"
+                        } else {
+                            "检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮"
+                        },
                     )
                     return
                 }
@@ -493,6 +564,7 @@ internal class LocalMicTriggerChannel(
                 },
                 meetingMicrophoneInUse = { ownSessionId -> isMeetingMicrophoneInUse(appContext, ownSessionId) },
                 microphoneMuted = { audioManager?.isMicrophoneMute == true },
+                conflictDetector = { ownSessionId -> detectMicrophoneConflict(appContext, ownSessionId) },
                 onStatus = onStatus,
                 onUtterance = onUtterance,
                 onExited = onExited,
@@ -505,38 +577,103 @@ internal class LocalMicTriggerChannel(
          * this channel's own AudioRecord is excluded by its audio session id. On Android < 10 the
          * active recording list is unavailable, so only permission/mute checks apply.
          */
-        fun isMeetingMicrophoneInUse(context: Context, ownAudioSessionId: Int = 0): Boolean {
+        fun isMeetingMicrophoneInUse(context: Context, ownAudioSessionId: Int = 0): Boolean =
+            detectMicrophoneConflict(context, ownAudioSessionId).kind != MicConflictKind.NONE
+
+        /**
+         * Attributes an active microphone conflict without leaking package names or audio data.
+         * Silenced clients and this app's own AudioRecord sessions are ignored. On Android < 10 the
+         * active recording list is unavailable, so no conflict is reported.
+         */
+        fun detectMicrophoneConflict(context: Context, ownAudioSessionId: Int = 0): MicConflictSnapshot {
             val appContext = context.applicationContext ?: context
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return false
-            val audioManager = appContext.getSystemService(AudioManager::class.java) ?: return false
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return MicConflictSnapshot()
+            val audioManager = appContext.getSystemService(AudioManager::class.java) ?: return MicConflictSnapshot()
             return runCatching {
-                audioManager.activeRecordingConfigurations.any { config ->
-                    isOtherAppMicrophoneRecording(
+                val audioMode = audioManager.mode
+                val recordings = audioManager.activeRecordingConfigurations.map { config ->
+                    ActiveRecordingSnapshot(
                         source = config.clientAudioSource,
-                        recordingSessionId = config.clientAudioSessionId,
-                        ownAudioSessionId = ownAudioSessionId,
+                        sessionId = config.clientAudioSessionId,
+                        isClientSilenced = config.isClientSilenced,
                     )
                 }
-            }.getOrDefault(false)
+                classifyMicrophoneConflict(
+                    recordings = recordings,
+                    ownAudioSessionId = ownAudioSessionId,
+                    audioMode = audioMode,
+                    ownAppSessionIds = AppAudioSessionRegistry.snapshot(),
+                )
+            }.getOrDefault(MicConflictSnapshot())
         }
 
         /**
-         * Pure rule behind [isMeetingMicrophoneInUse]: only another app's microphone-source capture
-         * conflicts. Playback capture (REMOTE_SUBMIX/media projection) and this channel's own
-         * AudioRecord session are never treated as a meeting-microphone conflict.
+         * Pure classifier behind [detectMicrophoneConflict]. A communication source or an in-call /
+         * in-communication audio mode yields safely to an active call/meeting; any other non-own
+         * microphone capture is a generic active-mic conflict.
+         */
+        internal fun classifyMicrophoneConflict(
+            recordings: List<ActiveRecordingSnapshot>,
+            ownAudioSessionId: Int,
+            audioMode: Int,
+            ownAppSessionIds: Set<Int> = emptySet(),
+        ): MicConflictSnapshot {
+            val active = recordings.filter { recording ->
+                isOtherAppMicrophoneRecording(
+                    source = recording.source,
+                    recordingSessionId = recording.sessionId,
+                    ownAudioSessionId = ownAudioSessionId,
+                    isClientSilenced = recording.isClientSilenced,
+                    ownAppSessionIds = ownAppSessionIds,
+                )
+            }
+            if (active.isEmpty()) return MicConflictSnapshot()
+            val communicationSource = active.firstOrNull {
+                it.source == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            }
+            val communicationMode = audioMode == AudioManager.MODE_IN_COMMUNICATION ||
+                audioMode == AudioManager.MODE_IN_CALL
+            if (communicationSource != null || communicationMode) {
+                val attributed = communicationSource ?: active.first()
+                return MicConflictSnapshot(
+                    kind = MicConflictKind.COMMUNICATION_MEETING,
+                    audioSource = attributed.source,
+                    audioSessionId = attributed.sessionId,
+                    audioMode = audioMode,
+                )
+            }
+            val attributed = active.first()
+            return MicConflictSnapshot(
+                kind = MicConflictKind.OTHER_ACTIVE_MIC,
+                audioSource = attributed.source,
+                audioSessionId = attributed.sessionId,
+                audioMode = audioMode,
+            )
+        }
+
+        /**
+         * Pure rule behind conflict detection: only another app's microphone-source capture
+         * conflicts. Playback capture (REMOTE_SUBMIX/media projection), silenced clients, and this
+         * app's own AudioRecord sessions are never treated as a meeting-microphone conflict.
          */
         internal fun isOtherAppMicrophoneRecording(
             source: Int,
             recordingSessionId: Int,
             ownAudioSessionId: Int,
+            isClientSilenced: Boolean = false,
+            ownAppSessionIds: Set<Int> = emptySet(),
         ): Boolean {
-            val microphoneSource = source == MediaRecorder.AudioSource.MIC ||
+            if (isClientSilenced) return false
+            if (recordingSessionId != 0 &&
+                (recordingSessionId == ownAudioSessionId || recordingSessionId in ownAppSessionIds)
+            ) {
+                return false
+            }
+            return source == MediaRecorder.AudioSource.MIC ||
                 source == MediaRecorder.AudioSource.VOICE_RECOGNITION ||
                 source == MediaRecorder.AudioSource.VOICE_COMMUNICATION ||
                 source == MediaRecorder.AudioSource.CAMCORDER ||
                 source == MediaRecorder.AudioSource.UNPROCESSED
-            val isOwnCapture = ownAudioSessionId != 0 && recordingSessionId == ownAudioSessionId
-            return microphoneSource && !isOwnCapture
         }
 
         private fun createAndroidCapture(context: Context): LocalMicCaptureResult {
@@ -582,6 +719,7 @@ internal class LocalMicTriggerChannel(
             modelInstalled: Boolean,
             meetingMicrophoneConflict: Boolean,
             appInForeground: Boolean = true,
+            conflictKind: MicConflictKind = MicConflictKind.NONE,
         ): String? {
             val audioManager = context.getSystemService(AudioManager::class.java)
             val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -602,7 +740,12 @@ internal class LocalMicTriggerChannel(
                 LocalMicTriggerGate.FOREGROUND_REQUIRED -> "应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮"
                 LocalMicTriggerGate.MODEL_MISSING -> "未安装本地离线模型，请使用立即回答按钮"
                 LocalMicTriggerGate.PERMISSION_MISSING -> "未授予麦克风权限，请使用立即回答按钮"
-                LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT -> "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
+                LocalMicTriggerGate.MEETING_CAPTURE_CONFLICT ->
+                    if (conflictKind == MicConflictKind.COMMUNICATION_MEETING) {
+                        "当前正在通话或会议中，为避免影响对方听见你的声音，本地麦克风触发已自动避让，请使用立即回答按钮"
+                    } else {
+                        "检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮"
+                    }
                 LocalMicTriggerGate.MICROPHONE_MUTED -> "麦克风已静音，已降级为立即回答按钮"
                 LocalMicTriggerGate.CAPABILITY_MISSING -> "当前设备不支持本地麦克风触发，请使用立即回答按钮"
             }
@@ -611,7 +754,13 @@ internal class LocalMicTriggerChannel(
 }
 
 private class AudioRecordCapture(private val record: AudioRecord) : LocalMicCapture {
-    override val audioSessionId: Int get() = record.audioSessionId
+    private val sessionId: Int = record.audioSessionId
+
+    init {
+        AppAudioSessionRegistry.register(sessionId)
+    }
+
+    override val audioSessionId: Int get() = sessionId
 
     override fun startRecording() = record.startRecording()
 
@@ -627,5 +776,6 @@ private class AudioRecordCapture(private val record: AudioRecord) : LocalMicCapt
 
     override fun release() {
         runCatching { record.release() }
+        AppAudioSessionRegistry.unregister(sessionId)
     }
 }

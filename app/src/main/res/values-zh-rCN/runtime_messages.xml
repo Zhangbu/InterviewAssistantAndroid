@@ -367,6 +367,8 @@
     <string name="runtime_local_mic_model_missing">未安装本地离线模型，请使用立即回答按钮</string>
     <string name="runtime_local_mic_conflict">检测到其他应用正在占用麦克风（会议麦克风冲突），已降级为立即回答按钮</string>
     <string name="runtime_local_mic_conflict_stopped">检测到其他应用正在占用麦克风（会议麦克风冲突），已停止本地麦克风并降级为立即回答按钮</string>
+    <string name="runtime_local_mic_conflict_comm">当前正在通话或会议中，为避免影响对方听见你的声音，本地麦克风触发已自动避让，请使用立即回答按钮</string>
+    <string name="runtime_local_mic_conflict_comm_stopped">检测到通话或会议正在使用麦克风，为避免影响对方听见你的声音，已停止本地麦克风并降级为立即回答按钮</string>
     <string name="runtime_local_mic_muted">麦克风已静音，已降级为立即回答按钮</string>
     <string name="runtime_local_mic_muted_stopped">麦克风已静音，已停止本地麦克风并降级为立即回答按钮</string>
     <string name="runtime_local_mic_foreground">应用不在前台，本地麦克风触发已暂停（未声明麦克风前台服务）；请返回应用后重试；仍可使用立即回答按钮</string>
