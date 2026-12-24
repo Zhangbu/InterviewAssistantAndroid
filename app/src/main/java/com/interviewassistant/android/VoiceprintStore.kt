@@ -554,6 +554,7 @@ internal class VoiceprintController(
             val captured = ShortArray(maxSamples)
             var filled = 0
             var recorder: AudioRecord? = null
+            var recorderSessionId = 0
             try {
                 val minBuf = AudioRecord.getMinBufferSize(
                     SpeakerVoiceprintEngine.SAMPLE_RATE,
@@ -573,6 +574,8 @@ internal class VoiceprintController(
                     .setBufferSizeInBytes(maxOf(minBuf * 2, CHUNK_SAMPLES * 4))
                     .build()
                 check(recorder.state == AudioRecord.STATE_INITIALIZED) { "无法初始化麦克风录音" }
+                recorderSessionId = recorder.audioSessionId
+                AppAudioSessionRegistry.register(recorderSessionId)
                 synchronized(stateLock) {
                     if (mutationGeneration != enrollmentGen || activeEnrollmentGeneration != enrollmentGen) return@Thread
                     activeRecorder = recorder
@@ -639,6 +642,7 @@ internal class VoiceprintController(
                 }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
+                AppAudioSessionRegistry.unregister(recorderSessionId)
             }
         }, "VoiceprintEnrollment").start()
     }

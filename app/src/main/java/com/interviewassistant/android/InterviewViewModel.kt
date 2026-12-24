@@ -145,7 +145,7 @@ internal fun localMicStatusClass(status: String): String = when {
     status.contains("切换") || status.contains("输入设备") -> "route_changed"
     status.contains("后台") || status.contains("前台") -> "background_limited"
     status.contains("静音") -> "muted"
-    status.contains("冲突") || status.contains("占用") -> "conflict"
+    status.contains("通话") || status.contains("避让") || status.contains("冲突") || status.contains("占用") -> "conflict"
     status.contains("权限") -> "permission_missing"
     status.contains("模型") || status.contains("离线识别") -> "model_missing"
     status.contains("开启") -> "started"
@@ -2904,19 +2904,28 @@ class InterviewViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val app = getApplication<Application>()
         val store = OfflineAsrModelStore.get(app)
+        val conflict = LocalMicTriggerChannel.detectMicrophoneConflict(app)
         val warning = LocalMicTriggerChannel.readinessWarning(
             context = app,
             mode = current.spokenTriggerMode,
             consent = current.localMicTriggerConsent,
             modelInstalled = store.state.value.installed,
-            meetingMicrophoneConflict = LocalMicTriggerChannel.isMeetingMicrophoneInUse(app),
+            meetingMicrophoneConflict = conflict.kind != MicConflictKind.NONE,
             appInForeground = appInForeground,
+            conflictKind = conflict.kind,
         )
         if (warning != null) {
             stopLocalMicTrigger()
             mutable.value = mutable.value.copy(localMicTriggerActive = false,
                 localMicTriggerStatus = "$warning；可继续使用立即回答按钮")
-            recordLocalMicDiagnostic("unavailable", errorClass = localMicStatusClass(warning))
+            recordLocalMicDiagnostic(
+                "unavailable",
+                errorClass = if (conflict.kind != MicConflictKind.NONE) {
+                    conflict.diagnosticTag()
+                } else {
+                    localMicStatusClass(warning)
+                },
+            )
             return
         }
         var created: LocalMicTriggerChannel? = null

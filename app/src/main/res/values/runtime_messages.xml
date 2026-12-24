@@ -367,6 +367,8 @@
     <string name="runtime_local_mic_model_missing">The offline model is not installed; use Answer now</string>
     <string name="runtime_local_mic_conflict">Another app is using the microphone (meeting mic conflict); fell back to Answer now</string>
     <string name="runtime_local_mic_conflict_stopped">Another app is using the microphone (meeting mic conflict); local mic stopped and fell back to Answer now</string>
+    <string name="runtime_local_mic_conflict_comm">A call or meeting is active; local mic trigger yielded automatically to avoid affecting the other party. Use Answer now</string>
+    <string name="runtime_local_mic_conflict_comm_stopped">A call or meeting is using the microphone; local mic stopped to avoid affecting the other party and fell back to Answer now</string>
     <string name="runtime_local_mic_muted">Microphone is muted; fell back to Answer now</string>
     <string name="runtime_local_mic_muted_stopped">Microphone is muted; local mic stopped and fell back to Answer now</string>
     <string name="runtime_local_mic_foreground">App is not in foreground; local mic trigger paused (no microphone foreground service). Return and retry, or use Answer now</string>
